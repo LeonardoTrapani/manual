@@ -1,0 +1,858 @@
+import type { AppConfig, ProjectConfig } from "./config.ts";
+import type { Db } from "./db.ts";
+import { merge3, normalizeSource, type Conflict, type DocSource, type Section } from "./document.ts";
+import { AppError, forbidden, notFound, unprocessable } from "./errors.ts";
+import { canonicalJson, newId, newPairingCode, newToken, normalizePairingCode, sha256 } from "./ids.ts";
+
+export const PAIRING_TTL_MS = 10 * 60_000;
+
+export type CredentialKind = "device" | "agent";
+
+/** Validated device upload metadata (see docs/PROTOCOL.md). */
+export interface PromptMeta {
+  readonly clientId: string;
+  readonly kind: "page" | "lasso";
+  readonly createdAt?: string | undefined;
+  readonly target: {
+    readonly pageKey: string;
+    readonly projectKey?: string | undefined;
+    readonly documentId?: string | undefined;
+    readonly revision?: number | undefined;
+    readonly sectionId?: string | undefined;
+  };
+  readonly page: {
+    readonly fileKind: "NOTE" | "DOC";
+    readonly page: number;
+    readonly width?: number | undefined;
+    readonly height?: number | undefined;
+  };
+  readonly rect?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
+  readonly text?: string | undefined;
+}
+
+export interface UploadedImage {
+  readonly bytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface SessionRow {
+  id: string;
+  project_key: string;
+  title: string;
+  thread_id: string | null;
+  wake_pending: number;
+  agent_state: string | null;
+  agent_state_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface PromptRow {
+  id: string;
+  device_id: string;
+  client_id: string;
+  request_hash: string;
+  session_id: string;
+  kind: "page" | "lasso";
+  document_id: string | null;
+  revision: number | null;
+  section_id: string | null;
+  meta_json: string;
+  ink_json: string | null;
+  image_blob_id: string;
+  page_blob_id: string | null;
+  status: "received" | "delivered" | "seen" | "resolved";
+  resolved_revision: number | null;
+  device_created_at: string | null;
+  created_at: number;
+}
+
+export interface DeliveryRow {
+  id: string;
+  session_id: string;
+  kind: "start" | "send";
+  state: "pending" | "dispatching" | "held" | "sent" | "failed";
+  reason: string | null;
+  attempts: number;
+  next_attempt_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface DocumentRow {
+  id: string;
+  session_id: string;
+  title: string;
+  latest_revision: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RevisionRow {
+  document_id: string;
+  revision: number;
+  base_revision: number | null;
+  source_json: string;
+  note: string | null;
+  resolves_json: string;
+  merged: number;
+  created_at: number;
+}
+
+const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
+export const makeStore = (db: Db, config: AppConfig) => {
+  const now = () => Date.now();
+  const project = (key: string): ProjectConfig | undefined => config.projects.find((p) => p.key === key);
+
+  // ---------------------------------------------------------------- credentials
+
+  const createPairingCode = () => {
+    const code = newPairingCode();
+    const t = now();
+    db.run(
+      "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
+      sha256(normalizePairingCode(code)),
+      t + PAIRING_TTL_MS,
+      t,
+    );
+    return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
+  };
+
+  /** Invalidates every outstanding pairing code (used after too many failed attempts). */
+  const revokePairingCodes = () => db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
+
+  const redeemPairingCode = (code: string, deviceName: string) =>
+    db.tx(() => {
+      const t = now();
+      const hash = sha256(normalizePairingCode(code));
+      const row = db.get<{ expires_at: number; used_at: number | null }>(
+        "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
+        hash,
+      );
+      if (!row || row.used_at !== null || row.expires_at < t) {
+        throw new AppError({ status: 401, code: "invalid_pairing_code", message: "Pairing code is invalid, used or expired" });
+      }
+      db.run("UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?", t, hash);
+      const id = newId("dev");
+      const token = newToken("dev");
+      db.run(
+        "INSERT INTO credentials (id, kind, name, token_hash, created_at) VALUES (?, 'device', ?, ?, ?)",
+        id,
+        deviceName,
+        sha256(token),
+        t,
+      );
+      return { deviceId: id, token };
+    });
+
+  const createAgentToken = (name: string) => {
+    const id = newId("agt");
+    const token = newToken("agt");
+    db.run(
+      "INSERT INTO credentials (id, kind, name, token_hash, created_at) VALUES (?, 'agent', ?, ?, ?)",
+      id,
+      name,
+      sha256(token),
+      now(),
+    );
+    return { id, token };
+  };
+
+  /** Returns the credential id when `token` is an active credential of `kind`. */
+  const authenticate = (token: string, kind: CredentialKind): string | null => {
+    const row = db.get<{ id: string; kind: string }>(
+      "SELECT id, kind FROM credentials WHERE token_hash = ? AND revoked_at IS NULL",
+      sha256(token),
+    );
+    if (!row || row.kind !== kind) return null;
+    db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", now(), row.id);
+    return row.id;
+  };
+
+  const listCredentials = () =>
+    db
+      .all<{ id: string; kind: string; name: string; created_at: number; last_used_at: number | null; revoked_at: number | null }>(
+        "SELECT id, kind, name, created_at, last_used_at, revoked_at FROM credentials ORDER BY created_at",
+      )
+      .map((r) => ({
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        createdAt: iso(r.created_at),
+        lastUsedAt: iso(r.last_used_at),
+        revokedAt: iso(r.revoked_at),
+      }));
+
+  const revokeCredential = (id: string) => {
+    const r = db.run("UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now(), id);
+    return Number(r.changes) > 0;
+  };
+
+  // ---------------------------------------------------------------- blobs
+
+  const putBlob = (mime: string, img: UploadedImage) => {
+    const id = newId("blob");
+    db.run(
+      "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      id,
+      mime,
+      sha256(img.bytes),
+      img.width,
+      img.height,
+      img.bytes,
+      now(),
+    );
+    return id;
+  };
+
+  const getBlob = (id: string) =>
+    db.get<{ mime: string; bytes: Uint8Array; width: number | null; height: number | null }>(
+      "SELECT mime, bytes, width, height FROM blobs WHERE id = ?",
+      id,
+    );
+
+  // ---------------------------------------------------------------- documents (read)
+
+  const getDocumentRow = (id: string) => db.get<DocumentRow>("SELECT * FROM documents WHERE id = ?", id);
+
+  const getRevisionRow = (documentId: string, revision: number) =>
+    db.get<RevisionRow>("SELECT * FROM revisions WHERE document_id = ? AND revision = ?", documentId, revision);
+
+  const sourceOf = (row: RevisionRow): DocSource => JSON.parse(row.source_json) as DocSource;
+
+  const requireRevision = (documentId: string, revision?: number) => {
+    const doc = getDocumentRow(documentId) ?? notFound("Document");
+    const rev = revision ?? doc.latest_revision;
+    const row = getRevisionRow(documentId, rev) ?? notFound("Revision");
+    return { doc, row, source: sourceOf(row) };
+  };
+
+  // ---------------------------------------------------------------- sessions & wake scheduling
+
+  const getSessionRow = (id: string) => db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
+
+  /**
+   * Ensures exactly one outstanding wake-up per session. A new prompt joins an
+   * outstanding delivery, or waits silently while the agent has an unread wake.
+   */
+  const scheduleWake = (sessionId: string): boolean => {
+    const session = getSessionRow(sessionId)!;
+    const open = db.get<{ id: string }>(
+      "SELECT id FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
+      sessionId,
+    );
+    if (open || session.wake_pending === 1) return false;
+    const t = now();
+    db.run(
+      "INSERT INTO deliveries (id, session_id, kind, state, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+      newId("dlv"),
+      sessionId,
+      session.thread_id ? "send" : "start",
+      t,
+      t,
+      t,
+    );
+    return true;
+  };
+
+  const latestDelivery = (sessionId: string) =>
+    db.get<DeliveryRow>("SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", sessionId);
+
+  // ---------------------------------------------------------------- prompts (device)
+
+  const promptView = (p: PromptRow) => {
+    let status: string = p.status;
+    let reason: string | null = null;
+    if (p.status === "received") {
+      const d = latestDelivery(p.session_id);
+      if (!d || d.state === "pending" || d.state === "sent") status = "queued";
+      else if (d.state === "dispatching") status = "delivering";
+      else {
+        status = d.state; // held | failed
+        reason = d.reason;
+      }
+    }
+    return {
+      id: p.id,
+      clientId: p.client_id,
+      kind: p.kind,
+      status,
+      reason,
+      sessionId: p.session_id,
+      documentId: p.document_id,
+      revision: p.revision,
+      sectionId: p.section_id,
+      resolvedRevision: p.resolved_revision,
+      createdAt: iso(p.created_at),
+    };
+  };
+
+  const resolveTarget = (deviceId: string, meta: PromptMeta) => {
+    const t = meta.target;
+    if (t.documentId) {
+      const doc = getDocumentRow(t.documentId) ?? notFound("Document");
+      if (t.revision !== undefined) {
+        const rev = getRevisionRow(doc.id, t.revision) ?? notFound("Revision");
+        if (t.sectionId && !sourceOf(rev).sections.some((s) => s.id === t.sectionId)) notFound("Section");
+      } else if (t.sectionId) {
+        const rev = getRevisionRow(doc.id, doc.latest_revision)!;
+        if (!sourceOf(rev).sections.some((s) => s.id === t.sectionId)) notFound("Section");
+      }
+      return { sessionId: doc.session_id, documentId: doc.id, revision: t.revision ?? doc.latest_revision, created: false };
+    }
+    const bound = db.get<{ session_id: string }>(
+      "SELECT session_id FROM page_bindings WHERE device_id = ? AND page_key = ?",
+      deviceId,
+      t.pageKey,
+    );
+    if (bound) return { sessionId: bound.session_id, documentId: null, revision: null, created: false };
+    if (!t.projectKey) {
+      return unprocessable("project_required", "A blank page needs target.projectKey from GET /v1/device/projects");
+    }
+    const p = project(t.projectKey) ?? forbidden("project_not_allowed", `Project ${t.projectKey} is not in the allowlist`);
+    const id = newId("ses");
+    const ts = now();
+    db.run(
+      "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      id,
+      p.key,
+      `Nomad: ${p.label} [${id}]`,
+      deviceId,
+      ts,
+      ts,
+    );
+    return { sessionId: id, documentId: null, revision: null, created: true };
+  };
+
+  const createPrompt = (input: {
+    readonly deviceId: string;
+    readonly meta: PromptMeta;
+    readonly ink: string | null;
+    readonly image: UploadedImage;
+    readonly page: UploadedImage | null;
+  }) =>
+    db.tx(() => {
+      const { deviceId, meta } = input;
+      const requestHash = sha256(
+        [
+          canonicalJson(meta),
+          input.ink ?? "",
+          sha256(input.image.bytes),
+          input.page ? sha256(input.page.bytes) : "",
+        ].join("\n"),
+      );
+      const existing = db.get<PromptRow>(
+        "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
+        deviceId,
+        meta.clientId,
+      );
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new AppError({
+            status: 409,
+            code: "idempotency_conflict",
+            message: "clientId was already used for a different prompt",
+          });
+        }
+        return { prompt: promptView(existing), replayed: true, wakeScheduled: false };
+      }
+      const target = resolveTarget(deviceId, meta);
+      const ts = now();
+      db.run(
+        "INSERT OR IGNORE INTO page_bindings (device_id, page_key, session_id, created_at) VALUES (?, ?, ?, ?)",
+        deviceId,
+        meta.target.pageKey,
+        target.sessionId,
+        ts,
+      );
+      const id = newId("ann");
+      db.run(
+        `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
+           meta_json, ink_json, image_blob_id, page_blob_id, status, device_created_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)`,
+        id,
+        deviceId,
+        meta.clientId,
+        requestHash,
+        target.sessionId,
+        meta.kind,
+        target.documentId,
+        target.revision,
+        meta.target.sectionId ?? null,
+        JSON.stringify({ page: meta.page, rect: meta.rect ?? null, text: meta.text ?? null }),
+        input.ink,
+        putBlob("image/png", input.image),
+        input.page ? putBlob("image/png", input.page) : null,
+        meta.createdAt ?? null,
+        ts,
+      );
+      db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
+      const wakeScheduled = scheduleWake(target.sessionId);
+      const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
+      return { prompt: promptView(row), replayed: false, wakeScheduled };
+    });
+
+  const getPromptRow = (id: string) => db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id);
+
+  const getPrompt = (id: string) => promptView(getPromptRow(id) ?? notFound("Prompt"));
+
+  const promptImage = (id: string, which: "image" | "page") => {
+    const p = getPromptRow(id) ?? notFound("Prompt");
+    const blobId = which === "image" ? p.image_blob_id : p.page_blob_id;
+    return (blobId ? getBlob(blobId) : undefined) ?? notFound("Image");
+  };
+
+  const documentSummary = (d: DocumentRow) => ({
+    id: d.id,
+    sessionId: d.session_id,
+    title: d.title,
+    latestRevision: d.latest_revision,
+    createdAt: iso(d.created_at),
+    updatedAt: iso(d.updated_at),
+  });
+
+  const sessionView = (id: string) => {
+    const s = getSessionRow(id) ?? notFound("Session");
+    const prompts = db.all<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50", id);
+    const docs = db.all<DocumentRow>("SELECT * FROM documents WHERE session_id = ? ORDER BY created_at", id);
+    const d = latestDelivery(id);
+    return {
+      id: s.id,
+      projectKey: s.project_key,
+      projectLabel: project(s.project_key)?.label ?? s.project_key,
+      title: s.title,
+      threadLinked: s.thread_id !== null,
+      agent: {
+        state: s.agent_state ?? "unknown",
+        observedAt: iso(s.agent_state_at),
+        delivery: d ? { state: d.state, reason: d.reason, attempts: d.attempts } : null,
+      },
+      documents: docs.map(documentSummary),
+      prompts: prompts.map(promptView),
+      createdAt: iso(s.created_at),
+      updatedAt: iso(s.updated_at),
+    };
+  };
+
+  const listDocuments = (sessionId?: string) =>
+    (sessionId
+      ? db.all<DocumentRow>("SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC", sessionId)
+      : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200")
+    ).map(documentSummary);
+
+  const revisionList = (documentId: string) =>
+    db
+      .all<RevisionRow>("SELECT * FROM revisions WHERE document_id = ? ORDER BY revision", documentId)
+      .map((r) => ({
+        revision: r.revision,
+        baseRevision: r.base_revision,
+        merged: r.merged === 1,
+        note: r.note,
+        resolves: JSON.parse(r.resolves_json) as string[],
+        createdAt: iso(r.created_at),
+      }));
+
+  const documentDetail = (documentId: string) => {
+    const doc = getDocumentRow(documentId) ?? notFound("Document");
+    return { ...documentSummary(doc), revisions: revisionList(documentId) };
+  };
+
+  const sectionAnnotations = (documentId: string) =>
+    db.all<PromptRow>("SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at", documentId);
+
+  // ---------------------------------------------------------------- agent side
+
+  const annotationView = (p: PromptRow) => {
+    const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
+    let target: Record<string, unknown> | null = null;
+    if (p.document_id) {
+      const doc = getDocumentRow(p.document_id)!;
+      const rev = p.revision === null ? undefined : getRevisionRow(p.document_id, p.revision);
+      const section = p.section_id && rev ? sourceOf(rev).sections.find((s) => s.id === p.section_id) : undefined;
+      target = {
+        documentId: p.document_id,
+        revision: p.revision,
+        currentRevision: doc.latest_revision,
+        stale: p.revision !== null && p.revision < doc.latest_revision,
+        sectionId: p.section_id,
+        // The section exactly as the user saw it when writing the note.
+        sectionAtRevision: section ? { title: section.title, body: section.body } : null,
+      };
+    }
+    let ink: unknown = null;
+    if (p.ink_json) ink = p.ink_json.length <= 20_000 ? JSON.parse(p.ink_json) : { omitted: true, bytes: p.ink_json.length };
+    return {
+      id: p.id,
+      kind: p.kind,
+      status: p.status,
+      sessionId: p.session_id,
+      createdAt: iso(p.created_at),
+      deviceCreatedAt: p.device_created_at,
+      target,
+      page: meta.page,
+      rect: meta.rect,
+      text: meta.text,
+      ink,
+      hasPageImage: p.page_blob_id !== null,
+      resolvedRevision: p.resolved_revision,
+    };
+  };
+
+  /**
+   * Returns annotations for the agent. With status "pending" the returned
+   * annotations are marked seen and the session's wake-up is consumed.
+   */
+  const agentAnnotations = (q: {
+    readonly sessionId?: string | undefined;
+    readonly documentId?: string | undefined;
+    readonly status: "pending" | "all";
+    readonly limit: number;
+  }) =>
+    db.tx(() => {
+      const where: string[] = [];
+      const params: (string | number)[] = [];
+      if (q.sessionId) {
+        if (!getSessionRow(q.sessionId)) notFound("Session");
+        where.push("session_id = ?");
+        params.push(q.sessionId);
+      }
+      if (q.documentId) {
+        if (!getDocumentRow(q.documentId)) notFound("Document");
+        where.push("document_id = ?");
+        params.push(q.documentId);
+      }
+      if (q.status === "pending") where.push("status IN ('received', 'delivered')");
+      const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      const rows = db.all<PromptRow>(
+        `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
+        ...params,
+        q.limit,
+      );
+      const total = db.get<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params)!.n;
+      const views = rows.map(annotationView);
+      if (q.status === "pending" && rows.length > 0) {
+        const t = now();
+        const sessions = new Set(rows.map((r) => r.session_id));
+        for (const r of rows) db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+        for (const s of sessions) {
+          db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
+          const left = db.get<{ n: number }>(
+            "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
+            s,
+          )!.n;
+          if (left > 0) scheduleWake(s);
+        }
+      }
+      return { annotations: views, remaining: total - rows.length, rows };
+    });
+
+  const pendingIn = (sessionId: string) =>
+    db
+      .all<{ id: string }>(
+        "SELECT id FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered') ORDER BY created_at",
+        sessionId,
+      )
+      .map((r) => r.id);
+
+  const applyResolves = (sessionId: string, ids: readonly string[], documentId: string, revision: number) => {
+    for (const id of ids) {
+      const p = getPromptRow(id);
+      if (!p || p.session_id !== sessionId) {
+        unprocessable("invalid_resolves", `Annotation ${id} does not belong to session ${sessionId}`);
+      }
+    }
+    const t = now();
+    for (const id of ids) {
+      db.run(
+        "UPDATE prompts SET status = 'resolved', resolved_revision = ?, resolved_at = ?, document_id = coalesce(document_id, ?) WHERE id = ?",
+        revision,
+        t,
+        documentId,
+        id,
+      );
+    }
+  };
+
+  const insertRevision = (
+    documentId: string,
+    revision: number,
+    source: DocSource,
+    extra: { base: number | null; note: string | null; resolves: readonly string[]; merged: boolean },
+  ) =>
+    db.run(
+      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      documentId,
+      revision,
+      extra.base,
+      JSON.stringify(source),
+      extra.note,
+      JSON.stringify(extra.resolves),
+      extra.merged ? 1 : 0,
+      now(),
+    );
+
+  const viewPath = (documentId: string, revision: number) => `/v1/device/documents/${documentId}/revisions/${revision}`;
+
+  const publish = (input: {
+    readonly sessionId: string;
+    readonly title: unknown;
+    readonly sections: unknown;
+    readonly resolves: readonly string[];
+    readonly note: string | null;
+  }) =>
+    db.tx(() => {
+      const session = getSessionRow(input.sessionId) ?? notFound("Session");
+      const source = normalizeSource(input.title, input.sections);
+      const id = newId("doc");
+      const t = now();
+      db.run(
+        "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+        id,
+        session.id,
+        source.title,
+        t,
+        t,
+      );
+      insertRevision(id, 1, source, { base: null, note: input.note, resolves: input.resolves, merged: false });
+      applyResolves(session.id, input.resolves, id, 1);
+      return {
+        documentId: id,
+        revision: 1,
+        sections: source.sections.map((s) => ({ id: s.id, title: s.title })),
+        viewPath: viewPath(id, 1),
+        pendingAnnotations: pendingIn(session.id),
+      };
+    });
+
+  type UpdateResult =
+    | {
+        readonly status: "updated";
+        readonly documentId: string;
+        readonly revision: number;
+        readonly merged: boolean;
+        readonly sections: readonly { id: string; title: string }[];
+        readonly viewPath: string;
+        readonly pendingAnnotations: readonly string[];
+      }
+    | {
+        readonly status: "conflict";
+        readonly documentId: string;
+        readonly baseRevision: number;
+        readonly currentRevision: number;
+        readonly conflicts: readonly Conflict[];
+      };
+
+  const update = (input: {
+    readonly documentId: string;
+    readonly baseRevision: number;
+    readonly title: unknown;
+    readonly sections: unknown;
+    readonly resolves: readonly string[];
+    readonly note: string | null;
+  }): UpdateResult =>
+    db.tx(() => {
+      const doc = getDocumentRow(input.documentId) ?? notFound("Document");
+      const baseRow = getRevisionRow(doc.id, input.baseRevision) ?? notFound("Base revision");
+      const base = sourceOf(baseRow);
+      const ours = normalizeSource(input.title ?? base.title, input.sections);
+      let next: DocSource = ours;
+      let merged = false;
+      if (input.baseRevision !== doc.latest_revision) {
+        const current = sourceOf(getRevisionRow(doc.id, doc.latest_revision)!);
+        const m = merge3(base, current, ours);
+        if (!m.ok) {
+          return {
+            status: "conflict",
+            documentId: doc.id,
+            baseRevision: input.baseRevision,
+            currentRevision: doc.latest_revision,
+            conflicts: m.conflicts,
+          };
+        }
+        next = m.source;
+        merged = true;
+      }
+      const revision = doc.latest_revision + 1;
+      insertRevision(doc.id, revision, next, { base: input.baseRevision, note: input.note, resolves: input.resolves, merged });
+      db.run(
+        "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",
+        revision,
+        next.title,
+        now(),
+        doc.id,
+      );
+      applyResolves(doc.session_id, input.resolves, doc.id, revision);
+      return {
+        status: "updated",
+        documentId: doc.id,
+        revision,
+        merged,
+        sections: next.sections.map((s) => ({ id: s.id, title: s.title })),
+        viewPath: viewPath(doc.id, revision),
+        pendingAnnotations: pendingIn(doc.session_id),
+      };
+    });
+
+  const listSessions = () =>
+    db
+      .all<SessionRow & { pending: number }>(
+        `SELECT s.*, (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending
+         FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
+      )
+      .map((s) => ({
+        sessionId: s.id,
+        project: s.project_key,
+        title: s.title,
+        threadId: s.thread_id,
+        pendingAnnotations: s.pending,
+        documents: listDocuments(s.id).map((d) => ({ documentId: d.id, title: d.title, latestRevision: d.latestRevision })),
+        updatedAt: iso(s.updated_at),
+      }));
+
+  const agentDocument = (documentId: string, revision?: number) => {
+    const { doc, row, source } = requireRevision(documentId, revision);
+    const anns = sectionAnnotations(doc.id).map((p) => ({
+      id: p.id,
+      sectionId: p.section_id,
+      revision: p.revision,
+      status: p.status,
+      resolvedRevision: p.resolved_revision,
+    }));
+    return {
+      documentId: doc.id,
+      sessionId: doc.session_id,
+      title: source.title,
+      revision: row.revision,
+      latestRevision: doc.latest_revision,
+      source,
+      revisions: revisionList(doc.id),
+      annotations: anns,
+    };
+  };
+
+  // ---------------------------------------------------------------- device document views
+
+  const revisionView = (documentId: string, revision: number) => {
+    const { doc, row, source } = requireRevision(documentId, revision);
+    const anns = sectionAnnotations(doc.id);
+    return {
+      documentId: doc.id,
+      sessionId: doc.session_id,
+      title: source.title,
+      revision: row.revision,
+      latestRevision: doc.latest_revision,
+      createdAt: iso(row.created_at),
+      sections: source.sections.map((s: Section) => ({
+        id: s.id,
+        title: s.title,
+        body: s.body,
+        png: `/v1/device/documents/${doc.id}/revisions/${row.revision}/sections/${s.id}.png`,
+        annotations: anns.filter((a) => a.section_id === s.id).map(promptView),
+      })),
+    };
+  };
+
+  const getRender = (documentId: string, revision: number, sectionId: string) => {
+    const r = db.get<{ blob_id: string }>(
+      "SELECT blob_id FROM renders WHERE document_id = ? AND revision = ? AND section_id = ?",
+      documentId,
+      revision,
+      sectionId,
+    );
+    return r ? getBlob(r.blob_id) : undefined;
+  };
+
+  const putRender = (documentId: string, revision: number, sectionId: string, img: UploadedImage) =>
+    db.tx(() => {
+      const blobId = putBlob("image/png", img);
+      db.run(
+        "INSERT OR IGNORE INTO renders (document_id, revision, section_id, blob_id) VALUES (?, ?, ?, ?)",
+        documentId,
+        revision,
+        sectionId,
+        blobId,
+      );
+    });
+
+  /** Image of an annotation of the same session, for `![](annotation:<id>)` blocks in documents. */
+  const annotationPng = (id: string, sessionId: string): Uint8Array | null => {
+    const p = getPromptRow(id);
+    return p && p.session_id === sessionId ? (getBlob(p.image_blob_id)?.bytes ?? null) : null;
+  };
+
+  // ---------------------------------------------------------------- deliveries (dispatcher)
+
+  const dueDeliveries = (t: number, staleDispatchMs: number) =>
+    db.all<DeliveryRow>(
+      `SELECT * FROM deliveries
+       WHERE (state IN ('pending', 'held') AND next_attempt_at <= ?)
+          OR (state = 'dispatching' AND updated_at <= ?)
+       ORDER BY created_at`,
+      t,
+      t - staleDispatchMs,
+    );
+
+  const setDelivery = (id: string, state: DeliveryRow["state"], fields: { reason?: string | null; nextAt?: number; attempt?: boolean; hostResult?: unknown } = {}) =>
+    db.run(
+      `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
+         attempts = attempts + ?, host_result = coalesce(?, host_result), updated_at = ? WHERE id = ?`,
+      state,
+      fields.reason ?? null,
+      fields.nextAt ?? null,
+      fields.attempt ? 1 : 0,
+      fields.hostResult === undefined ? null : JSON.stringify(fields.hostResult),
+      now(),
+      id,
+    );
+
+  const markSent = (delivery: DeliveryRow, threadId: string | null, hostResult: unknown) =>
+    db.tx(() => {
+      setDelivery(delivery.id, "sent", { hostResult });
+      if (threadId) db.run("UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?", threadId, delivery.session_id);
+      db.run("UPDATE sessions SET wake_pending = 1 WHERE id = ?", delivery.session_id);
+      db.run("UPDATE prompts SET status = 'delivered' WHERE session_id = ? AND status = 'received'", delivery.session_id);
+    });
+
+  const recordAgentState = (sessionId: string, state: string) =>
+    db.run("UPDATE sessions SET agent_state = ?, agent_state_at = ? WHERE id = ?", state, now(), sessionId);
+
+  const getDelivery = (id: string) => db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
+
+  return {
+    project,
+    createPairingCode,
+    revokePairingCodes,
+    redeemPairingCode,
+    createAgentToken,
+    authenticate,
+    listCredentials,
+    revokeCredential,
+    createPrompt,
+    getPrompt,
+    promptImage,
+    sessionView,
+    getSessionRow,
+    listDocuments,
+    documentDetail,
+    revisionView,
+    requireRevision,
+    getRender,
+    putRender,
+    annotationPng,
+    agentAnnotations,
+    getBlob,
+    publish,
+    update,
+    listSessions,
+    agentDocument,
+    dueDeliveries,
+    setDelivery,
+    markSent,
+    recordAgentState,
+    getDelivery,
+  };
+};
+
+export type Store = ReturnType<typeof makeStore>;
