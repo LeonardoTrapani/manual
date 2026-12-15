@@ -41,11 +41,14 @@ const chrome: Shape[] = [
   { type: "text", x: 300, y: 100, text: "Locus", size: 40, weight: "bold", anchor: "middle" },
 ];
 
-/** Revision 1: what the agent drew from the wireframe. */
+/**
+ * Revision 1: what the agent drew from the wireframe. No caption: the section
+ * body already says it, and a caption under the figure would only repeat it and
+ * take room from the space left for handwritten notes.
+ */
 export const figureTotalAtBottom: Figure = {
   width: FIG_W,
   height: FIG_H,
-  caption: "Expenses screen: header, three expenses, Total at the bottom",
   shapes: [...chrome, ...rows(160), ...total(740)],
 };
 
@@ -53,7 +56,6 @@ export const figureTotalAtBottom: Figure = {
 export const figureTotalAtTop: Figure = {
   width: FIG_W,
   height: FIG_H,
-  caption: "Expenses screen: Total pinned under the header",
   shapes: [...chrome, ...total(160), ...rows(310)],
 };
 

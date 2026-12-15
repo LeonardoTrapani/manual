@@ -20,7 +20,8 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
   const timeoutMs = config.agentHost.kind === "t3" ? config.agentHost.timeoutMs : 0;
   const dispatcher = makeDispatcher(store, host, {
     intervalMs: config.dispatchIntervalMs,
-    staleDispatchMs: timeoutMs + 30_000,
+    // One host write is initialize + tools/list + the call, each bounded by timeoutMs.
+    staleDispatchMs: 3 * timeoutMs + 30_000,
   });
   const layer = Layer.mergeAll(
     Layer.succeed(ConfigService, config),

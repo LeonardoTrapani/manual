@@ -64,10 +64,13 @@ describe("Locus wireframe: two rounds", () => {
 
     await h.app.dispatcher.runOnce();
     const calls = h.t3.read().calls;
-    assert.equal(calls.length, 1, "exactly one T3 call");
+    assert.equal(calls.length, 1, "exactly one T3 tool call");
     const [call] = calls;
-    assert.deepEqual(call!.argv.slice(0, 5), ["thread", "start", "--title", `Nomad: Locus [${sessionId}]`, "--json"]);
-    assert.deepEqual(call!.argv.slice(5), ["/srv/projects/locus", "-"]);
+    assert.equal(call!.tool, "t3_thread_launch");
+    assert.deepEqual(Object.keys(call!.args).sort(), ["clientRequestId", "message", "projectId", "title"]);
+    assert.equal(call!.args.title, `Nomad: Locus [${sessionId}]`);
+    assert.equal(call!.args.projectId, "proj-locus", "only the allowlisted T3 project");
+    assert.match(String(call!.args.clientRequestId), /^manual:dlv_/);
     assert.match(call!.stdin!, new RegExp(`manual-session: ${sessionId}`));
     assert.match(call!.stdin!, /manual_annotations/);
 
@@ -166,7 +169,9 @@ describe("Locus wireframe: two rounds", () => {
     const sends = calls.filter((c) => c.argv[1] === "send");
     assert.equal(sends.length, 1);
     assert.equal(calls.filter((c) => c.argv[1] === "start").length, 1, "no second thread");
-    assert.deepEqual(sends[0]!.argv, ["thread", "send", "--json", "thread-1", "-"]);
+    assert.deepEqual(Object.keys(sends[0]!.args).sort(), ["clientRequestId", "message", "mode", "threadId"]);
+    assert.equal(sends[0]!.args.threadId, "thread-1");
+    assert.equal(sends[0]!.args.mode, "queue", "a new turn: never an answer to a pending question");
     assert.match(sends[0]!.stdin!, /manual_update/);
 
     const { result, data } = await tool(h, "manual_annotations", { sessionId });

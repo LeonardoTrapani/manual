@@ -1,5 +1,5 @@
 import { Effect, Result } from "effect";
-import { findThreadInProject, THREAD_ID, type AgentHost } from "./agentHost.ts";
+import { THREAD_ID, type AgentHost } from "./agentHost.ts";
 import { FIGURE_LIMITS, normalizeSource } from "./document.ts";
 import { AppError, forbidden, notFound, toAppError, unprocessable } from "./errors.ts";
 import type { AgentBinding, Store } from "./store.ts";
@@ -257,8 +257,9 @@ const strArray = (v: unknown, field: string): string[] => {
 
 /**
  * Resolves who a sessionless publish belongs to. The thread id comes from the
- * agent, so it is checked against the host's own list of the project's threads
- * (`t3 thread list --project <configured> --json`); any doubt rejects.
+ * agent, so T3 itself must confirm it (`t3_thread_read`): the thread exists, is
+ * in the project's configured T3 project, is not archived and takes messages
+ * (not `readOnly`). Any doubt rejects.
  */
 const agentBinding = async (ctx: McpContext, args: Record<string, unknown>): Promise<AgentBinding> => {
   const projectKey = args.projectKey;
@@ -277,13 +278,15 @@ const agentBinding = async (ctx: McpContext, args: Record<string, unknown>): Pro
     return unprocessable("thread_required", "Pass your own threadId (T3 t3_thread_configure with no arguments)");
   }
   if (!THREAD_ID.test(threadId)) unprocessable("invalid_thread_id", "threadId is not a valid thread id");
-  const found = await Effect.runPromise(Effect.result(findThreadInProject(ctx.host, p.t3Project, threadId)));
+  const found = await Effect.runPromise(Effect.result(ctx.host.getThread(p.t3Project, threadId)));
   if (Result.isFailure(found)) {
-    console.warn(`manual: thread check failed: ${found.failure.message}`);
+    console.warn(`manual: thread check failed: ${found.failure.message}${found.failure.detail ? ` (${found.failure.detail.slice(0, 200)})` : ""}`);
     throw new AppError({ status: 503, code: "host_unavailable", message: "Could not verify the thread with the agent host; nothing was published" });
   }
-  if (!found.success) forbidden("thread_not_in_project", `Thread ${threadId} is not a thread of project ${p.key}`);
-  if (found.success!.archived) forbidden("thread_archived", `Thread ${threadId} is archived`);
+  const thread = found.success;
+  if (!thread) return forbidden("thread_not_in_project", `Thread ${threadId} is not a thread of project ${p.key}`);
+  if (thread.archived) forbidden("thread_archived", `Thread ${threadId} is archived`);
+  if (thread.readOnly) forbidden("thread_read_only", `Thread ${threadId} is a read-only subagent: publish from its parent thread`);
   return { projectKey: p.key, threadId, agentId: ctx.agentId };
 };
 

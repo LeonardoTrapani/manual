@@ -20,8 +20,10 @@
     "proof": "node scripts/export-proof.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@resvg/resvg-js": "2.6.2",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

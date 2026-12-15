@@ -87,6 +87,10 @@ export interface DeliveryRow {
   next_attempt_at: number;
   consumed_at: number | null;
   fingerprint: string | null;
+  /** clientRequestId sent with every attempt of this wake-up. */
+  request_key: string;
+  request_namespace: string | null;
+  unconfirmed: number;
   created_at: number;
   updated_at: number;
 }
@@ -103,12 +107,15 @@ export type DeliveryReason =
   | "host_timeout"
   | "host_failed"
   | "host_invalid_output"
+  | "host_auth_required"
+  | "host_permission_denied"
+  | "host_unsupported"
+  | "thread_not_sendable"
   | "delivery_unconfirmed"
   | "reconcile_pending"
   | "project_not_configured"
   | "thread_already_bound"
-  | "already_read"
-  | "answered_pending_question";
+  | "already_read";
 
 interface DocumentRow {
   id: string;
@@ -275,11 +282,13 @@ export const makeStore = (db: Db, config: AppConfig) => {
     );
     if (open || session.wake_pending === 1) return false;
     const t = now();
+    const id = newId("dlv");
     db.run(
-      "INSERT INTO deliveries (id, session_id, kind, state, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?)",
-      newId("dlv"),
+      "INSERT INTO deliveries (id, session_id, kind, state, request_key, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)",
+      id,
       sessionId,
       session.thread_id ? "send" : "start",
+      `manual:${id}`,
       t,
       t,
       t,
@@ -879,23 +888,38 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const setDelivery = (
     id: string,
     state: DeliveryRow["state"],
-    fields: { reason?: DeliveryReason | null; nextAt?: number; attempt?: boolean; hostResult?: unknown; fingerprint?: string | null } = {},
+    fields: {
+      reason?: DeliveryReason | null;
+      nextAt?: number;
+      attempt?: boolean;
+      /** Counts a replay of an unconfirmed write as an attempt, keeping its receipt window. */
+      replayAttempt?: boolean;
+      hostResult?: unknown;
+      fingerprint?: string | null;
+      /** Namespace the write about to be made (or replayed) runs under. */
+      namespace?: string;
+      unconfirmed?: boolean;
+    } = {},
   ) =>
     db.run(
       `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
          attempts = attempts + ?, host_result = coalesce(?, host_result),
          consumed_at = CASE WHEN ? THEN NULL ELSE consumed_at END,
          fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
+         request_namespace = coalesce(?, request_namespace),
+         unconfirmed = coalesce(?, unconfirmed),
          updated_at = ? WHERE id = ?`,
       state,
       fields.reason ?? null,
       fields.nextAt ?? null,
-      fields.attempt ? 1 : 0,
+      fields.attempt || fields.replayAttempt ? 1 : 0,
       fields.hostResult === undefined ? null : JSON.stringify(fields.hostResult),
       // A new attempt starts a new receipt window.
       fields.attempt ? 1 : 0,
       fields.fingerprint !== undefined ? 1 : 0,
       fields.fingerprint ?? null,
+      fields.namespace ?? null,
+      fields.unconfirmed === undefined ? null : fields.unconfirmed ? 1 : 0,
       now(),
       id,
     );
@@ -919,12 +943,12 @@ export const makeStore = (db: Db, config: AppConfig) => {
       if (threadId) {
         const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ? AND id != ?", threadId, delivery.session_id);
         if (other) {
-          setDelivery(delivery.id, "failed", { reason: "thread_already_bound", hostResult });
+          setDelivery(delivery.id, "failed", { reason: "thread_already_bound", hostResult, unconfirmed: false });
           return { rescheduled: false };
         }
         db.run("UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?", threadId, delivery.session_id);
       }
-      setDelivery(delivery.id, "sent", { hostResult, reason });
+      setDelivery(delivery.id, "sent", { hostResult, reason, unconfirmed: false });
       const consumed = getDelivery(delivery.id)?.consumed_at ?? null;
       if (unreadCount(delivery.session_id) === 0) {
         db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
