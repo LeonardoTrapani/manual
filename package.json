@@ -21,6 +21,8 @@
     "knip": "knip",
     "ready": "vp run --no-cache check && vp run -r typecheck && vp run -r --no-cache test && vp run knip",
     "plugin:check": "pnpm --dir plugin check",
+    "docker:build": "docker build --tag manual:smoke .",
+    "docker:smoke": "node --test test/docker.smoke.ts",
     "proof": "node scripts/export-proof.ts"
   },
   "dependencies": {
@@ -30,12 +32,15 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@alchemy.run/docker": "catalog:",
+    "@effect/platform-node": "catalog:",
     "@effect/tsgo": "catalog:",
     "@enfect/oxlint": "catalog:",
     "@interfere/landmines": "catalog:",
     "@oxlint/plugins": "catalog:",
     "@types/node": "catalog:",
     "@typescript-eslint/parser": "catalog:",
+    "alchemy": "catalog:",
     "eslint-plugin-ai-guard": "catalog:",
     "knip": "catalog:",
     "oxlint-plugin-effect": "catalog:",

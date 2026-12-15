@@ -1,5 +1,6 @@
-import type { AppConfig, ProjectConfig } from "./config.ts";
-import type { Db } from "./db.ts";
+import { Clock, Context, Effect, Layer } from "effect";
+import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
+import { Database, type Db } from "./db.ts";
 import {
   merge3,
   normalizeSource,
@@ -19,10 +20,10 @@ import {
 
 const PAIRING_TTL_MS = 10 * 60_000;
 
-export type CredentialKind = "device" | "agent";
+type CredentialKind = "device" | "agent";
 
 /** Validated device upload metadata (see docs/PROTOCOL.md). */
-export interface PromptMeta {
+interface PromptMeta {
   readonly clientId: string;
   readonly kind: "page" | "lasso";
   readonly createdAt?: string | undefined;
@@ -46,7 +47,7 @@ export interface PromptMeta {
 }
 
 /** An agent thread asking to publish without a device-created session. */
-export interface AgentBinding {
+interface AgentBinding {
   readonly projectKey: string;
   /** Host thread id, already verified against the project's thread list; null only without a host. */
   readonly threadId: string | null;
@@ -158,9 +159,8 @@ interface RevisionRow {
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
-export const makeStore = (db: Db, config: AppConfig) => {
-  const now = () => Date.now();
-
+/** `now` is the service's clock (Effect's Clock in the running service, so tests can move it). */
+const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const project = (key: string): ProjectConfig | undefined =>
     config.projects.find((p) => p.key === key);
 
@@ -841,7 +841,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   /**
    * Session for a plan published from an agent thread that has none yet. The
    * caller has already verified with the host that `threadId` belongs to the
-   * project's configured T3 project. One session per thread: a second plan
+   * project's configured host project. One session per thread: a second plan
    * from the same thread joins the existing session.
    */
   const bindAgentSession = (binding: AgentBinding): SessionRow => {
@@ -1392,3 +1392,19 @@ export const makeStore = (db: Db, config: AppConfig) => {
 };
 
 export type Store = ReturnType<typeof makeStore>;
+
+/** The store of the running service, on its database, configuration and clock. */
+export class Repository extends Context.Service<Repository, Store>()(
+  "manual/core/store/Repository",
+  {
+    make: Effect.gen(function* () {
+      const db = yield* Database;
+      const config = yield* ManualConfig;
+      const clock = yield* Clock.Clock;
+
+      return makeStore(db, config, () => clock.currentTimeMillisUnsafe());
+    }),
+  },
+) {
+  static readonly layer = Layer.effect(this, this.make);
+}

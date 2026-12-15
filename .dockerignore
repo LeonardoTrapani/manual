@@ -1,0 +1,9 @@
+# Allowlist: everything stays out unless the Dockerfile copies it.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!bin
+!skills
+!src
+**/.DS_Store

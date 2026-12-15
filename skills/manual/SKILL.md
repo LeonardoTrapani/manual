@@ -55,23 +55,25 @@ trigger: do not call Manual tools.
 
 Only after an explicit request for Manual.
 
-1. Get your own thread id: call the T3 tool `t3_thread_configure` with **no
-   arguments** (`{}`). It is read-only and returns this thread's `threadId`.
-   Never pass any other thread's id.
-2. Call `manual_list` with `{}`. It returns `host` and `projects` (allowlisted
-   `key` + `label`). Pick the project this thread works in. If none matches,
-   tell the user that the project is not in Manual's allowlist and stop.
-3. Call `manual_publish` with `{"threadId", "projectKey", "title",
-   "sections"}`. The server checks with T3 that the thread belongs to that
-   project; any mismatch is refused (`thread_not_in_project`,
-   `thread_archived`, `thread_read_only`, `project_not_allowed`,
-   `host_unavailable`) and nothing is written: report
-   the error, do not retry with other values. If `host` is `"none"`, pass only
-   `projectKey`.
-4. Note the returned `sessionId` and `documentId`. When the user writes on the
-   document, this same thread gets a wake-up.
-
-Publishing again from the same thread adds a document to the same session.
+1. Call `manual_list` with `{}`. Choose the allowlisted project by its
+   `key` and `label`. If none matches the user's request, stop and tell them.
+2. Call `manual_publish` with `projectKey`, `title` and `sections`.
+   - With `host: "none"`, on a polling-only project, or outside T3, omit
+     `threadId`. If the server requires a thread, report that requirement.
+     Never invent a thread id or borrow another thread's id.
+   - In a T3 thread publishing to a project with T3 wake-ups, first call
+     `t3_thread_configure` with **no arguments** (`{}`). Include only your
+     own returned `threadId`. Manual verifies it against the project.
+   - A mixed setup can report `host: "t3"` even for polling-only projects.
+     If and only if Manual returns `thread_binding_unavailable`, the project
+     has no wake-ups and nothing was published. Repeat the same request
+     once without `threadId`.
+   - For `invalid_source` or `invalid_figure`, correct the document and retry.
+     Report any other failure and stop.
+3. Keep the returned `sessionId` and `documentId`. A bound thread gets
+   wake-ups and can publish another document into the same session.
+   Without a binding, read notes with `manual_annotations` for that session
+   when the user asks you to check Manual.
 
 ## Handling a wake-up
 

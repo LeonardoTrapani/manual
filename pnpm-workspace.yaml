@@ -10,6 +10,10 @@ catalogMode: prefer
 # Exact versions only. Vite+ pins oxlint, @oxlint/plugins and tsrs; keep those three in step with it,
 # and @effect/tsgo on a release whose README lists them.
 catalog:
+  # The VPS stack (alchemy.run.ts). Alchemy 2 is in beta and asks for effect ~4.2.0: move these two
+  # together, and @effect/platform-node with effect.
+  "@alchemy.run/docker": 2.0.0-beta.88
+  "@effect/platform-node": 4.2.1
   "@effect/tsgo": 0.73.7
   "@enfect/oxlint": 0.10.0
   # 0.2+ drops the `./testing` export the vendored anti-slop wrapper loads.
@@ -20,6 +24,7 @@ catalog:
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
   "@typescript-eslint/parser": 8.74.0
+  alchemy: 2.0.0-beta.88
   effect: 4.2.1
   eslint-plugin-ai-guard: 1.4.7
   knip: 6.48.0

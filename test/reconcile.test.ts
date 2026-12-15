@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Result } from "effect";
-import type { AgentHost } from "../src/agentHost.ts";
-import { recoverSession } from "../src/dispatcher.ts";
+import { Effect, Option, Result } from "effect";
+import * as Arr from "effect/Array";
+import { recoverSession, type AgentHost } from "../src/t3/host.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
 import { deviceGet, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -181,14 +181,17 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     });
 
     const forged = await Effect.runPromise(
-      Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-x" })),
+      recoverSession(h.app.store, h.app.host, {
+        sessionId,
+        threadId: Option.some("thread-x"),
+      }).pipe(Effect.result),
     );
 
     assert.ok(Result.isFailure(forged), "a title alone binds nothing");
     assert.equal(h.app.store.getSessionRow(sessionId)!.thread_id, null);
 
     const ok = await Effect.runPromise(
-      recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-1" }),
+      recoverSession(h.app.store, h.app.host, { sessionId, threadId: Option.some("thread-1") }),
     );
 
     assert.deepEqual(ok, { status: "bound", threadId: "thread-1", wakeScheduled: true });
@@ -233,7 +236,7 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     assert.equal(
       (
         await Effect.runPromise(
-          recoverSession(h.app.store, h.app.host, { sessionId, threadId: null }),
+          recoverSession(h.app.store, h.app.host, { sessionId, threadId: Option.none() }),
         )
       ).status,
       "relaunch",
@@ -247,12 +250,14 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     loseNextReply("t3_thread_launch");
     await sendPrompt(h, page("c-b3-0201", "pk_b3c"), locusWireframePng());
     await h.app.dispatcher.runOnce();
-    const locus = h.app.config.projects.find((p) => p.key === "locus") as { t3Project: string };
-    locus.t3Project = "proj-atlas"; // config edited between the attempt and the replay
+    const configured = Arr.findFirst(h.app.config.projects, (project) => project.key === "locus");
+    // SAFETY: the harness allowlists "locus"; the test edits the live config as an operator would.
+    const locus = Option.getOrThrow(configured) as { hostProject: Option.Option<string> };
+    locus.hostProject = Option.some("proj-atlas"); // config edited between the attempt and the replay
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "start").length, 1, "no replay toward another project");
     assert.deepEqual([last(h).state, last(h).reason], ["failed", "delivery_unconfirmed"]);
-    locus.t3Project = "proj-locus";
+    locus.hostProject = Option.some("proj-locus");
 
     const sessionId = await launched("c-b3-0202", "pk_b3d");
     const threadId = h.app.store.getSessionRow(sessionId)!.thread_id!;
@@ -439,7 +444,10 @@ describe("reconciliation and operator waits (simulated T3)", () => {
 
     const refused = async (threadId: string | null) => {
       const res = await Effect.runPromise(
-        Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId })),
+        recoverSession(h.app.store, h.app.host, {
+          sessionId,
+          threadId: Option.fromNullOr(threadId),
+        }).pipe(Effect.result),
       );
 
       assert.ok(Result.isFailure(res));
@@ -487,7 +495,7 @@ describe("reconciliation and operator waits (simulated T3)", () => {
           Effect.promise(
             async () =>
               (raced = await Effect.runPromise(
-                recoverSession(h.app.store, inner, { sessionId, threadId: null }),
+                recoverSession(h.app.store, inner, { sessionId, threadId: Option.none() }),
               )),
           ),
           () => inner.getThread(project, threadId),
@@ -495,7 +503,9 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     };
 
     const res = await Effect.runPromise(
-      Effect.result(recoverSession(h.app.store, racing, { sessionId, threadId: "thread-1" })),
+      recoverSession(h.app.store, racing, { sessionId, threadId: Option.some("thread-1") }).pipe(
+        Effect.result,
+      ),
     );
 
     assert.deepEqual(raced, { status: "relaunch", wakeScheduled: true });

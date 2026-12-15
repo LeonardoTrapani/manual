@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { resolveConfig } from "../src/config.ts";
+import { toAppError } from "../src/core/errors.ts";
 import { locusWireframePng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -36,6 +37,22 @@ describe("security and validation", () => {
     assert.equal(resolveConfig({ host: "::1" }).host, "::1");
   });
 
+  it("reserves zero for manual dispatch and rejects invalid intervals", () => {
+    const config = (intervalMs: number) => resolveConfig({ dispatch: { intervalMs } });
+
+    assert.equal(config(0).dispatchIntervalMs, 0);
+    assert.throws(() => config(-1), /intervalMs/u);
+    assert.throws(() => config(Infinity), /intervalMs/u);
+  });
+
+  it("keeps the original cause for logs without making it public error data", () => {
+    const cause = new Error("storage failure");
+    const error = toAppError(cause);
+
+    assert.equal(error.cause, cause);
+    assert.equal(error.details, undefined);
+  });
+
   it("device API requires a device token; agent tokens are not accepted there", async () => {
     assert.equal((await fetch(`${h.url}/v1/device/projects`)).status, 401);
 
@@ -61,6 +78,7 @@ describe("security and validation", () => {
     });
 
     assert.equal(get.status, 405);
+    assert.equal(get.headers.get("allow"), "POST");
 
     const cross = await fetch(`${h.url}/mcp`, {
       method: "POST",

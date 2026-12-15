@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { pngInfo } from "../src/png.ts";
+import { Option } from "effect";
+import { pngInfo } from "../src/render/png.ts";
 import {
   figureTotalAtBottom,
   figureTotalAtTop,
@@ -27,7 +28,7 @@ describe("Locus wireframe → editable figure → arrow → Total moves up (no t
   });
 
   it("round 1 renders the figure with the solid Total box at the bottom of the phone frame", () => {
-    const info = pngInfo(r.rev1Png)!;
+    const info = Option.getOrThrow(pngInfo(r.rev1Png));
     assert.equal(info.width, 1404);
     const m = measureTotal(r.rev1Png);
     assert.ok(m.frameBottom - m.frameTop > 800, `phone frame found (${JSON.stringify(m)})`);
@@ -90,7 +91,7 @@ describe("Locus wireframe → editable figure → arrow → Total moves up (no t
       `/v1/device/documents/${r.documentId}/revisions/2/sections/sketch.png`,
     );
 
-    assert.ok(pngInfo(sketch.body)!.height > 936);
+    assert.ok(Option.getOrThrow(pngInfo(sketch.body)).height > 936);
   });
 
   it("concurrent edits: figure changes merge per section and conflict on the same section", async () => {

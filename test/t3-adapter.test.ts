@@ -13,9 +13,9 @@ import {
   makeT3Host,
   statusFromThreadDetail,
   type AgentHost,
-} from "../src/agentHost.ts";
+} from "../src/t3/host.ts";
 import { resolveConfig, type AgentHostConfig } from "../src/config.ts";
-import { loadT3Credential, loginT3 } from "../src/t3Auth.ts";
+import { loadT3Credential, loginT3 } from "../src/t3/auth.ts";
 import { startFakeT3, type FakeT3 } from "./fixtures/fakeT3Mcp.ts";
 
 type T3Config = Extract<AgentHostConfig, { kind: "t3" }>;

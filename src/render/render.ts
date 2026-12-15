@@ -1,4 +1,5 @@
-import { Resvg } from "@resvg/resvg-js";
+import { Option } from "effect";
+import { Base64 } from "effect/encoding";
 import {
   MAX_IMAGES_PER_SECTION,
   parseBody,
@@ -6,7 +7,7 @@ import {
   type Paint,
   type Section,
   type Shape,
-} from "./document.ts";
+} from "../core/document.ts";
 import { pngInfo } from "./png.ts";
 
 /** Nomad portrait width in pixels; height grows with the section. */
@@ -30,11 +31,6 @@ export const RENDER_LIMITS = {
   /** Displayed height of one embedded image (scaled down to fit). */
   maxImageHeight: 2 * 1872,
 } as const;
-
-export interface RenderOptions {
-  readonly fontFile: string | null;
-  readonly fontFamily: string;
-}
 
 export interface SectionRenderInput {
   readonly docTitle: string;
@@ -249,7 +245,7 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
         }
 
         const png = input.annotationImage(block.annotationId);
-        const info = png ? pngInfo(png) : null;
+        const info = Option.fromNullOr(png).pipe(Option.flatMap(pngInfo), Option.getOrNull);
 
         if (!png || !info) {
           text(MARGIN, 28, "normal", [`[missing image ${block.annotationId}]`]);
@@ -276,7 +272,7 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
         embeddedPixels += pixels;
         y += 8;
         parts.push(
-          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="data:image/png;base64,${Buffer.from(png).toString("base64")}"/>`,
+          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="data:image/png;base64,${Base64.encode(png)}"/>`,
           `<rect x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="#000" stroke-width="2"/>`,
         );
         y += h;
@@ -306,30 +302,4 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PAGE_WIDTH}" height="${height}" viewBox="0 0 ${PAGE_WIDTH} ${height}" font-family="${esc(fontFamily)}"><rect width="100%" height="100%" fill="#fff"/><g fill="#000">${parts.join("")}</g></svg>`;
 
   return { svg, height, truncated, embeddedImages: images };
-};
-
-const sectionSvg = (input: SectionRenderInput, fontFamily: string): string =>
-  layoutSection(input, fontFamily).svg;
-
-/** Concrete monospace family per platform; resvg skips text whose font it cannot find. */
-const systemMonospace = (): string =>
-  process.platform === "darwin" ? "Menlo" : "DejaVu Sans Mono";
-
-export const renderSectionPng = (input: SectionRenderInput, opts: RenderOptions): Uint8Array => {
-  const family = opts.fontFamily === "monospace" ? systemMonospace() : opts.fontFamily;
-  const svg = sectionSvg(input, family);
-
-  const resvg = new Resvg(svg, {
-    font: opts.fontFile
-      ? {
-          loadSystemFonts: false,
-          fontFiles: [opts.fontFile],
-          defaultFontFamily: family,
-          monospaceFamily: family,
-        }
-      : { loadSystemFonts: true, defaultFontFamily: family, monospaceFamily: family },
-    background: "#ffffff",
-  });
-
-  return resvg.render().asPng();
 };
