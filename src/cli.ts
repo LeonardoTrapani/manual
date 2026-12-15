@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { makeApp } from "./app.ts";
-import { defaultConfigPath, exampleConfig, loadConfig } from "./config.ts";
+import { defaultConfigPath, exampleConfig, expandHome, loadConfig } from "./config.ts";
 import { openDb } from "./db.ts";
 import { makeStore } from "./store.ts";
 
@@ -18,6 +19,8 @@ Usage: manual <command> [--config <path>]
   credentials          List device and agent credentials
   revoke <id>          Revoke a credential
   t3-check             Check the installed T3 CLI exposes the commands Manual uses
+  install-skill <dir>  Copy the manual skill to <dir>/manual/SKILL.md (your agent's
+                       skills directory). Never overwrites an existing, different skill.
 
 Config path can also come from MANUAL_CONFIG.`;
 
@@ -102,6 +105,31 @@ const main = async () => {
         console.error(problems.join("\n"));
         process.exitCode = 1;
       } else console.log("T3 CLI exposes thread start/send/show/list with --json.");
+      return;
+    }
+    case "install-skill": {
+      const target = rest[0];
+      if (!target) throw new Error("Usage: manual install-skill <skills-dir>, e.g. ~/.claude/skills");
+      const source = readFileSync(fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url)), "utf8");
+      const dir = join(resolve(expandHome(target)), "manual");
+      const file = join(dir, "SKILL.md");
+      if (existsSync(dir)) {
+        const current = existsSync(file) ? readFileSync(file, "utf8") : null;
+        if (current === source) {
+          console.log(`${file} is already up to date.`);
+          return;
+        }
+        console.error(
+          `${dir} already exists and differs from this version; nothing was written.\n` +
+            `Compare it with skills/manual/SKILL.md and merge by hand, or remove it yourself first.`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      mkdirSync(dir, { recursive: true });
+      // "wx": fail instead of overwriting if something appeared meanwhile.
+      writeFileSync(file, source, { flag: "wx" });
+      console.log(`Installed ${file}`);
       return;
     }
     default:

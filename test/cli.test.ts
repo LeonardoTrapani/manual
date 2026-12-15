@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { after, describe, it } from "node:test";
+
+const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const SKILL = readFileSync(fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url)), "utf8");
+const run = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+
+describe("manual install-skill", () => {
+  const dir = mkdtempSync(join(tmpdir(), "manual-skill-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("installs into an empty skills directory and is idempotent", () => {
+    const skills = join(dir, "fresh");
+    const r = run("install-skill", skills);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(skills, "manual", "SKILL.md"), "utf8"), SKILL);
+    const again = run("install-skill", skills);
+    assert.equal(again.status, 0);
+    assert.match(again.stdout, /already up to date/);
+  });
+
+  it("never overwrites an existing, different skill", () => {
+    const skills = join(dir, "existing");
+    mkdirSync(join(skills, "manual"), { recursive: true });
+    writeFileSync(join(skills, "manual", "SKILL.md"), "my own manual skill\n");
+    const r = run("install-skill", skills);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /nothing was written/);
+    assert.equal(readFileSync(join(skills, "manual", "SKILL.md"), "utf8"), "my own manual skill\n");
+  });
+
+  it("the skill triggers only on the structured wake-up or an explicit request", () => {
+    const description = /^description: (.*)$/m.exec(SKILL)![1]!;
+    assert.match(description, /manual-wake: v1/);
+    assert.match(description, /explicitly asks/);
+    assert.match(description, /Do not use it because a message merely mentions the Nomad/);
+    assert.match(SKILL, /t3_thread_configure/);
+    assert.match(SKILL, /"includePageImages": true/);
+    assert.match(SKILL, /"status": "unresolved"/);
+  });
+});

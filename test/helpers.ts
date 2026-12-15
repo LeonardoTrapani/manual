@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AgentHost } from "../src/agentHost.ts";
 import { makeApp, type App } from "../src/app.ts";
 import { resolveConfig } from "../src/config.ts";
 
@@ -11,7 +12,18 @@ export interface FakeT3State {
   nextId: number;
   threads: Record<
     string,
-    { threadId: string; title: string; project: string; status: string; pendingRequestCount: number; messages: { role: string; text: string }[] }
+    {
+      threadId: string;
+      title: string;
+      project: string;
+      status: string;
+      pendingRequestCount: number;
+      messages: { role: string; text: string }[];
+      archived?: boolean;
+      /** A question raised by the agent; `send` answers it (like the real CLI). */
+      pendingQuestion?: boolean;
+      answers?: string[];
+    }
   >;
   calls: { argv: string[]; stdin: string | null }[];
   failNext: string | null;
@@ -48,7 +60,9 @@ export interface Harness {
   close: () => Promise<void>;
 }
 
-export const startHarness = async (opts: { host?: "t3" | "none"; timeoutMs?: number } = {}): Promise<Harness> => {
+export const startHarness = async (
+  opts: { host?: "t3" | "none"; timeoutMs?: number; hostImpl?: AgentHost } = {},
+): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
   const t3 = makeFakeT3(dir);
   const config = resolveConfig({
@@ -63,7 +77,7 @@ export const startHarness = async (opts: { host?: "t3" | "none"; timeoutMs?: num
   });
   const h = { dir, t3 } as Harness;
   const boot = async () => {
-    h.app = makeApp(config);
+    h.app = makeApp(config, opts.hostImpl ? { host: opts.hostImpl } : {});
     h.url = (await h.app.listen()).url;
   };
   await boot();
