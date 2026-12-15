@@ -1,5 +1,15 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   DrawableStrokePayload,
   NativeStorageBridge,
@@ -13,13 +23,43 @@ import type {
 import { createBlankRgba, decodePng, drawLineOnRgba, encodePng } from './pngCodec.ts';
 
 const MAX_PRIVATE_TEXT_BYTES = 4 * 1024 * 1024;
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const MANIFEST_PLUGIN_ID: string = JSON.parse(
+  readFileSync(resolve(__dirname, '..', 'PluginConfig.json'), 'utf8'),
+).pluginID;
+
+/**
+ * Mirrors Java File.getCanonicalFile(): resolves symlinks along the deepest
+ * existing ancestor while normalizing any non-existent trailing segments.
+ */
+function canonicalizePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const missing: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    missing.unshift(basename(cur));
+    cur = parent;
+  }
+  const baseCanon = existsSync(cur) ? realpathSync(cur) : cur;
+  return missing.length > 0 ? resolve(baseCanon, ...missing) : baseCanon;
+}
 
 function ensureInside(rootDir: string, relPath: string): string {
-  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.split('/').includes('..')) {
+  if (
+    !relPath ||
+    relPath.includes('\0') ||
+    relPath.startsWith('/') ||
+    relPath.includes('\\') ||
+    relPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
     throw new Error(`Path traversal rejected: ${relPath}`);
   }
-  const canonRoot = resolve(rootDir);
-  const canonTarget = resolve(canonRoot, relPath);
+  const canonRoot = canonicalizePath(rootDir);
+  const canonTarget = canonicalizePath(join(canonRoot, relPath));
   if (!canonTarget.startsWith(`${canonRoot}/`)) {
     throw new Error(`Path escapes root: ${canonTarget}`);
   }
@@ -41,12 +81,16 @@ function isPngBuffer(buf: Buffer | Uint8Array): boolean {
 }
 
 /**
- * Node implementation of NativeStorageBridge matching Android ManualStorageModule semantics
- * (trusted root & source confinement, 4MB private text cap, atomic writes, pinned origin downloads,
- * real PNG compositing & tiling).
+ * Node implementation of NativeStorageBridge matching Android ManualStorageModule semantics:
+ * - Private storage strictly confined to <filesDir>/plugins/<pluginID>/data (Supernote Default Accessible Scope)
+ * - Canonical comparison of caller rootDir against expected SDK plugin data directory
+ * - Source reads strictly confined to <filesDir>/plugins/<pluginID>/data (no foreign cache/external roots)
+ * - 4MB private text cap, pinned origin downloads, real PNG compositing & tiling
  */
 export class NodeNativeStorage implements NativeStorageBridge {
   readonly filesDir: string;
+  readonly pluginId: string;
+  readonly pluginDir: string;
   readonly privateRoot: string;
   readonly externalStorageDir: string;
   private readonly opts: { allowLoopbackHttp?: boolean };
@@ -54,19 +98,28 @@ export class NodeNativeStorage implements NativeStorageBridge {
   constructor(
     filesDir: string,
     externalStorageDir: string,
-    opts: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+    opts: { allowLoopbackHttp?: boolean; pluginId?: string } = { allowLoopbackHttp: true },
   ) {
-    this.filesDir = resolve(filesDir);
-    this.privateRoot = resolve(this.filesDir, 'manual_plugin');
-    this.externalStorageDir = resolve(externalStorageDir);
+    mkdirSync(filesDir, { recursive: true });
+    mkdirSync(externalStorageDir, { recursive: true });
+    this.filesDir = canonicalizePath(filesDir);
+    this.pluginId = opts.pluginId ?? MANIFEST_PLUGIN_ID;
+    this.pluginDir = canonicalizePath(join(this.filesDir, 'plugins', this.pluginId));
+    this.privateRoot = canonicalizePath(join(this.pluginDir, 'data'));
+    this.externalStorageDir = canonicalizePath(externalStorageDir);
     this.opts = opts;
-    mkdirSync(this.privateRoot, { recursive: true });
-    mkdirSync(this.externalStorageDir, { recursive: true });
+    mkdirSync(this.pluginDir, { recursive: true });
   }
 
   private resolveTrustedPrivate(rootDir: string, relPath: string): string {
-    const reqRoot = resolve(rootDir);
-    if (reqRoot !== this.privateRoot && !reqRoot.startsWith(`${this.privateRoot}/`)) {
+    if (!rootDir || !rootDir.trim()) {
+      throw new Error('Private storage root is required');
+    }
+    if (rootDir.includes('\0')) {
+      throw new Error('Invalid character in root path');
+    }
+    const reqRoot = canonicalizePath(rootDir);
+    if (reqRoot !== this.privateRoot) {
       throw new Error(`Untrusted private storage root: ${rootDir}`);
     }
     const target = ensureInside(reqRoot, relPath);
@@ -77,10 +130,10 @@ export class NodeNativeStorage implements NativeStorageBridge {
   }
 
   private resolveTrustedSource(srcAbsPath: string): string {
-    if (!srcAbsPath || srcAbsPath.includes('\0')) {
+    if (!srcAbsPath || !srcAbsPath.trim() || srcAbsPath.includes('\0')) {
       throw new Error('Source path is required');
     }
-    const canon = resolve(srcAbsPath);
+    const canon = canonicalizePath(srcAbsPath);
     if (!canon.startsWith(`${this.privateRoot}/`)) {
       throw new Error(`Untrusted source file path: ${srcAbsPath}`);
     }
@@ -88,7 +141,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
   }
 
   async getStorageRoots() {
-    return { filesDir: this.filesDir, externalStorageDir: this.externalStorageDir };
+    return { externalStorageDir: this.externalStorageDir };
   }
 
   async readPrivateText(rootDir: string, relPath: string): Promise<string | null> {
@@ -258,7 +311,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
     baseRelPrefix: string,
   ) {
     const src = decodePng(readFileSync(this.resolveTrustedSource(srcPngPath)));
-    if (resolve(externalRoot) !== this.externalStorageDir) {
+    if (canonicalizePath(externalRoot) !== this.externalStorageDir) {
       throw new Error(`Untrusted external storage root: ${externalRoot}`);
     }
     const tw = Math.round(targetWidth);
@@ -347,13 +400,17 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   markPages: number[] = [];
 
   callLog: string[] = [];
+  requestedPermissions: string[] = [];
+  requestPermissionHandler: ((permission: string, desc?: string) => number) | null = null;
   createdNotes: Array<{ notePath: string; pages: string[] }> = [];
   openedFiles: Array<{ filePath: string; page: number }> = [];
   recycledUuids: string[] = [];
 
   constructor(pluginDir: string) {
     this.pluginDir = pluginDir;
-    mkdirSync(pluginDir, { recursive: true });
+    if (pluginDir) {
+      mkdirSync(pluginDir, { recursive: true });
+    }
   }
 
   async getPluginDirPath() {
@@ -368,9 +425,14 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
     return this.permissions[permission] ?? 0;
   }
 
-  async requestPermission(permission: string) {
-    const val = this.permissions[permission] ?? 2;
-    this.permissions[permission] = val;
+  async requestPermission(permission: string, desc?: string) {
+    this.requestedPermissions.push(permission);
+    const val = this.requestPermissionHandler
+      ? this.requestPermissionHandler(permission, desc)
+      : (this.permissions[permission] ?? 2);
+    if (val >= 0) {
+      this.permissions[permission] = val;
+    }
     return val;
   }
 
@@ -421,6 +483,12 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
 
   async saveCurrentNote() {
     this.callLog.push('saveCurrentNote');
+    if ((this.permissions['plugin.permission.FILE:WRITE'] ?? 0) <= 0) {
+      return {
+        success: false,
+        error: { code: 403, message: 'FILE:WRITE permission required for saveCurrentNote' },
+      };
+    }
     return { success: true, result: true };
   }
 

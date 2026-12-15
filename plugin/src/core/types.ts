@@ -56,12 +56,30 @@ export interface PromptMeta {
   rect?: PromptRect;
 }
 
+export type PromptReason =
+  | 'needs_input'
+  | 'agent_busy'
+  | 'status_unknown'
+  | 'host_unavailable'
+  | 'host_timeout'
+  | 'host_failed'
+  | 'host_invalid_output'
+  | 'host_auth_required'
+  | 'host_permission_denied'
+  | 'host_unsupported'
+  | 'thread_not_sendable'
+  | 'delivery_unconfirmed'
+  | 'reconcile_pending'
+  | 'project_not_configured'
+  | 'thread_already_bound'
+  | 'already_read';
+
 export interface PromptRecord {
   id: string;
   clientId: string;
   kind: PromptKind;
   status: PromptStatus;
-  reason: string | null;
+  reason: PromptReason | (string & {}) | null;
   sessionId: string;
   documentId: string | null;
   revision: number | null;
@@ -217,7 +235,6 @@ export interface PersistedState {
 }
 
 export interface StorageRoots {
-  filesDir: string;
   externalStorageDir: string;
 }
 

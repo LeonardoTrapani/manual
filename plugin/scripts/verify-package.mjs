@@ -53,9 +53,12 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, 'build', 'outputs', 'M
   );
 
   // 1. Validate PluginConfig.json
+  const rootCfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'PluginConfig.json'), 'utf8'));
   const cfg = JSON.parse(unzipEntry(snplgPath, 'PluginConfig.json').toString('utf8'));
   assert.equal(cfg.name, 'Manual');
   assert.equal(cfg.pluginKey, 'Manual');
+  assert.ok(typeof cfg.pluginID === 'string' && cfg.pluginID.length > 0, 'Missing pluginID in PluginConfig.json');
+  assert.equal(cfg.pluginID, rootCfg.pluginID, 'Packaged pluginID does not match source PluginConfig.json');
   assert.equal(cfg.jsMainPath, 'index');
   assert.equal(cfg.iconPath, '/icon.png');
   assert.equal(cfg.nativeCodePackage, '/app.npk');
@@ -82,6 +85,8 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, 'build', 'outputs', 'M
   assert.ok(bundleStr.includes('generateLassoPreview'), 'Manual.bundle missing generateLassoPreview');
   assert.ok(bundleStr.includes('generateCurrentDocImage'), 'Manual.bundle missing generateCurrentDocImage');
   assert.ok(bundleStr.includes('generateNotePng'), 'Manual.bundle missing generateNotePng');
+  assert.ok(bundleStr.includes('getPluginDirPath'), 'Manual.bundle missing PluginManager.getPluginDirPath');
+  assert.ok(!bundleStr.includes('manual_plugin'), 'Manual.bundle references forbidden filesDir/manual_plugin path');
   assert.ok(!bundleStr.includes('/Users/'), 'Manual.bundle leaks personal /Users/ path');
 
   // 4. Validate app.npk contains valid classes.dex with expected ReactPackage & NativeModule classes
@@ -109,6 +114,22 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, 'build', 'outputs', 'M
     assert.ok(
       dexBuf.includes(Buffer.from('Lio/manual/plugin/OriginGuard;', 'ascii')),
       'classes.dex missing OriginGuard descriptor',
+    );
+    assert.ok(
+      dexBuf.includes(Buffer.from(cfg.pluginID, 'ascii')),
+      `classes.dex missing manifest pluginID (${cfg.pluginID})`,
+    );
+    assert.ok(
+      !dexBuf.includes(Buffer.from('manual_plugin', 'ascii')),
+      'classes.dex references forbidden filesDir/manual_plugin path',
+    );
+    assert.ok(
+      !dexBuf.includes(Buffer.from('/data/data', 'ascii')),
+      'classes.dex hardcodes /data/data',
+    );
+    assert.ok(
+      !dexBuf.includes(Buffer.from('pluginhost', 'ascii')),
+      'classes.dex hardcodes host package name',
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
