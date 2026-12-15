@@ -47,6 +47,34 @@ describe("lint ratchet: line mapping", () => {
     assert.deepEqual(mapLine(hunks, 11), Option.some(10));
   });
 
+  it("distinguishes file headers from hunk content in paths with spaces", () => {
+    const path = "src/my file.ts";
+
+    const patch = patchOf(
+      `diff --git a/${path} b/${path}`,
+      `--- a/${path}\t`,
+      `+++ b/${path}\t`,
+      "@@ -1 +1 @@",
+      "--- old SQL comment",
+      "+++ x;",
+      "@@ -4 +4 @@",
+      "-old",
+      "+new",
+    );
+
+    const diagnostics = [error(path, 1), error(path, 2), error(path, 4)];
+    const verdict = judge(diagnostics, [viewOf(patch, [], diagnostics)]);
+
+    assert.deepEqual(
+      verdict.blocking.map((item) => item.line),
+      [1, 4],
+    );
+    assert.deepEqual(
+      verdict.debt.map((item) => item.line),
+      [2],
+    );
+  });
+
   it("reads renames, added files and quoted paths", () => {
     const files = parsePatch(
       patchOf(

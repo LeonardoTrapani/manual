@@ -1,5 +1,5 @@
 // Pure part of the lint ratchet: map lines through a unified diff and match diagnostics against a
-// reference. No I/O, so test/lint-ratchet.test.ts covers it directly.
+// reference. No I/O, so compare.test.ts covers it directly.
 
 import * as Option from "effect/Option";
 
@@ -80,7 +80,7 @@ export function unquotePath(raw: string): string {
 
 /** `--- a/x`, `+++ b/x` or `/dev/null`, with the `a/` or `b/` prefix removed. */
 function patchPath(line: string, prefix: string): Option.Option<string> {
-  const raw = unquotePath(line.slice(4));
+  const raw = unquotePath(line.slice(4).replace(/\t$/u, ""));
 
   if (raw === "/dev/null") return Option.none();
 
@@ -104,23 +104,26 @@ export function parsePatch(patch: string): ReadonlyArray<FilePatch> {
 
     if (current === undefined) continue;
 
+    const hunk = HUNK.exec(line);
+
+    if (hunk !== null) {
+      current.hunks.push({
+        oldStart: Number(hunk[1]),
+        oldCount: count(hunk[2]),
+        newStart: Number(hunk[3]),
+        newCount: count(hunk[4]),
+      });
+      continue;
+    }
+
+    // An added "++ x" or removed SQL comment can look like a file header inside a hunk.
+    if (current.hunks.length > 0) continue;
+
     if (line.startsWith("rename from ")) current.oldPath = Option.some(unquotePath(line.slice(12)));
     else if (line.startsWith("rename to "))
       current.newPath = Option.some(unquotePath(line.slice(10)));
     else if (line.startsWith("--- ")) current.oldPath = patchPath(line, "a/");
     else if (line.startsWith("+++ ")) current.newPath = patchPath(line, "b/");
-    else {
-      const hunk = HUNK.exec(line);
-
-      if (hunk !== null) {
-        current.hunks.push({
-          oldStart: Number(hunk[1]),
-          oldCount: count(hunk[2]),
-          newStart: Number(hunk[3]),
-          newCount: count(hunk[4]),
-        });
-      }
-    }
   }
 
   return files;
