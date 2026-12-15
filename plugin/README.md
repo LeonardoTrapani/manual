@@ -1,0 +1,120 @@
+# Manual Supernote Plugin
+
+Supernote Nomad / Manta plugin for [Manual](../README.md), built with React Native `0.79.2`,
+React `19.0.0`, and pinned `sn-plugin-lib@0.2.5`, following [docs/PROTOCOL.md](../docs/PROTOCOL.md).
+
+It presents a high-contrast monochrome Italian e-ink UI (*"Il disegno è il prompt. La risposta
+cambia il foglio."*) that sends handwritten pages or lasso selections over HTTPS on explicit user
+gestures, polls agent progress and published revisions, and materializes returned document sections
+into dedicated, annotatable `.note` files without ever overwriting user originals.
+
+## Architecture
+
+- **Entry & SDK wiring** (`index.js`, `src/runtime/supernoteBridge.ts`, `src/bridge/eventBus.ts`):
+  - Registers component `Manual` via `AppRegistry.registerComponent`, initializes `PluginManager.init()`,
+    and registers `Manual` (sidebar), `Invia` (sidebar), `Invia` (lasso toolbar on `NOTE` and `DOC`),
+    and the plugin config button.
+  - Attaches button, config-button, and lifecycle listeners at module load via `HostActionQueue` so
+    both cold-start and warm-start button presses are delivered reliably without duplicates.
+  - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
+    user gesture (full drawn page or lasso selection), never per single stroke and never as T3
+    answers/approvals.
+- **Core protocol, outbox & DOC ink engine** (`src/core/`):
+  - `origin.ts`: strict HTTPS origin pinning (e.g. `https://machine.example.ts.net:8443`), blocking
+    cross-origin URLs, embedded credentials, and HTTP 3xx redirects so the bearer token cannot leak.
+  - `crypto.ts`: pure-TS SHA-256 producing opaque, path-free `pageKey` values (`pk_<32 hex>`) and
+    single-use-per-gesture `clientId` values; no local paths or T3 identifiers ever leave the device.
+  - `outbox.ts`: durable private offline queue persisted before POSTing. Retries with exponential
+    backoff using the original `clientId` (idempotent per server `(device, clientId)`), handles
+    `200 replayed`, pauses on `401` revocation, drops permanent `4xx`, and **refuses** to retransmit
+    queued items if the device is re-paired to a different origin or `deviceId`.
+  - `docInk.ts`: handles `PluginDocAPI.generateCurrentDocImage` potentially omitting handwriting ink.
+    Reads `PluginFileAPI.getElements(page, notePath)` + `PluginFileAPI.getPageSize` (Android pixel
+    coordinates), works around `sn-plugin-lib@0.2.5`'s `ElementDataAccessor.size() === -1` quirk for
+    empty lists, respects `flagDraw` and `eraseLineTrailNums` so erased strokes are never drawn,
+    composites valid ink onto the base DOC PNG, and blocks with a Lasso (`generateLassoPreview`)
+    recommendation whenever ink state is ambiguous.
+  - `controller.ts`: coordinates pairing, allowlisted project selection on unbound pages, NOTE
+    `saveCurrentNote()` + `generateNotePng()`, Lasso `generateLassoPreview()` + `getLassoRect()`
+    with full-page context (no OCR/text sent), foreground-only polling (`stop`/`unmounted` pauses),
+    and non-destructive revision materialization (`MyStyle/Manual/` tiled templates +
+    `Note/Manual/<docId>/<sectionId>_r<rev>.note` via `createNote` + `insertNotePage` + `openFile`).
+- **Minimal native Android module** (`android-native/src/io/manual/plugin/`):
+  - Because `sn-plugin-lib` has no generic file writer, binary downloader, or PNG compositor,
+    `ManualStoragePackage` (`ManualNativeStorage`) is compiled with JDK 21 and dexed via D8
+    (`r8-8.9.35.jar`) into `/app.npk` (`classes.dex`), declared in `PluginConfig.json` under
+    `nativeCodePackage` and `reactPackages` for Supernote's `DexClassLoader`.
+  - `PathGuard` confines private persistence to the plugin's private directory (`0700`/`0600`) and
+    restricts shared writes strictly to `Note/Manual` and `MyStyle/Manual`.
+  - `OriginGuard` enforces HTTPS origin pinning, disables redirects on downloads, and validates PNG
+    headers before writing to disk.
+
+## Permissions
+
+Declared statically in `PluginConfig.json` (`uses-permissions`) and checked/requested at runtime
+with `PluginManager.hasPermission` / `PluginManager.requestPermission`:
+
+- `plugin.permission.INTERNET` — HTTPS pairing, prompt uploads, status polling, and section PNG downloads.
+- `plugin.permission.FILE:READ` — reading the active page/elements when the user taps **Invia**.
+- `plugin.permission.FILE:WRITE` — creating dedicated annotatable `.note` files in `Note/Manual/`
+  and page-sized PNG templates in `MyStyle/Manual/` without touching user originals.
+
+## Requirements
+
+- Node.js >= 24, `pnpm` (`pnpm@11.24.0`), `zip`, `unzip`.
+- JDK 21 (`javac` and `java` via `JAVA_HOME` / `PATH`). **No Android SDK installation is required.**
+
+## Reproducible Build, Test & Packaging
+
+The native module build fetches and SHA-256 verifies three pinned Maven artifacts
+(`r8-8.9.35.jar`, `android-4.1.1.4.jar`, and `react-android-0.79.2-release.aar` -> `react.jar`)
+into `plugin/.cache/android-deps` (or `MANUAL_ANDROID_CACHE_DIR` if set).
+
+```sh
+cd plugin
+pnpm install --frozen-lockfile
+
+# Typecheck, compile native Java, run unit + pixel + JVM guard + real-HTTP E2E tests,
+# build production Manual.snplg, and verify the archive:
+pnpm check
+```
+
+Individual scripts:
+
+```sh
+pnpm typecheck          # TypeScript strict check (RN UI + core)
+pnpm fetch:android-deps # Fetch & SHA-256 verify R8/Android/React-Android build jars
+pnpm build:native       # Compile Java (--release 11) + D8 -> build/native/app.npk
+pnpm test               # Unit, DOC PNG pixel, Java guard, and real local HTTP E2E tests
+pnpm build:bundle       # Metro Android production bundle (--dev false, CI=1)
+pnpm package            # Assemble build/outputs/Manual.snplg (.zip layout)
+pnpm verify:package     # Verify PluginConfig.json, icons, production bundle, and classes.dex
+```
+
+The installable artifact is written to `plugin/build/outputs/Manual.snplg`.
+
+## On-Device Hardware Verification Checklist
+
+Automated tests cover the full protocol against the real local Manual HTTP server, real PNG pixel
+compositing, multi-page template slicing, Java path/origin guards, and `.snplg` packaging, but the
+following Supernote firmware behaviors must be verified directly on physical Nomad/Manta hardware:
+
+1. **Sideload & DexClassLoader**: install `plugin/build/outputs/Manual.snplg` in Supernote Plugin
+   Manager, open **Manual**, and confirm `NativeModules.ManualNativeStorage` loads from `/app.npk`
+   (no "Modulo nativo non caricato" banner).
+2. **Permissions flow**: verify the Supernote host prompts for `INTERNET`, `FILE:READ`, and
+   `FILE:WRITE` when declared under `uses-permissions`, including "Allow once", "Always allow", and
+   recovery after "Don't allow".
+3. **Cold-start & warm-start triggers**: tap sidebar **Manual**, sidebar **Invia**, and Lasso
+   **Invia** from both a cold plugin process and an already-warm session in `NOTE` and `DOC`.
+4. **Custom PNG templates in `createNote` / `insertNotePage`**: open a published section (including
+   a tall section > 1872 px) via **Apri e annota** and confirm Supernote renders the tiled PNGs from
+   `MyStyle/Manual/` cleanly inside `Note/Manual/<docId>/<sectionId>_r<rev>.note` without error
+   `802`, and that drawing on it and tapping **Invia** sends the combined template + ink.
+5. **Real DOC ink alignment**: open an annotated PDF/EPUB, test whether `generateCurrentDocImage`
+   omits ink on the current firmware, verify composited strokes align with the underlying document
+   pixels (portrait and rotated pages), and confirm ambiguous pages block cleanly and work via
+   Lasso (`generateLassoPreview`).
+6. **Tailscale Serve HTTPS**: pair against `https://<machine>.<tailnet>.ts.net:8443` with a code
+   from `pnpm cli pair`, confirm TLS certificate verification succeeds on Nomad Android, and test
+   offline send -> reconnect retry -> revocation (`pnpm cli revoke <id>`).

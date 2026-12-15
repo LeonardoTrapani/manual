@@ -1,0 +1,626 @@
+package io.manual.plugin;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.os.Environment;
+
+import com.facebook.react.bridge.Arguments;
+import com.facebook.react.bridge.Promise;
+import com.facebook.react.bridge.ReactApplicationContext;
+import com.facebook.react.bridge.ReactContextBaseJavaModule;
+import com.facebook.react.bridge.ReactMethod;
+import com.facebook.react.bridge.ReadableArray;
+import com.facebook.react.bridge.ReadableMap;
+import com.facebook.react.bridge.WritableArray;
+import com.facebook.react.bridge.WritableMap;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Minimal React Native native module loaded via Supernote's DexClassLoader (app.npk).
+ * Provides:
+ * - Confined, owner-only private JSON/binary persistence (atomic write + rename)
+ * - Origin-pinned, redirect-disabled HTTPS PNG download to private storage
+ * - DOC ink stroke compositing onto base PNGs via Android Bitmap/Canvas
+ * - Tall section PNG tiling into Nomad/Manta template pages under MyStyle/Manual
+ */
+public class ManualStorageModule extends ReactContextBaseJavaModule {
+    public static final String NAME = "ManualNativeStorage";
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final int MAX_DOWNLOAD_BYTES = 12 * 1024 * 1024;
+    private static final int TILE_OVERLAP_PX = 32;
+
+    private final ExecutorService executor = Executors.newFixedThreadPool(2);
+
+    public ManualStorageModule(ReactApplicationContext reactContext) {
+        super(reactContext);
+    }
+
+    @Override
+    public String getName() {
+        return NAME;
+    }
+
+    @ReactMethod
+    public void getStorageRoots(Promise promise) {
+        try {
+            WritableMap result = Arguments.createMap();
+            File filesDir = getReactApplicationContext().getFilesDir();
+            File extDir = Environment.getExternalStorageDirectory();
+            result.putString("filesDir", filesDir != null ? filesDir.getAbsolutePath() : "");
+            result.putString("externalStorageDir", extDir != null ? extDir.getAbsolutePath() : "/storage/emulated/0");
+            promise.resolve(result);
+        } catch (Throwable t) {
+            promise.reject("ROOTS_ERROR", safeMessage(t));
+        }
+    }
+
+    @ReactMethod
+    public void readPrivateText(final String rootDir, final String relPath, final Promise promise) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    if (!target.exists() || !target.isFile()) {
+                        promise.resolve(null);
+                        return;
+                    }
+                    byte[] bytes = readAllBytes(target, 4 * 1024 * 1024);
+                    promise.resolve(new String(bytes, UTF8));
+                } catch (Throwable t) {
+                    promise.reject("READ_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void writePrivateText(
+        final String rootDir,
+        final String relPath,
+        final String content,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    ensurePrivateParent(target);
+                    writeAtomic(target, (content == null ? "" : content).getBytes(UTF8), true);
+                    promise.resolve(true);
+                } catch (Throwable t) {
+                    promise.reject("WRITE_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void deletePrivateFile(final String rootDir, final String relPath, final Promise promise) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    if (!target.exists()) {
+                        promise.resolve(true);
+                        return;
+                    }
+                    promise.resolve(target.delete());
+                } catch (Throwable t) {
+                    promise.reject("DELETE_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void copyFileToPrivate(
+        final String srcAbsPath,
+        final String rootDir,
+        final String relPath,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (srcAbsPath == null || srcAbsPath.isEmpty()) {
+                        promise.reject("COPY_ERROR", "Source path is empty");
+                        return;
+                    }
+                    File src = new File(srcAbsPath).getCanonicalFile();
+                    if (!src.exists() || !src.isFile()) {
+                        promise.reject("FILE_NOT_FOUND", "Source file does not exist");
+                        return;
+                    }
+                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    ensurePrivateParent(target);
+                    byte[] bytes = readAllBytes(src, MAX_DOWNLOAD_BYTES);
+                    writeAtomic(target, bytes, true);
+
+                    WritableMap out = Arguments.createMap();
+                    out.putString("path", target.getAbsolutePath());
+                    out.putDouble("byteLength", (double) bytes.length);
+                    promise.resolve(out);
+                } catch (Throwable t) {
+                    promise.reject("COPY_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void fileInfo(final String absPath, final Promise promise) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    WritableMap out = Arguments.createMap();
+                    if (absPath == null || absPath.isEmpty()) {
+                        out.putBoolean("exists", false);
+                        out.putDouble("byteLength", 0);
+                        out.putBoolean("isPng", false);
+                        promise.resolve(out);
+                        return;
+                    }
+                    File f = new File(absPath);
+                    if (!f.exists() || !f.isFile()) {
+                        out.putBoolean("exists", false);
+                        out.putDouble("byteLength", 0);
+                        out.putBoolean("isPng", false);
+                        promise.resolve(out);
+                        return;
+                    }
+                    out.putBoolean("exists", true);
+                    out.putDouble("byteLength", (double) f.length());
+                    byte[] header = readHeader(f, 32);
+                    int[] dims = OriginGuard.readPngDimensions(header);
+                    if (dims != null) {
+                        out.putBoolean("isPng", true);
+                        out.putInt("width", dims[0]);
+                        out.putInt("height", dims[1]);
+                    } else {
+                        out.putBoolean("isPng", false);
+                    }
+                    promise.resolve(out);
+                } catch (Throwable t) {
+                    promise.reject("INFO_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void downloadPngToPrivate(
+        final String urlStr,
+        final String bearerToken,
+        final String expectedOrigin,
+        final String rootDir,
+        final String relPath,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    URI uri = OriginGuard.validatePinnedHttpsUrl(urlStr, expectedOrigin);
+                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    ensurePrivateParent(target);
+
+                    conn = (HttpURLConnection) uri.toURL().openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestMethod("GET");
+                    if (bearerToken != null && !bearerToken.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+                    }
+                    conn.setRequestProperty("Accept", "image/png");
+
+                    int status = conn.getResponseCode();
+                    if (status >= 300 && status < 400) {
+                        promise.reject("HTTP_REDIRECT_BLOCKED", "Redirect blocked to protect device token");
+                        return;
+                    }
+                    if (status != 200) {
+                        promise.reject("HTTP_" + status, "Download failed with HTTP " + status);
+                        return;
+                    }
+
+                    byte[] bytes = readStreamBounded(conn.getInputStream(), MAX_DOWNLOAD_BYTES);
+                    int[] dims = OriginGuard.readPngDimensions(bytes);
+                    if (dims == null) {
+                        promise.reject("INVALID_PNG", "Downloaded payload is not a valid PNG");
+                        return;
+                    }
+                    writeAtomic(target, bytes, true);
+
+                    WritableMap out = Arguments.createMap();
+                    out.putString("path", target.getAbsolutePath());
+                    out.putInt("width", dims[0]);
+                    out.putInt("height", dims[1]);
+                    out.putDouble("byteLength", (double) bytes.length);
+                    promise.resolve(out);
+                } catch (Throwable t) {
+                    promise.reject("DOWNLOAD_ERROR", safeMessage(t));
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void compositeDocInkPng(
+        final String basePngPath,
+        final ReadableArray strokes,
+        final double pageWidth,
+        final double pageHeight,
+        final String outRootDir,
+        final String outRelPath,
+        final Promise promise
+    ) {
+        // Copy ReadableArray into plain Java data on the calling thread before dispatching to executor.
+        final List<StrokePayload> parsedStrokes = new ArrayList<StrokePayload>();
+        if (strokes != null) {
+            for (int i = 0; i < strokes.size(); i++) {
+                ReadableMap strokeMap = strokes.getMap(i);
+                if (strokeMap == null) {
+                    continue;
+                }
+                int color = strokeMap.hasKey("color") ? strokeMap.getInt("color") : Color.BLACK;
+                double width = strokeMap.hasKey("width") ? strokeMap.getDouble("width") : 3.0;
+                int alpha = strokeMap.hasKey("alpha") ? strokeMap.getInt("alpha") : 255;
+                ReadableArray segmentsArr = strokeMap.hasKey("segments") ? strokeMap.getArray("segments") : null;
+                List<float[]> segments = new ArrayList<float[]>();
+                if (segmentsArr != null) {
+                    for (int s = 0; s < segmentsArr.size(); s++) {
+                        ReadableArray pts = segmentsArr.getArray(s);
+                        if (pts == null || pts.size() == 0) {
+                            continue;
+                        }
+                        float[] flat = new float[pts.size() * 2];
+                        for (int p = 0; p < pts.size(); p++) {
+                            ReadableArray pt = pts.getArray(p);
+                            if (pt != null && pt.size() >= 2) {
+                                flat[p * 2] = (float) pt.getDouble(0);
+                                flat[p * 2 + 1] = (float) pt.getDouble(1);
+                            }
+                        }
+                        segments.add(flat);
+                    }
+                }
+                parsedStrokes.add(new StrokePayload(color, width, alpha, segments));
+            }
+        }
+
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                Bitmap decoded = null;
+                Bitmap mutable = null;
+                try {
+                    if (pageWidth <= 0 || pageHeight <= 0) {
+                        promise.reject("INVALID_SIZE", "Page dimensions must be positive");
+                        return;
+                    }
+                    File outFile = PathGuard.resolvePrivateFile(outRootDir, outRelPath);
+                    ensurePrivateParent(outFile);
+
+                    decoded = BitmapFactory.decodeFile(basePngPath);
+                    if (decoded == null) {
+                        promise.reject("DECODE_ERROR", "Unable to decode base DOC PNG");
+                        return;
+                    }
+                    mutable = decoded.copy(Bitmap.Config.ARGB_8888, true);
+                    if (mutable == null) {
+                        promise.reject("BITMAP_ERROR", "Unable to allocate mutable bitmap");
+                        return;
+                    }
+
+                    int bmpW = mutable.getWidth();
+                    int bmpH = mutable.getHeight();
+                    float sx = (float) (bmpW / pageWidth);
+                    float sy = (float) (bmpH / pageHeight);
+                    float avgScale = (sx + sy) * 0.5f;
+
+                    Canvas canvas = new Canvas(mutable);
+                    Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeCap(Paint.Cap.ROUND);
+                    paint.setStrokeJoin(Paint.Join.ROUND);
+
+                    for (StrokePayload stroke : parsedStrokes) {
+                        paint.setColor(stroke.color);
+                        paint.setAlpha(Math.max(0, Math.min(255, stroke.alpha)));
+                        paint.setStrokeWidth(Math.max(1.5f, (float) stroke.width * avgScale));
+
+                        for (float[] flat : stroke.segments) {
+                            int len = flat.length / 2;
+                            if (len <= 0) {
+                                continue;
+                            }
+                            if (len == 1) {
+                                float x = flat[0] * sx;
+                                float y = flat[1] * sy;
+                                paint.setStyle(Paint.Style.FILL);
+                                canvas.drawCircle(x, y, Math.max(1.0f, paint.getStrokeWidth() * 0.5f), paint);
+                                paint.setStyle(Paint.Style.STROKE);
+                            } else {
+                                Path path = new Path();
+                                path.moveTo(flat[0] * sx, flat[1] * sy);
+                                for (int p = 1; p < len; p++) {
+                                    path.lineTo(flat[p * 2] * sx, flat[p * 2 + 1] * sy);
+                                }
+                                canvas.drawPath(path, paint);
+                            }
+                        }
+                    }
+
+                    byte[] pngBytes = encodeBitmapPng(mutable);
+                    writeAtomic(outFile, pngBytes, true);
+
+                    WritableMap out = Arguments.createMap();
+                    out.putString("path", outFile.getAbsolutePath());
+                    out.putInt("width", bmpW);
+                    out.putInt("height", bmpH);
+                    out.putDouble("byteLength", (double) pngBytes.length);
+                    promise.resolve(out);
+                } catch (Throwable t) {
+                    promise.reject("COMPOSITE_ERROR", safeMessage(t));
+                } finally {
+                    if (mutable != null && !mutable.isRecycled()) {
+                        mutable.recycle();
+                    }
+                    if (decoded != null && !decoded.isRecycled()) {
+                        decoded.recycle();
+                    }
+                }
+            }
+        });
+    }
+
+    private static final class StrokePayload {
+        final int color;
+        final double width;
+        final int alpha;
+        final List<float[]> segments;
+
+        StrokePayload(int color, double width, int alpha, List<float[]> segments) {
+            this.color = color;
+            this.width = width;
+            this.alpha = alpha;
+            this.segments = segments;
+        }
+    }
+
+    @ReactMethod
+    public void prepareTemplateTiles(
+        final String srcPngPath,
+        final double targetWidth,
+        final double targetHeight,
+        final String externalRoot,
+        final String baseRelPrefix,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                Bitmap src = null;
+                Bitmap scaled = null;
+                try {
+                    int tw = (int) Math.round(targetWidth);
+                    int th = (int) Math.round(targetHeight);
+                    if (tw <= 0 || th <= 0) {
+                        promise.reject("INVALID_SIZE", "Target tile size must be positive");
+                        return;
+                    }
+                    src = BitmapFactory.decodeFile(srcPngPath);
+                    if (src == null) {
+                        promise.reject("DECODE_ERROR", "Unable to decode section PNG");
+                        return;
+                    }
+                    int srcW = src.getWidth();
+                    int srcH = src.getHeight();
+                    int scaledH = Math.max(1, (int) Math.round((double) srcH * tw / Math.max(1, srcW)));
+                    if (srcW != tw) {
+                        scaled = Bitmap.createScaledBitmap(src, tw, scaledH, true);
+                    } else {
+                        scaled = src;
+                    }
+
+                    List<String> tilePaths = new ArrayList<String>();
+                    int step = Math.max(1, th - TILE_OVERLAP_PX);
+                    int y = 0;
+                    int pageIdx = 0;
+                    while (y < scaledH || pageIdx == 0) {
+                        int sliceH = Math.min(th, Math.max(0, scaledH - y));
+                        Bitmap tile = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+                        try {
+                            Canvas canvas = new Canvas(tile);
+                            canvas.drawColor(Color.WHITE);
+                            if (sliceH > 0) {
+                                android.graphics.Rect srcRect = new android.graphics.Rect(0, y, tw, y + sliceH);
+                                android.graphics.Rect dstRect = new android.graphics.Rect(0, 0, tw, sliceH);
+                                canvas.drawBitmap(scaled, srcRect, dstRect, null);
+                            }
+                            String relName = baseRelPrefix + "_p" + pageIdx + ".png";
+                            File outFile = PathGuard.resolvePublicWorkspaceFile(
+                                externalRoot,
+                                "MyStyle/Manual",
+                                relName
+                            );
+                            File parent = outFile.getParentFile();
+                            if (parent != null && !parent.exists()) {
+                                parent.mkdirs();
+                            }
+                            byte[] pngBytes = encodeBitmapPng(tile);
+                            writeAtomic(outFile, pngBytes, false);
+                            tilePaths.add(outFile.getAbsolutePath());
+                        } finally {
+                            tile.recycle();
+                        }
+                        if (y + th >= scaledH) {
+                            break;
+                        }
+                        y += step;
+                        pageIdx++;
+                    }
+
+                    WritableArray arr = Arguments.createArray();
+                    for (String p : tilePaths) {
+                        arr.pushString(p);
+                    }
+                    WritableMap out = Arguments.createMap();
+                    out.putArray("tiles", arr);
+                    out.putInt("width", tw);
+                    out.putInt("height", th);
+                    out.putInt("sourceWidth", srcW);
+                    out.putInt("sourceHeight", srcH);
+                    out.putInt("pageCount", tilePaths.size());
+                    promise.resolve(out);
+                } catch (Throwable t) {
+                    promise.reject("TILE_ERROR", safeMessage(t));
+                } finally {
+                    if (scaled != null && scaled != src && !scaled.isRecycled()) {
+                        scaled.recycle();
+                    }
+                    if (src != null && !src.isRecycled()) {
+                        src.recycle();
+                    }
+                }
+            }
+        });
+    }
+
+    private static void ensurePrivateParent(File target) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            if (!parent.mkdirs() && !parent.exists()) {
+                throw new IOException("Unable to create parent directory");
+            }
+            PathGuard.lockDownPrivateDir(parent);
+        }
+    }
+
+    private static void writeAtomic(File target, byte[] data, boolean lockDown) throws IOException {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp." + System.nanoTime());
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(tmp);
+            fos.write(data);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+                // Best-effort fsync on filesystems that support it.
+            }
+            fos.close();
+            fos = null;
+            if (lockDown) {
+                PathGuard.lockDownPrivateFile(tmp);
+            }
+            if (target.exists() && !target.delete()) {
+                throw new IOException("Unable to replace target file");
+            }
+            if (!tmp.renameTo(target)) {
+                throw new IOException("Atomic rename failed");
+            }
+            if (lockDown) {
+                PathGuard.lockDownPrivateFile(target);
+            }
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (tmp.exists()) {
+                tmp.delete();
+            }
+        }
+    }
+
+    private static byte[] encodeBitmapPng(Bitmap bitmap) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) {
+            throw new IOException("PNG compression failed");
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] readHeader(File file, int maxBytes) throws IOException {
+        FileInputStream fis = new FileInputStream(file);
+        try {
+            byte[] buf = new byte[maxBytes];
+            int n = fis.read(buf);
+            if (n <= 0) {
+                return new byte[0];
+            }
+            if (n == buf.length) {
+                return buf;
+            }
+            byte[] trimmed = new byte[n];
+            System.arraycopy(buf, 0, trimmed, 0, n);
+            return trimmed;
+        } finally {
+            fis.close();
+        }
+    }
+
+    private static byte[] readAllBytes(File file, int maxBytes) throws IOException {
+        if (file.length() > maxBytes) {
+            throw new IOException("File exceeds maximum allowed size");
+        }
+        InputStream in = new BufferedInputStream(new FileInputStream(file));
+        try {
+            return readStreamBounded(in, maxBytes);
+        } finally {
+            in.close();
+        }
+    }
+
+    private static byte[] readStreamBounded(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("Payload exceeds size limit");
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static String safeMessage(Throwable t) {
+        String msg = t.getMessage();
+        return (msg == null || msg.isEmpty()) ? t.getClass().getSimpleName() : msg;
+    }
+}

@@ -1,0 +1,371 @@
+export type FileKind = 'NOTE' | 'DOC';
+
+export type PromptKind = 'page' | 'lasso';
+
+export type PromptStatus =
+  | 'queued'
+  | 'delivering'
+  | 'held'
+  | 'failed'
+  | 'delivered'
+  | 'seen'
+  | 'resolved';
+
+export interface AuthState {
+  origin: string;
+  deviceId: string;
+  token: string;
+  deviceName: string;
+  pairedAt: string;
+  revoked?: boolean;
+}
+
+export interface ProjectItem {
+  key: string;
+  label: string;
+}
+
+export interface PromptTarget {
+  pageKey: string;
+  projectKey?: string;
+  documentId?: string;
+  revision?: number;
+  sectionId?: string;
+}
+
+export interface PromptPageInfo {
+  fileKind: FileKind;
+  page: number;
+  width?: number;
+  height?: number;
+}
+
+export interface PromptRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PromptMeta {
+  clientId: string;
+  kind: PromptKind;
+  createdAt?: string;
+  target: PromptTarget;
+  page: PromptPageInfo;
+  rect?: PromptRect;
+}
+
+export interface PromptRecord {
+  id: string;
+  clientId: string;
+  kind: PromptKind;
+  status: PromptStatus;
+  reason: string | null;
+  sessionId: string;
+  documentId: string | null;
+  revision: number | null;
+  sectionId: string | null;
+  resolvedRevision: number | null;
+  createdAt: string;
+}
+
+export interface DocumentSummary {
+  id: string;
+  sessionId: string;
+  title: string;
+  latestRevision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RevisionSummary {
+  revision: number;
+  baseRevision: number | null;
+  merged: boolean;
+  note: string | null;
+  resolves: string[];
+  createdAt: string;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  revisions: RevisionSummary[];
+}
+
+export interface SectionView {
+  id: string;
+  title: string;
+  body: string;
+  png: string;
+  annotations: PromptRecord[];
+}
+
+export interface RevisionView {
+  documentId: string;
+  sessionId: string;
+  title: string;
+  revision: number;
+  latestRevision: number;
+  createdAt: string;
+  sections: SectionView[];
+}
+
+export interface AgentStatusView {
+  state: 'idle' | 'busy' | 'needs_input' | 'unknown';
+  observedAt: string | null;
+  delivery: {
+    state: string;
+    reason: string | null;
+    attempts: number;
+  } | null;
+}
+
+export interface SessionView {
+  id: string;
+  projectKey: string;
+  projectLabel: string;
+  title: string | null;
+  threadLinked: boolean;
+  agent: AgentStatusView;
+  documents: DocumentSummary[];
+  prompts: PromptRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PageBinding {
+  pageKey: string;
+  mode: 'page' | 'section';
+  fileKind: FileKind;
+  page: number;
+  notePath: string;
+  projectKey?: string;
+  sessionId?: string;
+  documentId?: string;
+  revision?: number;
+  sectionId?: string;
+  docTitle?: string;
+  sectionTitle?: string;
+  pageIndex?: number;
+  pageCount?: number;
+  updatedAt: string;
+}
+
+export interface RecentNoteEntry {
+  notePath: string;
+  fileKind: FileKind;
+  label: string;
+  documentId?: string;
+  revision?: number;
+  sectionId?: string;
+  sessionId?: string;
+  lastOpenedAt: string;
+  promptIds: string[];
+}
+
+export type OutboxState =
+  | 'pending'
+  | 'sending'
+  | 'error'
+  | 'blocked_origin_mismatch'
+  | 'auth_required';
+
+export interface OutboxItem {
+  id: string;
+  clientId: string;
+  origin: string;
+  deviceId: string;
+  kind: PromptKind;
+  meta: PromptMeta;
+  imageRelPath: string;
+  imageAbsPath: string;
+  pageRelPath?: string;
+  pageAbsPath?: string;
+  inkJson?: string;
+  createdAt: string;
+  attempts: number;
+  nextRetryAt: number;
+  state: OutboxState;
+  lastError?: string;
+  lastHttpStatus?: number;
+}
+
+export interface CachedImageInfo {
+  path: string;
+  width: number;
+  height: number;
+}
+
+export interface PersistedState {
+  version: 1;
+  auth: AuthState | null;
+  bindings: Record<string, PageBinding>;
+  recentNotes: RecentNoteEntry[];
+  outbox: OutboxItem[];
+  activePrompts: Record<string, PromptRecord>;
+  cachedSectionPngs: Record<string, CachedImageInfo>;
+  cachedPromptImages: Record<string, string>;
+}
+
+export interface StorageRoots {
+  filesDir: string;
+  externalStorageDir: string;
+}
+
+export interface FileInfoResult {
+  exists: boolean;
+  byteLength: number;
+  isPng: boolean;
+  width?: number;
+  height?: number;
+}
+
+export interface DownloadedPngResult {
+  path: string;
+  width: number;
+  height: number;
+  byteLength: number;
+}
+
+export interface DrawableStrokePayload {
+  color: number;
+  width: number;
+  alpha: number;
+  segments: Array<Array<[number, number]>>;
+}
+
+export interface TemplateTilesResult {
+  tiles: string[];
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  pageCount: number;
+}
+
+export interface NativeStorageBridge {
+  getStorageRoots(): Promise<StorageRoots>;
+  readPrivateText(rootDir: string, relPath: string): Promise<string | null>;
+  writePrivateText(rootDir: string, relPath: string, content: string): Promise<boolean>;
+  deletePrivateFile(rootDir: string, relPath: string): Promise<boolean>;
+  copyFileToPrivate(
+    srcAbsPath: string,
+    rootDir: string,
+    relPath: string,
+  ): Promise<{ path: string; byteLength: number }>;
+  fileInfo(absPath: string): Promise<FileInfoResult>;
+  downloadPngToPrivate(
+    url: string,
+    bearerToken: string,
+    expectedOrigin: string,
+    rootDir: string,
+    relPath: string,
+  ): Promise<DownloadedPngResult>;
+  compositeDocInkPng(
+    basePngPath: string,
+    strokes: DrawableStrokePayload[],
+    pageWidth: number,
+    pageHeight: number,
+    outRootDir: string,
+    outRelPath: string,
+  ): Promise<DownloadedPngResult>;
+  prepareTemplateTiles(
+    srcPngPath: string,
+    targetWidth: number,
+    targetHeight: number,
+    externalRoot: string,
+    baseRelPrefix: string,
+  ): Promise<TemplateTilesResult>;
+}
+
+export interface SdkApiResponse<T> {
+  success: boolean;
+  result?: T;
+  error?: { code?: number; message?: string };
+}
+
+export interface SdkPoint {
+  x: number;
+  y: number;
+}
+
+export interface SdkRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface SdkDataAccessor<T> {
+  size(): Promise<number>;
+  getRange(startIndex: number, count: number): Promise<T[]>;
+}
+
+export interface SdkStroke {
+  penColor: number;
+  penType: number;
+  points: SdkDataAccessor<SdkPoint>;
+  flagDraw?: SdkDataAccessor<boolean>;
+  eraseLineTrailNums?: SdkDataAccessor<number>;
+}
+
+export interface SdkElement {
+  uuid: string;
+  type: number;
+  numInPage: number;
+  thickness?: number;
+  status?: number;
+  stroke?: SdkStroke | null;
+  recycle?: () => Promise<void> | void;
+}
+
+export interface SdkLassoPreview {
+  imagePath: string;
+  rect: SdkRect;
+  rotateDegree?: number;
+}
+
+export interface SupernoteHostBridge {
+  getPluginDirPath(): Promise<string | null | undefined>;
+  getDeviceType(): Promise<number>;
+  hasPermission(permission: string): Promise<number>;
+  requestPermission(permission: string, desc?: string): Promise<number>;
+  showPluginView(): Promise<boolean>;
+  closePluginView(): Promise<boolean>;
+  getCurrentFilePath(): Promise<SdkApiResponse<string>>;
+  getCurrentPageNum(): Promise<SdkApiResponse<number>>;
+  getPageSize(notePath: string, page: number): Promise<SdkApiResponse<{ width: number; height: number }>>;
+  saveCurrentNote(): Promise<SdkApiResponse<boolean>>;
+  generateNotePng(params: {
+    notePath: string;
+    page: number;
+    times: number;
+    pngPath: string;
+    type: number;
+  }): Promise<SdkApiResponse<boolean>>;
+  generateCurrentDocImage(
+    page: number,
+    pngPath: string,
+    size: { width: number; height: number },
+    type: number,
+  ): Promise<SdkApiResponse<boolean>>;
+  getElements(page: number, notePath: string): Promise<SdkApiResponse<SdkElement[]>>;
+  getMarkPages(filePath: string): Promise<SdkApiResponse<number[]>>;
+  recycleElement(uuid: string): void;
+  generateLassoPreview(imagePath: string): Promise<SdkApiResponse<SdkLassoPreview>>;
+  getLassoRect(): Promise<SdkApiResponse<SdkRect>>;
+  createNote(params: {
+    notePath: string;
+    template: string;
+    mode: number;
+    isPortrait: boolean;
+  }): Promise<SdkApiResponse<boolean>>;
+  insertNotePage(params: {
+    notePath: string;
+    page: number;
+    template: string;
+  }): Promise<SdkApiResponse<boolean>>;
+  openFile(filePath: string, page: number): Promise<SdkApiResponse<boolean>>;
+  exists(filePath: string): Promise<boolean>;
+  makeDir(dirPath: string): Promise<boolean>;
+}
