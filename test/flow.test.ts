@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { pngInfo } from "../src/png.ts";
+import { Option } from "effect";
+import { pngInfo } from "../src/render/png.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -27,8 +28,8 @@ describe("Locus wireframe: two rounds", () => {
   });
 
   it("produces real PNG fixtures", () => {
-    assert.deepEqual(pngInfo(wireframe), { width: 702, height: 936 });
-    assert.deepEqual(pngInfo(arrow), { width: 400, height: 520 });
+    assert.deepEqual(pngInfo(wireframe), Option.some({ width: 702, height: 936 }));
+    assert.deepEqual(pngInfo(arrow), Option.some({ width: 400, height: 520 }));
   });
 
   it("lists only allowlisted project keys and labels (no paths)", async () => {
@@ -186,14 +187,11 @@ describe("Locus wireframe: two rounds", () => {
     const png = await deviceGet(h, total.png);
     assert.equal(png.status, 200);
     assert.equal(png.headers.get("content-type"), "image/png");
-    const info = pngInfo(png.body);
-    assert.ok(
-      info && info.width === 1404 && info.height > 200,
-      "section rendered as a Nomad-width PNG",
-    );
+    const info = Option.getOrThrow(pngInfo(png.body));
+    assert.ok(info.width === 1404 && info.height > 200, "section rendered as a Nomad-width PNG");
     // The section with the embedded sketch is taller than the sketch itself.
     const expenses = view.body.revision.sections.find((s: { id: string }) => s.id === "expenses");
-    const tall = pngInfo((await deviceGet(h, expenses.png)).body)!;
+    const tall = Option.getOrThrow(pngInfo((await deviceGet(h, expenses.png)).body));
     assert.ok(tall.height > 936);
     const p = await deviceGet(h, `/v1/device/prompts/${promptId}`);
     assert.equal(p.body.prompt.status, "resolved");

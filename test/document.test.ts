@@ -6,9 +6,12 @@ import {
   normalizeSource,
   parseBody,
   type DocSource,
-} from "../src/document.ts";
-import { pngInfo } from "../src/png.ts";
-import { figureSvg, layoutSection, renderSectionPng, RENDER_LIMITS, wrap } from "../src/render.ts";
+} from "../src/core/document.ts";
+import { Option } from "effect";
+import { pngInfo } from "../src/render/png.ts";
+import { figureSvg, layoutSection, RENDER_LIMITS, wrap } from "../src/render/render.ts";
+import { renderSectionPng } from "../src/render/resvg.ts";
+import { assertGlyphsDrawn, GLYPH_SECTION } from "./fixtures/textInk.ts";
 
 const doc = (sections: [string, string][], title = "T"): DocSource => ({
   title,
@@ -381,12 +384,23 @@ describe("render budget: bounded before rasterizing", () => {
 
   it("the rasterized worst case stays within the pixel cap", () => {
     const png = renderSectionPng(input("x\n\n".repeat(25_000)), {
-      fontFile: null,
+      fontFile: Option.none(),
       fontFamily: "monospace",
     });
 
-    const info = pngInfo(png)!;
+    const info = Option.getOrThrow(pngInfo(png));
     assert.equal(info.width, 1404);
     assert.ok(info.height <= RENDER_LIMITS.maxHeight);
+  });
+
+  it("draws text with this machine's monospace font, accented letters and € included", () => {
+    const target = { docTitle: "Glyphs", documentId: "doc_glyphs", revision: 1 };
+
+    const png = renderSectionPng(
+      { ...target, section: GLYPH_SECTION, annotationImage: () => null },
+      { fontFile: Option.none(), fontFamily: "monospace" },
+    );
+
+    assertGlyphsDrawn(png, target);
   });
 });

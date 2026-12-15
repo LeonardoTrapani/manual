@@ -5,7 +5,7 @@ and the Manual server. The plugin is the only device client. Agents use the MCP
 endpoint instead (see the README).
 
 - Base URL: the Tailscale Serve origin, e.g. `https://<machine>.<tailnet>.ts.net:8443`.
-  The server itself listens only on loopback.
+  The server itself is reachable only on that machine's loopback, in a container too.
 - All bodies are JSON (UTF-8) unless noted. Times are ISO-8601 UTC strings.
 - Errors always look like `{"error": {"code": "...", "message": "...", "details"?: ...}}`.
 - IDs are opaque strings (`ses_…`, `doc_…`, `ann_…`). Do not parse them.

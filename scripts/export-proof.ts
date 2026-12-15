@@ -15,7 +15,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { measureTotal, runLocusScenario } from "../test/fixtures/locusScenario.ts";
 import { startHarness } from "../test/helpers.ts";
-import { pngInfo } from "../src/png.ts";
+import { Option } from "effect";
+import { pngInfo } from "../src/render/png.ts";
 
 const out = process.argv[2];
 
@@ -44,7 +45,10 @@ try {
 
   for (const [name, bytes] of Object.entries(files)) {
     writeFileSync(join(dir, name), bytes);
-    summary[name] = { ...pngInfo(bytes), sha256: createHash("sha256").update(bytes).digest("hex") };
+    summary[name] = {
+      ...Option.getOrUndefined(pngInfo(bytes)),
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    };
   }
 
   const rev1 = measureTotal(r.rev1Png);

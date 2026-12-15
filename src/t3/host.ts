@@ -5,11 +5,24 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { Context, Data, Effect } from "effect";
-import type { AgentHostConfig } from "./config.ts";
-import { loadT3Credential, OPERATE_SCOPE, T3AuthRequired, type T3Credential } from "./t3Auth.ts";
+import { Effect, Layer, Option, Schema } from "effect";
+import type { AgentHostConfig } from "../config.ts";
+import {
+  HostError,
+  NoHost,
+  ThreadBinder,
+  ThreadWaker,
+  type HostThread,
+  type HostThreadState,
+  type WakeHost,
+} from "../core/host.ts";
+import { recoverWith } from "../core/dispatcher.ts";
+import type { Store } from "../core/store.ts";
+import { loadT3Credential, OPERATE_SCOPE, T3AuthRequired, type T3Credential } from "./auth.ts";
 
-export type HostThreadState = "idle" | "busy" | "needs_input" | "unknown";
+export { HostError, type HostThread, type HostThreadState };
+
+const isHostError = Schema.is(HostError);
 
 export interface HostStatus {
   readonly state: HostThreadState;
@@ -24,46 +37,6 @@ export interface HostStatus {
   readonly readOnly: boolean;
   readonly archived: boolean;
 }
-
-/**
- * Stable, device-safe failure codes. Raw host output never leaves the server log.
- * `host_auth_required`, `host_permission_denied` and `host_unsupported` wait for
- * an operator (`manual t3-login`, a wider approval, a T3 update) and are never
- * counted as failed attempts.
- */
-export type HostErrorCode =
-  | "host_unavailable"
-  | "host_timeout"
-  | "host_failed"
-  | "host_invalid_output"
-  | "host_auth_required"
-  | "host_permission_denied"
-  | "host_unsupported"
-  | "thread_not_sendable";
-
-export class HostError extends Data.TaggedError("HostError")<{
-  readonly code: HostErrorCode;
-  /** Safe summary (no host text, no paths). */
-  readonly message: string;
-  /** Local diagnostics for the server log only. */
-  readonly detail?: string;
-  /** true when a write may have been applied anyway (lost reply, timeout after sending). */
-  readonly ambiguous: boolean;
-}> {}
-
-/** A thread as the host reports it. */
-export interface HostThread {
-  readonly threadId: string;
-  readonly title: string;
-  readonly archived: boolean;
-  readonly readOnly: boolean;
-}
-
-/**
- * Thread ids accepted from agents: opaque, no whitespace or control characters.
- * T3's MCP-launched ids carry URI-encoded parts (`thread:mcp:client%3A…:0`).
- */
-export const THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9_.:%~-]{0,255}$/;
 
 /**
  * The narrow contract Manual needs from an agent host. Everything else
@@ -115,29 +88,6 @@ export const findThreadsByTitle = (host: AgentHost, project: string, needle: str
   Effect.map(host.findThreads(project, needle), (list) =>
     list.filter((t) => t.title.includes(needle)).map((t) => t.threadId),
   );
-
-export class AgentHostService extends Context.Service<AgentHostService, AgentHost>()(
-  "manual/AgentHost",
-) {}
-
-/** No host: prompts wait in Manual until an agent polls `manual_annotations`. */
-const noneHost: AgentHost = {
-  kind: "none",
-  namespace: () => Effect.succeed(null),
-  start: () => Effect.succeed({ threadId: null, projectId: null, raw: null }),
-  send: () => Effect.succeed({ raw: null }),
-  status: () =>
-    Effect.succeed({
-      state: "unknown",
-      fingerprint: null,
-      projectId: null,
-      readOnly: false,
-      archived: false,
-    }),
-  threadContains: () => Effect.succeed(false),
-  findThreads: () => Effect.succeed([]),
-  getThread: () => Effect.succeed(null),
-};
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
@@ -575,7 +525,7 @@ export const makeT3Host = (
   const credential = Effect.tryPromise({
     try: () => loadT3Credential(config.url, config.credentialsFile, options.fetch),
     catch: (e) =>
-      new HostError({
+      HostError.make({
         code: "host_auth_required",
         message: "Manual is not signed in to T3",
         detail: e instanceof T3AuthRequired ? e.message : errorText(e),
@@ -588,9 +538,9 @@ export const makeT3Host = (
       Effect.tryPromise({
         try: () => callWith(cred, tool, args, opts),
         catch: (e) =>
-          e instanceof HostError
+          isHostError(e)
             ? e
-            : new HostError({
+            : HostError.make({
                 code: "host_failed",
                 message: `${tool} failed`,
                 detail: errorText(e),
@@ -609,7 +559,7 @@ export const makeT3Host = (
 
     if (write && opts.namespace !== undefined && opts.namespace !== cred.namespace) {
       // The credential changed since the attempt was recorded: this key is unknown under it.
-      throw new HostError({
+      throw HostError.make({
         code: "host_auth_required",
         message: "The T3 credential changed; the write was not sent",
         ambiguous: false,
@@ -617,7 +567,7 @@ export const makeT3Host = (
     }
 
     if (write && cred.scopes !== null && !cred.scopes.includes(OPERATE_SCOPE)) {
-      throw new HostError({
+      throw HostError.make({
         code: "host_permission_denied",
         message: "T3 approved Manual for read-only access",
         detail: `granted scopes: ${cred.scopes.join(" ")}`,
@@ -630,13 +580,13 @@ export const makeT3Host = (
     let sent = false;
 
     const fail = (e: unknown): never => {
-      if (e instanceof HostError) throw e;
+      if (isHostError(e)) throw e;
 
       const auth =
         e instanceof UnauthorizedError || (e instanceof StreamableHTTPError && e.code === 401);
 
       if (auth)
-        throw new HostError({
+        throw HostError.make({
           code: "host_auth_required",
           message: "T3 rejected Manual's sign-in",
           detail: errorText(e),
@@ -644,7 +594,7 @@ export const makeT3Host = (
         });
 
       if (e instanceof StreamableHTTPError && e.code === 403) {
-        throw new HostError({
+        throw HostError.make({
           code: "host_permission_denied",
           message: "T3 refused the request",
           detail: errorText(e),
@@ -655,7 +605,7 @@ export const makeT3Host = (
       const net = networkCode(e);
       const unreachable = net !== null && UNREACHABLE.has(net);
       const unavailable = net !== null;
-      throw new HostError({
+      throw HostError.make({
         code: unavailable ? "host_unavailable" : isTimeout(e) ? "host_timeout" : "host_failed",
         message: `${tool} ${unavailable ? "could not reach T3" : isTimeout(e) ? "timed out" : "failed"}`,
         detail: errorText(e),
@@ -672,7 +622,7 @@ export const makeT3Host = (
       const problems = contractProblems(session.tools, [tool]);
 
       if (problems.length > 0) {
-        throw new HostError({
+        throw HostError.make({
           code: "host_unsupported",
           message: "T3 does not offer what Manual needs",
           detail: problems.join("; "),
@@ -690,7 +640,7 @@ export const makeT3Host = (
         const f = failureOf(result);
 
         if (f.code === "capability_denied") {
-          throw new HostError({
+          throw HostError.make({
             code: "host_permission_denied",
             message: `T3 refused ${tool}`,
             detail: f.message.slice(0, 300),
@@ -699,7 +649,7 @@ export const makeT3Host = (
         }
 
         if (f.code !== null && ESCALATION_FAILURES.has(f.code)) {
-          throw new HostError({
+          throw HostError.make({
             code: "host_permission_denied",
             message: `T3 refused ${tool}: the thread runs above the access Manual was approved with`,
             detail: f.message.slice(0, 300),
@@ -708,7 +658,7 @@ export const makeT3Host = (
         }
 
         if (f.code === "thread_not_sendable" || f.code === "thread_not_found") {
-          throw new HostError({
+          throw HostError.make({
             code: "thread_not_sendable",
             message: `T3 refused ${tool}: ${f.code}`,
             detail: f.message.slice(0, 300),
@@ -716,7 +666,7 @@ export const makeT3Host = (
           });
         }
 
-        throw new HostError({
+        throw HostError.make({
           code: "host_failed",
           message: `${tool} returned ${f.code ?? "an error"}`,
           detail: f.message.slice(0, 300),
@@ -727,7 +677,7 @@ export const makeT3Host = (
       const data = resultData(result);
 
       if (!isObject(data))
-        throw new HostError({
+        throw HostError.make({
           code: "host_invalid_output",
           message: `${tool} returned an unexpected result`,
           ambiguous: write,
@@ -740,7 +690,7 @@ export const makeT3Host = (
   };
 
   const invalid = (what: string, ambiguous = false) =>
-    new HostError({
+    HostError.make({
       code: "host_invalid_output",
       message: `${what} returned an unexpected result`,
       ambiguous,
@@ -876,5 +826,84 @@ export const makeT3Host = (
   };
 };
 
-export const makeAgentHost = (config: AgentHostConfig): AgentHost =>
+const JsonReceipt = Schema.decodeUnknownOption(Schema.Json);
+
+/** The core ports over an adapter that speaks the null-shaped AgentHost contract. */
+const portsOf = (host: AgentHost): WakeHost => ({
+  kind: host.kind,
+  namespace: Effect.suspend(() => Effect.map(host.namespace(), Option.fromNullOr)),
+  start: (request) =>
+    Effect.map(
+      host.start({
+        project: request.project,
+        title: request.title,
+        message: request.message,
+        requestKey: request.requestKey,
+        namespace: Option.getOrNull(request.namespace),
+      }),
+      (started) => ({
+        threadId: Option.fromNullOr(started.threadId),
+        projectId: Option.fromNullOr(started.projectId),
+        receipt: Option.getOrNull(JsonReceipt(started.raw)),
+      }),
+    ),
+  send: (request) =>
+    Effect.map(
+      host.send({
+        threadId: request.threadId,
+        message: request.message,
+        requestKey: request.requestKey,
+        namespace: Option.getOrNull(request.namespace),
+      }),
+      (sent) => Option.getOrNull(JsonReceipt(sent.raw)),
+    ),
+  status: (threadId) =>
+    Effect.map(host.status(threadId), (status) => ({
+      state: status.state,
+      fingerprint: Option.fromNullOr(status.fingerprint),
+      projectId: Option.fromNullOr(status.projectId),
+      readOnly: status.readOnly,
+      archived: status.archived,
+    })),
+  threadContains: (threadId, needle) => host.threadContains(threadId, needle),
+  findThreads: (project, needle) => host.findThreads(project, needle),
+  getThread: (project, threadId) =>
+    Effect.map(host.getThread(project, threadId), Option.fromNullOr),
+});
+
+/** No host: prompts wait in Manual until an MCP client polls `manual_annotations`. */
+const noneHost: AgentHost = {
+  kind: "none",
+  namespace: () => Effect.succeed(null),
+  start: () => Effect.succeed({ threadId: null, projectId: null, raw: null }),
+  send: () => Effect.succeed({ raw: null }),
+  status: () =>
+    Effect.succeed({
+      state: "unknown",
+      fingerprint: null,
+      projectId: null,
+      readOnly: false,
+      archived: false,
+    }),
+  threadContains: () => Effect.succeed(false),
+  findThreads: () => Effect.succeed([]),
+  getThread: () => Effect.succeed(null),
+};
+
+/** The adapter a configuration names: T3, or none. */
+export const agentHostFor = (config: AgentHostConfig): AgentHost =>
   config.kind === "t3" ? makeT3Host(config) : noneHost;
+
+/** ThreadWaker and ThreadBinder backed by one adapter (T3, or a test host); none is NoHost. */
+export const agentHostLayer = (host: AgentHost) => {
+  const ports = host.kind === "none" ? NoHost : portsOf(host);
+
+  return Layer.mergeAll(Layer.succeed(ThreadWaker, ports), Layer.succeed(ThreadBinder, ports));
+};
+
+/** `manual recover` over an adapter: see `recoverWith`. */
+export const recoverSession = (
+  store: Store,
+  host: AgentHost,
+  input: { readonly sessionId: string; readonly threadId: Option.Option<string> },
+) => recoverWith(store, portsOf(host), input.sessionId, input.threadId);

@@ -4,7 +4,7 @@ import {
   type AgentHost,
   type HostThread,
   type HostThreadState,
-} from "../../src/agentHost.ts";
+} from "../../src/t3/host.ts";
 
 export class Deferred<T> {
   readonly promise: Promise<T>;
@@ -77,7 +77,7 @@ export const makeControlledHost = () => {
   const wrongNamespace = (ns: string | null) =>
     ns !== namespace
       ? Effect.fail(
-          new HostError({
+          HostError.make({
             code: "host_auth_required",
             message: "credential changed",
             ambiguous: false,
@@ -125,7 +125,7 @@ export const makeControlledHost = () => {
 
           if (!t)
             return Effect.fail(
-              new HostError({
+              HostError.make({
                 code: "thread_not_sendable",
                 message: "thread_not_found",
                 ambiguous: false,
@@ -156,7 +156,7 @@ export const makeControlledHost = () => {
 
         if (!t)
           return Effect.fail(
-            new HostError({
+            HostError.make({
               code: "thread_not_sendable",
               message: "thread_not_found",
               ambiguous: false,

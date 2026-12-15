@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { HostError } from "../src/agentHost.ts";
+import { HostError } from "../src/t3/host.ts";
 import { LOCUS, makeControlledHost, type ControlledHost } from "./fixtures/controlledHost.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
 import { deviceGet, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
@@ -163,7 +163,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await h.app.dispatcher.runOnce();
     assert.equal(deliveries().at(-1)!.reason, "needs_input");
     ch.failStatus(
-      new HostError({
+      HostError.make({
         code: "host_failed",
         message: "t3_thread_read failed",
         detail: "secret host output",
@@ -203,7 +203,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({
       apply,
-      fail: new HostError({
+      fail: HostError.make({
         code: "host_timeout",
         message: "t3_thread_send timed out",
         ambiguous: true,
@@ -299,7 +299,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({
       apply: false,
-      fail: new HostError({ code: "host_auth_required", message: "revoked", ambiguous: false }),
+      fail: HostError.make({ code: "host_auth_required", message: "revoked", ambiguous: false }),
     });
     await run;
 
@@ -324,7 +324,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({
       apply: true,
-      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+      fail: HostError.make({ code: "host_timeout", message: "timed out", ambiguous: true }),
     });
     await run;
     // A copy carrying the same session marker does not matter: the receipt names the thread.
@@ -346,7 +346,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({
       apply: true,
-      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+      fail: HostError.make({ code: "host_timeout", message: "timed out", ambiguous: true }),
     });
     await run;
     // A copy with the same title but without the delivery marker is not evidence.
@@ -378,7 +378,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({
       apply: true,
-      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+      fail: HostError.make({ code: "host_timeout", message: "timed out", ambiguous: true }),
     });
     await run;
     const real = [...ch.threads.entries()].find(([, t]) => t.title === `Nomad: Locus [${s3}]`)!;

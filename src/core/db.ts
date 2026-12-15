@@ -1,0 +1,228 @@
+// The SQL port. Every queue, session and document decision is a transaction on it, so the database
+// is the only source of truth: a restart, another process or a Durable Object reads the same rows.
+// The interface is synchronous on purpose: node:sqlite (src/db.ts) and Durable Object storage
+// (src/cloudflare/durableObjectSql.ts) both run statements and transactions synchronously.
+
+import { Context, Effect, Layer } from "effect";
+import * as Arr from "effect/Array";
+
+/** SQL NULL: a column value of the driver, not a missing TypeScript value. */
+type SqlNull = null;
+
+/** A value SQLite binds or returns. */
+export type SqlValue = SqlNull | number | bigint | string | Uint8Array;
+
+/** A row as the driver returns it, before the caller names its columns. */
+export interface SqlRow {
+  readonly [column: string]: SqlValue;
+}
+
+/** What a platform implements: statements, transactions and closing. */
+export interface SqlPort {
+  all<T = SqlRow>(sql: string, ...params: ReadonlyArray<SqlValue>): Array<T>;
+  run(sql: string, ...params: ReadonlyArray<SqlValue>): { readonly changes: number | bigint };
+  /** Runs one or more statements without parameters (schema migrations). */
+  exec(sql: string): void;
+  /** Runs `fn` as one transaction (nested calls join the outer one); a throw rolls it back. */
+  tx<T>(fn: () => T): T;
+  close(): void;
+}
+
+/** The port plus `get`, the first row of a query, which the store reads rows with. */
+const withRowLookup = (port: SqlPort) => ({
+  all: <T = SqlRow>(sql: string, ...params: ReadonlyArray<SqlValue>) => port.all<T>(sql, ...params),
+  get: <T = SqlRow>(sql: string, ...params: ReadonlyArray<SqlValue>) =>
+    port.all<T>(sql, ...params)[0],
+  run: (sql: string, ...params: ReadonlyArray<SqlValue>) => port.run(sql, ...params),
+  exec: (sql: string) => port.exec(sql),
+  tx: <T>(fn: () => T) => port.tx(fn),
+  close: () => port.close(),
+});
+
+export type Db = ReturnType<typeof withRowLookup>;
+
+/** The open database of the running service. */
+export class Database extends Context.Service<Database, Db>()("manual/core/db/Database") {
+  /** Opens the port with `open`, brings its schema up to date, and closes it with the scope. */
+  static readonly make = (open: Effect.Effect<SqlPort>) =>
+    Effect.gen(function* () {
+      // Registered before the migrations: a database that cannot be brought up to date is closed too.
+      const port = yield* Effect.acquireRelease(open, (opened) =>
+        Effect.sync(() => opened.close()),
+      );
+
+      const db = withRowLookup(port);
+
+      yield* Effect.sync(() => migrate(db));
+
+      return db;
+    });
+
+  static readonly layer = (open: Effect.Effect<SqlPort>) => Layer.effect(this, this.make(open));
+}
+
+const MIGRATIONS: ReadonlyArray<string> = [
+  `
+  CREATE TABLE credentials (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('device', 'agent')),
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+  );
+  CREATE TABLE pairing_codes (
+    code_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE blobs (
+    id TEXT PRIMARY KEY,
+    mime TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    bytes BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    thread_id TEXT,
+    wake_pending INTEGER NOT NULL DEFAULT 0,
+    agent_state TEXT,
+    agent_state_at INTEGER,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE page_bindings (
+    device_id TEXT NOT NULL,
+    page_key TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (device_id, page_key)
+  );
+  CREATE TABLE documents (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    title TEXT NOT NULL,
+    latest_revision INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE revisions (
+    document_id TEXT NOT NULL REFERENCES documents(id),
+    revision INTEGER NOT NULL,
+    base_revision INTEGER,
+    source_json TEXT NOT NULL,
+    note TEXT,
+    resolves_json TEXT NOT NULL DEFAULT '[]',
+    merged INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (document_id, revision)
+  );
+  CREATE TABLE renders (
+    document_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    section_id TEXT NOT NULL,
+    blob_id TEXT NOT NULL REFERENCES blobs(id),
+    PRIMARY KEY (document_id, revision, section_id)
+  );
+  CREATE TABLE prompts (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL CHECK (kind IN ('page', 'lasso')),
+    document_id TEXT,
+    revision INTEGER,
+    section_id TEXT,
+    meta_json TEXT NOT NULL,
+    ink_json TEXT,
+    image_blob_id TEXT NOT NULL REFERENCES blobs(id),
+    page_blob_id TEXT REFERENCES blobs(id),
+    status TEXT NOT NULL CHECK (status IN ('received', 'delivered', 'seen', 'resolved')),
+    resolved_revision INTEGER,
+    device_created_at TEXT,
+    created_at INTEGER NOT NULL,
+    seen_at INTEGER,
+    resolved_at INTEGER,
+    UNIQUE (device_id, client_id)
+  );
+  CREATE INDEX prompts_session ON prompts(session_id, status);
+  CREATE INDEX prompts_document ON prompts(document_id);
+  CREATE TABLE deliveries (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL CHECK (kind IN ('start', 'send')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'dispatching', 'held', 'sent', 'failed')),
+    reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    host_result TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX deliveries_state ON deliveries(state, next_attempt_at);
+  `,
+  `
+  -- Set when the agent reads the session's notes while this delivery is in flight.
+  ALTER TABLE deliveries ADD COLUMN consumed_at INTEGER;
+  -- Host thread state observed right before the send (evidence for crash reconciliation).
+  ALTER TABLE deliveries ADD COLUMN fingerprint TEXT;
+  -- One session per host thread: wake-ups for a thread are never split.
+  CREATE UNIQUE INDEX sessions_thread ON sessions(thread_id) WHERE thread_id IS NOT NULL;
+  `,
+  `
+  -- T3 MCP clientRequestId of this wake-up: the same key on every retry, across restarts.
+  ALTER TABLE deliveries ADD COLUMN request_key TEXT;
+  -- Receipt namespace (the OAuth credential) of the latest write attempt. T3 deduplicates a
+  -- clientRequestId only within one namespace, so a replay is safe only under the same one.
+  ALTER TABLE deliveries ADD COLUMN request_namespace TEXT;
+  -- 1 while a write may have reached T3 without a confirmed result.
+  ALTER TABLE deliveries ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0;
+  UPDATE deliveries SET request_key = 'manual:' || id WHERE request_key IS NULL;
+  UPDATE deliveries SET unconfirmed = 1 WHERE state = 'dispatching';
+  `,
+  `
+  -- 1 when a launch for this session may have created a T3 thread Manual could not identify:
+  -- its notes are kept, but no further launch is made for it until \`manual recover\`.
+  ALTER TABLE sessions ADD COLUMN launch_blocked INTEGER NOT NULL DEFAULT 0;
+  -- T3 target of the latest write attempt (project id for a launch, thread id for a send):
+  -- a replay of the same clientRequestId never goes anywhere else.
+  ALTER TABLE deliveries ADD COLUMN request_target TEXT;
+  UPDATE sessions SET launch_blocked = 1
+   WHERE thread_id IS NULL
+     AND EXISTS (SELECT 1 FROM deliveries d WHERE d.session_id = sessions.id AND d.state = 'failed'
+                 AND (d.reason = 'delivery_unconfirmed' OR d.unconfirmed = 1));
+  `,
+];
+
+interface VersionRow {
+  readonly version: number | bigint;
+}
+
+/** Applies every migration the database has not seen, each in its own transaction. */
+const migrate = (db: Db): void => {
+  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
+
+  const applied = db.get<VersionRow>(
+    "SELECT coalesce(max(version), 0) AS version FROM schema_version",
+  );
+
+  const current = Number(applied?.version ?? 0);
+
+  Arr.forEach(MIGRATIONS, (statements, index) => {
+    if (index < current) return;
+
+    db.tx(() => {
+      db.exec(statements);
+      db.run("INSERT INTO schema_version (version) VALUES (?)", index + 1);
+    });
+  });
+};

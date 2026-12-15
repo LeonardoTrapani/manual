@@ -1,8 +1,12 @@
-import type { Figure, Shape } from "../../src/document.ts";
-import { MARGIN } from "../../src/render.ts";
+import * as Arr from "effect/Array";
+import type { Figure } from "../../src/core/document.ts";
+import { MARGIN } from "../../src/render/render.ts";
 import { deviceGet, sendPrompt, tool, type Harness } from "../helpers.ts";
 import { decodePng, isDark, type GrayImage } from "./pngDecode.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./synth.ts";
+
+/** One drawn element of a figure. */
+type Mark = Figure["shapes"][number];
 
 /**
  * The two-round Locus scenario with synthetic inputs and no text at all:
@@ -22,12 +26,14 @@ const BOX_X = 40;
 
 const BOX_W = 520;
 
-const rows = (top: number): Shape[] =>
-  [
-    ["Coffee", "3.20"],
-    ["Train", "12.00"],
-    ["Lunch", "9.50"],
-  ].flatMap(([label, amount], i): Shape[] => [
+const ROWS = [
+  ["Coffee", "3.20"],
+  ["Train", "12.00"],
+  ["Lunch", "9.50"],
+];
+
+const rows = (top: number): Array<Mark> =>
+  Arr.flatMap(ROWS, ([label, amount], i): Array<Mark> => [
     {
       type: "rect",
       id: `row-${i + 1}`,
@@ -42,7 +48,7 @@ const rows = (top: number): Shape[] =>
     { type: "text", x: 530, y: top + i * 110 + 58, text: amount!, size: 32, anchor: "end" },
   ]);
 
-const total = (top: number): Shape[] => [
+const total = (top: number): Array<Mark> => [
   {
     type: "rect",
     id: "total",
@@ -67,7 +73,7 @@ const total = (top: number): Shape[] => [
   },
 ];
 
-const chrome: Shape[] = [
+const chrome: Array<Mark> = [
   {
     type: "rect",
     id: "phone",

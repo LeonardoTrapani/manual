@@ -4,11 +4,12 @@
   // with its own Metro, Babel and Android entry points, checked by `pnpm plugin:check`.
   "ignore": ["tools/oxlint/**", "plugin/**"],
   // Loaded by name: the Effect language service (tsconfig.effect.json, shipped by @effect/tsgo)
-  // and tsrs, which effect-tsgo runs. `vite` is the catalog alias Vite+ resolves through.
-  "ignoreDependencies": ["@effect/language-service", "tsrs", "vite"],
+  // and tsrs, which effect-tsgo runs.
+  "ignoreDependencies": ["@effect/language-service", "tsrs"],
   "workspaces": {
     ".": {
-      "entry": ["scripts/*.ts"]
+      // The VPS stack: Alchemy's CLI loads it.
+      "entry": ["alchemy.run.ts", "scripts/*.ts"]
     }
   }
 }

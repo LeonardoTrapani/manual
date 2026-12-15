@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentHost } from "../src/agentHost.ts";
+import type { AgentHost } from "../src/t3/host.ts";
 import { makeApp, type App } from "../src/app.ts";
 import { resolveConfig } from "../src/config.ts";
-import { loginT3 } from "../src/t3Auth.ts";
+import { loginT3 } from "../src/t3/auth.ts";
 import {
   DEFAULT_PROJECTS,
   startFakeT3,
@@ -40,6 +40,8 @@ export const startHarness = async (
     hostImpl?: AgentHost;
     t3?: Partial<FakeT3Options>;
     login?: boolean;
+    /** The allowlist; a project without `t3Project` is read by polling only. */
+    projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
@@ -48,7 +50,7 @@ export const startHarness = async (
   const config = resolveConfig({
     port: 0,
     dataDir: join(dir, "data"),
-    projects: PROJECTS,
+    projects: opts.projects ?? PROJECTS,
     agentHost:
       (opts.host ?? "t3") === "t3"
         ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 }

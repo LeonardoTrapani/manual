@@ -1,15 +1,26 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Effect } from "effect";
-import { checkT3, makeAgentHost } from "./agentHost.ts";
+import { Console, Effect, Layer, Option, Result } from "effect";
+import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
 import { makeApp } from "./app.ts";
-import { defaultConfigPath, exampleConfig, expandHome, loadConfig } from "./config.ts";
-import { openDb } from "./db.ts";
-import { recoverSession } from "./dispatcher.ts";
-import { makeStore } from "./store.ts";
-import { loginT3 } from "./t3Auth.ts";
+import {
+  defaultConfigPath,
+  exampleConfig,
+  expandHome,
+  loadConfig,
+  serviceConfig,
+  type AppConfig,
+} from "./config.ts";
+import { containerConfig, requireIsolation, type NetworkView } from "./container.ts";
+import { ManualConfig } from "./core/config.ts";
+import { Repository, type Store } from "./core/store.ts";
+import { nodeDatabaseLayer } from "./db.ts";
+import { loginT3 } from "./t3/auth.ts";
+import { agentHostFor, checkT3, recoverSession, type T3CheckReport } from "./t3/host.ts";
 
 const HELP = `manual — Supernote Nomad ⇄ coding agent bridge
 
@@ -17,6 +28,8 @@ Usage: manual <command> [--config <path>]
 
   init                 Write an example config (default ~/.config/manual/config.json)
   serve                Run the server on the configured loopback address
+  serve-container      The container's own command (Dockerfile): listens on the container's
+                       interfaces and refuses to run anywhere else
   pair                 Create a one-time device pairing code (10 minutes)
   agent-token [name]   Create an MCP bearer token for an agent host
   credentials          List device and agent credentials
@@ -51,16 +64,57 @@ const [command, ...rest] = positionals;
 
 const configPath = values.config ?? defaultConfigPath();
 
-const withStore = <A>(fn: (store: ReturnType<typeof makeStore>) => A): A => {
-  const config = loadConfig(configPath);
-  const db = openDb(config.dataDir);
+/** Prints one line of command output. */
+const say = (line: string) => Effect.runSync(Console.log(line));
 
-  try {
-    return fn(makeStore(db, config));
-  } finally {
-    db.close();
-  }
+/** A configured project's T3 id as `manual t3-check` reports it. */
+const projectLine = (hostProject: Option.Option<string>, found: T3CheckReport["projects"]) =>
+  Option.match(hostProject, {
+    onNone: () => "no T3 project (MCP clients poll its notes)",
+    onSome: (id) => `${id} → ${found[id] ?? "NOT FOUND"}`,
+  });
+
+/** The store of the configured data directory, for one command; its database closes after it. */
+const storeLayer = (config: AppConfig) =>
+  Repository.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(ManualConfig, serviceConfig(config)),
+        nodeDatabaseLayer(config.dataDir),
+      ),
+    ),
+  );
+
+const withStore = <A>(fn: (store: Store) => A): A => {
+  const config = loadConfig(configPath);
+
+  const program = Effect.gen(function* () {
+    const store = yield* Repository;
+
+    return fn(store);
+  });
+
+  return Effect.runSync(Effect.provide(program, storeLayer(config)));
 };
+
+const currentNetwork = (): NetworkView => {
+  const found = Arr.flatMap(Rec.values(networkInterfaces()), (addresses) => addresses ?? []);
+  const external = Arr.filter(found, (entry) => !entry.internal && entry.family === "IPv4");
+
+  return {
+    dockerMarker: existsSync("/.dockerenv"),
+    dockerBridge: existsSync("/sys/class/net/docker0"),
+    addresses: Arr.map(external, (entry) => entry.address),
+  };
+};
+
+/** The configuration `serve-container` runs on; fails outside an isolated container. */
+const isolatedConfig = () =>
+  requireIsolation(currentNetwork()).pipe(
+    Result.flatMap(() => containerConfig(loadConfig(configPath))),
+    Effect.fromResult,
+    Effect.runSync,
+  );
 
 const main = async () => {
   switch (values.help ? "help" : command) {
@@ -78,13 +132,15 @@ const main = async () => {
       return;
     }
 
-    case "serve": {
-      const config = loadConfig(configPath);
+    case "serve":
+
+    case "serve-container": {
+      const config = command === "serve" ? loadConfig(configPath) : isolatedConfig();
       const app = makeApp(config);
       const { url } = await app.listen();
       console.log(`manual listening on ${url} (host adapter: ${app.host.kind})`);
 
-      if (config.publicBaseUrl) console.log(`public URL: ${config.publicBaseUrl}`);
+      Option.map(config.publicBaseUrl, (url) => say(`public URL: ${url}`));
       const stop = () => void app.close().then(() => process.exit(0));
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
@@ -105,7 +161,14 @@ const main = async () => {
       const name = rest[0] ?? "agent";
       const config = loadConfig(configPath);
       const { id, token } = withStore((s) => s.createAgentToken(name));
-      const url = `${config.publicBaseUrl ?? `http://127.0.0.1:${config.port}`}/mcp`;
+
+      const origin = Option.getOrElse(
+        config.publicBaseUrl,
+        () => `http://127.0.0.1:${config.port}`,
+      );
+
+      const url = `${origin}/mcp`;
+
       console.log(`Agent credential ${id} (shown once):\n${token}\n`);
       console.log("Add it to an MCP client, for example:");
       console.log(
@@ -190,7 +253,7 @@ const main = async () => {
 
       const report = await checkT3(
         config.agentHost,
-        config.projects.map((p) => p.t3Project),
+        Arr.getSomes(Arr.map(config.projects, (project) => project.hostProject)),
       );
 
       console.log(
@@ -204,14 +267,18 @@ const main = async () => {
       );
 
       for (const [id, title] of available) {
-        const used = config.projects.filter((p) => p.t3Project === id).map((p) => p.key);
+        const used = Arr.map(
+          Arr.filter(config.projects, (p) => Option.contains(p.hostProject, id)),
+          (p) => p.key,
+        );
+
         console.log(`  ${id}  ${title}${used.length ? `  (configured: ${used.join(", ")})` : ""}`);
       }
 
       if (config.projects.length) console.log("Configured projects:");
 
       for (const p of config.projects)
-        console.log(`  ${p.key}: ${p.t3Project} → ${report.projects[p.t3Project] ?? "NOT FOUND"}`);
+        say(`  ${p.key}: ${projectLine(p.hostProject, report.projects)}`);
 
       if (report.problems.length) {
         console.error(
@@ -237,30 +304,28 @@ const main = async () => {
 
       if (config.agentHost.kind !== "t3")
         throw new Error("agentHost.kind is not t3; there are no launches to recover.");
-      const host = makeAgentHost(config.agentHost);
-      const db = openDb(config.dataDir);
+      const host = agentHostFor(config.agentHost);
 
-      try {
-        const r = await Effect.runPromise(
-          recoverSession(makeStore(db, config), host, {
-            sessionId,
-            threadId: values.thread ?? null,
-          }),
-        );
+      const recovered = Effect.gen(function* () {
+        const store = yield* Repository;
+        const threadId = Option.fromUndefinedOr(values.thread);
 
-        console.log(
-          r.status === "bound"
-            ? `Bound session ${sessionId} to thread ${r.threadId}.`
-            : `Session ${sessionId} may launch a new thread.`,
-        );
-        console.log(
-          r.wakeScheduled
-            ? "Its unread notes go out at the next dispatcher pass of the running server."
-            : "No unread notes.",
-        );
-      } finally {
-        db.close();
-      }
+        return yield* recoverSession(store, host, { sessionId, threadId });
+      });
+
+      const r = await Effect.runPromise(Effect.provide(recovered, storeLayer(config)));
+
+      say(
+        r.status === "bound"
+          ? `Bound session ${sessionId} to thread ${r.threadId}.`
+          : `Session ${sessionId} may launch a new thread.`,
+      );
+
+      say(
+        r.wakeScheduled
+          ? "Its unread notes go out at the next dispatcher pass of the running server."
+          : "No unread notes.",
+      );
 
       return;
     }

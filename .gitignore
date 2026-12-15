@@ -7,3 +7,8 @@ manual.config.json
 dist/
 *.tsbuildinfo
 *.log
+# VPS stack: Alchemy's state and the machine's own config
+.alchemy/
+deploy/config.json
+.env
+.env.*

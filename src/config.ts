@@ -1,16 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { Schema } from "effect";
-
-const ProjectKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,39}$/));
+import { Option, Schema } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
+import type { ServiceConfig } from "./core/config.ts";
+import { ProjectKey } from "./protocol/device.ts";
 
 const ProjectEntry = Schema.Struct({
   /** Opaque key the device sends. Never a path. */
   key: ProjectKey,
   label: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)),
-  /** T3 project id (`t3_project_list`). Only ever read from this file; the only project Manual launches threads in. */
-  t3Project: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  /**
+   * T3 project id (`t3_project_list`). Only ever read from this file; the only project Manual
+   * launches threads in. Omitted: no thread wakes for the project, MCP clients poll its notes.
+   */
+  t3Project: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).pipe(
+    Schema.optional,
+  ),
 });
 
 const T3Host = Schema.Struct({
@@ -29,7 +36,11 @@ const ConfigFile = Schema.Struct({
   publicBaseUrl: Schema.optional(Schema.NullOr(Schema.String)),
   projects: Schema.optional(Schema.Array(ProjectEntry)),
   agentHost: Schema.optional(Schema.Union([T3Host, NoHost])),
-  dispatch: Schema.optional(Schema.Struct({ intervalMs: Schema.optional(Schema.Number) })),
+  dispatch: Schema.optional(
+    Schema.Struct({
+      intervalMs: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+    }),
+  ),
   render: Schema.optional(
     Schema.Struct({
       fontFile: Schema.optional(Schema.NullOr(Schema.String)),
@@ -37,12 +48,6 @@ const ConfigFile = Schema.Struct({
     }),
   ),
 });
-
-export interface ProjectConfig {
-  readonly key: string;
-  readonly label: string;
-  readonly t3Project: string;
-}
 
 export type AgentHostConfig =
   | {
@@ -55,17 +60,27 @@ export type AgentHostConfig =
     }
   | { readonly kind: "none" };
 
-export interface AppConfig {
+export interface RenderConfig {
+  readonly fontFile: Option.Option<string>;
+  readonly fontFamily: string;
+}
+
+/** `config.json`, validated: what the core runs on, and what only this Node service needs. */
+export interface AppConfig extends ServiceConfig {
   readonly port: number;
   readonly host: string;
   readonly dataDir: string;
-  readonly publicBaseUrl: string | null;
-  readonly projects: readonly ProjectConfig[];
   readonly agentHost: AgentHostConfig;
   /** 0 disables the background dispatch loop (tests drive it explicitly). */
   readonly dispatchIntervalMs: number;
-  readonly render: { readonly fontFile: string | null; readonly fontFamily: string };
+  readonly render: RenderConfig;
 }
+
+/** The part of the configuration the core may see: no path, endpoint or credentials file. */
+export const serviceConfig = (config: AppConfig): ServiceConfig => ({
+  publicBaseUrl: config.publicBaseUrl,
+  projects: config.projects,
+});
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 
@@ -179,12 +194,19 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
     port,
     host,
     dataDir,
-    publicBaseUrl: publicBaseUrl?.replace(/\/$/, "") ?? null,
-    projects: file.projects ?? [],
+    publicBaseUrl: Option.map(Option.fromNullOr(publicBaseUrl), Str.replace(/\/$/u, "")),
+    projects: Arr.map(file.projects ?? [], (project) => ({
+      key: project.key,
+      label: project.label,
+      hostProject: Option.fromUndefinedOr(project.t3Project),
+    })),
     agentHost,
     dispatchIntervalMs: file.dispatch?.intervalMs ?? 15_000,
     render: {
-      fontFile: file.render?.fontFile ? expandHome(file.render.fontFile) : null,
+      fontFile: Option.fromNullishOr(file.render?.fontFile).pipe(
+        Option.filter(Str.isNonEmpty),
+        Option.map(expandHome),
+      ),
       fontFamily: file.render?.fontFamily ?? "monospace",
     },
   };
