@@ -15,7 +15,7 @@
 //   the first commit after that merge base that adds it. With neither, it stops (exit 2); it never
 //   falls back to comparing HEAD with itself.
 // - the previous push: LINT_RATCHET_PREVIOUS (CI sets the event's `before`), else the branch's
-//   push or upstream ref, when it has the config, HEAD descends from it and both share the merge
+//   push or upstream ref, when it has the config, the branch tip descends from it and both share the merge
 //   base with the target (a rebase or a merged target would make its diff unrelated).
 // - HEAD, for --staged, so a commit cannot reintroduce what the previous commit fixed.
 //
@@ -159,17 +159,15 @@ function primaryReference(context: Context): Reference | "bootstrap-in-progress"
   );
 }
 
-function previousPush(
-  root: string,
-): { readonly ref: string; readonly fromCi: boolean } | undefined {
+function previousPush(root: string): string | undefined {
   const fromCi = process.env.LINT_RATCHET_PREVIOUS?.trim() ?? "";
 
-  if (fromCi !== "" && !ZERO_SHA.test(fromCi)) return { ref: fromCi, fromCi: true };
+  if (fromCi !== "" && !ZERO_SHA.test(fromCi)) return fromCi;
 
   if (process.env.GITHUB_ACTIONS === "true") return undefined;
 
   for (const ref of ["@{push}", "@{upstream}"]) {
-    if (resolveCommit(root, ref) !== undefined) return { ref, fromCi: false };
+    if (resolveCommit(root, ref) !== undefined) return ref;
   }
 
   notice("the branch has no upstream yet, so there is no previous push to compare with");
@@ -183,24 +181,30 @@ function extraReferences(context: Context, primary: Reference): ReadonlyArray<Re
   const previous = previousPush(root);
 
   if (previous !== undefined) {
-    const commit = resolveCommit(root, previous.ref);
+    const commit = resolveCommit(root, previous);
     const targetCommit = target(root).commit;
+    // GitHub checks out a synthetic merge. Its first parent is the target, so compare
+    // branch ancestry at the PR tip instead. Still lint the actual merged tree.
+    const tip = process.env.LINT_RATCHET_HEAD?.trim() || "HEAD";
+
+    if (!isAncestor(root, tip, "HEAD"))
+      throw new RatchetError(`branch tip ${tip} is missing from this checkout's history`);
 
     if (commit === undefined) {
       ciWarning(
-        `previous push ${previous.ref} is not in this clone (force-pushed or not fetched); not compared`,
+        `previous push ${previous} is not in this clone (force-pushed or not fetched); not compared`,
       );
     } else if (!hasPath(root, commit, CONFIG)) {
       notice(`previous push ${commit.slice(0, 12)} has no ${CONFIG}; not compared`);
     } else if (
-      !isAncestor(root, commit, "HEAD") ||
-      mergeBase(root, commit, targetCommit) !== mergeBase(root, "HEAD", targetCommit)
+      !isAncestor(root, commit, tip) ||
+      mergeBase(root, commit, targetCommit) !== mergeBase(root, tip, targetCommit)
     ) {
       ciWarning(
         `previous push ${commit.slice(0, 12)} was rebased or merged with the target since; not compared`,
       );
     } else {
-      extras.push({ commit, why: `previous push (${previous.ref})` });
+      extras.push({ commit, why: `previous push (${previous})` });
     }
   }
 
@@ -326,7 +330,6 @@ function parseReport(text: string, tree: string): ReadonlyArray<Diagnostic> {
   }));
 }
 
-/** Lints a tree with its own config; any run that does not end in a parsed report throws. */
 // A normal run takes seconds; a hung type-aware lint must not hang a hook or CI job forever.
 const LINT_TIMEOUT_MS = Number(process.env.LINT_RATCHET_TIMEOUT_MS ?? 300_000);
 
@@ -339,6 +342,9 @@ interface LintRun {
 
 /** Runs the lint in its own process group, so a timeout kills effect-tsgo, vp, oxlint and tsrs. */
 function runLint(bin: string, tree: string, reportFd: number): Promise<LintRun> {
+  if (!Number.isInteger(LINT_TIMEOUT_MS) || LINT_TIMEOUT_MS <= 0 || LINT_TIMEOUT_MS > 2_147_483_647)
+    throw new RatchetError("LINT_RATCHET_TIMEOUT_MS must be an integer from 1 to 2147483647");
+
   return new Promise((resolve, reject) => {
     const child = spawn(bin, ["--tsrs-lint", "vp", "lint", "--format", "json"], {
       cwd: tree,
@@ -352,7 +358,14 @@ function runLint(bin: string, tree: string, reportFd: number): Promise<LintRun> 
     let timedOut = false;
 
     const killGroup = (): void => {
-      if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      if (child.pid === undefined) return;
+
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (cause) {
+        // The group may have exited between the timeout and the signal.
+        if (!isError(cause) || !("code" in cause) || cause.code !== "ESRCH") reject(cause);
+      }
     };
 
     const timer = setTimeout(() => {

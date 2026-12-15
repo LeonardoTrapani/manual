@@ -344,6 +344,7 @@ separate pnpm project with its own lockfile.
 
 ```sh
 pnpm install          # also installs the git hooks (vp config)
+pnpm --dir plugin install --frozen-lockfile  # React Native types for lint and plugin checks
 pnpm ready            # format check, lint ratchet, tsrs type check, tests, knip
 pnpm plugin:check     # plugin typecheck, native build (JDK 21), tests, .snplg package and verify
 ```
@@ -370,18 +371,22 @@ every error through `git diff`, and fails on any error that a reference does not
 same unchanged line. New files, new or changed lines and rules that are clean today get the full config;
 there is no baseline file and no disable comment.
 
+At bootstrap (`7f8673c`, Node 24.24 with both installs), strict lint reported 2,064 errors and 309 warnings.
+Of those errors, 1,830 were in the server, scripts and tests and 234 in the plugin. These counts describe
+the initial measurement. The gate compares individual diagnostics and accepts no new errors.
+
 - Reference: the merge base with the target branch (`LINT_RATCHET_TARGET`, `BASE` in CI, else
   `origin/HEAD`, `origin/main`, `main`) once it has `oxlint.config.ts`. Until then (bootstrap), the first
   commit after that merge base that adds it. With neither it exits 2; it never compares HEAD with itself
   unless HEAD is that bootstrap commit, and says so.
 - Also, every error must be in the previous push (`LINT_RATCHET_PREVIOUS` in CI, the branch's push or
-  upstream ref locally) when HEAD descends from it on the same merge base, and in HEAD for the pre-commit
+  upstream ref locally) when the branch tip descends from it on the same merge base, and in HEAD for the pre-commit
   hook (`--staged`, which lints the index, not the working tree). So a fixed line cannot regress.
 - Fails closed (exit 2) when git or the lint fails, prints no report, exceeds `LINT_RATCHET_TIMEOUT_MS`
   (default 5 minutes; the whole process group is killed) or history is missing (shallow clones).
 - `pnpm integrity` uses the same reference.
 
-Hooks (`.vite-hooks`): pre-commit runs the ratchet on the index and formats staged files; pre-push runs
+Hooks (`.vite-hooks`): pre-commit formats staged files and then checks the index; pre-push runs
 the ratchet and integrity.
 
 ## Tests

@@ -19,7 +19,7 @@
     "lint:strict": "node tools/oxlint/anti-slop/modes/lint.ts push effect-tsgo --tsrs-lint vp lint",
     "integrity": "node tools/lint-ratchet/run.ts integrity",
     "knip": "knip",
-    "ready": "vp run --no-cache check && vp run -r typecheck && vp run --no-cache test && vp run knip",
+    "ready": "vp run --no-cache check && vp run -r typecheck && vp run -r --no-cache test && vp run knip",
     "plugin:check": "pnpm --dir plugin check",
     "proof": "node scripts/export-proof.ts"
   },

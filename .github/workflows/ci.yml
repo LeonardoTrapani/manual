@@ -22,6 +22,7 @@ jobs:
       # base, or main before the push), or with the bootstrap commit while BASE has no lint config.
       BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       # The previous push of this branch: errors it had fixed may not come back.
+      LINT_RATCHET_HEAD: ${{ github.event.pull_request.head.sha }}
       LINT_RATCHET_PREVIOUS: ${{ github.event.before }}
     steps:
       # Full history: the ratchet needs the merge base, the bootstrap commit and the previous push.
@@ -34,11 +35,16 @@ jobs:
           node-version: "24"
           cache: true
 
+      # Type-aware lint resolves the plugin's React Native tsconfig in both trees.
+      - name: Install plugin dependencies for lint
+        working-directory: plugin
+        run: vp install --frozen-lockfile
+
       - name: Monospace font for section rendering
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
 
       # Format, lint ratchet (strict on new code, debt in the step summary), tsrs type check, tests, knip.
-      # --no-cache: the cached runner filters env vars, dropping BASE and LINT_RATCHET_PREVIOUS.
+      # --no-cache: the cached runner filters env vars, dropping the comparison refs.
       - run: vp run --no-cache ready
 
       # Fails a branch that weakens its own checks (new disables, skipped tests, lowered rules),
