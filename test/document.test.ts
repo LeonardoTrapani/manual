@@ -51,6 +51,18 @@ describe("document model", () => {
     assert.deepEqual(cleanDelete.source.sections.map((s) => s.id), ["a", "b"]);
   });
 
+  it("three-way merge: disjoint changes whose union is not a valid document conflict instead of being stored", () => {
+    const base = doc([["a", "1"], ["b", "1"]]);
+    const empty = merge3(base, doc([["b", "1"]]), doc([["a", "1"]]));
+    assert.deepEqual(empty, { ok: false, conflicts: [{ sectionId: "*", reason: "merge_empty" }] });
+    const many = (prefix: string) => Array.from({ length: 150 }, (_, i): [string, string] => [`${prefix}${i}`, "x"]);
+    const tooMany = merge3(base, doc([["a", "1"], ["b", "1"], ...many("c")]), doc([["a", "1"], ["b", "1"], ...many("u")]));
+    assert.deepEqual(tooMany, { ok: false, conflicts: [{ sectionId: "*", reason: "merge_too_many_sections" }] });
+    const fits = merge3(base, doc([["a", "1"], ["b", "1"], ...many("c").slice(0, 99)]), doc([["a", "1"], ["b", "1"], ...many("u").slice(0, 99)]));
+    assert.ok(fits.ok);
+    assert.equal(fits.source.sections.length, 200);
+  });
+
   it("three-way merge keeps the other side's reorder when we did not reorder", () => {
     const base = doc([["a", "1"], ["b", "1"], ["c", "1"]]);
     const current = doc([["c", "1"], ["a", "1"], ["b", "1"]]);

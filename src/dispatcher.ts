@@ -1,5 +1,5 @@
 import { Effect, Result } from "effect";
-import { findThreadsByTitle, type AgentHost, type HostError, type HostThreadState } from "./agentHost.ts";
+import { findThreadsByTitle, THREAD_ID, type AgentHost, type HostError, type HostThreadState } from "./agentHost.ts";
 import type { DeliveryReason, DeliveryRow, Store } from "./store.ts";
 
 const MAX_ATTEMPTS = 10;
@@ -74,13 +74,23 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
   const log = (d: DeliveryRow, e: HostError) =>
     console.warn(`manual: delivery ${d.id}: ${e.message}${e.detail ? ` (${e.detail.split("\n")[0]!.slice(0, 200)})` : ""}`);
 
+  /** Stops a wake-up whose outcome stays unknown. For a launch this also blocks further launches (store). */
+  const unconfirmed = (d: DeliveryRow, hostResult?: unknown) =>
+    store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed", unconfirmed: true, ...(hostResult === undefined ? {} : { hostResult }) });
+
   /**
    * `replay`: the failed call re-sent an earlier, unconfirmed write, which may
    * still have been applied, so it stays unconfirmed whatever this call says.
+   * `d.attempts + 1` is the attempt count including the call that just failed.
    */
   const hostFailure = (d: DeliveryRow, e: HostError, replay = false) => {
     log(d, e);
     if (e.ambiguous) {
+      if (d.attempts + 1 >= MAX_ATTEMPTS) {
+        // Replays keep landing on unknown outcomes: stop instead of looping.
+        unconfirmed(d);
+        return;
+      }
       // Unknown outcome: keep `dispatching`; reconciliation looks for evidence (or replays) before anything else.
       store.setDelivery(d.id, "dispatching", { reason: e.code, unconfirmed: true });
     } else if (e.code === "thread_not_sendable") {
@@ -88,7 +98,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
     } else if (OPERATOR_WAIT.has(e.code)) {
       store.setDelivery(d.id, "held", { reason: e.code, nextAt: recheck(), unconfirmed: replay });
     } else if (d.attempts + 1 >= MAX_ATTEMPTS) {
-      store.setDelivery(d.id, "failed", { reason: e.code, unconfirmed: replay });
+      store.setDelivery(d.id, "failed", { reason: replay ? "delivery_unconfirmed" : e.code, unconfirmed: replay });
     } else {
       store.setDelivery(d.id, "held", { reason: e.code, nextAt: Date.now() + backoff(d.attempts), unconfirmed: replay });
     }
@@ -100,16 +110,33 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
   /**
    * A write may have reached T3 without a confirmed result (lost reply, timeout,
    * crash). Under the same credential the stored clientRequestId makes a replay
-   * exact: T3 answers from its receipt or applies the write once. Under another
-   * credential T3 does not know the key, so only evidence decides: the marker
-   * in the thread, an unmoved thread, or the complete project list for a start.
+   * exact: T3 answers from its receipt or applies the write once, so it is
+   * replayed even when the agent has read the notes meanwhile (the receipt of a
+   * launch names the thread to bind). Under another credential T3 does not know
+   * the key, so only evidence decides:
+   * - send: the delivery marker in the bound thread (delivered) or a thread
+   *   exactly as in the pre-send snapshot (not delivered);
+   * - launch: a thread of the project whose title carries the session id AND
+   *   whose messages carry this delivery's marker. A missing title proves
+   *   nothing (renamed, archived) and a title alone binds nothing (copied or
+   *   forged), so anything short of exactly one such thread stops as
+   *   `delivery_unconfirmed` and blocks further launches for the session.
    */
   const reconcile = (d: DeliveryRow, project: string, sessionId: string, threadId: string | null) =>
     Effect.gen(function* () {
       const current = yield* host.namespace();
-      if (d.request_namespace !== null && d.request_namespace === current) return "replay" as Reconciled;
+      const marker = deliveryMarker(d.id);
+      if (d.request_namespace !== null && d.request_namespace === current) {
+        // The configured project (or the bound thread) changed since the attempt: a replay
+        // could act on another target than the one its receipt belongs to.
+        if (d.request_target !== null && d.request_target !== (threadId ?? project)) {
+          unconfirmed(d);
+          return "stop" as Reconciled;
+        }
+        return "replay" as Reconciled;
+      }
       if (threadId) {
-        if (yield* host.threadContains(threadId, deliveryMarker(d.id))) {
+        if (yield* host.threadContains(threadId, marker)) {
           store.markSent(d, null, { recovered: true });
           return "sent" as Reconciled;
         }
@@ -117,21 +144,19 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         // The thread has not moved since right before the first attempt: it never got the message.
         if (d.fingerprint !== null && status.fingerprint !== null && status.fingerprint === d.fingerprint) return "fresh";
         // It moved but the marker is nowhere in it (or there is no snapshot): never resend blindly.
-        store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed" });
+        unconfirmed(d);
         return "stop";
       }
-      const found = yield* findThreadsByTitle(host, project, `[${sessionId}]`);
-      if (found.length === 1) {
-        store.markSent(d, found[0]!, { recovered: true });
+      // Only threads titled for this session are opened: other threads' messages are never scanned.
+      const candidates = yield* findThreadsByTitle(host, project, `[${sessionId}]`);
+      const proven: string[] = [];
+      for (const id of candidates) if (yield* host.threadContains(id, marker)) proven.push(id);
+      if (proven.length === 1) {
+        store.markSent(d, proven[0]!, { recovered: true });
         return "sent";
       }
-      if (found.length > 1) {
-        // Several threads carry this session's marker: never guess which one to bind.
-        store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed" });
-        return "stop";
-      }
-      // The complete project list has no thread for this session: the launch was never applied.
-      return "fresh";
+      unconfirmed(d);
+      return "stop";
     });
 
   /** Calls the host write for `d` under `namespace` and records the outcome. */
@@ -154,6 +179,11 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         hostFailure(d, r.failure, replay);
         return false;
       }
+      if (r.success.projectId !== null && r.success.projectId !== project.t3Project) {
+        // A receipt from another project: never bind a thread outside the allowlisted one.
+        unconfirmed(d, r.success.raw);
+        return false;
+      }
       const sent = store.markSent(d, r.success.threadId, r.success.raw);
       store.recordAgentState(session.id, "busy");
       return sent.rescheduled;
@@ -165,7 +195,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
       const session = store.getSessionRow(d.session_id);
       const project = session ? store.project(session.project_key) : undefined;
       if (!session || !project) {
-        store.setDelivery(d.id, "failed", { reason: "project_not_configured" });
+        store.setDelivery(d.id, "failed", { reason: "project_not_configured", unconfirmed: d.unconfirmed === 1 });
         return false;
       }
       if (host.kind === "none") return store.markSent(d, null, { host: "none" }).rescheduled;
@@ -175,21 +205,34 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         if (Result.isFailure(done)) {
           log(d, done.failure);
           const reason: DeliveryReason = OPERATOR_WAIT.has(done.failure.code) ? (done.failure.code as DeliveryReason) : "reconcile_pending";
-          // Still unconfirmed: the next pass reconciles again.
-          store.setDelivery(d.id, d.state === "dispatching" ? "dispatching" : "held", { reason, nextAt: recheck(), unconfirmed: true });
+          // Still unconfirmed: held (so nextAt paces the retry); the next pass reconciles again.
+          store.setDelivery(d.id, "held", { reason, nextAt: recheck(), unconfirmed: true });
           return false;
         }
         if (done.success === "sent" || done.success === "stop") return false;
         if (done.success === "replay") {
-          if (store.unreadCount(session.id) === 0) {
-            store.setDelivery(d.id, "sent", { reason: "already_read", unconfirmed: false });
-            return false;
+          if (threadId) {
+            // Same key, same thread, but check it is still a sendable thread of the allowlisted project.
+            const st = yield* Effect.result(host.status(threadId));
+            if (Result.isFailure(st)) {
+              hostFailure(d, st.failure, true);
+              return false;
+            }
+            if (st.success.readOnly || st.success.archived || st.success.projectId !== project.t3Project) {
+              store.setDelivery(d.id, "failed", { reason: "thread_not_sendable", unconfirmed: true });
+              return false;
+            }
           }
           // Same key, same namespace: T3 replays its receipt or applies the write once.
           store.setDelivery(d.id, "dispatching", { replayAttempt: true, unconfirmed: true });
           return yield* write(d, session, project, threadId, d.request_namespace, true);
         }
         store.setDelivery(d.id, d.state, { reason: d.reason as DeliveryReason | null, unconfirmed: false });
+      }
+      if (!threadId && session.launch_blocked === 1) {
+        // An earlier launch for this session may have created a thread: never launch a second one.
+        store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed" });
+        return false;
       }
       if (store.unreadCount(session.id) === 0) {
         // The agent already read everything (e.g. while polling): nothing to wake it for.
@@ -220,7 +263,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
           hostFailure(d, ns.failure);
           return false;
         }
-        store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: s.fingerprint, namespace: ns.success ?? undefined, unconfirmed: true });
+        store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: s.fingerprint, namespace: ns.success ?? undefined, target: threadId, unconfirmed: true });
         return yield* write(d, session, project, threadId, ns.success, false);
       }
       const ns = yield* Effect.result(host.namespace());
@@ -228,7 +271,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         hostFailure(d, ns.failure);
         return false;
       }
-      store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: null, namespace: ns.success ?? undefined, unconfirmed: true });
+      store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: null, namespace: ns.success ?? undefined, target: project.t3Project, unconfirmed: true });
       return yield* write(d, session, project, null, ns.success, false);
     });
 
@@ -276,3 +319,38 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
 };
 
 export type Dispatcher = ReturnType<typeof makeDispatcher>;
+
+export type RecoverResult =
+  | { readonly status: "bound"; readonly threadId: string; readonly wakeScheduled: boolean }
+  | { readonly status: "relaunch"; readonly wakeScheduled: boolean };
+
+/**
+ * `manual recover`: settles a session whose launch could not be confirmed.
+ * With `threadId`, T3 must show that thread in the session's project, sendable,
+ * and carrying a `manual-delivery:` marker of one of this session's wake-ups;
+ * only then is it bound. Without it, the operator states that T3 has no thread
+ * for the session (archived ones included), and a new launch is allowed.
+ */
+export const recoverSession = (store: Store, host: AgentHost, input: { readonly sessionId: string; readonly threadId: string | null }) =>
+  Effect.gen(function* () {
+    const session = store.getSessionRow(input.sessionId);
+    if (!session) return yield* Effect.fail(new Error(`No session ${input.sessionId}`));
+    const project = store.project(session.project_key);
+    if (!project) return yield* Effect.fail(new Error(`Project ${session.project_key} is not configured`));
+    if (session.thread_id !== null) return yield* Effect.fail(new Error(`Session ${input.sessionId} is already bound to a thread`));
+    if (input.threadId === null) return { status: "relaunch", wakeScheduled: store.recoverSession(session.id, null).wakeScheduled } as RecoverResult;
+    const threadId = input.threadId;
+    if (!THREAD_ID.test(threadId)) return yield* Effect.fail(new Error("Not a thread id"));
+    const thread = yield* host.getThread(project.t3Project, threadId);
+    if (!thread) return yield* Effect.fail(new Error(`Thread ${threadId} is not a thread of project ${project.key}`));
+    if (thread.archived || thread.readOnly) return yield* Effect.fail(new Error(`Thread ${threadId} is archived or read-only`));
+    let marked = false;
+    for (const id of store.sessionDeliveryIds(session.id)) {
+      if (yield* host.threadContains(threadId, deliveryMarker(id))) {
+        marked = true;
+        break;
+      }
+    }
+    if (!marked) return yield* Effect.fail(new Error(`Thread ${threadId} carries no wake-up of session ${session.id}; nothing was bound`));
+    return { status: "bound", threadId, wakeScheduled: store.recoverSession(session.id, threadId).wakeScheduled } as RecoverResult;
+  });

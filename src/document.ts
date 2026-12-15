@@ -346,8 +346,16 @@ export const parseBody = (body: string): Block[] => {
 };
 
 export interface Conflict {
+  /** The section in conflict; "*" when the merged document as a whole is invalid. */
   readonly sectionId: string;
-  readonly reason: "both_changed" | "changed_here_deleted_there" | "deleted_here_changed_there";
+  readonly reason:
+    | "both_changed"
+    | "changed_here_deleted_there"
+    | "deleted_here_changed_there"
+    /** Disjoint deletions would leave no section. */
+    | "merge_empty"
+    /** Disjoint additions would exceed the section limit. */
+    | "merge_too_many_sections";
 }
 
 const same = (a: Section, b: Section) =>
@@ -392,6 +400,9 @@ export const merge3 = (
   const secondary = oursReordered ? current : ours;
   const order = primary.sections.map((s) => s.id).filter((id) => result.has(id));
   for (const s of secondary.sections) if (result.has(s.id) && !order.includes(s.id)) order.push(s.id);
+  // Each side is valid on its own; their union may not be.
+  if (order.length === 0) return { ok: false, conflicts: [{ sectionId: "*", reason: "merge_empty" }] };
+  if (order.length > MAX_SECTIONS) return { ok: false, conflicts: [{ sectionId: "*", reason: "merge_too_many_sections" }] };
   const title = ours.title !== base.title ? ours.title : current.title;
   return { ok: true, source: { title, sections: order.map((id) => result.get(id)!) } };
 };

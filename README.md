@@ -65,7 +65,7 @@ Edit the config:
   "publicBaseUrl": "https://<machine>.<tailnet>.ts.net:8443",
   "projects": [
     // key/label are shown to the device; t3Project never leaves this machine
-    { "key": "locus", "label": "Locus", "t3Project": "<T3 project id from `manual t3-check`>" }
+    { "key": "locus", "label": "Locus", "t3Project": "<T3 project id listed by `manual t3-check`>" }
   ],
   "agentHost": { "kind": "t3", "url": "http://localhost:3773/mcp", "timeoutMs": 60000 },
   // or { "kind": "none" }: no wake-ups, agents poll manual_list / manual_annotations
@@ -89,19 +89,43 @@ the sign-in URL and waits on a one-off `http://127.0.0.1:<random port>/callback/
 for the redirect (PKCE S256, `state` checked in constant time, `iss` checked,
 wrong path/state refused, timeout). Open the URL on this machine and approve
 **Supervised** or higher: **Read only** cannot launch or message threads, so
-wake-ups would stay held (the command exits 1 in that case). The credential is
+wake-ups would stay held (the command exits 1 in that case).
+
+The access you approve is also a **ceiling** on the threads Manual may write
+to: T3 caps a client's writes at its approved runtime mode. Threads Manual
+launches inherit it, so with **Supervised** (`approval-required`) they run
+supervised and Manual can wake them. If you later switch such a thread to a
+broader mode in T3 (e.g. **Full access**), T3 refuses Manual's message to it
+before dispatching anything (`runtime_mode_escalation_denied`); Manual holds
+the note as `host_permission_denied` without using up retries. Resume by
+lowering the thread's mode again, or by running `pnpm cli t3-login` and
+approving an access at least as broad as the thread's; held notes then go out
+at the next pass. Approve **Full access** up front only if you want Manual to
+reach threads you run in Full access.
+
+The callback listens on `127.0.0.1` of the machine running Manual. If that is a
+headless box (e.g. a VPS reached over SSH), forward the callback port printed by
+`t3-login` before approving, from the computer with the browser:
+`ssh -L <port>:127.0.0.1:<port> <host>` (and T3's own port too if T3 runs
+there and is only on loopback). Do not expose either port publicly. The credential is
 written atomically to `<dataDir>/t3-oauth.json` with mode 0600 (directory 0700),
 bound to that exact endpoint URL; a file readable by others, or one for another
 endpoint, is refused. T3 grants only the `authorization_code` grant, with no
 refresh token: a sign-in lasts 30 days and expires there (if a server does issue
 refresh tokens, Manual refreshes through the official MCP SDK).
 
-Check the sign-in, T3's tools and the configured project ids (read-only:
-starts and sends nothing; exits 1 and lists the problems otherwise):
+Check the sign-in and T3's tools, list every T3 project id this sign-in can
+see, and check the configured ones (read-only: starts and sends nothing; exits
+1 and lists the problems otherwise):
 
 ```sh
 pnpm cli t3-check
 ```
+
+On first setup `init` writes a placeholder project, so `t3-check` reports it as
+not found: copy an id from the "T3 projects visible to this sign-in" list into
+that project's `t3Project`, then run `t3-check` again until it reports no
+problems.
 
 Run the server in a terminal (foreground; stop with Ctrl-C):
 
@@ -182,7 +206,8 @@ uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
   read-only, archived or no longer in the configured project is never written
   to (`thread_not_sendable`).
 - Missing sign-in, expired or revoked credential (`host_auth_required`), a
-  Read-only approval or a denied tool (`host_permission_denied`), and a T3
+  Read-only approval, a denied tool or a thread running above the approved
+  access (`host_permission_denied`, see the ceiling above), and a T3
   without the needed tools or arguments (`host_unsupported`, e.g. no `queue`
   mode or no `clientRequestId`) hold every wake-up without using up retries.
   Resume: run `pnpm cli t3-login` again (approve Supervised or higher) or update
@@ -200,7 +225,11 @@ uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
   the agent really has unread notes: if the agent reads them while the
   launch/send call is still in flight, notes that arrive after that read
   get a wake-up of their own, and a held wake-up whose notes were read
-  meanwhile is closed without sending (`already_read`).
+  meanwhile is closed without sending (`already_read`). Every new note is an
+  explicit gesture: it waits while the thread works (`agent_busy`), is closed
+  as `already_read` if the agent reads it meanwhile, and wakes the thread only
+  once it is idle with notes still unread, so a turn that ended or was
+  interrupted without reading its wake-up never strands the session.
 - Uncertain outcomes (timeout, dropped connection or an error after the
   request went out, or a crash mid-call) are never retried blindly. Before
   anything else the wake-up is reconciled: under the same sign-in the same
@@ -210,12 +239,37 @@ uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
   counts, `updatedAt`). It is sent again **only with evidence it did not
   arrive**: the marker is absent from the whole thread (`t3_thread_read`,
   paged with `beforePosition`) and the thread is exactly as in the snapshot
-  (send), or no thread of the project carries the session id in its title
-  (launch, using every page of `t3_thread_list`). Found → recorded as sent;
-  otherwise it stops as `delivery_unconfirmed` (the notes stay unread; the next
-  note wakes the agent again), and several threads with the same session id
-  are never guessed between. A call still unconfirmed after
+  (send). Found → recorded as sent; otherwise it stops as
+  `delivery_unconfirmed` (the notes stay unread; the next note wakes the agent
+  again). A same-sign-in replay is made even if the agent already read the
+  notes, so a lost launch reply still binds the thread T3's receipt names, and
+  never toward another target: if the project mapping changed since the attempt
+  it stops instead, and a replayed send first re-checks that the thread is
+  still sendable in the configured project.
+- A launch is never repeated on doubt. After a new sign-in only a thread of
+  the project whose title carries the session id **and** whose messages carry
+  that wake-up's `manual-delivery:` marker counts (only threads titled for the
+  session are opened). No such thread (renamed, archived, or the launch never
+  applied: Manual cannot tell which), a title without the marker, or several
+  matches → `delivery_unconfirmed`, and the session launches nothing more: its
+  later notes are stored and shown as `delivery_unconfirmed` on the device
+  instead of risking a second thread. Ambiguous outcomes are also bounded:
+  after 10 attempts (replays included) a wake-up stops as
+  `delivery_unconfirmed`. A failed reconciliation (T3 down, sign-in rejected)
+  is held with its reason (`host_auth_required`, `reconcile_pending`, …) and
+  retried every `dispatch.intervalMs`. A call still unconfirmed after
   `3 × timeoutMs + 30 s` is treated as lost and reconciled the same way.
+- Safe recovery of a blocked session (`manual recover`, run on the Manual
+  machine while the server runs or not): find the thread in T3 (search
+  archived threads too; its first message ends with
+  `manual-session: <sessionId>`). If it exists:
+  `pnpm cli recover <sessionId> --thread <threadId>` binds it after T3 confirms
+  it is in the session's project, sendable, and carries one of the session's
+  `manual-delivery:` markers (a title alone is refused); unarchive it first if
+  needed. If you are sure there is none: `pnpm cli recover <sessionId>
+  --relaunch` allows one new launch. Either way the kept notes go out at the
+  next pass. The notes can also be read at any time from any thread with
+  `manual_annotations {sessionId}`.
 - Manual polls T3 instead of subscribing to events: it only asks about
   deliveries that are due, and T3's MCP events keep their milestones in memory
   with leased subscriptions, so a restart on either side would need this same
@@ -299,6 +353,12 @@ network service or device is touched.
   lost replies replayed under the same sign-in vs. evidence after a new
   sign-in, launch reconciliation, missing/read-only/revoked sign-in and an
   unsupported T3 held then resumed, host `none`.
+- `test/reconcile.test.ts` — against the simulated T3: a thread raised above a
+  Supervised approval (held, resumed by a Full access sign-in), a lost launch
+  reply read by the agent before reconciliation (replayed and bound, no second
+  thread), renamed or forged-title launches after a new sign-in (blocked, then
+  `manual recover`), replays refused after a project-mapping change or a
+  thread move, reconciliation held on a rejected sign-in, the 10-attempt bound.
 - `test/security.test.ts` — loopback-only config, separate device/agent
   tokens, revocation, pairing expiry/single use/brute-force lock, project
   allowlist, path-free page keys, upload type/size limits, cross-session
@@ -316,14 +376,18 @@ network service or device is touched.
   with no new `start`; host `none`.
 - `test/race.test.ts` — deterministic wake-up races with an in-process host
   whose `start`/`send` stop at a gate: agent reads during the call, notes
-  arriving mid-call, held wake-ups closed when already read, fail-closed
-  status, evidence-based resend after ambiguous outcomes, ambiguous `start`
-  matches.
+  arriving mid-call, held wake-ups closed when already read, a turn that ended
+  without reading recovered by the next gesture, fail-closed status,
+  evidence-based resend after ambiguous outcomes, `start` matches by title and
+  marker (copies and forks never bound).
 - `test/t3-adapter.test.ts`, `test/document.test.ts`, `test/cli.test.ts` —
   OAuth sign-in (PKCE, state/CSRF, issuer, loopback callback, timeout, file
   modes, endpoint binding, expiry, refresh), tool contract and scope checks,
-  paging, receipts per sign-in, error classes; Markdown subset, ids, merge
-  rules, figure validation and render budgets; `install-skill` never
+  paging, receipts per sign-in, error classes (T3's JSON-text failures,
+  pre-dispatch codes, mode-ceiling refusals, dropped keep-alive sockets, a
+  hung session DELETE); Markdown subset, ids, merge rules (including merges
+  that would leave no section or too many), figure validation and render
+  budgets; `install-skill` never
   overwriting an existing skill.
 
 Export the synthetic scenario's inputs and the real renders of both revisions
@@ -359,9 +423,11 @@ typecheck/tests/packaging on Ubuntu and macOS.
   loopback redirect.
 - Uncertain outcomes are replayed safely only under the same sign-in. After a
   new sign-in, reconciliation relies on evidence (marker, progress snapshot,
-  thread titles, at most 50 pages each); renaming a thread during that window
-  can lead to a second thread, and without evidence either way a wake-up stops
-  as `delivery_unconfirmed` and the next note wakes the agent.
+  thread titles plus marker, at most 50 pages each). Without evidence a
+  follow-up stops as `delivery_unconfirmed` and the next note wakes the agent;
+  an unconfirmed launch blocks the session's launches until `manual recover`.
+- Manual can only wake threads running at or below the access it was
+  approved with (see the ceiling under Setup).
 - Notes wait while the thread runs or needs input; Manual cannot answer for
   you. A question raised between the check and the send no longer gets the
   note as its answer: the note is queued behind it.

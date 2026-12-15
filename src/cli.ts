@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { checkT3 } from "./agentHost.ts";
+import { Effect } from "effect";
+import { checkT3, makeAgentHost } from "./agentHost.ts";
 import { makeApp } from "./app.ts";
 import { defaultConfigPath, exampleConfig, expandHome, loadConfig } from "./config.ts";
 import { openDb } from "./db.ts";
+import { recoverSession } from "./dispatcher.ts";
 import { makeStore } from "./store.ts";
 import { loginT3 } from "./t3Auth.ts";
 
@@ -22,8 +24,13 @@ Usage: manual <command> [--config <path>]
   t3-login [--timeout <seconds>]
                        Sign Manual in to T3 Code's MCP endpoint (OAuth). Prints the
                        sign-in URL for you to open; waits on a 127.0.0.1 callback.
-  t3-check             Read-only: check the sign-in, T3's tools, scopes and the
-                       configured project ids. Starts and sends nothing.
+  t3-check             Read-only: check the sign-in, T3's tools and scopes, list
+                       every T3 project id and check the configured ones.
+                       Starts and sends nothing.
+  recover <sessionId> (--thread <threadId> | --relaunch)
+                       Settle a session whose launch is \`delivery_unconfirmed\`:
+                       bind the T3 thread that carries its wake-up marker, or,
+                       after checking T3 (archived threads too), allow a new launch.
   install-skill <dir>  Copy the manual skill to <dir>/manual/SKILL.md (your agent's
                        skills directory). Never overwrites an existing, different skill.
 
@@ -31,7 +38,13 @@ Config path can also come from MANUAL_CONFIG.`;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { config: { type: "string" }, timeout: { type: "string" }, help: { type: "boolean", short: "h" } },
+  options: {
+    config: { type: "string" },
+    timeout: { type: "string" },
+    thread: { type: "string" },
+    relaunch: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  },
 });
 const [command, ...rest] = positionals;
 const configPath = values.config ?? defaultConfigPath();
@@ -105,6 +118,9 @@ const main = async () => {
         onAuthorizationUrl: (url, callback) => {
           console.log(`Open this URL in a browser on this machine and approve Manual in T3 Code`);
           console.log(`(Supervised or higher: "Read only" cannot wake threads):\n\n  ${url.href}\n`);
+          console.log("The access you approve is a ceiling: Manual can only wake threads running at or below it");
+          console.log("(approve Full access to also reach threads you switch to Full access in T3).");
+          console.log(`On a headless machine, forward the callback port first: ssh -L ${new URL(callback).port}:127.0.0.1:${new URL(callback).port} <this host>`);
           console.log(`Waiting up to ${seconds} s for the redirect to ${callback} …`);
         },
       });
@@ -124,11 +140,40 @@ const main = async () => {
       }
       const report = await checkT3(config.agentHost, config.projects.map((p) => p.t3Project));
       console.log(`Signed in (receipt namespace ${report.namespace}); scopes: ${report.scopes?.join(" ") ?? "(not stated)"}`);
+      const available = Object.entries(report.available);
+      console.log(available.length ? 'T3 projects visible to this sign-in (put an id in a project\'s "t3Project"):' : "T3 lists no projects to this sign-in.");
+      for (const [id, title] of available) {
+        const used = config.projects.filter((p) => p.t3Project === id).map((p) => p.key);
+        console.log(`  ${id}  ${title}${used.length ? `  (configured: ${used.join(", ")})` : ""}`);
+      }
+      if (config.projects.length) console.log("Configured projects:");
       for (const p of config.projects) console.log(`  ${p.key}: ${p.t3Project} → ${report.projects[p.t3Project] ?? "NOT FOUND"}`);
       if (report.problems.length) {
         console.error(`Problems (wake-ups are held until fixed):\n  ${report.problems.join("\n  ")}`);
         process.exitCode = 1;
       } else console.log("T3 exposes t3_thread_launch / t3_thread_send (queue, clientRequestId) / t3_thread_read / t3_thread_list.");
+      return;
+    }
+    case "recover": {
+      const sessionId = rest[0];
+      if (!sessionId || (values.thread === undefined) === (values.relaunch !== true)) {
+        throw new Error("Usage: manual recover <sessionId> (--thread <threadId> | --relaunch)");
+      }
+      const config = loadConfig(configPath);
+      if (config.agentHost.kind !== "t3") throw new Error("agentHost.kind is not t3; there are no launches to recover.");
+      const host = makeAgentHost(config.agentHost);
+      const db = openDb(config.dataDir);
+      try {
+        const r = await Effect.runPromise(recoverSession(makeStore(db, config), host, { sessionId, threadId: values.thread ?? null }));
+        console.log(
+          r.status === "bound"
+            ? `Bound session ${sessionId} to thread ${r.threadId}.`
+            : `Session ${sessionId} may launch a new thread.`,
+        );
+        console.log(r.wakeScheduled ? "Its unread notes go out at the next dispatcher pass of the running server." : "No unread notes.");
+      } finally {
+        db.close();
+      }
       return;
     }
     case "install-skill": {

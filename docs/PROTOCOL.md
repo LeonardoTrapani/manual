@@ -93,7 +93,11 @@ An opaque, stable key for "this page of this file", e.g.
    was at that revision.
 2. otherwise, `pageKey` already bound (an earlier prompt from this page) → same
    session, same thread. Repeat rounds on a blank page therefore need no
-   `projectKey`.
+   `projectKey`. If one is sent and it differs from the bound session's
+   project, the note is refused with 409 `page_project_conflict` (nothing is
+   stored; `details.projectKey` names the page's project): a bound page never
+   files a note under another project. Use a new page (a new `pageKey`) for
+   another project.
 3. otherwise `projectKey` is required (422 `project_required`) and must be in
    the allowlist (403 `project_not_allowed`) → new session, new agent thread.
 
@@ -103,6 +107,7 @@ An opaque, stable key for "this page of this file", e.g.
 202 {"prompt": Prompt, "replayed": false}   stored durably; delivery happens in the background
 200 {"prompt": Prompt, "replayed": true}    same clientId + identical content seen before
 409 idempotency_conflict                    clientId reused with different content
+409 page_project_conflict                   pageKey bound to a session of another project
 4xx see §7
 ```
 
@@ -130,7 +135,7 @@ Prompt = {
   "reason": null | "needs_input" | "agent_busy" | "status_unknown" | "host_unavailable" | "host_timeout"
           | "host_failed" | "host_invalid_output" | "host_auth_required" | "host_permission_denied"
           | "host_unsupported" | "thread_not_sendable" | "delivery_unconfirmed" | "project_not_configured"
-          | "thread_already_bound",   // fixed codes only: never host output or paths
+          | "thread_already_bound" | "reconcile_pending",   // fixed codes only: never host output or paths
   "sessionId": "ses_…", "documentId": "doc_…" | null, "revision": 2 | null, "sectionId": "total" | null,
   "resolvedRevision": 3 | null, "createdAt": "…"
 }
@@ -142,9 +147,10 @@ Prompt = {
 | `delivering` | the wake-up is being sent (or being reconciled after a crash) |
 | `held` + `needs_input` | the agent thread is waiting for an answer/approval in T3. Manual never answers for you; it retries automatically after you answer there |
 | `held` + `status_unknown` / `host_*` | the agent host is unreachable or reported something unexpected; nothing is sent, automatic retry with backoff |
-| `held` + `host_auth_required` / `host_permission_denied` / `host_unsupported` | Manual is not signed in to T3 (or the sign-in expired or was revoked), was approved read-only, or T3 lacks the tools Manual needs; nothing is sent and no retry is used up until the operator runs `manual t3-login` / updates T3 |
+| `held` + `host_auth_required` / `host_permission_denied` / `host_unsupported` | Manual is not signed in to T3 (or the sign-in expired or was revoked), was approved read-only, the thread runs above the access Manual was approved with, or T3 lacks the tools Manual needs; nothing is sent and no retry is used up until the operator runs `manual t3-login` (with broad enough access) / updates T3 |
+| `held` + `reconcile_pending` | an earlier wake-up's outcome is still being checked (T3 unreachable meanwhile); automatic retry |
 | `failed` + `thread_not_sendable` | the thread is read-only, archived, gone or no longer in the configured project; nothing was sent there |
-| `failed` | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both |
+| `failed` | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both. When the unconfirmed wake-up was the one that starts the thread, later notes on that page are kept but also show `delivery_unconfirmed` (a second thread is never started) until the operator runs `manual recover` |
 | `delivered` | the agent was woken up |
 | `seen` | the agent read the drawing |
 | `resolved` | addressed in document revision `resolvedRevision` |
@@ -234,9 +240,9 @@ only ever reads revisions, so it never sees a conflict; it just shows
 | 401 | `unauthorized`, `invalid_pairing_code` | missing/revoked token, bad code |
 | 403 | `project_not_allowed` | project key not in allowlist |
 | 404 | `not_found` | unknown prompt/session/document/revision/section/route |
-| 409 | `idempotency_conflict` | clientId reused for different content |
+| 409 | `idempotency_conflict`, `page_project_conflict` | clientId reused for different content; bound page, different `projectKey` |
 | 413 | `payload_too_large`, `image_too_large`, `ink_too_large` | body > 24 MB, image > 10 MB, ink > 512 KB |
 | 415 | `multipart_required`, `unsupported_image` | not multipart / not a PNG |
-| 422 | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request` | validation |
+| 422 | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
 | 429 | `pairing_locked` | pairing brute-force lock |
 | 500 | `internal` | bug; retry later |

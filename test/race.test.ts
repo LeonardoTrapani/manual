@@ -87,18 +87,41 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     assert.deepEqual(data.annotations.map((a: { id: string }) => a.id), [late.body.prompt.id]);
   });
 
-  it("no early read: notes coalesce until the agent reads the wake-up", async () => {
+  it("no early read: notes coalesce while the thread works, and are delivered with the unread wake-up", async () => {
     const r = await sendPrompt(h, note("race-0201", "locus"), locusWireframePng());
     const sessionId = r.body.prompt.sessionId as string;
     await h.app.dispatcher.runOnce();
     assert.equal(session(sessionId).wake_pending, 1);
-    ch.setState("ct-1", "idle");
     const extra = await sendPrompt(h, note("race-0202"), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
-    assert.equal(ch.count("send"), 0, "the agent will read this note with the unread wake-up");
+    assert.equal(ch.count("send"), 0, "the thread is busy with the unread wake-up");
     assert.equal((await deviceGet(h, `/v1/device/prompts/${extra.body.prompt.id}`)).body.prompt.status, "queued");
     const { data } = await tool(h, "manual_annotations", { sessionId });
+    assert.equal(data.annotations.length, 2, "the agent reads this note with the wake-up");
+    ch.setState("ct-1", "idle");
+    h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("send"), 0, "already read: no empty wake-up");
+    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "sent", reason: "already_read" });
+  });
+
+  it("a turn that ended without reading its wake-up: the next gesture wakes the idle thread once", async () => {
+    const r = await sendPrompt(h, note("race-0211", "locus"), locusWireframePng());
+    const sessionId = r.body.prompt.sessionId as string;
+    await h.app.dispatcher.runOnce();
+    assert.equal(session(sessionId).wake_pending, 1);
+    ch.setState("ct-1", "idle"); // interrupted: the turn is over, the notes are still unread
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("send"), 0, "no gesture, no wake-up of its own accord");
+    const extra = await sendPrompt(h, note("race-0212"), moveTotalUpArrowPng());
+    assert.equal(extra.status, 202);
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("send"), 1, "the explicit gesture recovers the stuck session");
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("send"), 1, "exactly once");
+    const { data } = await tool(h, "manual_annotations", { sessionId });
     assert.equal(data.annotations.length, 2);
+    assert.equal(session(sessionId).wake_pending, 0);
   });
 
   it("a held wake-up whose notes were read meanwhile is closed without a send", async () => {
@@ -263,11 +286,32 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await gate.reached.promise;
     gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
     await run;
+    // A copy with the same title but without the delivery marker is not evidence.
     ch.addThread("ct-copy2", LOCUS, `Nomad: Locus [${s2}] (copy)`);
     ch.setNamespace("ns-2");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("start"), 3, "no launch under the new sign-in");
-    assert.equal(session(s2).thread_id, null, "not bound to a guess");
+    const launched = [...ch.threads.entries()].find(([, t]) => t.title === `Nomad: Locus [${s2}]`)![0];
+    assert.equal(session(s2).thread_id, launched, "bound by title + delivery marker, not by title alone");
+
+    // Two threads with the title and the marker (e.g. a fork): never guessed between.
+    const r3 = await sendPrompt(h, { ...note("race-0803"), target: { pageKey: "pk_race3", projectKey: "locus" } }, locusWireframePng());
+    const s3 = r3.body.prompt.sessionId as string;
+    gate = ch.pause("start");
+    run = h.app.dispatcher.runOnce();
+    await gate.reached.promise;
+    gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
+    await run;
+    const real = [...ch.threads.entries()].find(([, t]) => t.title === `Nomad: Locus [${s3}]`)!;
+    ch.addThread("ct-fork", LOCUS, `Nomad: Locus [${s3}] (fork)`);
+    ch.threads.get("ct-fork")!.texts.push(...real[1].texts);
+    ch.setNamespace("ns-3");
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(session(s3).thread_id, null, "not bound to a guess");
     assert.deepEqual(deliveries().at(-1), { kind: "start", state: "failed", reason: "delivery_unconfirmed" });
+    assert.equal(session(s3).launch_blocked, 1);
+    await sendPrompt(h, { ...note("race-0804"), target: { pageKey: "pk_race3" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("start"), 4, "the next note on that page never launches a second thread");
   });
 });

@@ -208,7 +208,7 @@ const route = (
     if (path === "/v1/pair" && method === "POST") {
       if (guard.locked()) return yield* fail(429, "pairing_locked", "Too many failed attempts. Create a new code later.");
       const body = yield* parseJsonBody(yield* readBody(req, 4096));
-      const input = body as { code?: unknown; deviceName?: unknown };
+      const input = (body !== null && typeof body === "object" && !Array.isArray(body) ? body : {}) as { code?: unknown; deviceName?: unknown };
       if (typeof input.code !== "string" || typeof input.deviceName !== "string" || input.deviceName.length > 80) {
         return yield* fail(422, "invalid_pairing_request", "Body must be {code, deviceName}");
       }

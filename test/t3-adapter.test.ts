@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Effect, Result } from "effect";
-import { checkT3, contractProblems, findThreadsByTitle, makeT3Host, statusFromThreadDetail, type AgentHost } from "../src/agentHost.ts";
+import { checkT3, contractProblems, failureOf, findThreadsByTitle, makeT3Host, statusFromThreadDetail, type AgentHost } from "../src/agentHost.ts";
 import { resolveConfig, type AgentHostConfig } from "../src/config.ts";
 import { loadT3Credential, loginT3 } from "../src/t3Auth.ts";
 import { startFakeT3, type FakeT3 } from "./fixtures/fakeT3Mcp.ts";
@@ -288,6 +288,65 @@ describe("T3 MCP adapter (t3_thread_launch / send / read / list over streamable 
     assert.deepEqual([e2.code, e2.ambiguous], ["host_permission_denied", false]);
   });
 
+  it("a thread above the approved ceiling: runtime_mode_escalation_denied is a definite host_permission_denied", async () => {
+    t3.options.approval = "approval-required"; // Supervised
+    await login();
+    t3.options.approval = "full-access";
+    const ns = await ok(host.namespace());
+    t3.write((s) => {
+      s.threads["thread-1"]!.status = "completed";
+      s.threads["thread-1"]!.runtimeMode = "full-access";
+    });
+    const before = t3.read().threads["thread-1"]!.messages.length;
+    const e = await fail(host.send({ threadId: "thread-1", message: "x", requestKey: "manual:dlv_esc", namespace: ns }));
+    assert.deepEqual([e.code, e.ambiguous], ["host_permission_denied", false]);
+    assert.ok(!e.message.includes("approval-required/default"), "T3's text stays in the detail");
+    assert.equal(t3.read().threads["thread-1"]!.messages.length, before);
+    // A thread at or below the ceiling still gets the message.
+    t3.write((s) => (s.threads["thread-1"]!.runtimeMode = "approval-required"));
+    await ok(host.send({ threadId: "thread-1", message: "x", requestKey: "manual:dlv_esc", namespace: ns }));
+    await login();
+  });
+
+  it("declared failures arrive as JSON text without structuredContent; pre-dispatch codes are definite, orchestration_error is not", async () => {
+    const ns = await ok(host.namespace());
+    for (const code of ["model_unavailable", "provider_unavailable", "target_required", "parent_not_active", "thread_credential_required", "invalid_request"]) {
+      t3.write((s) => (s.failNext = `code:${code}`));
+      const e = await fail(host.start({ project: "proj-locus", title: "t", message: "m", requestKey: `manual:dlv_${code}`, namespace: ns }));
+      assert.deepEqual([code, e.code, e.ambiguous], [code, "host_failed", false]);
+    }
+    for (const code of ["runtime_mode_escalation_denied", "interaction_mode_escalation_denied"]) {
+      t3.write((s) => (s.failNext = `code:${code}`));
+      const e = await fail(host.start({ project: "proj-locus", title: "t", message: "m", requestKey: `manual:dlv_${code}`, namespace: ns }));
+      assert.deepEqual([code, e.code, e.ambiguous], [code, "host_permission_denied", false]);
+    }
+    t3.write((s) => (s.failNext = "code:orchestration_error"));
+    const e = await fail(host.start({ project: "proj-locus", title: "t", message: "m", requestKey: "manual:dlv_oe", namespace: ns }));
+    assert.deepEqual([e.code, e.ambiguous], ["host_failed", true]);
+    // Both encodings, and a failure raised as a bare message.
+    const text = (t: string) => ({ isError: true, content: [{ type: "text", text: t }] });
+    assert.equal(failureOf(text(JSON.stringify({ _tag: "OrchestratorMcpFailure", code: "model_unavailable", message: "m" }))).code, "model_unavailable");
+    assert.equal(failureOf({ ...text("m"), structuredContent: { code: "thread_not_found" } }).code, "thread_not_found");
+    assert.equal(
+      failureOf(text('Thread "t" runs in full-access/default, above this caller\'s approval-required/default limit.')).code,
+      "runtime_mode_escalation_denied",
+    );
+    assert.equal(failureOf(text("Child runtime mode full-access is broader than parent mode auto.")).code, "runtime_mode_escalation_denied");
+    assert.equal(failureOf(text("something else")).code, null);
+  });
+
+  it("a wedged T3 that never answers the session DELETE does not stall the call", { timeout: 10_000 }, async () => {
+    t3.options.hangDelete = true;
+    try {
+      const quick = makeT3Host({ ...config, timeoutMs: 300 });
+      const t0 = Date.now();
+      assert.equal((await ok(quick.status("thread-1"))).projectId, "proj-locus");
+      assert.ok(Date.now() - t0 < 3_000, `closed within the bound (${Date.now() - t0} ms)`);
+    } finally {
+      t3.options.hangDelete = false;
+    }
+  });
+
   it("revoked sign-in (401) is host_auth_required and not ambiguous", async () => {
     t3.revokeAll();
     const ns = await ok(host.namespace());
@@ -342,6 +401,7 @@ describe("T3 MCP adapter (t3_thread_launch / send / read / list over streamable 
     const report = await checkT3(config, ["proj-locus", "proj-missing"]);
     assert.equal(report.canWrite, true);
     assert.deepEqual(report.projects, { "proj-locus": "Locus", "proj-missing": null });
+    assert.deepEqual(report.available, { "proj-locus": "Locus", "proj-atlas": "Atlas" }, "first setup: every id T3 lists");
     assert.deepEqual(report.problems, ["project proj-missing is not a T3 project id"]);
     assert.equal(t3.read().calls.filter((c) => c.tool === "t3_thread_send" || c.tool === "t3_thread_launch").length, before);
   });

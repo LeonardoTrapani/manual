@@ -51,6 +51,8 @@ interface SessionRow {
   title: string;
   thread_id: string | null;
   wake_pending: number;
+  /** 1: an unidentified launch may exist; never launch again for this session (see `manual recover`). */
+  launch_blocked: number;
   agent_state: string | null;
   agent_state_at: number | null;
   created_at: number;
@@ -90,6 +92,8 @@ export interface DeliveryRow {
   /** clientRequestId sent with every attempt of this wake-up. */
   request_key: string;
   request_namespace: string | null;
+  /** T3 project (launch) or thread (send) the latest attempt wrote to. */
+  request_target: string | null;
   unconfirmed: number;
   created_at: number;
   updated_at: number;
@@ -271,16 +275,26 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const getSessionRow = (id: string) => db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
 
   /**
-   * Ensures exactly one outstanding wake-up per session. A new prompt joins an
-   * outstanding delivery, or waits silently while the agent has an unread wake.
+   * Ensures exactly one outstanding wake-up per session. A new note joins an
+   * outstanding delivery. Otherwise follow-ups wait silently while the agent
+   * has an unread wake-up, except for an explicit gesture on the device: it
+   * always gets a delivery, which the dispatcher holds while the thread is
+   * busy, closes as `already_read` once the agent has read everything, and
+   * sends only when the thread is idle with notes still unread (the turn ended
+   * or was interrupted without reading the last wake-up).
+   *
+   * A session whose launch could not be confirmed gets no new delivery: its
+   * notes are kept, and a second launch would risk a second thread.
    */
-  const scheduleWake = (sessionId: string): boolean => {
+  const scheduleWake = (sessionId: string, explicit = false): boolean => {
     const session = getSessionRow(sessionId)!;
     const open = db.get<{ id: string }>(
       "SELECT id FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
       sessionId,
     );
-    if (open || session.wake_pending === 1) return false;
+    if (open) return false;
+    if (session.thread_id === null && session.launch_blocked === 1) return false;
+    if (session.wake_pending === 1 && !explicit) return false;
     const t = now();
     const id = newId("dlv");
     db.run(
@@ -350,7 +364,19 @@ export const makeStore = (db: Db, config: AppConfig) => {
       deviceId,
       t.pageKey,
     );
-    if (bound) return { sessionId: bound.session_id, documentId: null, revision: null, created: false };
+    if (bound) {
+      const s = getSessionRow(bound.session_id)!;
+      if (t.projectKey !== undefined && t.projectKey !== s.project_key) {
+        // Never file a note under another project than the one the user picked.
+        throw new AppError({
+          status: 409,
+          code: "page_project_conflict",
+          message: "This page already belongs to a session of another project; use a new page for that project",
+          details: { projectKey: s.project_key },
+        });
+      }
+      return { sessionId: bound.session_id, documentId: null, revision: null, created: false };
+    }
     if (!t.projectKey) {
       return unprocessable("project_required", "A blank page needs target.projectKey from GET /v1/device/projects");
     }
@@ -432,7 +458,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         ts,
       );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
-      const wakeScheduled = scheduleWake(target.sessionId);
+      const wakeScheduled = scheduleWake(target.sessionId, true);
       const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
       return { prompt: promptView(row), replayed: false, wakeScheduled };
     });
@@ -898,15 +924,18 @@ export const makeStore = (db: Db, config: AppConfig) => {
       fingerprint?: string | null;
       /** Namespace the write about to be made (or replayed) runs under. */
       namespace?: string;
+      /** T3 project (launch) or thread (send) the write about to be made goes to. */
+      target?: string;
       unconfirmed?: boolean;
     } = {},
-  ) =>
+  ) => {
     db.run(
       `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
          attempts = attempts + ?, host_result = coalesce(?, host_result),
          consumed_at = CASE WHEN ? THEN NULL ELSE consumed_at END,
          fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
          request_namespace = coalesce(?, request_namespace),
+         request_target = coalesce(?, request_target),
          unconfirmed = coalesce(?, unconfirmed),
          updated_at = ? WHERE id = ?`,
       state,
@@ -919,10 +948,22 @@ export const makeStore = (db: Db, config: AppConfig) => {
       fields.fingerprint !== undefined ? 1 : 0,
       fields.fingerprint ?? null,
       fields.namespace ?? null,
+      fields.target ?? null,
       fields.unconfirmed === undefined ? null : fields.unconfirmed ? 1 : 0,
       now(),
       id,
     );
+    if (state === "failed") {
+      // A wake-up that ends without knowing whether its launch created a thread
+      // blocks further launches for the session (a second one could duplicate it).
+      db.run(
+        `UPDATE sessions SET launch_blocked = 1
+          WHERE thread_id IS NULL
+            AND id = (SELECT session_id FROM deliveries WHERE id = ? AND (reason = 'delivery_unconfirmed' OR unconfirmed = 1))`,
+        id,
+      );
+    }
+  };
 
   const unreadCount = (sessionId: string) =>
     db.get<{ n: number }>("SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')", sessionId)!.n;
@@ -968,6 +1009,30 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const getDelivery = (id: string) => db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
 
+  /** Every delivery id of a session (their markers prove which thread got a wake-up). */
+  const sessionDeliveryIds = (sessionId: string) =>
+    db.all<{ id: string }>("SELECT id FROM deliveries WHERE session_id = ? ORDER BY created_at, rowid", sessionId).map((r) => r.id);
+
+  /**
+   * Operator recovery of a session whose launch was not confirmed (`manual recover`).
+   * `threadId`: bind the thread the caller verified in T3; null: the operator
+   * checked T3 and there is no such thread, so launching again is allowed.
+   * Either way unread notes get a wake-up.
+   */
+  const recoverSession = (sessionId: string, threadId: string | null) =>
+    db.tx(() => {
+      const s = getSessionRow(sessionId) ?? notFound("Session");
+      if (s.thread_id !== null) throw new AppError({ status: 409, code: "session_bound", message: `Session ${sessionId} is already bound to a thread` });
+      if (threadId !== null) {
+        const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ?", threadId);
+        if (other) throw new AppError({ status: 409, code: "thread_already_bound", message: `Thread ${threadId} belongs to session ${other.id}` });
+      }
+      db.run("UPDATE sessions SET thread_id = ?, launch_blocked = 0, wake_pending = 0, updated_at = ? WHERE id = ?", threadId, now(), sessionId);
+      // Uncertain launches of this session are settled by the operator's decision.
+      db.run("UPDATE deliveries SET unconfirmed = 0, updated_at = ? WHERE session_id = ? AND state = 'failed'", now(), sessionId);
+      return { wakeScheduled: unreadCount(sessionId) > 0 && scheduleWake(sessionId, true) };
+    });
+
   /** Allowlisted projects as agents and devices may see them: key and label, never the configured path. */
   const listProjects = () => config.projects.map((p) => ({ key: p.key, label: p.label }));
 
@@ -1005,6 +1070,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
     markSent,
     recordAgentState,
     getDelivery,
+    sessionDeliveryIds,
+    recoverSession,
   };
 };
 

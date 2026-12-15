@@ -82,7 +82,7 @@ export interface AgentHost {
     readonly message: string;
     readonly requestKey: string;
     readonly namespace: string | null;
-  }) => Effect.Effect<{ readonly threadId: string | null; readonly raw: unknown }, HostError>;
+  }) => Effect.Effect<{ readonly threadId: string | null; readonly projectId: string | null; readonly raw: unknown }, HostError>;
   readonly send: (input: {
     readonly threadId: string;
     readonly message: string;
@@ -108,7 +108,7 @@ export class AgentHostService extends Context.Service<AgentHostService, AgentHos
 export const noneHost: AgentHost = {
   kind: "none",
   namespace: () => Effect.succeed(null),
-  start: () => Effect.succeed({ threadId: null, raw: null }),
+  start: () => Effect.succeed({ threadId: null, projectId: null, raw: null }),
   send: () => Effect.succeed({ raw: null }),
   status: () => Effect.succeed({ state: "unknown", fingerprint: null, projectId: null, readOnly: false, archived: false }),
   threadContains: () => Effect.succeed(false),
@@ -157,8 +157,34 @@ export const T3_TOOLS = ["t3_thread_list", "t3_thread_read", "t3_thread_send", "
 type T3Tool = (typeof T3_TOOLS)[number];
 const WRITES = new Set<T3Tool>(["t3_thread_send", "t3_thread_launch"]);
 
-/** T3 failure codes raised before anything is dispatched (McpToolAccess / OrchestratorMcpService). */
-const DEFINITE_FAILURES = new Set(["capability_denied", "thread_not_found", "thread_not_sendable", "invalid_request", "project_not_found"]);
+/**
+ * T3 `OrchestratorMcpFailure` codes (packages/contracts/src/orchestratorMcp.ts)
+ * that `t3_thread_send` / `t3_thread_launch` raise before anything is
+ * dispatched (McpToolAccess, loadScopedThread, assertTargetWithinLimits,
+ * resolveRuntimeMode, model/provider resolution). Only `orchestration_error`
+ * and unknown codes leave the outcome open.
+ */
+const DEFINITE_FAILURES = new Set([
+  "capability_denied",
+  "thread_not_found",
+  "thread_not_sendable",
+  "invalid_request",
+  "model_unavailable",
+  "provider_unavailable",
+  "target_required",
+  "parent_not_active",
+  "thread_credential_required",
+  "runtime_mode_escalation_denied",
+  "interaction_mode_escalation_denied",
+]);
+
+/**
+ * The thread runs in a broader runtime/interaction mode than Manual's OAuth
+ * approval allows (T3 caps a client's writes at the access it was approved
+ * with: Supervised = `approval-required`). Only a new sign-in with broader
+ * access, or the user lowering the thread's mode, clears it.
+ */
+const ESCALATION_FAILURES = new Set(["runtime_mode_escalation_denied", "interaction_mode_escalation_denied"]);
 
 const PAGE = 100;
 const MAX_PAGES = 50;
@@ -218,13 +244,23 @@ interface CallOptions {
 
 const errorText = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 
-const isConnectionRefused = (e: unknown): boolean => {
+/** The connection was never made: nothing can have reached T3. */
+const UNREACHABLE = new Set(["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]);
+/**
+ * The connection dropped (e.g. a pooled keep-alive socket T3 had closed).
+ * Before the tool call nothing was written; during it the request may have
+ * been read, so a write stays ambiguous.
+ */
+const DROPPED = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET", "UND_ERR_CLOSED"]);
+
+/** The first unreachable/dropped Node or undici error code along the `cause` chain. */
+const networkCode = (e: unknown): string | null => {
   let cur: unknown = e;
-  for (let i = 0; i < 5 && cur; i++) {
-    if (isObject(cur) && (cur.code === "ECONNREFUSED" || cur.code === "ENOTFOUND" || cur.code === "EHOSTUNREACH")) return true;
+  for (let i = 0; i < 6 && cur; i++) {
+    if (isObject(cur) && typeof cur.code === "string" && (UNREACHABLE.has(cur.code) || DROPPED.has(cur.code))) return cur.code;
     cur = isObject(cur) || cur instanceof Error ? (cur as { cause?: unknown }).cause : undefined;
   }
-  return false;
+  return null;
 };
 
 const isTimeout = (e: unknown) => isObject(e) && (e.code === -32001 || /timed? ?out/i.test(String((e as { message?: unknown }).message)));
@@ -242,7 +278,7 @@ const resultData = (result: Record<string, unknown>): unknown => {
 };
 
 /** `{code, message}` of a declared T3 failure (`isError: true`), in either encoding. */
-const failureOf = (result: Record<string, unknown>): { code: string | null; message: string } => {
+export const failureOf = (result: Record<string, unknown>): { code: string | null; message: string } => {
   const sc = result.structuredContent;
   const fromObj = (o: unknown): string | null =>
     isObject(o) ? (typeof o.code === "string" ? o.code : isObject(o.error) && typeof o.error.code === "string" ? o.error.code : null) : null;
@@ -250,14 +286,30 @@ const failureOf = (result: Record<string, unknown>): { code: string | null; mess
   const message = isObject(text) && typeof text.text === "string" ? text.text : "";
   let code = fromObj(sc);
   if (!code) {
+    // Effect's McpServer returns a declared failure as `JSON.stringify({_tag, code, message})`
+    // in the text block, without structuredContent; a failure raised as an error is its bare message.
     try {
       code = fromObj(JSON.parse(message));
     } catch {
-      code = /capability_denied|read-only access/.test(message) ? "capability_denied" : null;
+      code = null;
     }
+  }
+  if (!code) {
+    code = /capability_denied|read-only access/.test(message)
+      ? "capability_denied"
+      : /above this caller's|above the environment link's|is broader than parent mode/.test(message)
+        ? "runtime_mode_escalation_denied"
+        : null;
   }
   return { code, message };
 };
+
+/** Resolves after `ms` (or never blocks shutdown: the timer is unref'd). */
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 
 /** One MCP session: initialize, then every page of `tools/list`. Errors are thrown as they come. */
 const openT3Session = async (url: string, token: string, timeout: number, fetchFn?: typeof fetch) => {
@@ -266,8 +318,10 @@ const openT3Session = async (url: string, token: string, timeout: number, fetchF
     ...(fetchFn ? { fetch: fetchFn } : {}),
   });
   const client = new Client({ name: "manual", version: "0.1.0" }, { capabilities: {} });
+  // The DELETE is a courtesy: bounded so a hung T3 cannot stall a pass or shutdown.
+  // client.close() aborts the transport's controller, which cancels a pending DELETE.
   const close = async () => {
-    await transport.terminateSession().catch(() => {});
+    await Promise.race([transport.terminateSession().catch(() => {}), delay(Math.min(timeout, 5_000))]);
     await client.close().catch(() => {});
   };
   try {
@@ -294,6 +348,8 @@ export interface T3CheckReport {
   readonly problems: readonly string[];
   /** Configured project id → title, or null when T3 lists no such project. */
   readonly projects: Readonly<Record<string, string | null>>;
+  /** Every project T3 lists to this sign-in (id → title): what `t3Project` can be set to. */
+  readonly available: Readonly<Record<string, string>>;
 }
 
 /**
@@ -333,7 +389,7 @@ export const checkT3 = async (
     } else problems.push("t3_project_list is not visible to this client");
     const projects = Object.fromEntries(projectIds.map((id) => [id, titles.get(id) ?? null]));
     for (const [id, title] of Object.entries(projects)) if (title === null) problems.push(`project ${id} is not a T3 project id`);
-    return { namespace: cred.namespace, scopes: cred.scopes, canWrite, problems, projects };
+    return { namespace: cred.namespace, scopes: cred.scopes, canWrite, problems, projects, available: Object.fromEntries(titles) };
   } finally {
     await session.close();
   }
@@ -393,12 +449,15 @@ export const makeT3Host = (
       if (e instanceof StreamableHTTPError && e.code === 403) {
         throw new HostError({ code: "host_permission_denied", message: "T3 refused the request", detail: errorText(e), ambiguous: false });
       }
-      const refused = isConnectionRefused(e);
+      const net = networkCode(e);
+      const unreachable = net !== null && UNREACHABLE.has(net);
+      const unavailable = net !== null;
       throw new HostError({
-        code: refused ? "host_unavailable" : isTimeout(e) ? "host_timeout" : "host_failed",
-        message: `${tool} ${refused ? "could not reach T3" : isTimeout(e) ? "timed out" : "failed"}`,
+        code: unavailable ? "host_unavailable" : isTimeout(e) ? "host_timeout" : "host_failed",
+        message: `${tool} ${unavailable ? "could not reach T3" : isTimeout(e) ? "timed out" : "failed"}`,
         detail: errorText(e),
-        ambiguous: write && sent && !refused,
+        // A refused connection carried nothing; any other failure after the call went out may have applied it.
+        ambiguous: write && sent && !unreachable,
       });
     };
     const session = await openT3Session(config.url, cred.accessToken, timeout, options.fetch).catch(fail);
@@ -413,6 +472,14 @@ export const makeT3Host = (
         const f = failureOf(result);
         if (f.code === "capability_denied") {
           throw new HostError({ code: "host_permission_denied", message: `T3 refused ${tool}`, detail: f.message.slice(0, 300), ambiguous: false });
+        }
+        if (f.code !== null && ESCALATION_FAILURES.has(f.code)) {
+          throw new HostError({
+            code: "host_permission_denied",
+            message: `T3 refused ${tool}: the thread runs above the access Manual was approved with`,
+            detail: f.message.slice(0, 300),
+            ambiguous: false,
+          });
         }
         if (f.code === "thread_not_sendable" || f.code === "thread_not_found") {
           throw new HostError({ code: "thread_not_sendable", message: `T3 refused ${tool}: ${f.code}`, detail: f.message.slice(0, 300), ambiguous: false });
@@ -446,7 +513,10 @@ export const makeT3Host = (
     start: ({ project, title, message, requestKey, namespace }) =>
       Effect.flatMap(
         call("t3_thread_launch", { projectId: project, title, message, clientRequestId: requestKey }, { namespace }),
-        (raw) => (isObject(raw) && typeof raw.threadId === "string" ? Effect.succeed({ threadId: raw.threadId, raw }) : Effect.fail(invalid("t3_thread_launch", true))),
+        (raw) =>
+          isObject(raw) && typeof raw.threadId === "string"
+            ? Effect.succeed({ threadId: raw.threadId, projectId: typeof raw.projectId === "string" ? raw.projectId : null, raw })
+            : Effect.fail(invalid("t3_thread_launch", true)),
       ),
     // `queue` dispatches `queue_after_active` with an explicit queue: it starts a new turn and
     // never answers a pending question or approval (T3 ThreadManagementService.sendToThread).
