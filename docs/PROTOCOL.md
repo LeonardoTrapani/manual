@@ -63,19 +63,19 @@ React Native can send files without reading them into JS:
 
 ```jsonc
 {
-  "clientId": "01JFX9K6P3…",          // required, 8–64 chars [A-Za-z0-9_-], generated ONCE per gesture
-  "kind": "lasso",                     // "page" | "lasso"
+  "clientId": "01JFX9K6P3…", // required, 8–64 chars [A-Za-z0-9_-], generated ONCE per gesture
+  "kind": "lasso", // "page" | "lasso"
   "createdAt": "2026-12-15T09:00:00Z", // optional, device clock
   "target": {
-    "pageKey": "pk_3f9a…",             // required, 1–128 chars [A-Za-z0-9_-]; see below
-    "projectKey": "locus",             // blank page that is not bound yet
-    "documentId": "doc_…",             // page that shows a Manual document section
-    "revision": 2,                     // revision shown on that page
-    "sectionId": "total"               // section shown on that page
+    "pageKey": "pk_3f9a…", // required, 1–128 chars [A-Za-z0-9_-]; see below
+    "projectKey": "locus", // blank page that is not bound yet
+    "documentId": "doc_…", // page that shows a Manual document section
+    "revision": 2, // revision shown on that page
+    "sectionId": "total", // section shown on that page
   },
-  "page": {"fileKind": "NOTE", "page": 3, "width": 1404, "height": 1872}, // fileKind "NOTE" | "DOC"
-  "rect": {"x": 100, "y": 1200, "width": 400, "height": 520},             // lasso rect in page pixels (getLassoRect)
-  "text": "move total to the top"     // optional recognized/typed text, max 4000 chars
+  "page": { "fileKind": "NOTE", "page": 3, "width": 1404, "height": 1872 }, // fileKind "NOTE" | "DOC"
+  "rect": { "x": 100, "y": 1200, "width": 400, "height": 520 }, // lasso rect in page pixels (getLassoRect)
+  "text": "move total to the top", // optional recognized/typed text, max 4000 chars
 }
 ```
 
@@ -141,19 +141,19 @@ Prompt = {
 }
 ```
 
-| status | meaning for the user |
-| --- | --- |
-| `queued` | stored; waiting to wake the agent, or the agent is busy (`reason: "agent_busy"`) and will get it once its thread is idle, together with any other waiting notes |
-| `delivering` | the wake-up is being sent (or being reconciled after a crash) |
-| `held` + `needs_input` | the agent thread is waiting for an answer/approval in T3. Manual never answers for you; it retries automatically after you answer there |
-| `held` + `status_unknown` / `host_*` | the agent host is unreachable or reported something unexpected; nothing is sent, automatic retry with backoff |
-| `held` + `host_auth_required` / `host_permission_denied` / `host_unsupported` | Manual is not signed in to T3 (or the sign-in expired or was revoked), was approved read-only, the thread runs above the access Manual was approved with, or T3 lacks the tools Manual needs; nothing is sent and no retry is used up until the operator runs `manual t3-login` (with broad enough access) / updates T3 |
-| `held` + `reconcile_pending` | an earlier wake-up's outcome is still being checked (T3 unreachable meanwhile); automatic retry |
-| `failed` + `thread_not_sendable` | the thread is read-only, archived, gone or no longer in the configured project; nothing was sent there |
-| `failed` | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both. When the unconfirmed wake-up was the one that starts the thread, later notes on that page are kept but also show `delivery_unconfirmed` (a second thread is never started) until the operator runs `manual recover` |
-| `delivered` | the agent was woken up |
-| `seen` | the agent read the drawing |
-| `resolved` | addressed in document revision `resolvedRevision` |
+| status                                                                        | meaning for the user                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queued`                                                                      | stored; waiting to wake the agent, or the agent is busy (`reason: "agent_busy"`) and will get it once its thread is idle, together with any other waiting notes                                                                                                                                                                                                                                                                              |
+| `delivering`                                                                  | the wake-up is being sent (or being reconciled after a crash)                                                                                                                                                                                                                                                                                                                                                                                |
+| `held` + `needs_input`                                                        | the agent thread is waiting for an answer/approval in T3. Manual never answers for you; it retries automatically after you answer there                                                                                                                                                                                                                                                                                                      |
+| `held` + `status_unknown` / `host_*`                                          | the agent host is unreachable or reported something unexpected; nothing is sent, automatic retry with backoff                                                                                                                                                                                                                                                                                                                                |
+| `held` + `host_auth_required` / `host_permission_denied` / `host_unsupported` | Manual is not signed in to T3 (or the sign-in expired or was revoked), was approved read-only, the thread runs above the access Manual was approved with, or T3 lacks the tools Manual needs; nothing is sent and no retry is used up until the operator runs `manual t3-login` (with broad enough access) / updates T3                                                                                                                      |
+| `held` + `reconcile_pending`                                                  | an earlier wake-up's outcome is still being checked (T3 unreachable meanwhile); automatic retry                                                                                                                                                                                                                                                                                                                                              |
+| `failed` + `thread_not_sendable`                                              | the thread is read-only, archived, gone or no longer in the configured project; nothing was sent there                                                                                                                                                                                                                                                                                                                                       |
+| `failed`                                                                      | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both. When the unconfirmed wake-up was the one that starts the thread, later notes on that page are kept but also show `delivery_unconfirmed` (a second thread is never started) until the operator runs `manual recover` |
+| `delivered`                                                                   | the agent was woken up                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `seen`                                                                        | the agent read the drawing                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `resolved`                                                                    | addressed in document revision `resolvedRevision`                                                                                                                                                                                                                                                                                                                                                                                            |
 
 `GET /v1/device/prompts/{id}/image` and `/page` return the stored PNGs (history).
 
@@ -234,15 +234,15 @@ only ever reads revisions, so it never sees a conflict; it just shows
 
 ## 7. Errors
 
-| HTTP | code | when |
-| --- | --- | --- |
-| 400 | `invalid_json`, `invalid_multipart`, `bad_request` | malformed body / ink is not JSON |
-| 401 | `unauthorized`, `invalid_pairing_code` | missing/revoked token, bad code |
-| 403 | `project_not_allowed` | project key not in allowlist |
-| 404 | `not_found` | unknown prompt/session/document/revision/section/route |
-| 409 | `idempotency_conflict`, `page_project_conflict` | clientId reused for different content; bound page, different `projectKey` |
-| 413 | `payload_too_large`, `image_too_large`, `ink_too_large` | body > 24 MB, image > 10 MB, ink > 512 KB |
-| 415 | `multipart_required`, `unsupported_image` | not multipart / not a PNG |
-| 422 | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
-| 429 | `pairing_locked` | pairing brute-force lock |
-| 500 | `internal` | bug; retry later |
+| HTTP | code                                                                                           | when                                                                                     |
+| ---- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                             | malformed body / ink is not JSON                                                         |
+| 401  | `unauthorized`, `invalid_pairing_code`                                                         | missing/revoked token, bad code                                                          |
+| 403  | `project_not_allowed`                                                                          | project key not in allowlist                                                             |
+| 404  | `not_found`                                                                                    | unknown prompt/session/document/revision/section/route                                   |
+| 409  | `idempotency_conflict`, `page_project_conflict`                                                | clientId reused for different content; bound page, different `projectKey`                |
+| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                        | body > 24 MB, image > 10 MB, ink > 512 KB                                                |
+| 415  | `multipart_required`, `unsupported_image`                                                      | not multipart / not a PNG                                                                |
+| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
+| 429  | `pairing_locked`                                                                               | pairing brute-force lock                                                                 |
+| 500  | `internal`                                                                                     | bug; retry later                                                                         |

@@ -1,0 +1,26 @@
+{
+  // Shared by the root package and every future apps/* and packages/* package:
+  // `"extends": "../../tsconfig.base.json"`, then its own `include`. The Supernote plugin (plugin/)
+  // keeps its React Native config.
+  "extends": "./tsconfig.effect.json",
+  "compilerOptions": {
+    "target": "es2024",
+    "lib": ["es2024"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "moduleDetection": "force",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true
+  }
+}

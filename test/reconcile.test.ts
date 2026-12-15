@@ -18,16 +18,31 @@ const page = (clientId: string, pageKey: string, projectKey: string | null = "lo
 });
 
 const calls = (h: Harness, verb: string) => h.t3.read().calls.filter((c) => c.argv[1] === verb);
-const makeDue = (h: Harness) => h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
-const last = (h: Harness) =>
-  ({
-    ...h.app.db.get<{ id: string; kind: string; state: string; reason: string | null; unconfirmed: number; attempts: number; next_attempt_at: number }>(
-      "SELECT id, kind, state, reason, unconfirmed, attempts, next_attempt_at FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    )!,
-  });
+
+const makeDue = (h: Harness) =>
+  h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
+
+const last = (h: Harness) => ({
+  ...h.app.db.get<{
+    id: string;
+    kind: string;
+    state: string;
+    reason: string | null;
+    unconfirmed: number;
+    attempts: number;
+    next_attempt_at: number;
+  }>(
+    "SELECT id, kind, state, reason, unconfirmed, attempts, next_attempt_at FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  )!,
+});
+
 const threadCount = (h: Harness) => Object.keys(h.t3.read().threads).length;
+
 const markers = (h: Harness, threadId: string, deliveryId: string) =>
-  h.t3.read().threads[threadId]!.messages.filter((m) => m.text.includes(`manual-delivery: ${deliveryId}`)).length;
+  h.t3
+    .read()
+    .threads[threadId]!.messages.filter((m) => m.text.includes(`manual-delivery: ${deliveryId}`))
+    .length;
 
 describe("reconciliation and operator waits (simulated T3)", () => {
   let h: Harness;
@@ -52,6 +67,7 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     await h.app.dispatcher.runOnce();
     const sessionId = r.body.prompt.sessionId as string;
     await tool(h, "manual_annotations", { sessionId });
+
     return sessionId;
   };
 
@@ -59,7 +75,11 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     await h.close();
     h = await startHarness({ t3: { approval: "approval-required" } });
     const sessionId = await launched("c-esc-0001", "pk_esc");
-    assert.equal(h.t3.read().threads["thread-1"]!.runtimeMode, "approval-required", "launched at Manual's ceiling");
+    assert.equal(
+      h.t3.read().threads["thread-1"]!.runtimeMode,
+      "approval-required",
+      "launched at Manual's ceiling",
+    );
     h.t3.write((s) => {
       s.threads["thread-1"]!.status = "completed";
       s.threads["thread-1"]!.runtimeMode = "full-access"; // the user raised it in T3
@@ -67,15 +87,26 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     const r = await sendPrompt(h, page("c-esc-0002", "pk_esc", null), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     let d = last(h);
-    assert.deepEqual([d.state, d.reason, d.unconfirmed], ["held", "host_permission_denied", 0], "a definite refusal, not an ambiguous loop");
+    assert.deepEqual(
+      [d.state, d.reason, d.unconfirmed],
+      ["held", "host_permission_denied", 0],
+      "a definite refusal, not an ambiguous loop",
+    );
     assert.ok(d.next_attempt_at > Date.now(), "rechecked later");
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason, "host_permission_denied");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason,
+      "host_permission_denied",
+    );
     assert.equal(markers(h, "thread-1", d.id), 0);
 
     makeDue(h);
     await h.app.dispatcher.runOnce();
     d = last(h);
-    assert.deepEqual([d.state, d.reason, d.unconfirmed], ["held", "host_permission_denied", 0], "still waiting for the operator");
+    assert.deepEqual(
+      [d.state, d.reason, d.unconfirmed],
+      ["held", "host_permission_denied", 0],
+      "still waiting for the operator",
+    );
 
     h.t3.options.approval = "full-access";
     await h.login();
@@ -95,8 +126,16 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     // The launched agent reads its notes before Manual reconciles.
     assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 1);
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
-    assert.equal(calls(h, "start").length, 2, "the same clientRequestId is replayed even though nothing is unread");
-    assert.equal(h.app.store.getSessionRow(sessionId)!.thread_id, "thread-1", "the receipt's thread is bound");
+    assert.equal(
+      calls(h, "start").length,
+      2,
+      "the same clientRequestId is replayed even though nothing is unread",
+    );
+    assert.equal(
+      h.app.store.getSessionRow(sessionId)!.thread_id,
+      "thread-1",
+      "the receipt's thread is bound",
+    );
     assert.equal(last(h).state, "sent");
 
     h.t3.write((s) => (s.threads["thread-1"]!.status = "completed"));
@@ -131,12 +170,27 @@ describe("reconciliation and operator waits (simulated T3)", () => {
 
     // Recovery: a thread without this session's marker is refused; the real one is bound.
     h.t3.write((s) => {
-      s.threads["thread-x"] = { threadId: "thread-x", title: `Nomad: Locus [${sessionId}]`, project: "proj-locus", status: "idle", pendingRequestCount: 0, messages: [] };
+      s.threads["thread-x"] = {
+        threadId: "thread-x",
+        title: `Nomad: Locus [${sessionId}]`,
+        project: "proj-locus",
+        status: "idle",
+        pendingRequestCount: 0,
+        messages: [],
+      };
     });
-    const forged = await Effect.runPromise(Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-x" })));
+
+    const forged = await Effect.runPromise(
+      Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-x" })),
+    );
+
     assert.ok(Result.isFailure(forged), "a title alone binds nothing");
     assert.equal(h.app.store.getSessionRow(sessionId)!.thread_id, null);
-    const ok = await Effect.runPromise(recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-1" }));
+
+    const ok = await Effect.runPromise(
+      recoverSession(h.app.store, h.app.host, { sessionId, threadId: "thread-1" }),
+    );
+
     assert.deepEqual(ok, { status: "bound", threadId: "thread-1", wakeScheduled: true });
     h.t3.write((s) => (s.threads["thread-1"]!.status = "completed"));
     await h.app.dispatcher.runOnce();
@@ -151,18 +205,39 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     const sessionId = r.body.prompt.sessionId as string;
     await h.app.dispatcher.runOnce();
     h.t3.write((s) => {
-      s.threads["thread-f"] = { threadId: "thread-f", title: `Nomad: Locus [${sessionId}]`, project: "proj-locus", status: "idle", pendingRequestCount: 0, messages: [{ role: "user", text: "hello" }] };
+      s.threads["thread-f"] = {
+        threadId: "thread-f",
+        title: `Nomad: Locus [${sessionId}]`,
+        project: "proj-locus",
+        status: "idle",
+        pendingRequestCount: 0,
+        messages: [{ role: "user", text: "hello" }],
+      };
     });
     await h.login();
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "start").length, 1);
-    assert.equal(h.app.store.getSessionRow(sessionId)!.thread_id, null, "the forged title is not bound");
+    assert.equal(
+      h.app.store.getSessionRow(sessionId)!.thread_id,
+      null,
+      "the forged title is not bound",
+    );
     assert.deepEqual([last(h).state, last(h).reason], ["failed", "delivery_unconfirmed"]);
     const reads = calls(h, "read").map((c) => c.args.threadId);
-    assert.ok(reads.every((id) => id === "thread-f"), "only threads titled for the session are opened");
+    assert.ok(
+      reads.every((id) => id === "thread-f"),
+      "only threads titled for the session are opened",
+    );
 
     // The operator checked T3 (archived threads too) and found no launch: one new launch.
-    assert.equal((await Effect.runPromise(recoverSession(h.app.store, h.app.host, { sessionId, threadId: null }))).status, "relaunch");
+    assert.equal(
+      (
+        await Effect.runPromise(
+          recoverSession(h.app.store, h.app.host, { sessionId, threadId: null }),
+        )
+      ).status,
+      "relaunch",
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "start").length, 2);
     assert.equal(last(h).state, "sent");
@@ -189,7 +264,10 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     h.t3.write((s) => (s.threads[threadId]!.project = "proj-atlas")); // moved out of the allowlisted project
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "send").length, 1, "the replay is not sent");
-    assert.deepEqual([last(h).state, last(h).reason, last(h).unconfirmed], ["failed", "thread_not_sendable", 1]);
+    assert.deepEqual(
+      [last(h).state, last(h).reason, last(h).unconfirmed],
+      ["failed", "thread_not_sendable", 1],
+    );
   });
 
   it("B4: a reconciliation that cannot sign in is held with host_auth_required and paced by nextAt", async () => {
@@ -221,10 +299,12 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     const r = await sendPrompt(h, page("c-b6-0001", "pk_b6"), locusWireframePng());
     const sessionId = r.body.prompt.sessionId as string;
     await h.app.dispatcher.runOnce();
+
     for (let i = 0; i < 12 && last(h).state === "dispatching"; i++) {
       loseNextReply("t3_thread_launch", "hang"); // every replay times out
       await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     }
+
     const d = last(h);
     assert.deepEqual([d.state, d.reason, d.attempts], ["failed", "delivery_unconfirmed", 10]);
     assert.equal(calls(h, "start").length, 10);
@@ -244,13 +324,19 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     });
     await sendPrompt(h, page("c-r21-0002", "pk_r21", null), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
+
     for (let i = 0; i < 12; i++) {
       makeDue(h);
       await h.app.dispatcher.runOnce();
     }
+
     let d = last(h);
     assert.ok(calls(h, "send").length >= 13, "every recheck reached T3 and was refused");
-    assert.deepEqual([d.state, d.reason, d.attempts, d.unconfirmed], ["held", "host_permission_denied", 0, 0], "waiting on the operator uses up no attempts");
+    assert.deepEqual(
+      [d.state, d.reason, d.attempts, d.unconfirmed],
+      ["held", "host_permission_denied", 0, 0],
+      "waiting on the operator uses up no attempts",
+    );
 
     // The user lowers the thread's mode; the next send times out (not applied) and is then replayed.
     h.t3.write((s) => (s.threads["thread-1"]!.runtimeMode = "approval-required"));
@@ -258,7 +344,11 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     makeDue(h);
     await h.app.dispatcher.runOnce();
     d = last(h);
-    assert.deepEqual([d.state, d.reason, d.attempts, d.unconfirmed], ["dispatching", "host_timeout", 1, 1], "the first timeout is retried, not failed");
+    assert.deepEqual(
+      [d.state, d.reason, d.attempts, d.unconfirmed],
+      ["dispatching", "host_timeout", 1, 1],
+      "the first timeout is retried, not failed",
+    );
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     d = last(h);
     assert.deepEqual([d.state, d.attempts], ["sent", 2]);
@@ -276,12 +366,18 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     assert.deepEqual([last(h).state, last(h).attempts], ["dispatching", 1]);
     h.t3.write((s) => (s.threads["thread-1"]!.runtimeMode = "full-access"));
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+
     for (let i = 0; i < 12; i++) {
       makeDue(h);
       await h.app.dispatcher.runOnce();
     }
+
     let d = last(h);
-    assert.deepEqual([d.state, d.reason, d.attempts, d.unconfirmed], ["held", "host_permission_denied", 1, 1], "each refused replay is given back");
+    assert.deepEqual(
+      [d.state, d.reason, d.attempts, d.unconfirmed],
+      ["held", "host_permission_denied", 1, 1],
+      "each refused replay is given back",
+    );
     h.t3.write((s) => (s.threads["thread-1"]!.runtimeMode = "approval-required"));
     makeDue(h);
     await h.app.dispatcher.runOnce();
@@ -300,7 +396,10 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     await h.login();
     h.t3.revokeAll(); // reconciliation cannot sign in
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
-    assert.deepEqual([last(h).state, last(h).reason, last(h).unconfirmed], ["held", "host_auth_required", 1]);
+    assert.deepEqual(
+      [last(h).state, last(h).reason, last(h).unconfirmed],
+      ["held", "host_auth_required", 1],
+    );
     // The agent, woken by the message T3 did apply, reads before Manual can reconcile.
     assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 1);
     const n3 = await sendPrompt(h, page("c-r22-0003", "pk_r22", null), locusWireframePng());
@@ -308,7 +407,11 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     await h.login();
     makeDue(h);
     await h.app.dispatcher.runOnce();
-    assert.equal(h.app.store.getDelivery(first)!.state, "sent", "the marker proves the first wake-up");
+    assert.equal(
+      h.app.store.getDelivery(first)!.state,
+      "sent",
+      "the marker proves the first wake-up",
+    );
     assert.equal(markers(h, "thread-1", first), 1);
     const view = (await deviceGet(h, `/v1/device/prompts/${n3.body.prompt.id}`)).body.prompt;
     assert.equal(view.status, "queued", "the later note is not taken as delivered");
@@ -322,7 +425,9 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     assert.equal(markers(h, "thread-1", second.id), 1, "one real wake-up for the later note");
     assert.equal(calls(h, "send").length, 2);
     assert.deepEqual(
-      (await tool(h, "manual_annotations", { sessionId })).data.annotations.map((a: { id: string }) => a.id),
+      (await tool(h, "manual_annotations", { sessionId })).data.annotations.map(
+        (a: { id: string }) => a.id,
+      ),
       [n3.body.prompt.id],
     );
   });
@@ -331,11 +436,17 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     const r = await sendPrompt(h, page("c-r23-0001", "pk_r23"), locusWireframePng());
     const sessionId = r.body.prompt.sessionId as string;
     const before = h.t3.read().calls.length;
+
     const refused = async (threadId: string | null) => {
-      const res = await Effect.runPromise(Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId })));
+      const res = await Effect.runPromise(
+        Effect.result(recoverSession(h.app.store, h.app.host, { sessionId, threadId })),
+      );
+
       assert.ok(Result.isFailure(res));
+
       return res.failure as unknown as { status: number; code: string; message: string };
     };
+
     let e = await refused("thread-9");
     assert.deepEqual([e.status, e.code], [409, "nothing_to_recover"]);
     assert.match(e.message, /no unconfirmed launch/);
@@ -347,7 +458,10 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     e = await refused(null);
     assert.equal(e.code, "delivery_in_progress");
     assert.equal(h.t3.read().calls.length, before, "refused before any T3 call");
-    assert.throws(() => h.app.store.recoverSession(sessionId, null), (x: any) => x.status === 409 && x.code === "delivery_in_progress");
+    assert.throws(
+      () => h.app.store.recoverSession(sessionId, null),
+      (x: any) => x.status === 409 && x.code === "delivery_in_progress",
+    );
     const s = h.app.store.getSessionRow(sessionId)!;
     assert.deepEqual([s.thread_id, s.launch_blocked], [null, 1], "nothing was changed");
   });
@@ -365,20 +479,34 @@ describe("reconciliation and operator waits (simulated T3)", () => {
     // While the first recover is checking the thread in T3, a second one (--relaunch) completes.
     const inner = h.app.host;
     let raced: unknown = null;
+
     const racing: AgentHost = {
       ...inner,
       getThread: (project, threadId) =>
         Effect.flatMap(
-          Effect.promise(async () => (raced = await Effect.runPromise(recoverSession(h.app.store, inner, { sessionId, threadId: null })))),
+          Effect.promise(
+            async () =>
+              (raced = await Effect.runPromise(
+                recoverSession(h.app.store, inner, { sessionId, threadId: null }),
+              )),
+          ),
           () => inner.getThread(project, threadId),
         ),
     };
-    const res = await Effect.runPromise(Effect.result(recoverSession(h.app.store, racing, { sessionId, threadId: "thread-1" })));
+
+    const res = await Effect.runPromise(
+      Effect.result(recoverSession(h.app.store, racing, { sessionId, threadId: "thread-1" })),
+    );
+
     assert.deepEqual(raced, { status: "relaunch", wakeScheduled: true });
     assert.ok(Result.isFailure(res), "the slower recover does not apply");
     assert.equal((res.failure as { status?: number }).status, 409);
     assert.match(res.failure.message, /nothing was changed/);
-    assert.equal(h.app.store.getSessionRow(sessionId)!.thread_id, null, "not bound behind the relaunch's back");
+    assert.equal(
+      h.app.store.getSessionRow(sessionId)!.thread_id,
+      null,
+      "not bound behind the relaunch's back",
+    );
   });
 
   it("R2-4: a send lost before reaching T3 is not replayed as an empty wake-up once the agent has read everything", async () => {

@@ -49,7 +49,19 @@ describe("Locus wireframe: two rounds", () => {
       page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
       text: "Locus expenses screen",
     };
-    const r = await sendPrompt(h, meta, wireframe, { page: wireframe, ink: { strokes: [[[1, 2], [3, 4]]] } });
+
+    const r = await sendPrompt(h, meta, wireframe, {
+      page: wireframe,
+      ink: {
+        strokes: [
+          [
+            [1, 2],
+            [3, 4],
+          ],
+        ],
+      },
+    });
+
     assert.equal(r.status, 202);
     assert.equal(r.body.replayed, false);
     assert.equal(r.body.prompt.status, "queued");
@@ -57,7 +69,18 @@ describe("Locus wireframe: two rounds", () => {
     promptId = r.body.prompt.id;
 
     // Offline retry of the same gesture is idempotent.
-    const again = await sendPrompt(h, meta, wireframe, { page: wireframe, ink: { strokes: [[[1, 2], [3, 4]]] } });
+    const again = await sendPrompt(h, meta, wireframe, {
+      page: wireframe,
+      ink: {
+        strokes: [
+          [
+            [1, 2],
+            [3, 4],
+          ],
+        ],
+      },
+    });
+
     assert.equal(again.status, 200);
     assert.equal(again.body.replayed, true);
     assert.equal(again.body.prompt.id, promptId);
@@ -67,7 +90,12 @@ describe("Locus wireframe: two rounds", () => {
     assert.equal(calls.length, 1, "exactly one T3 tool call");
     const [call] = calls;
     assert.equal(call!.tool, "t3_thread_launch");
-    assert.deepEqual(Object.keys(call!.args).sort(), ["clientRequestId", "message", "projectId", "title"]);
+    assert.deepEqual(Object.keys(call!.args).sort(), [
+      "clientRequestId",
+      "message",
+      "projectId",
+      "title",
+    ]);
     assert.equal(call!.args.title, `Nomad: Locus [${sessionId}]`);
     assert.equal(call!.args.projectId, "proj-locus", "only the allowlisted T3 project");
     assert.match(String(call!.args.clientRequestId), /^manual:dlv_/);
@@ -82,7 +110,12 @@ describe("Locus wireframe: two rounds", () => {
   });
 
   it("round 1: the agent sees the real image over MCP and publishes a document", async () => {
-    const init = await mcp(h, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    const init = await mcp(h, "initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "t", version: "1" },
+    });
+
     assert.equal(init.body.result.protocolVersion, "2025-06-18");
     assert.equal((await mcp(h, "notifications/initialized")).status, 202);
     const list = await mcp(h, "tools/list");
@@ -91,13 +124,24 @@ describe("Locus wireframe: two rounds", () => {
       ["manual_annotations", "manual_publish", "manual_update", "manual_list"],
     );
 
-    const { result, data } = await tool(h, "manual_annotations", { sessionId, includePageImages: true });
+    const { result, data } = await tool(h, "manual_annotations", {
+      sessionId,
+      includePageImages: true,
+    });
+
     assert.equal(data.annotations.length, 1);
     const ann = data.annotations[0];
     assert.equal(ann.id, promptId);
     assert.equal(ann.text, "Locus expenses screen");
     assert.deepEqual(ann.page, { fileKind: "NOTE", page: 0, width: 1404, height: 1872 });
-    assert.deepEqual(ann.ink, { strokes: [[[1, 2], [3, 4]]] });
+    assert.deepEqual(ann.ink, {
+      strokes: [
+        [
+          [1, 2],
+          [3, 4],
+        ],
+      ],
+    });
     const images = result.content.filter((c: { type: string }) => c.type === "image");
     assert.equal(images.length, 2, "lasso image + page context");
     assert.ok(Buffer.from(images[0].data, "base64").equals(wireframe), "image bytes round-trip");
@@ -115,11 +159,15 @@ describe("Locus wireframe: two rounds", () => {
         {
           id: "expenses",
           title: "Expense list",
-          body: "- Coffee 3.20\n- Train 12.00\n- Lunch 9.50\n\n![Original sketch](annotation:" + promptId + ")",
+          body:
+            "- Coffee 3.20\n- Train 12.00\n- Lunch 9.50\n\n![Original sketch](annotation:" +
+            promptId +
+            ")",
         },
         { id: "total", title: "Total", body: "Sticky footer showing **Total 24.70**." },
       ],
     });
+
     assert.equal(pub.data.revision, 1);
     documentId = pub.data.documentId;
     assert.deepEqual(
@@ -139,7 +187,10 @@ describe("Locus wireframe: two rounds", () => {
     assert.equal(png.status, 200);
     assert.equal(png.headers.get("content-type"), "image/png");
     const info = pngInfo(png.body);
-    assert.ok(info && info.width === 1404 && info.height > 200, "section rendered as a Nomad-width PNG");
+    assert.ok(
+      info && info.width === 1404 && info.height > 200,
+      "section rendered as a Nomad-width PNG",
+    );
     // The section with the embedded sketch is taller than the sketch itself.
     const expenses = view.body.revision.sections.find((s: { id: string }) => s.id === "expenses");
     const tall = pngInfo((await deviceGet(h, expenses.png)).body)!;
@@ -153,13 +204,19 @@ describe("Locus wireframe: two rounds", () => {
     h.t3.write((s) => {
       for (const t of Object.values(s.threads)) t.status = "completed";
     });
-    const r = await sendPrompt(h, {
-      clientId: "nomad-0002-arrow",
-      kind: "lasso",
-      target: { pageKey: "pk_locus_doc_total", documentId, revision: 1, sectionId: "total" },
-      page: { fileKind: "NOTE", page: 3, width: 1404, height: 1872 },
-      rect: { x: 100, y: 1200, width: 400, height: 520 },
-    }, arrow);
+
+    const r = await sendPrompt(
+      h,
+      {
+        clientId: "nomad-0002-arrow",
+        kind: "lasso",
+        target: { pageKey: "pk_locus_doc_total", documentId, revision: 1, sectionId: "total" },
+        page: { fileKind: "NOTE", page: 3, width: 1404, height: 1872 },
+        rect: { x: 100, y: 1200, width: 400, height: 520 },
+      },
+      arrow,
+    );
+
     assert.equal(r.status, 202);
     assert.equal(r.body.prompt.sessionId, sessionId, "routed to the document's session");
     const id2 = r.body.prompt.id;
@@ -169,7 +226,12 @@ describe("Locus wireframe: two rounds", () => {
     const sends = calls.filter((c) => c.argv[1] === "send");
     assert.equal(sends.length, 1);
     assert.equal(calls.filter((c) => c.argv[1] === "start").length, 1, "no second thread");
-    assert.deepEqual(Object.keys(sends[0]!.args).sort(), ["clientRequestId", "message", "mode", "threadId"]);
+    assert.deepEqual(Object.keys(sends[0]!.args).sort(), [
+      "clientRequestId",
+      "message",
+      "mode",
+      "threadId",
+    ]);
     assert.equal(sends[0]!.args.threadId, "thread-1");
     assert.equal(sends[0]!.args.mode, "queue", "a new turn: never an answer to a pending question");
     assert.match(sends[0]!.stdin!, /manual_update/);
@@ -189,6 +251,7 @@ describe("Locus wireframe: two rounds", () => {
     const sections = src.data.source.sections;
     const moved = [sections[2], sections[0], sections[1]];
     moved[0] = { ...moved[0], body: "Total 24.70, pinned at the top above the list." };
+
     const upd = await tool(h, "manual_update", {
       documentId,
       baseRevision: 1,
@@ -196,6 +259,7 @@ describe("Locus wireframe: two rounds", () => {
       resolves: [id2],
       note: "Move Total to the top",
     });
+
     assert.equal(upd.data.status, "updated");
     assert.equal(upd.data.revision, 2);
     assert.deepEqual(
@@ -211,7 +275,10 @@ describe("Locus wireframe: two rounds", () => {
     assert.equal(old.body.revision.sections[2].id, "total");
     const detail = await deviceGet(h, `/v1/device/documents/${documentId}`);
     assert.deepEqual(
-      detail.body.document.revisions.map((r: { revision: number; note: string | null }) => [r.revision, r.note]),
+      detail.body.document.revisions.map((r: { revision: number; note: string | null }) => [
+        r.revision,
+        r.note,
+      ]),
       [
         [1, null],
         [2, "Move Total to the top"],
@@ -220,13 +287,18 @@ describe("Locus wireframe: two rounds", () => {
   });
 
   it("round 2: a note on the old revision stays answerable and is flagged stale with the original section", async () => {
-    const r = await sendPrompt(h, {
-      clientId: "nomad-0003-late-note",
-      kind: "lasso",
-      target: { pageKey: "pk_locus_doc_total", documentId, revision: 1, sectionId: "total" },
-      page: { fileKind: "NOTE", page: 3 },
-      text: "bold",
-    }, arrow);
+    const r = await sendPrompt(
+      h,
+      {
+        clientId: "nomad-0003-late-note",
+        kind: "lasso",
+        target: { pageKey: "pk_locus_doc_total", documentId, revision: 1, sectionId: "total" },
+        page: { fileKind: "NOTE", page: 3 },
+        text: "bold",
+      },
+      arrow,
+    );
+
     assert.equal(r.status, 202);
     await h.app.dispatcher.runOnce();
     const { data } = await tool(h, "manual_annotations", { documentId });
@@ -238,21 +310,47 @@ describe("Locus wireframe: two rounds", () => {
 
   it("conflicting concurrent edits are rejected, disjoint ones merge", async () => {
     const base = (await tool(h, "manual_list", { documentId, revision: 1 })).data.source.sections;
-    const conflicting = base.map((s: { id: string; body: string }) => (s.id === "total" ? { ...s, body: "Different total" } : s));
-    const c = await tool(h, "manual_update", { documentId, baseRevision: 1, sections: conflicting });
+
+    const conflicting = base.map((s: { id: string; body: string }) =>
+      s.id === "total" ? { ...s, body: "Different total" } : s,
+    );
+
+    const c = await tool(h, "manual_update", {
+      documentId,
+      baseRevision: 1,
+      sections: conflicting,
+    });
+
     assert.equal(c.result.isError, true);
     assert.equal(c.data.status, "conflict");
     assert.deepEqual(c.data.conflicts, [{ sectionId: "total", reason: "both_changed" }]);
-    assert.equal((await tool(h, "manual_list", { documentId })).data.latestRevision, 2, "nothing written");
+    assert.equal(
+      (await tool(h, "manual_list", { documentId })).data.latestRevision,
+      2,
+      "nothing written",
+    );
 
-    const disjoint = base.map((s: { id: string; body: string }) => (s.id === "header" ? { ...s, body: "# Locus\nMonth selector + search." } : s));
+    const disjoint = base.map((s: { id: string; body: string }) =>
+      s.id === "header" ? { ...s, body: "# Locus\nMonth selector + search." } : s,
+    );
+
     const m = await tool(h, "manual_update", { documentId, baseRevision: 1, sections: disjoint });
     assert.equal(m.data.status, "updated");
     assert.equal(m.data.merged, true);
     assert.equal(m.data.revision, 3);
     const latest = (await tool(h, "manual_list", { documentId })).data.source.sections;
-    assert.deepEqual(latest.map((s: { id: string }) => s.id), ["total", "header", "expenses"], "keeps the move from rev 2");
-    assert.equal(latest.find((s: { id: string }) => s.id === "header").body, "# Locus\nMonth selector + search.");
-    assert.equal(latest.find((s: { id: string }) => s.id === "total").body, "Total 24.70, pinned at the top above the list.");
+    assert.deepEqual(
+      latest.map((s: { id: string }) => s.id),
+      ["total", "header", "expenses"],
+      "keeps the move from rev 2",
+    );
+    assert.equal(
+      latest.find((s: { id: string }) => s.id === "header").body,
+      "# Locus\nMonth selector + search.",
+    );
+    assert.equal(
+      latest.find((s: { id: string }) => s.id === "total").body,
+      "Total 24.70, pinned at the top above the list.",
+    );
   });
 });

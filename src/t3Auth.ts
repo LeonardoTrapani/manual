@@ -1,10 +1,26 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname } from "node:path";
-import { auth, type OAuthClientProvider, type OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
-import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import {
+  auth,
+  type OAuthClientProvider,
+  type OAuthDiscoveryState,
+} from "@modelcontextprotocol/sdk/client/auth.js";
+import type {
+  OAuthClientInformationMixed,
+  OAuthTokens,
+} from "@modelcontextprotocol/sdk/shared/auth.js";
 
 /**
  * OAuth for Manual's T3 MCP client. T3 Code (apps/server/src/auth/McpOAuth.ts)
@@ -15,7 +31,8 @@ import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprot
  * bound to the configured endpoint. Nothing here opens a browser.
  */
 
-export const T3_SCOPES = ["orchestration:read", "orchestration:operate"] as const;
+const T3_SCOPES = ["orchestration:read", "orchestration:operate"] as const;
+
 export const OPERATE_SCOPE = "orchestration:operate";
 
 interface CredentialFile {
@@ -60,11 +77,17 @@ const parseScopes = (scope: string | undefined): readonly string[] | null =>
 const readFile = (file: string): CredentialFile | null => {
   if (!existsSync(file)) return null;
   const mode = statSync(file).mode & 0o777;
+
   if ((mode & 0o077) !== 0) {
-    throw new T3AuthRequired(`${file} is readable by other users (mode ${mode.toString(8)}); refusing to use it. Run \`manual t3-login\` again.`);
+    throw new T3AuthRequired(
+      `${file} is readable by other users (mode ${mode.toString(8)}); refusing to use it. Run \`manual t3-login\` again.`,
+    );
   }
+
   const parsed = JSON.parse(readFileSync(file, "utf8")) as CredentialFile;
+
   if (parsed?.version !== 1 || typeof parsed.tokens?.access_token !== "string") return null;
+
   return parsed;
 };
 
@@ -72,6 +95,7 @@ const readFile = (file: string): CredentialFile | null => {
 const writeFile = (file: string, data: CredentialFile) => {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+
   try {
     writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     chmodSync(tmp, 0o600);
@@ -101,15 +125,28 @@ const EXPIRY_MARGIN_MS = 60_000;
  * expired token is refreshed through the SDK when the server issued a refresh
  * token; T3 issues none, so expiry means a new login.
  */
-export const loadT3Credential = async (endpoint: string, file: string, fetchFn?: typeof fetch): Promise<T3Credential> => {
+export const loadT3Credential = async (
+  endpoint: string,
+  file: string,
+  fetchFn?: typeof fetch,
+): Promise<T3Credential> => {
   const f = readFile(file);
+
   if (!f) throw new T3AuthRequired("Not signed in to T3: run `manual t3-login`.");
+
   if (f.endpoint !== endpoint) {
-    throw new T3AuthRequired(`The saved T3 sign-in is for ${f.endpoint}, not ${endpoint}: run \`manual t3-login\`.`);
+    throw new T3AuthRequired(
+      `The saved T3 sign-in is for ${f.endpoint}, not ${endpoint}: run \`manual t3-login\`.`,
+    );
   }
-  if (f.expiresAt === null || f.expiresAt - EXPIRY_MARGIN_MS > Date.now()) return toCredential(endpoint, f);
-  if (!f.tokens.refresh_token) throw new T3AuthRequired("The T3 sign-in expired: run `manual t3-login`.");
+
+  if (f.expiresAt === null || f.expiresAt - EXPIRY_MARGIN_MS > Date.now())
+    return toCredential(endpoint, f);
+
+  if (!f.tokens.refresh_token)
+    throw new T3AuthRequired("The T3 sign-in expired: run `manual t3-login`.");
   let saved: CredentialFile | null = null;
+
   const provider: OAuthClientProvider = {
     // A refresh must never fall through to an interactive flow.
     get redirectUrl() {
@@ -123,26 +160,39 @@ export const loadT3Credential = async (endpoint: string, file: string, fetchFn?:
     tokens: () => f.tokens,
     saveTokens: (tokens) => {
       const now = Date.now();
-      saved = { ...f, tokens: { refresh_token: f.tokens.refresh_token, ...tokens }, expiresAt: expiresAtOf(tokens, now), obtainedAt: now };
+      saved = {
+        ...f,
+        tokens: { refresh_token: f.tokens.refresh_token, ...tokens },
+        expiresAt: expiresAtOf(tokens, now),
+        obtainedAt: now,
+      };
     },
     discoveryState: () => f.discovery ?? undefined,
     saveDiscoveryState: () => {},
     redirectToAuthorization: () => {
-      throw new T3AuthRequired("The T3 sign-in expired and could not be refreshed: run `manual t3-login`.");
+      throw new T3AuthRequired(
+        "The T3 sign-in expired and could not be refreshed: run `manual t3-login`.",
+      );
     },
     saveCodeVerifier: () => {},
     codeVerifier: () => {
       throw new T3AuthRequired("No sign-in in progress.");
     },
   };
+
   try {
     await auth(provider, { serverUrl: endpoint, ...(fetchFn ? { fetchFn } : {}) });
   } catch (e) {
     if (e instanceof T3AuthRequired) throw e;
-    throw new T3AuthRequired(`Refreshing the T3 sign-in failed (${e instanceof Error ? e.message : String(e)}): run \`manual t3-login\`.`);
+    throw new T3AuthRequired(
+      `Refreshing the T3 sign-in failed (${e instanceof Error ? e.message : String(e)}): run \`manual t3-login\`.`,
+    );
   }
-  if (!saved) throw new T3AuthRequired("Refreshing the T3 sign-in returned no token: run `manual t3-login`.");
+
+  if (!saved)
+    throw new T3AuthRequired("Refreshing the T3 sign-in returned no token: run `manual t3-login`.");
   writeFile(file, saved);
+
   return toCredential(endpoint, saved);
 };
 
@@ -166,6 +216,7 @@ export interface LoginResult {
 const safeEqual = (a: string, b: string) => {
   const x = Buffer.from(a);
   const y = Buffer.from(b);
+
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
@@ -179,38 +230,76 @@ const sameIssuer = (a: string, b: string) => a.replace(/\/+$/, "") === b.replace
  * the `state` this login generated (CSRF), and, when the server sends one, the
  * expected `iss` (RFC 9207). Anything else is answered 400 and ignored.
  */
-const waitForCallback = (server: Server, path: string, state: string, issuer: () => string | undefined, timeoutMs: number) =>
+const waitForCallback = (
+  server: Server,
+  path: string,
+  state: string,
+  issuer: () => string | undefined,
+  timeoutMs: number,
+) =>
   new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`No sign-in arrived within ${Math.round(timeoutMs / 1000)} s; run \`manual t3-login\` again.`)), timeoutMs);
+    const timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `No sign-in arrived within ${Math.round(timeoutMs / 1000)} s; run \`manual t3-login\` again.`,
+          ),
+        ),
+      timeoutMs,
+    );
+
     server.once("close", () => {
       clearTimeout(timer);
       reject(new Error("The sign-in was abandoned."));
     });
     server.on("request", (req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
       const reply = (status: number, title: string, body: string) => {
-        res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.writeHead(status, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        });
         res.end(page(title, body));
       };
+
       if (req.method !== "GET" || url.pathname !== path) return reply(404, "Not found", "");
       const got = url.searchParams.get("state");
-      if (!got || !safeEqual(got, state)) return reply(400, "Sign-in rejected", "This response does not belong to the sign-in Manual started.");
+
+      if (!got || !safeEqual(got, state))
+        return reply(
+          400,
+          "Sign-in rejected",
+          "This response does not belong to the sign-in Manual started.",
+        );
       const iss = url.searchParams.get("iss");
       const expected = issuer();
+
       if (iss !== null && expected !== undefined && !sameIssuer(iss, expected)) {
-        return reply(400, "Sign-in rejected", "The response came from an unexpected authorization server.");
+        return reply(
+          400,
+          "Sign-in rejected",
+          "The response came from an unexpected authorization server.",
+        );
       }
+
       clearTimeout(timer);
       const error = url.searchParams.get("error");
+
       if (error) {
         reply(400, "Sign-in not completed", "T3 did not approve Manual. You can close this tab.");
+
         return reject(new Error(`T3 refused the sign-in: ${error}`));
       }
+
       const code = url.searchParams.get("code");
+
       if (!code) {
         reply(400, "Sign-in not completed", "The response carried no authorization code.");
+
         return reject(new Error("The sign-in response carried no authorization code."));
       }
+
       reply(200, "Manual is signed in to T3", "You can close this tab.");
       resolve(code);
     });
@@ -236,6 +325,7 @@ export const loginT3 = async (opts: LoginOptions): Promise<LoginResult> => {
   let verifier: string | undefined;
   let discovery: OAuthDiscoveryState | undefined;
   let authorizationUrl: URL | undefined;
+
   const provider: OAuthClientProvider = {
     get redirectUrl() {
       return redirectUrl;
@@ -272,19 +362,35 @@ export const loginT3 = async (opts: LoginOptions): Promise<LoginResult> => {
     },
     codeVerifier: () => {
       if (!verifier) throw new Error("No PKCE verifier");
+
       return verifier;
     },
   };
+
   const common = { serverUrl: opts.endpoint, ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}) };
+
   try {
     const started = await auth(provider, { ...common, scope: T3_SCOPES.join(" ") });
-    if (started !== "REDIRECT" || !authorizationUrl) throw new Error("T3 did not start an authorization flow.");
+
+    if (started !== "REDIRECT" || !authorizationUrl)
+      throw new Error("T3 did not start an authorization flow.");
     const target = authorizationUrl as URL;
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+
     if (!(target.protocol === "https:" || (target.protocol === "http:" && loopback))) {
-      throw new Error(`Refusing a sign-in page at ${target.origin}: it must be https, or http on localhost.`);
+      throw new Error(
+        `Refusing a sign-in page at ${target.origin}: it must be https, or http on localhost.`,
+      );
     }
-    const code = waitForCallback(server, callbackPath, state, () => discovery?.authorizationServerUrl, opts.timeoutMs);
+
+    const code = waitForCallback(
+      server,
+      callbackPath,
+      state,
+      () => discovery?.authorizationServerUrl,
+      opts.timeoutMs,
+    );
+
     code.catch(() => {}); // awaited below; a failure before that must not surface as unhandled
     await opts.onAuthorizationUrl(target, redirectUrl);
     await auth(provider, { ...common, authorizationCode: await code });
@@ -292,8 +398,10 @@ export const loginT3 = async (opts: LoginOptions): Promise<LoginResult> => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+
   if (!tokens || !client) throw new Error("T3 returned no token.");
   const now = Date.now();
+
   const file: CredentialFile = {
     version: 1,
     endpoint: opts.endpoint,
@@ -303,7 +411,13 @@ export const loginT3 = async (opts: LoginOptions): Promise<LoginResult> => {
     expiresAt: expiresAtOf(tokens, now),
     obtainedAt: now,
   };
+
   writeFile(opts.file, file);
   const scopes = parseScopes(tokens.scope);
-  return { scopes, expiresAt: file.expiresAt, canWrite: scopes === null || scopes.includes(OPERATE_SCOPE) };
+
+  return {
+    scopes,
+    expiresAt: file.expiresAt,
+    canWrite: scopes === null || scopes.includes(OPERATE_SCOPE),
+  };
 };

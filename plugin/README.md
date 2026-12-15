@@ -3,8 +3,8 @@
 Supernote Nomad / Manta plugin for [Manual](../README.md), built with React Native `0.79.2`,
 React `19.0.0`, and pinned `sn-plugin-lib@0.2.5`, following [docs/PROTOCOL.md](../docs/PROTOCOL.md).
 
-It presents a high-contrast monochrome Italian e-ink UI (*"Il disegno è il prompt. La risposta
-cambia il foglio."*) that sends handwritten pages or lasso selections over HTTPS on explicit user
+It presents a high-contrast monochrome Italian e-ink UI (_"Il disegno è il prompt. La risposta
+cambia il foglio."_) that sends handwritten pages or lasso selections over HTTPS on explicit user
 gestures, polls agent progress and published revisions, and materializes returned document sections
 into dedicated, annotatable `.note` files without ever overwriting user originals.
 

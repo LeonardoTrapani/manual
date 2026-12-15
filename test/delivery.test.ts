@@ -15,7 +15,8 @@ const page = (clientId: string, pageKey = "pk_page", extra: Record<string, unkno
 const calls = (h: Harness, verb: string) => h.t3.read().calls.filter((c) => c.argv[1] === verb);
 
 /** Moves every held delivery's retry time into the past. */
-const makeDue = (h: Harness) => h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
+const makeDue = (h: Harness) =>
+  h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
 
 const setStatus = (h: Harness, status: string) =>
   h.t3.write((s) => {
@@ -40,13 +41,20 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     const r = await sendPrompt(h, page("c-start-0001"), locusWireframePng());
     await h.app.dispatcher.runOnce();
     await tool(h, "manual_annotations", { sessionId: r.body.prompt.sessionId });
+
     return r.body.prompt.sessionId as string;
   };
 
   it("repeat drawings on the same blank page reuse the session and thread", async () => {
     const sessionId = await startSession();
     setStatus(h, "completed");
-    const r = await sendPrompt(h, { ...page("c-start-0002"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+
+    const r = await sendPrompt(
+      h,
+      { ...page("c-start-0002"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     assert.equal(r.body.prompt.sessionId, sessionId, "page binding routes without projectKey");
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "start").length, 1);
@@ -55,21 +63,38 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
 
   it("busy thread: notes wait until it is idle, then go out as one wake-up", async () => {
     const sessionId = await startSession();
+
     // Thread is still running (the test server keeps status "running" after the launch):
     // Manual waits for idle, so every note made meanwhile goes out as one wake-up.
-    const first = await sendPrompt(h, { ...page("c-busy-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    const first = await sendPrompt(
+      h,
+      { ...page("c-busy-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0, "nothing sent to a running thread");
     const view = (await deviceGet(h, `/v1/device/prompts/${first.body.prompt.id}`)).body.prompt;
     assert.deepEqual([view.status, view.reason], ["queued", "agent_busy"]);
 
     // Two more notes while it is busy: still one outstanding wake-up.
-    await sendPrompt(h, { ...page("c-busy-0002"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
-    await sendPrompt(h, { ...page("c-busy-0003"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-busy-0002"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+    await sendPrompt(
+      h,
+      { ...page("c-busy-0003"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     makeDue(h);
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0);
-    assert.equal(h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM deliveries WHERE state = 'held'")!.n, 1);
+    assert.equal(
+      h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM deliveries WHERE state = 'held'")!.n,
+      1,
+    );
 
     setStatus(h, "completed");
     makeDue(h);
@@ -81,7 +106,11 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
 
     // After the agent consumed the wake-up, a new note wakes it again once idle.
     setStatus(h, "completed");
-    await sendPrompt(h, { ...page("c-busy-0004"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-busy-0004"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 2);
   });
@@ -90,7 +119,13 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     const sessionId = await startSession();
     setStatus(h, "completed");
     h.t3.write((s) => (s.failNext = "error")); // t3_thread_read answers with a declared orchestration_error
-    const r = await sendPrompt(h, { ...page("c-stat-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+
+    const r = await sendPrompt(
+      h,
+      { ...page("c-stat-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0);
     const p = (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt;
@@ -117,7 +152,13 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
       s.threads["thread-1"]!.status = "completed";
       s.threads["thread-1"]!.pendingQuestion = true; // raised by the running turn at the moment of the send
     });
-    const r = await sendPrompt(h, { ...page("c-race-q001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+
+    const r = await sendPrompt(
+      h,
+      { ...page("c-race-q001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     await h.app.dispatcher.runOnce();
     const sends = calls(h, "send");
     assert.equal(sends.length, 1);
@@ -129,7 +170,10 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     assert.equal(calls(h, "pending_request").length, 0, "Manual never calls t3_pending_request");
     const d = lastDelivery(h);
     assert.deepEqual([d.state, d.reason], ["sent", null]);
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status,
+      "delivered",
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 1, "never repeated");
     assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 1);
@@ -141,7 +185,13 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
       s.threads["thread-1"]!.status = "waiting";
       s.threads["thread-1"]!.pendingRequestCount = 1;
     });
-    const r = await sendPrompt(h, { ...page("c-ask-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+
+    const r = await sendPrompt(
+      h,
+      { ...page("c-ask-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0, "nothing sent to a thread waiting for input");
     const p = await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`);
@@ -163,7 +213,10 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     await h.app.dispatcher.runOnce();
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 1, "delivered exactly once");
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status,
+      "delivered",
+    );
   });
 
   /** The next write is applied by T3 but its reply never arrives (300 ms timeout). */
@@ -174,18 +227,35 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
       s.failTool = tool;
     });
   };
+
   const markerMessages = (h: Harness, deliveryId: string) =>
-    h.t3.read().threads["thread-1"]!.messages.filter((m) => m.text.includes(`manual-delivery: ${deliveryId}`)).length;
-  const lastDeliveryId = (h: Harness) => h.app.db.get<{ id: string }>("SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!.id;
+    h.t3
+      .read()
+      .threads["thread-1"]!.messages.filter((m) =>
+        m.text.includes(`manual-delivery: ${deliveryId}`),
+      ).length;
+
+  const lastDeliveryId = (h: Harness) =>
+    h.app.db.get<{ id: string }>(
+      "SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )!.id;
 
   it("lost reply, then a restart: the same clientRequestId is replayed under the same sign-in, one message", async () => {
     await startSession();
     setStatus(h, "completed");
     loseNextReply();
-    await sendPrompt(h, { ...page("c-crash-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-crash-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 1);
-    assert.equal(lastDelivery(h).state, "dispatching", "unknown outcome is kept, not retried blindly");
+    assert.equal(
+      lastDelivery(h).state,
+      "dispatching",
+      "unknown outcome is kept, not retried blindly",
+    );
     const id = lastDeliveryId(h);
 
     await h.restart(); // boot reconciles every dispatching row
@@ -193,9 +263,17 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     const sends = calls(h, "send");
     assert.equal(sends.length, 2, "one replay");
     assert.equal(sends[0]!.args.clientRequestId, `manual:${id}`);
-    assert.equal(sends[1]!.args.clientRequestId, `manual:${id}`, "the stored key, across the restart");
+    assert.equal(
+      sends[1]!.args.clientRequestId,
+      `manual:${id}`,
+      "the stored key, across the restart",
+    );
     assert.equal(sends[0]!.namespace, sends[1]!.namespace);
-    assert.equal(markerMessages(h, id), 1, "T3's receipt answered the replay: no duplicate message");
+    assert.equal(
+      markerMessages(h, id),
+      1,
+      "T3's receipt answered the replay: no duplicate message",
+    );
     assert.equal(lastDelivery(h).state, "sent");
   });
 
@@ -203,7 +281,11 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     await startSession();
     setStatus(h, "completed");
     loseNextReply();
-    await sendPrompt(h, { ...page("c-crash-0011"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-crash-0011"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     const id = lastDeliveryId(h);
     await h.login(); // `manual t3-login` again: a new OAuth session, a new receipt namespace
@@ -211,7 +293,12 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "send").length, 1, "no send under a namespace where the key is unknown");
     assert.equal(markerMessages(h, id), 1);
-    const after = h.app.db.get<{ state: string; host_result: string }>("SELECT state, host_result FROM deliveries WHERE id = ?", id)!;
+
+    const after = h.app.db.get<{ state: string; host_result: string }>(
+      "SELECT state, host_result FROM deliveries WHERE id = ?",
+      id,
+    )!;
+
     assert.equal(after.state, "sent");
     assert.match(after.host_result, /recovered/);
   });
@@ -224,7 +311,11 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
       s.failNext = "hang";
       s.failTool = "t3_thread_send";
     });
-    await sendPrompt(h, { ...page("c-crash-0021"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-crash-0021"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     const id = lastDeliveryId(h);
     assert.equal(markerMessages(h, id), 0);
@@ -240,10 +331,17 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
   it("crash before send: the thread did not move since the snapshot, so it resends exactly once", async () => {
     await startSession();
     setStatus(h, "completed");
-    await sendPrompt(h, { ...page("c-crash-0002"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-crash-0002"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     // Simulate a process that died after marking `dispatching` (with the pre-send snapshot) but before calling the host.
     const before = await Effect.runPromise(h.app.host.status("thread-1"));
-    h.app.db.run("UPDATE deliveries SET state = 'dispatching', updated_at = 0, fingerprint = ? WHERE state = 'pending'", before.fingerprint);
+    h.app.db.run(
+      "UPDATE deliveries SET state = 'dispatching', updated_at = 0, fingerprint = ? WHERE state = 'pending'",
+      before.fingerprint,
+    );
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "send").length, 1);
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
@@ -253,16 +351,34 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
   it("ambiguous outcome without evidence of non-delivery: never resent blindly", async () => {
     const sessionId = await startSession();
     setStatus(h, "completed");
-    const r = await sendPrompt(h, { ...page("c-crash-0003"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+
+    const r = await sendPrompt(
+      h,
+      { ...page("c-crash-0003"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
+
     // Dispatching with a stale snapshot (the thread moved on) and no marker among the latest messages.
-    h.app.db.run("UPDATE deliveries SET state = 'dispatching', updated_at = 0, fingerprint = 'stale' WHERE state = 'pending'");
+    h.app.db.run(
+      "UPDATE deliveries SET state = 'dispatching', updated_at = 0, fingerprint = 'stale' WHERE state = 'pending'",
+    );
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "send").length, 0, "no resend");
-    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["failed", "delivery_unconfirmed"]);
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason, "delivery_unconfirmed");
+    assert.deepEqual(
+      [lastDelivery(h).state, lastDelivery(h).reason],
+      ["failed", "delivery_unconfirmed"],
+    );
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason,
+      "delivery_unconfirmed",
+    );
 
     // The note is not lost: the next note wakes the agent, which then reads both.
-    await sendPrompt(h, { ...page("c-crash-0004"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-crash-0004"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 1);
     assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 2);
@@ -285,7 +401,11 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(calls(h, "start").length, 3, "no launch under the new sign-in");
     assert.equal(Object.keys(h.t3.read().threads).length, 2);
-    assert.equal(h.app.store.getSessionRow(r2.body.prompt.sessionId)!.thread_id, "thread-2", "found by [sessionId] in the title");
+    assert.equal(
+      h.app.store.getSessionRow(r2.body.prompt.sessionId)!.thread_id,
+      "thread-2",
+      "found by [sessionId] in the title",
+    );
   });
 
   it("sign-in missing, read-only or revoked: wake-ups are held (no attempt counted) and resume after `manual t3-login`", async () => {
@@ -294,9 +414,16 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     const r = await sendPrompt(h, page("c-auth-0001", "pk_auth"), locusWireframePng());
     await h.app.dispatcher.runOnce();
     assert.equal(h.t3.read().calls.length, 0, "nothing reaches T3 without a sign-in");
-    let d = h.app.db.get<{ state: string; reason: string; attempts: number }>("SELECT state, reason, attempts FROM deliveries")!;
+
+    let d = h.app.db.get<{ state: string; reason: string; attempts: number }>(
+      "SELECT state, reason, attempts FROM deliveries",
+    )!;
+
     assert.deepEqual({ ...d }, { state: "held", reason: "host_auth_required", attempts: 0 });
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason, "host_auth_required");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason,
+      "host_auth_required",
+    );
 
     // Approved as "Read only": the status can be read, the send is refused before it is made.
     h.t3.options.approval = "read-only";
@@ -305,23 +432,35 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     makeDue(h);
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "start").length, 0);
-    d = h.app.db.get<{ state: string; reason: string; attempts: number }>("SELECT state, reason, attempts FROM deliveries")!;
+    d = h.app.db.get<{ state: string; reason: string; attempts: number }>(
+      "SELECT state, reason, attempts FROM deliveries",
+    )!;
     assert.deepEqual([d.state, d.reason], ["held", "host_permission_denied"]);
 
     await h.login();
     makeDue(h);
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "start").length, 1, "resumed after a full sign-in");
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status,
+      "delivered",
+    );
 
     // Revoked in T3 → held again; a new login resumes.
     const sessionId = r.body.prompt.sessionId;
     await tool(h, "manual_annotations", { sessionId });
     setStatus(h, "completed");
     h.t3.revokeAll();
-    await sendPrompt(h, { ...page("c-auth-0002"), target: { pageKey: "pk_auth" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-auth-0002"), target: { pageKey: "pk_auth" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
-    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["held", "host_auth_required"]);
+    assert.deepEqual(
+      [lastDelivery(h).state, lastDelivery(h).reason],
+      ["held", "host_auth_required"],
+    );
     await h.login();
     makeDue(h);
     await h.app.dispatcher.runOnce();
@@ -333,7 +472,11 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     await startSession();
     setStatus(h, "completed");
     h.t3.options.dropQueueMode = true;
-    await sendPrompt(h, { ...page("c-drift-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-drift-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0);
     assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["held", "host_unsupported"]);
@@ -349,10 +492,17 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
       s.threads["thread-1"]!.status = "completed";
       s.threads["thread-1"]!.readOnly = true;
     });
-    await sendPrompt(h, { ...page("c-ro-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...page("c-ro-0001"), target: { pageKey: "pk_page" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0);
-    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["failed", "thread_not_sendable"]);
+    assert.deepEqual(
+      [lastDelivery(h).state, lastDelivery(h).reason],
+      ["failed", "thread_not_sendable"],
+    );
   });
 
   it("idempotency survives restarts; reusing a clientId for different content is rejected", async () => {

@@ -1,0 +1,3 @@
+# Gate the branch against the reference and the previous push, then check it weakens no check.
+node tools/lint-ratchet/run.ts
+pnpm integrity

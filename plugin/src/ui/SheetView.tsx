@@ -1,15 +1,15 @@
-import React, { useMemo, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useMemo, useState } from "react";
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   describePromptStatusIt,
   selectSectionInkPath,
   selectSectionPrompts,
   selectSheetSection,
   type ControllerSnapshot,
-} from '../core/controller';
-import { EINK, sharedStyles } from './theme';
+} from "../core/controller";
+import { EINK, sharedStyles } from "./theme";
 
-type PreviewTab = 'latest' | 'previous' | 'ink' | 'history';
+type PreviewTab = "latest" | "previous" | "ink" | "history";
 
 interface SheetViewProps {
   snap: ControllerSnapshot;
@@ -39,7 +39,7 @@ export function SheetView({
   onOpenRecentNote,
   onGoToSettings,
 }: SheetViewProps): React.JSX.Element {
-  const [previewTab, setPreviewTab] = useState<PreviewTab>('latest');
+  const [previewTab, setPreviewTab] = useState<PreviewTab>("latest");
 
   const page = snap.activePage;
   const binding = page?.binding ?? null;
@@ -51,10 +51,12 @@ export function SheetView({
     () => selectSheetSection(latestRevision, binding),
     [latestRevision, binding],
   );
+
   const currentSection = sectionSelection.section;
 
   const previousSection = useMemo(() => {
     if (!previousRevision || !currentSection) return null;
+
     return previousRevision.sections.find((s) => s.id === currentSection.id) ?? null;
   }, [previousRevision, currentSection]);
 
@@ -77,12 +79,14 @@ export function SheetView({
     [currentSection, latestRevision, snap.activePrompts, snap.cachedPromptImages],
   );
 
-  const hasNewerRevision =
-    Boolean(binding?.revision && latestRevision && latestRevision.revision > binding.revision);
+  const hasNewerRevision = Boolean(
+    binding?.revision && latestRevision && latestRevision.revision > binding.revision,
+  );
 
   const previewHeight = (dims?: { width: number; height: number }): number => {
     if (!dims || dims.width <= 0) return 320;
     const ratio = dims.height / dims.width;
+
     return Math.max(200, Math.min(520, Math.round(420 * ratio)));
   };
 
@@ -94,8 +98,8 @@ export function SheetView({
           <Text style={sharedStyles.sectionTitle}>Collega il Nomad a Manual</Text>
           <Text style={sharedStyles.bodyText}>
             {snap.auth?.revoked
-              ? 'Il token del dispositivo è stato revocato sul server. Riassocia il Nomad con un nuovo codice; gli invii della vecchia coda non vengono trasferiti e vanno reinviati dal foglio originale.'
-              : 'Il disegno è il prompt. Associa questo dispositivo tramite HTTPS e codice monouso per inviare pagine o selezioni Lazo.'}
+              ? "Il token del dispositivo è stato revocato sul server. Riassocia il Nomad con un nuovo codice; gli invii della vecchia coda non vengono trasferiti e vanno reinviati dal foglio originale."
+              : "Il disegno è il prompt. Associa questo dispositivo tramite HTTPS e codice monouso per inviare pagine o selezioni Lazo."}
           </Text>
           <View style={styles.spacer} />
           <Pressable style={sharedStyles.primaryBtn} onPress={onGoToSettings}>
@@ -109,7 +113,7 @@ export function SheetView({
           <View style={styles.flex1}>
             <Text style={sharedStyles.eyebrow}>FOGLIO CORRENTE</Text>
             <Text style={sharedStyles.sectionTitle}>
-              {page ? `${page.fileName} · pagina ${page.page + 1}` : 'Nessun foglio aperto'}
+              {page ? `${page.fileName} · pagina ${page.page + 1}` : "Nessun foglio aperto"}
             </Text>
           </View>
           {page ? (
@@ -121,13 +125,13 @@ export function SheetView({
 
         {binding ? (
           <Text style={sharedStyles.mutedText}>
-            {binding.mode === 'section'
+            {binding.mode === "section"
               ? page?.structureChanged
                 ? `Sezione: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision} (struttura modificata: conferma richiesta)`
                 : `Sezione: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
-              : page?.fileKind === 'NOTE'
-                ? `Progetto precedente: ${binding.projectLabel || binding.projectKey || 'associato'} · conferma destinazione a ogni Invia`
-                : `Progetto: ${binding.projectLabel || binding.projectKey || 'associato'} · stesso thread ad ogni nuovo invio`}
+              : page?.fileKind === "NOTE"
+                ? `Progetto precedente: ${binding.projectLabel || binding.projectKey || "associato"} · conferma destinazione a ogni Invia`
+                : `Progetto: ${binding.projectLabel || binding.projectKey || "associato"} · stesso thread ad ogni nuovo invio`}
           </Text>
         ) : page ? (
           <Text style={sharedStyles.mutedText}>
@@ -150,7 +154,7 @@ export function SheetView({
             onPress={onSendPage}
           >
             <Text style={sharedStyles.primaryBtnText}>
-              {snap.busy ? 'Invio in corso…' : 'Invia pagina ↗'}
+              {snap.busy ? "Invio in corso…" : "Invia pagina ↗"}
             </Text>
           </Pressable>
         </View>
@@ -162,36 +166,38 @@ export function SheetView({
       {snap.pendingProjectPick ? (
         <View style={sharedStyles.card}>
           <Text style={sharedStyles.eyebrow}>
-            {snap.pendingProjectPick.reason === 'structure_changed'
-              ? 'STRUTTURA MODIFICATA'
+            {snap.pendingProjectPick.reason === "structure_changed"
+              ? "STRUTTURA MODIFICATA"
               : snap.pendingProjectPick.existingBinding
-                ? 'CONFERMA DESTINAZIONE'
-                : 'NUOVA PAGINA'}
+                ? "CONFERMA DESTINAZIONE"
+                : "NUOVA PAGINA"}
           </Text>
           <Text style={sharedStyles.sectionTitle}>
             {snap.pendingProjectPick.existingBinding
-              ? 'Dove vuoi inviare questa pagina?'
-              : 'Scegli il progetto'}
+              ? "Dove vuoi inviare questa pagina?"
+              : "Scegli il progetto"}
           </Text>
           <Text style={sharedStyles.mutedText}>
-            {snap.pendingProjectPick.reason === 'structure_changed'
-              ? 'Il numero di pagine del quaderno è cambiato (o non verificabile): conferma se continuare nella destinazione precedente o avviare un nuovo thread.'
+            {snap.pendingProjectPick.reason === "structure_changed"
+              ? "Il numero di pagine del quaderno è cambiato (o non verificabile): conferma se continuare nella destinazione precedente o avviare un nuovo thread."
               : snap.pendingProjectPick.existingBinding
-                ? 'Su un quaderno libero l’identità della pagina può cambiare con inserimenti o riordini: conferma se continuare nello stesso progetto oppure scegli un progetto per un nuovo thread.'
-                : 'Sono mostrati solo i progetti consentiti dal server (nessun percorso locale).'}
+                ? "Su un quaderno libero l’identità della pagina può cambiare con inserimenti o riordini: conferma se continuare nello stesso progetto oppure scegli un progetto per un nuovo thread."
+                : "Sono mostrati solo i progetti consentiti dal server (nessun percorso locale)."}
           </Text>
           <View style={styles.spacer} />
           {snap.pendingProjectPick.existingBinding ? (
             <>
               <Pressable style={sharedStyles.primaryBtn} onPress={onContinueBinding}>
                 <Text style={sharedStyles.primaryBtnText}>
-                  {snap.pendingProjectPick.existingBinding.mode === 'section'
+                  {snap.pendingProjectPick.existingBinding.mode === "section"
                     ? `Continua nella sezione ${snap.pendingProjectPick.existingBinding.sectionTitle || snap.pendingProjectPick.existingBinding.sectionId} (v${snap.pendingProjectPick.existingBinding.revision})`
-                    : `Continua nel progetto ${snap.pendingProjectPick.existingBinding.projectLabel || snap.pendingProjectPick.existingBinding.projectKey || 'precedente'}`}
+                    : `Continua nel progetto ${snap.pendingProjectPick.existingBinding.projectLabel || snap.pendingProjectPick.existingBinding.projectKey || "precedente"}`}
                 </Text>
               </Pressable>
               <View style={styles.spacer} />
-              <Text style={sharedStyles.mutedText}>Oppure seleziona un progetto per un nuovo thread:</Text>
+              <Text style={sharedStyles.mutedText}>
+                Oppure seleziona un progetto per un nuovo thread:
+              </Text>
               <View style={styles.spacer} />
             </>
           ) : null}
@@ -237,7 +243,7 @@ export function SheetView({
           </Text>
           <Text style={sharedStyles.bodyText}>
             La sezione «{sectionSelection.removedSectionTitle || sectionSelection.removedSectionId}»
-            non è più presente nella revisione v{sectionSelection.removedInRevision} di{' '}
+            non è più presente nella revisione v{sectionSelection.removedInRevision} di{" "}
             {latestRevision.title}. Apri la scheda Piani per scegliere un’altra sezione.
           </Text>
         </View>
@@ -248,7 +254,7 @@ export function SheetView({
           <View style={sharedStyles.rowBetween}>
             <View style={styles.flex1}>
               <Text style={sharedStyles.eyebrow}>
-                {hasNewerRevision ? 'NUOVA REVISIONE TORNATA' : 'REVISIONE SULLA SEZIONE'}
+                {hasNewerRevision ? "NUOVA REVISIONE TORNATA" : "REVISIONE SULLA SEZIONE"}
               </Text>
               <Text style={sharedStyles.sectionTitle}>
                 {currentSection.title} · v{latestRevision.revision}
@@ -266,10 +272,13 @@ export function SheetView({
           <View style={[sharedStyles.row, styles.tabRow]}>
             {(
               [
-                ['latest', `Nuova v${latestRevision.revision}`],
-                ['previous', previousSection ? `Originale v${previousRevision?.revision}` : 'Originale'],
-                ['ink', 'Inchiostro'],
-                ['history', 'Storia'],
+                ["latest", `Nuova v${latestRevision.revision}`],
+                [
+                  "previous",
+                  previousSection ? `Originale v${previousRevision?.revision}` : "Originale",
+                ],
+                ["ink", "Inchiostro"],
+                ["history", "Storia"],
               ] as Array<[PreviewTab, string]>
             ).map(([key, label]) => (
               <Pressable
@@ -284,12 +293,12 @@ export function SheetView({
             ))}
           </View>
 
-          {previewTab === 'latest' ? (
+          {previewTab === "latest" ? (
             latestCachedImg ? (
               <View style={sharedStyles.imageFrame}>
                 <Image
                   source={{ uri: `file://${latestCachedImg.path}` }}
-                  style={{ width: '100%', height: previewHeight(latestCachedImg) }}
+                  style={{ width: "100%", height: previewHeight(latestCachedImg) }}
                   resizeMode="contain"
                 />
               </View>
@@ -298,18 +307,18 @@ export function SheetView({
                 <Text style={sharedStyles.bodyText}>
                   {currentSection.body ||
                     currentSection.figure?.caption ||
-                    'Sezione grafica (anteprima PNG non ancora in cache).'}
+                    "Sezione grafica (anteprima PNG non ancora in cache)."}
                 </Text>
               </View>
             )
           ) : null}
 
-          {previewTab === 'previous' ? (
+          {previewTab === "previous" ? (
             prevCachedImg ? (
               <View style={sharedStyles.imageFrame}>
                 <Image
                   source={{ uri: `file://${prevCachedImg.path}` }}
-                  style={{ width: '100%', height: previewHeight(prevCachedImg) }}
+                  style={{ width: "100%", height: previewHeight(prevCachedImg) }}
                   resizeMode="contain"
                 />
               </View>
@@ -318,7 +327,7 @@ export function SheetView({
                 <Text style={sharedStyles.bodyText}>
                   {previousSection.body ||
                     previousSection.figure?.caption ||
-                    'Sezione grafica (anteprima PNG non ancora in cache).'}
+                    "Sezione grafica (anteprima PNG non ancora in cache)."}
                 </Text>
               </View>
             ) : (
@@ -328,12 +337,12 @@ export function SheetView({
             )
           ) : null}
 
-          {previewTab === 'ink' ? (
+          {previewTab === "ink" ? (
             latestInkPath ? (
               <View style={sharedStyles.imageFrame}>
                 <Image
                   source={{ uri: `file://${latestInkPath}` }}
-                  style={{ width: '100%', height: 320 }}
+                  style={{ width: "100%", height: 320 }}
                   resizeMode="contain"
                 />
               </View>
@@ -344,25 +353,24 @@ export function SheetView({
             )
           ) : null}
 
-          {previewTab === 'history' ? (
+          {previewTab === "history" ? (
             <View>
               {(snap.activeDocumentDetail?.revisions ?? []).map((rev) => (
                 <View key={rev.revision} style={sharedStyles.subtleCard}>
                   <View style={sharedStyles.rowBetween}>
                     <Text style={sharedStyles.bodyText}>Revisione v{rev.revision}</Text>
-                    <Text style={sharedStyles.mutedText}>
-                      {rev.resolves.length} note risolte
-                    </Text>
+                    <Text style={sharedStyles.mutedText}>{rev.resolves.length} note risolte</Text>
                   </View>
                   {rev.note ? <Text style={sharedStyles.mutedText}>{rev.note}</Text> : null}
                 </View>
               ))}
               {sectionPrompts.map((p) => {
                 const desc = describePromptStatusIt(p);
+
                 return (
                   <View key={p.id} style={sharedStyles.subtleCard}>
                     <Text style={sharedStyles.bodyText}>
-                      {p.kind === 'lasso' ? 'Lazo' : 'Pagina'} · {desc.label}
+                      {p.kind === "lasso" ? "Lazo" : "Pagina"} · {desc.label}
                     </Text>
                     <Text style={sharedStyles.mutedText}>{desc.detail}</Text>
                   </View>
@@ -421,7 +429,7 @@ export function SheetView({
                 <Text style={sharedStyles.bodyText}>{note.label}</Text>
                 <Text style={sharedStyles.mutedText}>
                   {note.fileKind}
-                  {note.revision ? ` · v${note.revision}` : ''}
+                  {note.revision ? ` · v${note.revision}` : ""}
                 </Text>
               </View>
               <Text style={sharedStyles.secondaryBtnText}>Apri →</Text>
@@ -448,7 +456,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   projectRow: {
-    alignItems: 'flex-start',
+    alignItems: "flex-start",
     marginBottom: 8,
   },
   tabRow: {
@@ -468,16 +476,16 @@ const styles = StyleSheet.create({
   },
   miniTabText: {
     fontSize: 13,
-    fontWeight: '600',
+    fontWeight: "600",
     color: EINK.fg,
   },
   miniTabTextActive: {
     color: EINK.inverseFg,
   },
   recentRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingVertical: 10,
     borderTopWidth: 1,
     borderTopColor: EINK.hairline,

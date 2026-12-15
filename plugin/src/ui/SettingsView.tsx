@@ -1,13 +1,13 @@
-import React, { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   PERM_FILE_READ,
   PERM_FILE_WRITE,
   PERM_INTERNET,
   type ControllerSnapshot,
-} from '../core/controller';
-import { formatOriginHost } from '../core/origin';
-import { EINK, sharedStyles } from './theme';
+} from "../core/controller";
+import { formatOriginHost } from "../core/origin";
+import { EINK, sharedStyles } from "./theme";
 
 interface SettingsViewProps {
   snap: ControllerSnapshot;
@@ -19,9 +19,11 @@ interface SettingsViewProps {
 }
 
 function permLabel(status: number): string {
-  if (status === 2) return 'Sempre consentito';
-  if (status === 1) return 'Consentito questa volta';
-  return 'Non concesso';
+  if (status === 2) return "Sempre consentito";
+
+  if (status === 1) return "Consentito questa volta";
+
+  return "Non concesso";
 }
 
 export function SettingsView({
@@ -32,54 +34,60 @@ export function SettingsView({
   onUnpair,
   onRequestPermission,
 }: SettingsViewProps): React.JSX.Element {
-  const [origin, setOrigin] = useState(snap.auth?.origin ?? 'https://machine.example.ts.net:8443');
-  const [code, setCode] = useState('');
-  const [deviceName, setDeviceName] = useState(snap.auth?.deviceName ?? 'Nomad');
+  const [origin, setOrigin] = useState(snap.auth?.origin ?? "https://machine.example.ts.net:8443");
+  const [code, setCode] = useState("");
+  const [deviceName, setDeviceName] = useState(snap.auth?.deviceName ?? "Nomad");
   const [localError, setLocalError] = useState<string | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
 
   const handleHealth = async () => {
     setLocalError(null);
-    setHealthStatus('Verifica in corso…');
+    setHealthStatus("Verifica in corso…");
+
     try {
       await onCheckHealth(origin);
-      setHealthStatus('Server Manual raggiungibile via HTTPS.');
+      setHealthStatus("Server Manual raggiungibile via HTTPS.");
     } catch (err) {
       setHealthStatus(null);
-      setLocalError(err instanceof Error ? err.message : 'Server non raggiungibile');
+      setLocalError(err instanceof Error ? err.message : "Server non raggiungibile");
     }
   };
 
   const handlePair = async () => {
     setLocalError(null);
+
     if (!code.trim()) {
-      setLocalError('Inserisci il codice dispositivo generato da `manual pair`.');
+      setLocalError("Inserisci il codice dispositivo generato da `manual pair`.");
+
       return;
     }
+
     try {
       await onPair(origin, code, deviceName);
-      setCode('');
+      setCode("");
       setHealthStatus(null);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Associazione non riuscita');
+      setLocalError(err instanceof Error ? err.message : "Associazione non riuscita");
     }
   };
 
   const handleUnpair = async () => {
     setLocalError(null);
+
     try {
       await onUnpair();
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Dissociazione non riuscita');
+      setLocalError(err instanceof Error ? err.message : "Dissociazione non riuscita");
     }
   };
 
   const handleRequestPermission = async (perm: string, rationale: string) => {
     setLocalError(null);
+
     try {
       await onRequestPermission(perm, rationale);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Richiesta permesso non riuscita');
+      setLocalError(err instanceof Error ? err.message : "Richiesta permesso non riuscita");
     }
   };
 
@@ -89,12 +97,10 @@ export function SettingsView({
         <View style={sharedStyles.card}>
           <Text style={sharedStyles.eyebrow}>DISPOSITIVO ASSOCIATO</Text>
           <Text style={sharedStyles.sectionTitle}>{formatOriginHost(snap.auth.origin)}</Text>
+          <Text style={sharedStyles.mutedText}>Origine vincolata: {snap.auth.origin}</Text>
           <Text style={sharedStyles.mutedText}>
-            Origine vincolata: {snap.auth.origin}
-          </Text>
-          <Text style={sharedStyles.mutedText}>
-            ID dispositivo: {snap.auth.deviceId} · Stato:{' '}
-            {snap.auth.revoked ? 'Revocato (riassocia)' : 'Attivo'}
+            ID dispositivo: {snap.auth.deviceId} · Stato:{" "}
+            {snap.auth.revoked ? "Revocato (riassocia)" : "Attivo"}
           </Text>
           <View style={styles.spacer} />
           <Pressable style={sharedStyles.secondaryBtn} onPress={handleUnpair}>
@@ -106,7 +112,7 @@ export function SettingsView({
       <View style={sharedStyles.card}>
         <Text style={sharedStyles.eyebrow}>ASSOCIAZIONE HTTPS</Text>
         <Text style={sharedStyles.sectionTitle}>
-          {snap.auth ? 'Riassocia o cambia server' : 'Collega server Manual'}
+          {snap.auth ? "Riassocia o cambia server" : "Collega server Manual"}
         </Text>
         <Text style={sharedStyles.mutedText}>
           Esegui `manual pair` sul computer per ottenere un codice monouso valido 10 minuti.
@@ -153,7 +159,7 @@ export function SettingsView({
             onPress={handlePair}
           >
             <Text style={sharedStyles.primaryBtnText}>
-              {snap.busy ? 'Associazione…' : 'Associa'}
+              {snap.busy ? "Associazione…" : "Associa"}
             </Text>
           </Pressable>
           <Pressable style={sharedStyles.secondaryBtn} onPress={handleHealth}>
@@ -171,22 +177,22 @@ export function SettingsView({
         {[
           {
             key: PERM_INTERNET,
-            title: 'Rete HTTPS (INTERNET)',
+            title: "Rete HTTPS (INTERNET)",
             status: permissions.internet,
-            rationale: 'Serve per associare il Nomad e comunicare con il server Manual via HTTPS.',
+            rationale: "Serve per associare il Nomad e comunicare con il server Manual via HTTPS.",
           },
           {
             key: PERM_FILE_READ,
-            title: 'Lettura file (FILE:READ)',
+            title: "Lettura file (FILE:READ)",
             status: permissions.fileRead,
-            rationale: 'Serve per acquisire la pagina corrente o i tratti DOC quando premi Invia.',
+            rationale: "Serve per acquisire la pagina corrente o i tratti DOC quando premi Invia.",
           },
           {
             key: PERM_FILE_WRITE,
-            title: 'Scrittura note dedicate (FILE:WRITE)',
+            title: "Scrittura note dedicate (FILE:WRITE)",
             status: permissions.fileWrite,
             rationale:
-              'Serve per creare nuovi fogli annotabili in Note/Manual senza toccare i tuoi originali.',
+              "Serve per creare nuovi fogli annotabili in Note/Manual senza toccare i tuoi originali.",
           },
         ].map((item) => (
           <View key={item.key} style={styles.permRow}>
@@ -220,7 +226,7 @@ const styles = StyleSheet.create({
   },
   label: {
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
     marginTop: 12,
     marginBottom: 4,
@@ -238,7 +244,7 @@ const styles = StyleSheet.create({
   errorText: {
     marginTop: 10,
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
     borderLeftWidth: 3,
     borderLeftColor: EINK.fg,
@@ -250,9 +256,9 @@ const styles = StyleSheet.create({
     color: EINK.muted,
   },
   permRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 10,
     paddingVertical: 10,
     borderTopWidth: 1,

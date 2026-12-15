@@ -1,35 +1,86 @@
-name: ci
+name: CI
+
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  ready:
+    name: Ready
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The lint ratchet and integrity compare with the merge base of HEAD and BASE (a pull request's
+      # base, or main before the push), or with the bootstrap commit while BASE has no lint config.
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # The previous push of this branch: errors it had fixed may not come back.
+      LINT_RATCHET_PREVIOUS: ${{ github.event.before }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      # Full history: the ratchet needs the merge base, the bootstrap commit and the previous push.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          node-version: 24
-          cache: pnpm
+          fetch-depth: 0
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+
       - name: Monospace font for section rendering
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
+
+      # Format, lint ratchet (strict on new code, debt in the step summary), tsrs type check, tests, knip.
+      # --no-cache: the cached runner filters env vars, dropping BASE and LINT_RATCHET_PREVIOUS.
+      - run: vp run --no-cache ready
+
+      # Fails a branch that weakens its own checks (new disables, skipped tests, lowered rules),
+      # compared with the same reference as the ratchet.
+      - name: Integrity
+        run: vp run --no-cache integrity
+
+      # The full config on every file, for the record: the remaining debt, without failing the job.
+      - name: Strict lint (debt report)
+        continue-on-error: true
+        run: vp run --no-cache lint:strict
+
+  test-macos:
+    name: Server tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+
+      - run: vp run --no-cache typecheck
+      - run: vp run --no-cache test
 
   plugin:
+    name: Plugin (${{ matrix.os }})
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # pnpm as devEngines pins it; the root install first: the plugin's end-to-end tests start the
+      # real Manual server.
       - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -41,16 +92,22 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
       - name: Install Linux fonts and archive tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core zip unzip
+
       - name: Cache Android native build jars
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: plugin/.cache/android-deps
           key: manual-android-deps-r8-8.9.35-rn-0.79.2-v1
+
       - run: pnpm install --frozen-lockfile
+
+      # The plugin is its own pnpm project with its own lockfile (Metro, React Native).
       - run: pnpm install --frozen-lockfile
         working-directory: plugin
+
       - run: pnpm check
         working-directory: plugin

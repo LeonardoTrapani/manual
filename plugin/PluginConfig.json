@@ -13,7 +13,5 @@
     "plugin.permission.FILE:WRITE"
   ],
   "nativeCodePackage": "/app.npk",
-  "reactPackages": [
-    "io.manual.plugin.ManualStoragePackage"
-  ]
+  "reactPackages": ["io.manual.plugin.ManualStoragePackage"]
 }

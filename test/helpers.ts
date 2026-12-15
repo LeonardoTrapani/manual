@@ -5,7 +5,12 @@ import type { AgentHost } from "../src/agentHost.ts";
 import { makeApp, type App } from "../src/app.ts";
 import { resolveConfig } from "../src/config.ts";
 import { loginT3 } from "../src/t3Auth.ts";
-import { DEFAULT_PROJECTS, startFakeT3, type FakeT3, type FakeT3Options } from "./fixtures/fakeT3Mcp.ts";
+import {
+  DEFAULT_PROJECTS,
+  startFakeT3,
+  type FakeT3,
+  type FakeT3Options,
+} from "./fixtures/fakeT3Mcp.ts";
 
 export type { FakeT3State } from "./fixtures/fakeT3Mcp.ts";
 
@@ -29,20 +34,32 @@ export interface Harness {
 }
 
 export const startHarness = async (
-  opts: { host?: "t3" | "none"; timeoutMs?: number; hostImpl?: AgentHost; t3?: Partial<FakeT3Options>; login?: boolean } = {},
+  opts: {
+    host?: "t3" | "none";
+    timeoutMs?: number;
+    hostImpl?: AgentHost;
+    t3?: Partial<FakeT3Options>;
+    login?: boolean;
+  } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
   const t3 = await startFakeT3(opts.t3);
+
   const config = resolveConfig({
     port: 0,
     dataDir: join(dir, "data"),
     projects: PROJECTS,
-    agentHost: (opts.host ?? "t3") === "t3" ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 } : { kind: "none" },
+    agentHost:
+      (opts.host ?? "t3") === "t3"
+        ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 }
+        : { kind: "none" },
     dispatch: { intervalMs: 0 },
   });
+
   const h = { dir, t3 } as Harness;
   h.login = () => {
     if (config.agentHost.kind !== "t3") throw new Error("no T3 host configured");
+
     return loginT3({
       endpoint: config.agentHost.url,
       file: config.agentHost.credentialsFile,
@@ -50,35 +67,51 @@ export const startHarness = async (
       onAuthorizationUrl: async (url) => void (await t3.browse(url)),
     });
   };
+
   if (config.agentHost.kind === "t3" && opts.login !== false) await h.login();
+
   const boot = async () => {
     h.app = makeApp(config, opts.hostImpl ? { host: opts.hostImpl } : {});
     h.url = (await h.app.listen()).url;
   };
+
   await boot();
   const { code } = h.app.store.createPairingCode();
+
   const paired = await fetch(`${h.url}/v1/pair`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ code, deviceName: "Nomad test" }),
   }).then((r) => r.json() as Promise<{ token: string }>);
+
   h.deviceToken = paired.token;
   h.agentToken = h.app.store.createAgentToken("test-agent").token;
   h.restart = async () => {
     await h.app.close();
     await boot();
   };
+
   h.close = async () => {
     await h.app.close();
     await t3.close();
     rmSync(dir, { recursive: true, force: true });
   };
+
   return h;
 };
 
 export const deviceGet = async (h: Harness, path: string) => {
-  const r = await fetch(`${h.url}${path}`, { headers: { authorization: `Bearer ${h.deviceToken}` } });
-  return { status: r.status, body: (r.headers.get("content-type")?.includes("json") ? await r.json() : new Uint8Array(await r.arrayBuffer())) as any, headers: r.headers };
+  const r = await fetch(`${h.url}${path}`, {
+    headers: { authorization: `Bearer ${h.deviceToken}` },
+  });
+
+  return {
+    status: r.status,
+    body: (r.headers.get("content-type")?.includes("json")
+      ? await r.json()
+      : new Uint8Array(await r.arrayBuffer())) as any,
+    headers: r.headers,
+  };
 };
 
 export const sendPrompt = async (
@@ -90,17 +123,22 @@ export const sendPrompt = async (
   const form = new FormData();
   form.set("meta", JSON.stringify(meta));
   form.set("image", new Blob([image], { type: "image/png" }), "lasso.png");
+
   if (extra.page) form.set("page", new Blob([extra.page], { type: "image/png" }), "page.png");
+
   if (extra.ink !== undefined) form.set("ink", JSON.stringify(extra.ink));
+
   const r = await fetch(`${h.url}/v1/device/prompts`, {
     method: "POST",
     headers: { authorization: `Bearer ${extra.token ?? h.deviceToken}` },
     body: form,
   });
+
   return { status: r.status, body: (await r.json()) as any };
 };
 
 let rpcId = 0;
+
 export const mcp = async (h: Harness, method: string, params?: unknown, token = h.agentToken) => {
   const r = await fetch(`${h.url}/mcp`, {
     method: "POST",
@@ -110,16 +148,21 @@ export const mcp = async (h: Harness, method: string, params?: unknown, token = 
       accept: "application/json, text/event-stream",
     },
     body: JSON.stringify(
-      method.startsWith("notifications/") ? { jsonrpc: "2.0", method, params } : { jsonrpc: "2.0", id: ++rpcId, method, params },
+      method.startsWith("notifications/")
+        ? { jsonrpc: "2.0", method, params }
+        : { jsonrpc: "2.0", id: ++rpcId, method, params },
     ),
   });
+
   return { status: r.status, body: r.status === 202 ? null : ((await r.json()) as any) };
 };
 
 /** Calls an MCP tool and returns { result, data } where data is the parsed first text block. */
 export const tool = async (h: Harness, name: string, args: Record<string, unknown>) => {
   const r = await mcp(h, "tools/call", { name, arguments: args });
+
   if (r.body.error) throw new Error(`rpc error ${JSON.stringify(r.body.error)}`);
   const result = r.body.result;
+
   return { result, data: JSON.parse(result.content[0].text) };
 };

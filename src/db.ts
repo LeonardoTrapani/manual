@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
-export type Row = Record<string, SQLInputValue>;
+type Row = Record<string, SQLInputValue>;
 
 const MIGRATIONS: readonly string[] = [
   `
@@ -161,9 +161,13 @@ export const openDb = (dataDir: string): Db => {
   const raw = new DatabaseSync(join(dataDir, "manual.sqlite"));
   raw.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   raw.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
-  const current = (raw.prepare("SELECT max(version) AS v FROM schema_version").get()?.v as number | null) ?? 0;
+
+  const current =
+    (raw.prepare("SELECT max(version) AS v FROM schema_version").get()?.v as number | null) ?? 0;
+
   for (let i = current; i < MIGRATIONS.length; i++) {
     raw.exec("BEGIN IMMEDIATE");
+
     try {
       raw.exec(MIGRATIONS[i]!);
       raw.prepare("INSERT INTO schema_version (version) VALUES (?)").run(i + 1);
@@ -173,19 +177,24 @@ export const openDb = (dataDir: string): Db => {
       throw e;
     }
   }
+
   let depth = 0;
+
   const db: Db = {
     raw,
     all: <T>(sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).all(...params) as T[],
-    get: <T>(sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).get(...params) as T | undefined,
+    get: <T>(sql: string, ...params: SQLInputValue[]) =>
+      raw.prepare(sql).get(...params) as T | undefined,
     run: (sql, ...params) => raw.prepare(sql).run(...params),
     tx: (fn) => {
       if (depth > 0) return fn();
       raw.exec("BEGIN IMMEDIATE");
       depth++;
+
       try {
         const out = fn();
         raw.exec("COMMIT");
+
         return out;
       } catch (e) {
         raw.exec("ROLLBACK");
@@ -196,5 +205,6 @@ export const openDb = (dataDir: string): Db => {
     },
     close: () => raw.close(),
   };
+
   return db;
 };

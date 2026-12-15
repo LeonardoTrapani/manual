@@ -1,4 +1,4 @@
-import { NativeModules } from 'react-native';
+import { NativeModules } from "react-native";
 import {
   FileUtils,
   PluginCommAPI,
@@ -6,7 +6,7 @@ import {
   PluginFileAPI,
   PluginManager,
   PluginNoteAPI,
-} from 'sn-plugin-lib';
+} from "sn-plugin-lib";
 import type {
   DrawableStrokePayload,
   NativeHttpBridge,
@@ -17,8 +17,8 @@ import type {
   SdkLassoPreview,
   SdkRect,
   SupernoteHostBridge,
-} from '../core/types';
-import { hostActionQueue } from '../bridge/eventBus';
+} from "../core/types";
+import { hostActionQueue } from "../bridge/eventBus";
 
 let listenersAttached = false;
 
@@ -34,11 +34,12 @@ export function attachSupernoteListeners(): void {
   if (listenersAttached) {
     return;
   }
+
   listenersAttached = true;
 
   PluginManager.registerButtonListener({
     onButtonPress(event: { id?: number }) {
-      if (typeof event?.id === 'number') {
+      if (typeof event?.id === "number") {
         hostActionQueue.pushButton(event.id);
       }
     },
@@ -53,11 +54,12 @@ export function attachSupernoteListeners(): void {
   PluginManager.registerPluginLifeListener({
     onMsg(msg: unknown) {
       const state =
-        typeof msg === 'number'
+        typeof msg === "number"
           ? msg
-          : typeof (msg as { state?: unknown })?.state === 'number'
-            ? ((msg as { state: number }).state)
+          : typeof (msg as { state?: unknown })?.state === "number"
+            ? (msg as { state: number }).state
             : -1;
+
       if (state >= 0) {
         hostActionQueue.pushLifeState(state);
       }
@@ -66,10 +68,11 @@ export function attachSupernoteListeners(): void {
 }
 
 function asApiResponse<T>(raw: unknown): SdkApiResponse<T> {
-  if (raw && typeof raw === 'object' && 'success' in raw) {
+  if (raw && typeof raw === "object" && "success" in raw) {
     return raw as SdkApiResponse<T>;
   }
-  return { success: false, error: { code: -1, message: 'Risposta SDK non valida' } };
+
+  return { success: false, error: { code: -1, message: "Risposta SDK non valida" } };
 }
 
 export function createSupernoteHostBridge(): SupernoteHostBridge {
@@ -85,9 +88,12 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
     getNoteTotalPageNum: async (notePath) =>
       asApiResponse<number>(await PluginFileAPI.getNoteTotalPageNum(notePath)),
     getPageSize: async (notePath, page) =>
-      asApiResponse<{ width: number; height: number }>(await PluginFileAPI.getPageSize(notePath, page)),
+      asApiResponse<{ width: number; height: number }>(
+        await PluginFileAPI.getPageSize(notePath, page),
+      ),
     saveCurrentNote: async () => asApiResponse<boolean>(await PluginNoteAPI.saveCurrentNote()),
-    generateNotePng: async (params) => asApiResponse<boolean>(await PluginFileAPI.generateNotePng(params)),
+    generateNotePng: async (params) =>
+      asApiResponse<boolean>(await PluginFileAPI.generateNotePng(params)),
     generateCurrentDocImage: async (page, pngPath, size, type) =>
       asApiResponse<boolean>(await PluginDocAPI.generateCurrentDocImage(page, pngPath, size, type)),
     getElements: async (page, notePath) =>
@@ -99,8 +105,10 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
       asApiResponse<SdkLassoPreview>(await PluginCommAPI.generateLassoPreview(imagePath)),
     getLassoRect: async () => asApiResponse<SdkRect>(await PluginCommAPI.getLassoRect()),
     createNote: async (params) => asApiResponse<boolean>(await PluginFileAPI.createNote(params)),
-    insertNotePage: async (params) => asApiResponse<boolean>(await PluginFileAPI.insertNotePage(params)),
-    openFile: async (filePath, page) => asApiResponse<boolean>(await PluginFileAPI.openFile(filePath, page)),
+    insertNotePage: async (params) =>
+      asApiResponse<boolean>(await PluginFileAPI.insertNotePage(params)),
+    openFile: async (filePath, page) =>
+      asApiResponse<boolean>(await PluginFileAPI.openFile(filePath, page)),
     exists: (filePath) => FileUtils.exists(filePath),
     makeDir: (dirPath) => FileUtils.makeDir(dirPath),
   };
@@ -131,7 +139,7 @@ interface RawNativeStorageModule {
     relPath: string,
   ): Promise<{ path: string; width: number; height: number; byteLength: number }>;
   requestJson(
-    method: 'GET' | 'POST',
+    method: "GET" | "POST",
     url: string,
     expectedOrigin: string,
     bearerToken: string | null,
@@ -175,11 +183,13 @@ interface RawNativeStorageModule {
 
 function requireNativeModule(): RawNativeStorageModule {
   const mod = NativeModules.ManualNativeStorage as RawNativeStorageModule | undefined;
+
   if (!mod) {
     throw new Error(
-      'Modulo nativo ManualNativeStorage non caricato. Verifica app.npk e reactPackages in PluginConfig.json.',
+      "Modulo nativo ManualNativeStorage non caricato. Verifica app.npk e reactPackages in PluginConfig.json.",
     );
   }
+
   return mod;
 }
 
