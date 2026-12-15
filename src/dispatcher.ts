@@ -81,9 +81,11 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
   /**
    * `replay`: the failed call re-sent an earlier, unconfirmed write, which may
    * still have been applied, so it stays unconfirmed whatever this call says.
+   * `counted`: the failed call was a write already counted as an attempt
+   * (`attempt`/`replayAttempt`); an operator wait gives that count back.
    * `d.attempts + 1` is the attempt count including the call that just failed.
    */
-  const hostFailure = (d: DeliveryRow, e: HostError, replay = false) => {
+  const hostFailure = (d: DeliveryRow, e: HostError, { replay = false, counted = false }: { replay?: boolean; counted?: boolean } = {}) => {
     log(d, e);
     if (e.ambiguous) {
       if (d.attempts + 1 >= MAX_ATTEMPTS) {
@@ -96,7 +98,8 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
     } else if (e.code === "thread_not_sendable") {
       store.setDelivery(d.id, "failed", { reason: "thread_not_sendable", unconfirmed: replay });
     } else if (OPERATOR_WAIT.has(e.code)) {
-      store.setDelivery(d.id, "held", { reason: e.code, nextAt: recheck(), unconfirmed: replay });
+      // Waiting on the operator is not an attempt: rechecks never use up MAX_ATTEMPTS.
+      store.setDelivery(d.id, "held", { reason: e.code, nextAt: recheck(), unconfirmed: replay, refundAttempt: counted });
     } else if (d.attempts + 1 >= MAX_ATTEMPTS) {
       store.setDelivery(d.id, "failed", { reason: replay ? "delivery_unconfirmed" : e.code, unconfirmed: replay });
     } else {
@@ -110,9 +113,10 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
   /**
    * A write may have reached T3 without a confirmed result (lost reply, timeout,
    * crash). Under the same credential the stored clientRequestId makes a replay
-   * exact: T3 answers from its receipt or applies the write once, so it is
-   * replayed even when the agent has read the notes meanwhile (the receipt of a
-   * launch names the thread to bind). Under another credential T3 does not know
+   * exact: T3 answers from its receipt or applies the write once, so a launch is
+   * replayed even when the agent has read the notes meanwhile (its receipt names
+   * the thread to bind); a send to a bound thread then has nothing left to wake
+   * the agent for and closes as `already_read`. Under another credential T3 does not know
    * the key, so only evidence decides:
    * - send: the delivery marker in the bound thread (delivered) or a thread
    *   exactly as in the pre-send snapshot (not delivered);
@@ -165,7 +169,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
       if (threadId) {
         const r = yield* Effect.result(host.send({ threadId, message: sendMessage(session.id, d.id), requestKey: d.request_key, namespace }));
         if (Result.isFailure(r)) {
-          hostFailure(d, r.failure, replay);
+          hostFailure(d, r.failure, { replay, counted: true });
           return false;
         }
         const sent = store.markSent(d, null, r.success.raw);
@@ -176,7 +180,7 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         host.start({ project: project.t3Project, title: session.title, message: startMessage(session.id, project.label, d.id), requestKey: d.request_key, namespace }),
       );
       if (Result.isFailure(r)) {
-        hostFailure(d, r.failure, replay);
+        hostFailure(d, r.failure, { replay, counted: true });
         return false;
       }
       if (r.success.projectId !== null && r.success.projectId !== project.t3Project) {
@@ -212,10 +216,15 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         if (done.success === "sent" || done.success === "stop") return false;
         if (done.success === "replay") {
           if (threadId) {
+            if (store.unreadCount(session.id) === 0) {
+              // The agent read everything since: a replayed send would be an empty wake-up.
+              store.setDelivery(d.id, "sent", { reason: "already_read", unconfirmed: false });
+              return false;
+            }
             // Same key, same thread, but check it is still a sendable thread of the allowlisted project.
             const st = yield* Effect.result(host.status(threadId));
             if (Result.isFailure(st)) {
-              hostFailure(d, st.failure, true);
+              hostFailure(d, st.failure, { replay: true });
               return false;
             }
             if (st.success.readOnly || st.success.archived || st.success.projectId !== project.t3Project) {
@@ -338,7 +347,12 @@ export const recoverSession = (store: Store, host: AgentHost, input: { readonly 
     const project = store.project(session.project_key);
     if (!project) return yield* Effect.fail(new Error(`Project ${session.project_key} is not configured`));
     if (session.thread_id !== null) return yield* Effect.fail(new Error(`Session ${input.sessionId} is already bound to a thread`));
-    if (input.threadId === null) return { status: "relaunch", wakeScheduled: store.recoverSession(session.id, null).wakeScheduled } as RecoverResult;
+    // Checked before any T3 call, and again in the store transaction that applies the decision.
+    const refusal = store.recoverRefusal(session.id);
+    if (refusal) return yield* Effect.fail(refusal);
+    const apply = (threadId: string | null) =>
+      Effect.try({ try: () => store.recoverSession(session.id, threadId), catch: (e) => (e instanceof Error ? e : new Error(String(e))) });
+    if (input.threadId === null) return { status: "relaunch", wakeScheduled: (yield* apply(null)).wakeScheduled } as RecoverResult;
     const threadId = input.threadId;
     if (!THREAD_ID.test(threadId)) return yield* Effect.fail(new Error("Not a thread id"));
     const thread = yield* host.getThread(project.t3Project, threadId);
@@ -352,5 +366,5 @@ export const recoverSession = (store: Store, host: AgentHost, input: { readonly 
       }
     }
     if (!marked) return yield* Effect.fail(new Error(`Thread ${threadId} carries no wake-up of session ${session.id}; nothing was bound`));
-    return { status: "bound", threadId, wakeScheduled: store.recoverSession(session.id, threadId).wakeScheduled } as RecoverResult;
+    return { status: "bound", threadId, wakeScheduled: (yield* apply(threadId)).wakeScheduled } as RecoverResult;
   });

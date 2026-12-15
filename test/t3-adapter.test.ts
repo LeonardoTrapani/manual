@@ -396,6 +396,40 @@ describe("T3 MCP adapter (t3_thread_launch / send / read / list over streamable 
     }
   });
 
+  it("a dropped socket (ECONNRESET, UND_ERR_SOCKET) is host_unavailable: definite before the tool call, ambiguous once the write went out", async () => {
+    const ns = await ok(host.namespace());
+    /** Drops the connection on the next request carrying this JSON-RPC method, like a pooled socket T3 had closed. */
+    let drop: { method: "initialize" | "tools/call"; code: string } | null = null;
+    const dropping: typeof fetch = async (input, init) => {
+      const d = drop;
+      if (d && typeof init?.body === "string" && init.body.includes(`"method":"${d.method}"`)) {
+        drop = null;
+        // During the tool call T3 reads and applies the request; only the reply is lost.
+        if (d.method === "tools/call") await (await fetch(input, init)).arrayBuffer();
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("other side closed"), { code: d.code }) });
+      }
+      return fetch(input, init);
+    };
+    const flaky = makeT3Host(config, { fetch: dropping });
+    const texts = (text: string) => t3.read().threads["thread-1"]!.messages.filter((m) => m.text === text).length;
+    for (const code of ["ECONNRESET", "UND_ERR_SOCKET"]) {
+      t3.write((s) => (s.threads["thread-1"]!.status = "completed"));
+      const sends = toolCalls(t3, "t3_thread_send").length;
+      drop = { method: "initialize", code };
+      const pre = await fail(flaky.send({ threadId: "thread-1", message: `pre ${code}`, requestKey: `manual:dlv_pre_${code}`, namespace: ns }));
+      assert.deepEqual([pre.code, pre.ambiguous], ["host_unavailable", false], `${code} before the tool call`);
+      assert.equal(drop, null, "the drop happened");
+      assert.equal(toolCalls(t3, "t3_thread_send").length, sends, "nothing reached T3");
+      assert.equal(texts(`pre ${code}`), 0);
+
+      drop = { method: "tools/call", code };
+      const mid = await fail(flaky.send({ threadId: "thread-1", message: `mid ${code}`, requestKey: `manual:dlv_mid_${code}`, namespace: ns }));
+      assert.deepEqual([mid.code, mid.ambiguous], ["host_unavailable", true], `${code} during the write`);
+      assert.equal(drop, null);
+      assert.equal(texts(`mid ${code}`), 1, "the write was in fact applied");
+    }
+  });
+
   it("t3-check: read-only report of tools, scopes and configured project ids", async () => {
     const before = t3.read().calls.filter((c) => c.tool === "t3_thread_send" || c.tool === "t3_thread_launch").length;
     const report = await checkT3(config, ["proj-locus", "proj-missing"]);

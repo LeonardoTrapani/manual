@@ -612,8 +612,13 @@ export const makeStore = (db: Db, config: AppConfig) => {
         for (const r of unread) db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
         for (const s of sessions) {
           db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
-          // A wake-up still in flight was answered early: markSent must not re-arm wake_pending for it.
-          db.run("UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND state = 'dispatching'", t, s);
+          // A wake-up still in flight (or written, then held for reconciliation) was answered early:
+          // markSent must not re-arm wake_pending for it.
+          db.run(
+            "UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND (state = 'dispatching' OR (state = 'held' AND unconfirmed = 1))",
+            t,
+            s,
+          );
           const left = db.get<{ n: number }>(
             "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
             s,
@@ -920,6 +925,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
       attempt?: boolean;
       /** Counts a replay of an unconfirmed write as an attempt, keeping its receipt window. */
       replayAttempt?: boolean;
+      /** Gives back the attempt counted for a write that was refused pending the operator. */
+      refundAttempt?: boolean;
       hostResult?: unknown;
       fingerprint?: string | null;
       /** Namespace the write about to be made (or replayed) runs under. */
@@ -931,7 +938,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   ) => {
     db.run(
       `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
-         attempts = attempts + ?, host_result = coalesce(?, host_result),
+         attempts = max(0, attempts + ? - ?), host_result = coalesce(?, host_result),
          consumed_at = CASE WHEN ? THEN NULL ELSE consumed_at END,
          fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
          request_namespace = coalesce(?, request_namespace),
@@ -942,6 +949,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       fields.reason ?? null,
       fields.nextAt ?? null,
       fields.attempt || fields.replayAttempt ? 1 : 0,
+      fields.refundAttempt ? 1 : 0,
       fields.hostResult === undefined ? null : JSON.stringify(fields.hostResult),
       // A new attempt starts a new receipt window.
       fields.attempt ? 1 : 0,
@@ -1014,6 +1022,33 @@ export const makeStore = (db: Db, config: AppConfig) => {
     db.all<{ id: string }>("SELECT id FROM deliveries WHERE session_id = ? ORDER BY created_at, rowid", sessionId).map((r) => r.id);
 
   /**
+   * Why `manual recover` must not touch a session now, or null. Only a session
+   * whose launch was left unconfirmed (launch_blocked) and that has no wake-up
+   * in progress can be settled: otherwise the operator's decision could race a
+   * delivery that is still binding or launching.
+   */
+  const recoverRefusal = (sessionId: string): AppError | null => {
+    const s = getSessionRow(sessionId);
+    if (!s) return new AppError({ status: 404, code: "not_found", message: "Session not found" });
+    if (s.thread_id !== null) return new AppError({ status: 409, code: "session_bound", message: `Session ${sessionId} is already bound to a thread` });
+    if (s.launch_blocked !== 1) {
+      return new AppError({ status: 409, code: "nothing_to_recover", message: `Session ${sessionId} has no unconfirmed launch to recover; nothing was changed` });
+    }
+    const open = db.get<{ state: string }>(
+      "SELECT state FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
+      sessionId,
+    );
+    if (open) {
+      return new AppError({
+        status: 409,
+        code: "delivery_in_progress",
+        message: `Session ${sessionId} has a wake-up in progress (${open.state}); nothing was changed. Retry once it has ended.`,
+      });
+    }
+    return null;
+  };
+
+  /**
    * Operator recovery of a session whose launch was not confirmed (`manual recover`).
    * `threadId`: bind the thread the caller verified in T3; null: the operator
    * checked T3 and there is no such thread, so launching again is allowed.
@@ -1021,8 +1056,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
    */
   const recoverSession = (sessionId: string, threadId: string | null) =>
     db.tx(() => {
-      const s = getSessionRow(sessionId) ?? notFound("Session");
-      if (s.thread_id !== null) throw new AppError({ status: 409, code: "session_bound", message: `Session ${sessionId} is already bound to a thread` });
+      const refusal = recoverRefusal(sessionId);
+      if (refusal) throw refusal;
       if (threadId !== null) {
         const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ?", threadId);
         if (other) throw new AppError({ status: 409, code: "thread_already_bound", message: `Thread ${threadId} belongs to session ${other.id}` });
@@ -1072,6 +1107,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
     getDelivery,
     sessionDeliveryIds,
     recoverSession,
+    recoverRefusal,
   };
 };
 

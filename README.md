@@ -268,7 +268,8 @@ uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
   `manual-delivery:` markers (a title alone is refused); unarchive it first if
   needed. If you are sure there is none: `pnpm cli recover <sessionId>
   --relaunch` allows one new launch. Either way the kept notes go out at the
-  next pass. The notes can also be read at any time from any thread with
+  next pass. `recover` refuses (409, nothing changed) a session whose launch
+  is not blocked or that still has a wake-up pending, in flight or held. The notes can also be read at any time from any thread with
   `manual_annotations {sessionId}`.
 - Manual polls T3 instead of subscribing to events: it only asks about
   deliveries that are due, and T3's MCP events keep their milestones in memory

@@ -35,8 +35,16 @@ describe("manual install-skill", () => {
   });
 
   it("the skill triggers only on the structured wake-up or an explicit request", () => {
-    const description = /^description: (.*)$/m.exec(SKILL)![1]!;
-    assert.match(description, /manual-wake: v1/);
+    // The value contains ": " (manual-wake: v1), so it must be a quoted scalar: a JSON
+    // string on one line is a valid YAML double-quoted scalar.
+    const frontmatter = /^---\n([\s\S]*?)\n---\n/.exec(SKILL)![1]!;
+    assert.deepEqual(frontmatter.split("\n").map((l) => l.split(":")[0]), ["name", "description"], "two single-line keys");
+    const raw = /^description: (.*)$/m.exec(frontmatter)![1]!;
+    assert.ok(raw.startsWith('"') && raw.endsWith('"'), "the description is a double-quoted scalar");
+    const description = JSON.parse(raw) as string;
+    assert.equal(typeof description, "string");
+    assert.match(description, /"manual-wake: v1"/);
+    assert.match(description, /"manual-session:"/);
     assert.match(description, /explicitly asks/);
     assert.match(description, /Do not use it because a message merely mentions the Nomad/);
     assert.match(SKILL, /t3_thread_configure/);
