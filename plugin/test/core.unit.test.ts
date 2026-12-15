@@ -996,6 +996,12 @@ public class GuardCheck {
     trustedExt.mkdirs();
     outsideDir.mkdirs();
 
+    // Loss of the private directory must reach the bridge as a retryable I/O failure.
+    try {
+      PathGuard.resolveExpectedPluginDataRoot(null, PathGuard.PLUGIN_ID);
+      throw new AssertionError("Unavailable private directory accepted");
+    } catch (java.io.IOException expected) {}
+
     // 2. Context.getFilesDir() + plugins + pluginID + data
     File trustedPrivate = PathGuard.resolveExpectedPluginDataRoot(filesDir, PathGuard.PLUGIN_ID);
     File expectedData = new File(pluginDir, "data").getCanonicalFile();
