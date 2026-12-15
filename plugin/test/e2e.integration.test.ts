@@ -158,11 +158,19 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const images = result.content.filter((c: { type: string }) => c.type === 'image');
     assert.equal(images.length, 1);
 
-    // Repeat send on the same bound blank page skips project picker and reuses the same session
+    // Repeat send on a bound free .note asks visible destination confirmation (no silent auto-send,
+    // protecting against page insert/delete/move/reorder), and confirming "Continua" reuses the same session!
     h.t3.write((s) => {
       for (const t of Object.values(s.threads)) t.status = 'completed';
     });
-    const followUpBlank = await controller.sendGesture('page');
+    const confirmFree = await controller.sendGesture('page');
+    assert.equal(confirmFree.outcome, 'needs_project');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.projectKey, 'locus');
+    const followUpBlank = await controller.sendGesture('page', {
+      continueBinding: true,
+      expectedSlotKey: controller.getSnapshot().pendingProjectPick?.context.slotKey,
+      expectedPageKey: controller.getSnapshot().pendingProjectPick?.existingBinding?.pageKey,
+    });
     assert.equal(followUpBlank.outcome, 'sent');
     assert.equal(followUpBlank.prompt!.sessionId, sessionId);
     // Mark that follow-up seen so it doesn't interfere with round 2 assertions
@@ -213,6 +221,18 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
       assert.equal(tileImg.width, 1404);
       assert.equal(tileImg.height, 1872);
     }
+
+    // Verify multi-page tall section keeps one-tap Invia on page 1 (second page) in the same thread!
+    host.currentFilePath = openedTall.notePath;
+    host.currentPage = 1;
+    h.t3.write((s) => {
+      for (const t of Object.values(s.threads)) t.status = 'completed';
+    });
+    const tallPage2Send = await controller.sendGesture('page');
+    assert.equal(tallPage2Send.outcome, 'sent', 'multi-page section note page 2 keeps one-tap Invia');
+    assert.equal(tallPage2Send.prompt!.sessionId, sessionId);
+    assert.equal(tallPage2Send.prompt!.sectionId, 'expenses');
+    await tool(h, 'manual_annotations', { sessionId });
 
     // Open Total section for round 2 annotation
     const openedTotal = await controller.openSectionForAnnotation({
@@ -313,6 +333,17 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     assert.deepEqual(ann2.page, { fileKind: 'NOTE', page: 0, width: 1404, height: 1872 });
     const imgs2 = result.content.filter((c: { type: string }) => c.type === 'image');
     assert.equal(imgs2.length, 2, 'lasso PNG + full page context PNG');
+
+    // Verify one-tap resend from the same unaltered dedicated section note stays in the exact same thread!
+    h.t3.write((s) => {
+      for (const t of Object.values(s.threads)) t.status = 'completed';
+    });
+    const resendSection = await reloaded.sendGesture('page');
+    assert.equal(resendSection.outcome, 'sent', 'unaltered dedicated section note keeps one-tap Invia');
+    assert.equal(resendSection.prompt!.sessionId, sessionId, 'section resend stays in same thread');
+    assert.equal(resendSection.prompt!.documentId, documentId);
+    assert.equal(resendSection.prompt!.sectionId, 'total');
+    await tool(h, 'manual_annotations', { sessionId });
 
     // Agent publishes rev 2 resolving prompt2
     const src = await tool(h, 'manual_list', { documentId });
@@ -497,8 +528,8 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const p1 = controller.pollOnce();
     // Second overlapping poll tick while first is in flight
     const p2 = controller.pollOnce();
-    // User triggers a second gesture while poll is still flushing item 1!
-    const g2 = controller.sendGesture('page');
+    // User triggers a second confirmed gesture while poll is still flushing item 1!
+    const g2 = controller.sendGesture('page', { continueBinding: true });
 
     // Release slow network gate so everything completes cleanly in serialized order
     await new Promise((r) => setTimeout(r, 25));
@@ -614,11 +645,201 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     await controller.dismissOutboxItem(snap.outbox[0]!.id);
     assert.equal(controller.getSnapshot().outbox.length, 0);
 
-    // Revoke new device token -> sendGesture must pause & mark auth.revoked
+    // Revoke new device token -> sendGesture must pause, mark auth.revoked, and clearly instruct
+    // in Italian to re-pair and re-send from the original sheet (old queue is never transferred).
     h.app.store.revokeCredential(newAuth.deviceId);
     const revokedAttempt = await controller.sendGesture('page', { projectKey: 'atlas' });
     assert.equal(revokedAttempt.outcome, 'auth_required');
+    assert.match(revokedAttempt.message, /reinvia dal foglio originale/i);
+    assert.match(revokedAttempt.message, /vecchia coda resta bloccata/i);
     assert.equal(controller.getSnapshot().auth?.revoked, true);
+    assert.equal(controller.getSnapshot().outbox.length, 1);
+    assert.equal(controller.getSnapshot().outbox[0]!.state, 'auth_required');
+    assert.match(controller.getSnapshot().outbox[0]!.lastError ?? '', /reinvia dal foglio originale/i);
+
+    // Re-pairing after 401 ALWAYS mints a new deviceId: old outbox item MUST stay blocked
+    // (never auto-transferred to the new account) with clear Italian guidance!
+    const { code: codeAfterRevoke } = h.app.store.createPairingCode();
+    const repairedAuth = await controller.pairDevice(h.url, codeAfterRevoke, 'Nomad After Revoke');
+    assert.notEqual(repairedAuth.deviceId, newAuth.deviceId);
+    const afterRepairSnap = controller.getSnapshot();
+    assert.equal(afterRepairSnap.outbox.length, 1);
+    assert.equal(afterRepairSnap.outbox[0]!.state, 'blocked_origin_mismatch');
+    assert.match(afterRepairSnap.outbox[0]!.lastError ?? '', /reinvia dal foglio originale/i);
+    await controller.flushOutbox(true);
+    assert.equal(
+      controller.getSnapshot().outbox.length,
+      1,
+      'blocked item from revoked pairing must NEVER be transmitted to the new account',
+    );
+    await controller.dismissOutboxItem(afterRepairSnap.outbox[0]!.id);
+    assert.equal(controller.getSnapshot().outbox.length, 0);
+  });
+
+  it('P1: protects free notebook insert at index 0, equal-page-count reorder, offline retry isolation, and altered section notes', async () => {
+    // 1. Free notebook bound at page 0 to project A ("locus") with 1 page
+    const freeBook = join(storage.externalStorageDir, 'Note', 'MultiProjectBook.note');
+    host.currentFilePath = freeBook;
+    host.currentPage = 0;
+    host.noteTotalPagesByPath[freeBook] = 1;
+
+    const firstPick = await controller.sendGesture('page');
+    assert.equal(firstPick.outcome, 'needs_project');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.reason, 'unbound');
+
+    const sentA = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(sentA.outcome, 'sent');
+    const sessionA = sentA.prompt!.sessionId;
+    const pageKeyA = controller.getSnapshot().activePage!.pageKey;
+    assert.ok(pageKeyA && /^pk_[a-f0-9]{32}$/.test(pageKeyA));
+
+    // 2. Insert a brand-new blank page at index 0 (old page 0 shifts to index 1, totalPages becomes 2).
+    // Tapping Invia MUST NOT auto-send to A; user chooses project B ("atlas") and gets a fresh opaque pageKey
+    // with ZERO 409 page_project_conflict!
+    host.noteTotalPagesByPath[freeBook] = 2;
+    const afterInsert = await controller.sendGesture('page');
+    assert.equal(afterInsert.outcome, 'needs_project', 'must NOT auto-send to project A after insert at index 0');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.reason, 'structure_changed');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.projectKey, 'locus');
+
+    const sentB = await controller.sendGesture('page', {
+      projectKey: 'atlas',
+      expectedSlotKey: controller.getSnapshot().pendingProjectPick?.context.slotKey,
+    });
+    assert.equal(sentB.outcome, 'sent', 'choosing B on inserted page 0 must succeed without 409 page_project_conflict');
+    const sessionB = sentB.prompt!.sessionId;
+    const pageKeyB = controller.getSnapshot().activePage!.pageKey;
+    assert.notEqual(sessionB, sessionA, 'project B must start its own session');
+    assert.notEqual(pageKeyB, pageKeyA, 'project B must use a brand-new opaque pageKey');
+
+    // 3. Reorder at equal page count (totalPages remains 2): tapping Invia STILL prompts visibly!
+    const afterReorder = await controller.sendGesture('page');
+    assert.equal(afterReorder.outcome, 'needs_project', 'equal-page-count reorder must still confirm visibly');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.reason, 'confirm_free_page');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.projectKey, 'atlas');
+
+    // Confirming "Continua nel progetto B" stays on sessionB with pageKeyB
+    const continuedB = await controller.sendGesture('page', {
+      continueBinding: true,
+      expectedSlotKey: controller.getSnapshot().pendingProjectPick?.context.slotKey,
+      expectedPageKey: pageKeyB!,
+    });
+    assert.equal(continuedB.outcome, 'sent');
+    assert.equal(continuedB.prompt!.sessionId, sessionB);
+
+    // 3b. Simulate local binding eviction on freeBook page 0: missing binding must ask for project
+    // and generate a fresh random pageKey (never reusing an old server-bound key / zero 409 conflict!)
+    const stateFilePath = join(storage.privateRoot, 'state', 'manual-state.json');
+    const persisted = JSON.parse(readFileSync(stateFilePath, 'utf8')) as {
+      bindings: Record<string, { pageKey: string }>;
+    };
+    const slotOfFreeBook0 = controller.getSnapshot().activePage!.slotKey;
+    delete persisted.bindings[slotOfFreeBook0];
+    writeFileSync(stateFilePath, JSON.stringify(persisted), 'utf8');
+    const afterEvictCtrl = new ManualController(host, storage, api);
+    await afterEvictCtrl.init();
+    const evictPick = await afterEvictCtrl.sendGesture('page');
+    assert.equal(evictPick.outcome, 'needs_project');
+    assert.equal(afterEvictCtrl.getSnapshot().pendingProjectPick?.reason, 'unbound');
+    const evictSent = await afterEvictCtrl.sendGesture('page', {
+      projectKey: 'locus',
+      expectedSlotKey: slotOfFreeBook0,
+    });
+    assert.equal(evictSent.outcome, 'sent', 'after eviction, picking another project must not hit 409');
+    assert.notEqual(afterEvictCtrl.getSnapshot().activePage?.pageKey, pageKeyB);
+    assert.notEqual(afterEvictCtrl.getSnapshot().activePage?.pageKey, pageKeyA);
+    controller = afterEvictCtrl;
+
+    // 4. Unchanged offline retry ("retry invariato") binds its sessionId cleanly
+    const retryNote = join(storage.externalStorageDir, 'Note', 'OfflineRetryUnchanged.note');
+    host.currentFilePath = retryNote;
+    host.currentPage = 0;
+    host.noteTotalPagesByPath[retryNote] = 1;
+    simulateOffline = true;
+    const queuedUnchanged = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(queuedUnchanged.outcome, 'queued_offline');
+    const unchangedPageKey = queuedUnchanged.outboxItem!.meta.target.pageKey;
+    simulateOffline = false;
+    await controller.flushOutbox(true);
+    await controller.refreshActivePage();
+    assert.equal(controller.getSnapshot().activePage?.pageKey, unchangedPageKey);
+    assert.ok(controller.getSnapshot().activePage?.binding?.sessionId, 'unchanged retry attaches sessionId');
+
+    // 5. Old offline retry MUST NOT re-bind slot 0 after user inserted a page and chose project B
+    const raceBook = join(storage.externalStorageDir, 'Note', 'OfflineInsertRace.note');
+    host.currentFilePath = raceBook;
+    host.currentPage = 0;
+    host.noteTotalPagesByPath[raceBook] = 1;
+    simulateOffline = true;
+    const queuedRaceA = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(queuedRaceA.outcome, 'queued_offline');
+    const raceKeyA = queuedRaceA.outboxItem!.meta.target.pageKey;
+
+    // While still offline, user inserts a page at index 0 and sends new page 0 to project B
+    host.noteTotalPagesByPath[raceBook] = 2;
+    const racePick = await controller.sendGesture('page');
+    assert.equal(racePick.outcome, 'needs_project');
+    const queuedRaceB = await controller.sendGesture('page', {
+      projectKey: 'atlas',
+      expectedSlotKey: controller.getSnapshot().pendingProjectPick?.context.slotKey,
+    });
+    assert.equal(queuedRaceB.outcome, 'queued_offline');
+    const raceKeyB = queuedRaceB.outboxItem!.meta.target.pageKey;
+    assert.notEqual(raceKeyB, raceKeyA);
+
+    // Reconnect & flush both items: A succeeds on A's session without clobbering slot 0 (which stays bound to B)!
+    simulateOffline = false;
+    await controller.flushOutbox(true);
+    await controller.refreshActivePage();
+    const raceBinding = controller.getSnapshot().activePage?.binding;
+    assert.equal(raceBinding?.pageKey, raceKeyB, 'old retry for A must not overwrite slot 0 binding for B');
+    assert.equal(raceBinding?.projectKey, 'atlas');
+    const promptRaceA = controller
+      .getSnapshot()
+      .activePrompts.find((p) => p.clientId === queuedRaceA.outboxItem!.clientId);
+    const promptRaceB = controller
+      .getSnapshot()
+      .activePrompts.find((p) => p.clientId === queuedRaceB.outboxItem!.clientId);
+    assert.ok(promptRaceA && promptRaceB);
+    assert.notEqual(promptRaceA!.sessionId, promptRaceB!.sessionId);
+    assert.equal(raceBinding?.sessionId, promptRaceB!.sessionId);
+
+    // 6. Dedicated Manual section note: unaltered keeps one-tap & same thread; altered structure blocks auto-send
+    const pubSec = await tool(h, 'manual_publish', {
+      sessionId: sessionA,
+      title: 'Piano Verifica Struttura',
+      sections: [
+        { id: 'overview', title: 'Panoramica', body: 'Contenuto breve per verifica struttura.' },
+      ],
+    });
+    const secDocId = pubSec.data.documentId;
+    const openedSec = await controller.openSectionForAnnotation({
+      documentId: secDocId,
+      revision: 1,
+      sectionId: 'overview',
+    });
+    assert.equal(openedSec.pageCount, 1);
+
+    // Unaltered dedicated section note: one-tap Invia sends directly to sessionA!
+    const oneTapSec = await controller.sendGesture('page');
+    assert.equal(oneTapSec.outcome, 'sent');
+    assert.equal(oneTapSec.prompt!.sessionId, sessionA);
+
+    // Alter section note structure (user inserts an extra page -> totalPages becomes 2 != 1):
+    // one-tap MUST stop and require visible confirmation, and reopening must NOT reuse the altered note!
+    host.noteTotalPagesByPath[openedSec.notePath] = 2;
+    const alteredSec = await controller.sendGesture('page');
+    assert.equal(alteredSec.outcome, 'needs_project', 'altered section note must not auto-send');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.reason, 'structure_changed');
+    assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.mode, 'section');
+
+    const reopenedFresh = await controller.openSectionForAnnotation({
+      documentId: secDocId,
+      revision: 1,
+      sectionId: 'overview',
+    });
+    assert.equal(reopenedFresh.reusedExisting, false, 'altered section note must not be reused');
+    assert.notEqual(reopenedFresh.notePath, openedSec.notePath);
   });
 
   it('surfaces real server held host_auth_required with computer t3-login / t3-check guidance', async () => {

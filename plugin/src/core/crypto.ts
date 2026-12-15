@@ -129,12 +129,48 @@ export function normalizeDevicePath(filePath: string): string {
 }
 
 /**
- * Produces an opaque, path-free pageKey accepted by Manual's server protocol:
- * matches /^[A-Za-z0-9_-]{1,128}$/.
+ * Produces a deterministic, path-free local lookup key for a (filePath, page) slot
+ * inside Manual's local binding index.
+ *
+ * Never sent to the server as target.pageKey: page indices on free Supernote notebooks
+ * shift on insert/delete/move/reorder, so every server association uses generatePageKey().
  */
-export function computePageKey(filePath: string, page: number): string {
+export function computePageSlotKey(filePath: string, page: number): string {
   const normalized = normalizeDevicePath(filePath);
   const digest = sha256Hex(`${normalized}#${page}`);
+  return `slot_${digest.slice(0, 32)}`;
+}
+
+let pageKeyCounter = 0;
+
+function randomEntropyHex(): string {
+  const gCrypto = (
+    globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }
+  ).crypto;
+  if (gCrypto && typeof gCrypto.getRandomValues === 'function') {
+    const buf = new Uint8Array(16);
+    gCrypto.getRandomValues(buf);
+    let hex = '';
+    for (let i = 0; i < buf.length; i++) {
+      hex += buf[i]!.toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    parts.push(Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0'));
+  }
+  return parts.join('');
+}
+
+/**
+ * Generates a fresh opaque, random, path-free pageKey for a new page/section association.
+ * Matches /^[A-Za-z0-9_-]{1,128}$/ and never reuses deterministic path#index keys.
+ */
+export function generatePageKey(): string {
+  pageKeyCounter = (pageKeyCounter + 1) % 1_000_000;
+  const seed = `pk:${Date.now()}:${pageKeyCounter}:${randomEntropyHex()}:${Math.random()}`;
+  const digest = sha256Hex(seed);
   return `pk_${digest.slice(0, 32)}`;
 }
 

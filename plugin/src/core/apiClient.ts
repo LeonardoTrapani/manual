@@ -3,6 +3,8 @@ import type {
   DocumentDetail,
   DocumentSummary,
   DownloadedPngResult,
+  NativeHttpBridge,
+  NativeHttpResponse,
   NativeStorageBridge,
   ProjectItem,
   PromptMeta,
@@ -46,6 +48,9 @@ export type MultipartFileBuilder = (
 ) => Promise<unknown> | unknown;
 
 export interface ApiClientOptions extends OriginOptions {
+  /** Native redirect-blocked HTTPS bridge (required in production Android builds). */
+  nativeHttp?: NativeHttpBridge;
+  /** Test-only fetch adapter (Node loopback / unit tests). */
   fetchImpl?: FetchLike;
   buildMultipartFile?: MultipartFileBuilder;
   timeoutMs?: number;
@@ -63,39 +68,182 @@ function redactToken(text: string, token?: string): string {
   return text.split(token).join('[redacted]');
 }
 
+function parseErrorBodyText(status: number, bodyText: string): { code: string; message: string } {
+  if (bodyText) {
+    try {
+      const json = JSON.parse(bodyText) as { error?: { code?: string; message?: string } };
+      if (json?.error?.code) {
+        return {
+          code: String(json.error.code),
+          message: String(json.error.message || json.error.code),
+        };
+      }
+    } catch {
+      // Non-JSON error body
+    }
+  }
+  return { code: `http_${status}`, message: `Errore HTTP ${status}` };
+}
+
 async function parseErrorBody(res: Response): Promise<{ code: string; message: string }> {
   try {
-    const json = (await res.json()) as { error?: { code?: string; message?: string } };
-    if (json?.error?.code) {
-      return {
-        code: String(json.error.code),
-        message: String(json.error.message || json.error.code),
-      };
-    }
+    const text = await res.text();
+    return parseErrorBodyText(res.status, text);
   } catch {
-    // Non-JSON error body
+    return { code: `http_${res.status}`, message: `Errore HTTP ${res.status}` };
   }
-  return { code: `http_${res.status}`, message: `Errore HTTP ${res.status}` };
+}
+
+function mapNativeHttpError(err: unknown, token?: string): ManualApiError {
+  if (err instanceof ManualApiError) {
+    return err;
+  }
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const rawMsg = err instanceof Error ? err.message : 'Errore di rete';
+  const safeMsg = redactToken(rawMsg, token);
+
+  if (code === 'HTTP_REDIRECT_BLOCKED' || /redirect blocked/i.test(safeMsg)) {
+    return new ManualApiError({
+      status: 302,
+      code: 'redirect_blocked',
+      message: 'Redirect bloccato per proteggere il token e i dati del dispositivo',
+      isNetworkError: false,
+    });
+  }
+  if (
+    code === 'HTTP_SECURITY_ERROR' ||
+    code === 'PAYLOAD_TOO_LARGE' ||
+    code === 'INVALID_PNG' ||
+    code === 'FILE_NOT_FOUND'
+  ) {
+    return new ManualApiError({
+      status: code === 'PAYLOAD_TOO_LARGE' ? 413 : 400,
+      code: code.toLowerCase(),
+      message: safeMsg,
+      isNetworkError: false,
+    });
+  }
+  return new ManualApiError({
+    status: 0,
+    code: 'network_error',
+    message: safeMsg,
+    isNetworkError: true,
+  });
+}
+
+function parseNativeHttpJson<T>(res: NativeHttpResponse, token?: string): { status: number; data: T } {
+  if (res.status >= 300 && res.status < 400) {
+    throw new ManualApiError({
+      status: res.status,
+      code: 'redirect_blocked',
+      message: 'Redirect bloccato per proteggere il token e i dati del dispositivo',
+    });
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const err = parseErrorBodyText(res.status, res.body);
+    throw new ManualApiError({
+      status: res.status,
+      code: err.code,
+      message: redactToken(err.message, token),
+    });
+  }
+  try {
+    const data = JSON.parse(res.body) as T;
+    return { status: res.status, data };
+  } catch {
+    throw new ManualApiError({
+      status: res.status,
+      code: 'invalid_json',
+      message: 'Risposta JSON non valida dal server',
+    });
+  }
 }
 
 export class ManualApiClient {
-  private readonly fetchImpl: FetchLike;
+  private readonly nativeHttp: NativeHttpBridge | null;
+  private readonly fetchImpl: FetchLike | null;
   private readonly buildMultipartFile: MultipartFileBuilder;
   private readonly timeoutMs: number;
   private readonly originOpts: OriginOptions;
 
   constructor(opts: ApiClientOptions = {}) {
-    this.fetchImpl = opts.fetchImpl ?? ((url, init) => fetch(url, init));
+    this.originOpts = { allowLoopbackHttp: Boolean(opts.allowLoopbackHttp) };
+    this.nativeHttp = opts.nativeHttp ?? null;
+    if (this.nativeHttp) {
+      this.fetchImpl = null;
+    } else if (opts.fetchImpl) {
+      this.fetchImpl = opts.fetchImpl;
+    } else if (this.originOpts.allowLoopbackHttp) {
+      // Loopback test mode only; never allowed in production (allowLoopbackHttp === false).
+      this.fetchImpl = (url, init) => fetch(url, init);
+    } else {
+      throw new Error(
+        'ManualApiClient richiede il trasporto nativo redirect-safe (nativeHttp) in produzione.',
+      );
+    }
     this.buildMultipartFile = opts.buildMultipartFile ?? defaultRnFilePart;
     this.timeoutMs = opts.timeoutMs ?? 20_000;
-    this.originOpts = { allowLoopbackHttp: Boolean(opts.allowLoopbackHttp) };
+  }
+
+  get usesNativeHttp(): boolean {
+    return this.nativeHttp !== null;
   }
 
   private async requestJson<T>(
+    expectedOrigin: string,
+    url: string,
+    method: 'GET' | 'POST',
+    opts: { body?: string; token?: string } = {},
+  ): Promise<{ status: number; data: T }> {
+    if (this.nativeHttp) {
+      try {
+        const res = await this.nativeHttp.requestJson(
+          method,
+          url,
+          expectedOrigin,
+          opts.token ?? null,
+          opts.body ?? null,
+          this.timeoutMs,
+        );
+        return parseNativeHttpJson<T>(res, opts.token);
+      } catch (err) {
+        throw mapNativeHttpError(err, opts.token);
+      }
+    }
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (opts.token) {
+      headers.Authorization = `Bearer ${opts.token}`;
+    }
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return this.fetchJson<T>(
+      url,
+      {
+        method,
+        headers,
+        ...(opts.body !== undefined ? { body: opts.body } : {}),
+      },
+      opts.token,
+    );
+  }
+
+  private async fetchJson<T>(
     url: string,
     init: RequestInit,
     token?: string,
   ): Promise<{ status: number; data: T }> {
+    if (!this.fetchImpl) {
+      throw new ManualApiError({
+        status: 0,
+        code: 'transport_unavailable',
+        message: 'Trasporto HTTP di test non configurato',
+      });
+    }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
 
@@ -111,7 +259,7 @@ export class ManualApiClient {
         throw new ManualApiError({
           status: res.status,
           code: 'redirect_blocked',
-          message: 'Redirect bloccato per proteggere il token del dispositivo',
+          message: 'Redirect bloccato per proteggere il token e i dati del dispositivo',
         });
       }
 
@@ -154,10 +302,11 @@ export class ManualApiClient {
   async checkHealth(rawOrigin: string): Promise<{ ok: boolean; name: string; version: string }> {
     const origin = normalizeOrigin(rawOrigin, this.originOpts);
     const url = resolvePinnedUrl(origin, '/v1/health', this.originOpts);
-    const { data } = await this.requestJson<{ ok: boolean; name: string; version: string }>(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const { data } = await this.requestJson<{ ok: boolean; name: string; version: string }>(
+      origin,
+      url,
+      'GET',
+    );
     return data;
   }
 
@@ -175,12 +324,7 @@ export class ManualApiClient {
       deviceId: string;
       token: string;
       tokenType: string;
-    }>(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
+    }>(origin, url, 'POST', {
       body: JSON.stringify({ code: trimmedCode, deviceName: trimmedName }),
     });
 
@@ -204,11 +348,9 @@ export class ManualApiClient {
 
   async listProjects(auth: AuthState): Promise<ProjectItem[]> {
     const url = resolvePinnedUrl(auth.origin, '/v1/device/projects', this.originOpts);
-    const { data } = await this.requestJson<{ projects: ProjectItem[] }>(
-      url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
-    );
+    const { data } = await this.requestJson<{ projects: ProjectItem[] }>(auth.origin, url, 'GET', {
+      token: auth.token,
+    });
     return Array.isArray(data.projects) ? data.projects : [];
   }
 
@@ -218,17 +360,44 @@ export class ManualApiClient {
       meta: PromptMeta;
       imagePath: string;
       pagePath?: string;
+      inkPath?: string;
       inkJson?: string;
     },
   ): Promise<{ prompt: PromptRecord; replayed: boolean; status: number }> {
     const url = resolvePinnedUrl(auth.origin, '/v1/device/prompts', this.originOpts);
+    const imageFileName = payload.meta.kind === 'lasso' ? 'lasso.png' : 'page.png';
+
+    if (this.nativeHttp) {
+      try {
+        const res = await this.nativeHttp.uploadPromptMultipart(
+          url,
+          auth.origin,
+          auth.token,
+          JSON.stringify(payload.meta),
+          payload.imagePath,
+          imageFileName,
+          payload.pagePath ?? null,
+          payload.inkPath ?? null,
+          Math.max(this.timeoutMs, 30_000),
+        );
+        const parsed = parseNativeHttpJson<{ prompt: PromptRecord; replayed: boolean }>(
+          res,
+          auth.token,
+        );
+        return {
+          prompt: parsed.data.prompt,
+          replayed: Boolean(parsed.data.replayed),
+          status: parsed.status,
+        };
+      } catch (err) {
+        throw mapNativeHttpError(err, auth.token);
+      }
+    }
+
     const form = new FormData();
     form.append('meta', JSON.stringify(payload.meta));
 
-    const imagePart = await this.buildMultipartFile(
-      payload.imagePath,
-      payload.meta.kind === 'lasso' ? 'lasso.png' : 'page.png',
-    );
+    const imagePart = await this.buildMultipartFile(payload.imagePath, imageFileName);
     form.append('image', imagePart as never);
 
     if (payload.pagePath) {
@@ -240,7 +409,7 @@ export class ManualApiClient {
       form.append('ink', payload.inkJson);
     }
 
-    const { status, data } = await this.requestJson<{ prompt: PromptRecord; replayed: boolean }>(
+    const { status, data } = await this.fetchJson<{ prompt: PromptRecord; replayed: boolean }>(
       url,
       {
         method: 'POST',
@@ -258,11 +427,9 @@ export class ManualApiClient {
       `/v1/device/prompts/${encodeURIComponent(promptId)}`,
       this.originOpts,
     );
-    const { data } = await this.requestJson<{ prompt: PromptRecord }>(
-      url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
-    );
+    const { data } = await this.requestJson<{ prompt: PromptRecord }>(auth.origin, url, 'GET', {
+      token: auth.token,
+    });
     return data.prompt;
   }
 
@@ -272,11 +439,9 @@ export class ManualApiClient {
       `/v1/device/sessions/${encodeURIComponent(sessionId)}`,
       this.originOpts,
     );
-    const { data } = await this.requestJson<{ session: SessionView }>(
-      url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
-    );
+    const { data } = await this.requestJson<{ session: SessionView }>(auth.origin, url, 'GET', {
+      token: auth.token,
+    });
     return data.session;
   }
 
@@ -284,9 +449,10 @@ export class ManualApiClient {
     const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
     const url = resolvePinnedUrl(auth.origin, `/v1/device/documents${query}`, this.originOpts);
     const { data } = await this.requestJson<{ documents: DocumentSummary[] }>(
+      auth.origin,
       url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
+      'GET',
+      { token: auth.token },
     );
     return Array.isArray(data.documents) ? data.documents : [];
   }
@@ -297,11 +463,9 @@ export class ManualApiClient {
       `/v1/device/documents/${encodeURIComponent(documentId)}`,
       this.originOpts,
     );
-    const { data } = await this.requestJson<{ document: DocumentDetail }>(
-      url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
-    );
+    const { data } = await this.requestJson<{ document: DocumentDetail }>(auth.origin, url, 'GET', {
+      token: auth.token,
+    });
     return data.document;
   }
 
@@ -316,11 +480,9 @@ export class ManualApiClient {
       `/v1/device/documents/${encodeURIComponent(documentId)}/revisions/${revToken}`,
       this.originOpts,
     );
-    const { data } = await this.requestJson<{ revision: RevisionView }>(
-      url,
-      { method: 'GET', headers: this.authHeaders(auth, { Accept: 'application/json' }) },
-      auth.token,
-    );
+    const { data } = await this.requestJson<{ revision: RevisionView }>(auth.origin, url, 'GET', {
+      token: auth.token,
+    });
     return data.revision;
   }
 

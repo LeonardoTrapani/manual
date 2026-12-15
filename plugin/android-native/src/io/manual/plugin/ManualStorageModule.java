@@ -37,7 +37,7 @@ import java.util.concurrent.Executors;
  * Minimal React Native native module loaded via Supernote's DexClassLoader (app.npk).
  * Provides:
  * - Confined, owner-only private JSON/binary persistence (atomic write + rename)
- * - Origin-pinned, redirect-disabled HTTPS PNG download to private storage
+ * - Origin-pinned, redirect-disabled HTTPS JSON, multipart upload, and PNG download
  * - DOC ink stroke compositing onto base PNGs via Android Bitmap/Canvas
  * - Tall section PNG tiling into Nomad/Manta template pages under MyStyle/Manual
  */
@@ -234,6 +234,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
             public void run() {
                 HttpURLConnection conn = null;
                 try {
+                    ManualHttpClient.validateBearerToken(bearerToken);
                     URI uri = OriginGuard.validatePinnedHttpsUrl(urlStr, expectedOrigin);
                     File trustedRoot = getTrustedPrivateRoot();
                     File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
@@ -274,11 +275,99 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                     out.putDouble("byteLength", (double) bytes.length);
                     promise.resolve(out);
                 } catch (Throwable t) {
-                    promise.reject("DOWNLOAD_ERROR", safeMessage(t));
+                    promise.reject("DOWNLOAD_ERROR", safeMessage(t, bearerToken));
                 } finally {
                     if (conn != null) {
                         conn.disconnect();
                     }
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void requestJson(
+        final String method,
+        final String urlStr,
+        final String expectedOrigin,
+        final String bearerToken,
+        final String jsonBody,
+        final double timeoutMs,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ManualHttpClient.HttpResult res = ManualHttpClient.requestJson(
+                        method,
+                        urlStr,
+                        expectedOrigin,
+                        bearerToken,
+                        jsonBody,
+                        (int) Math.round(timeoutMs)
+                    );
+                    WritableMap out = Arguments.createMap();
+                    out.putInt("status", res.status);
+                    out.putString("body", res.body);
+                    promise.resolve(out);
+                } catch (ManualHttpClient.RedirectBlockedException e) {
+                    promise.reject("HTTP_REDIRECT_BLOCKED", safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.PayloadTooLargeException e) {
+                    promise.reject("PAYLOAD_TOO_LARGE", safeMessage(e, bearerToken));
+                } catch (SecurityException e) {
+                    promise.reject("HTTP_SECURITY_ERROR", safeMessage(e, bearerToken));
+                } catch (Throwable t) {
+                    promise.reject("HTTP_NETWORK_ERROR", safeMessage(t, bearerToken));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void uploadPromptMultipart(
+        final String urlStr,
+        final String expectedOrigin,
+        final String bearerToken,
+        final String metaJson,
+        final String imageAbsPath,
+        final String imageFileName,
+        final String pageAbsPath,
+        final String inkAbsPath,
+        final double timeoutMs,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File trustedRoot = getTrustedPrivateRoot();
+                    ManualHttpClient.HttpResult res = ManualHttpClient.uploadPromptMultipart(
+                        urlStr,
+                        expectedOrigin,
+                        bearerToken,
+                        metaJson,
+                        trustedRoot,
+                        imageAbsPath,
+                        imageFileName,
+                        pageAbsPath,
+                        inkAbsPath,
+                        (int) Math.round(timeoutMs)
+                    );
+                    WritableMap out = Arguments.createMap();
+                    out.putInt("status", res.status);
+                    out.putString("body", res.body);
+                    promise.resolve(out);
+                } catch (ManualHttpClient.RedirectBlockedException e) {
+                    promise.reject("HTTP_REDIRECT_BLOCKED", safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.PayloadTooLargeException e) {
+                    promise.reject("PAYLOAD_TOO_LARGE", safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.InvalidUploadFileException e) {
+                    promise.reject(e.code, safeMessage(e, bearerToken));
+                } catch (SecurityException e) {
+                    promise.reject("HTTP_SECURITY_ERROR", safeMessage(e, bearerToken));
+                } catch (Throwable t) {
+                    promise.reject("HTTP_NETWORK_ERROR", safeMessage(t, bearerToken));
                 }
             }
         });
@@ -643,7 +732,15 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
     }
 
     private static String safeMessage(Throwable t) {
+        return safeMessage(t, null);
+    }
+
+    private static String safeMessage(Throwable t, String secretToRedact) {
         String msg = t.getMessage();
-        return (msg == null || msg.isEmpty()) ? t.getClass().getSimpleName() : msg;
+        String base = (msg == null || msg.isEmpty()) ? t.getClass().getSimpleName() : msg;
+        if (secretToRedact != null && !secretToRedact.isEmpty() && base.contains(secretToRedact)) {
+            return base.replace(secretToRedact, "[redacted]");
+        }
+        return base;
     }
 }

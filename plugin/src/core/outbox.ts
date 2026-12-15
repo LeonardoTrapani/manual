@@ -88,7 +88,7 @@ export class OutboxManager {
         if (item.state !== 'blocked_origin_mismatch') {
           item.state = 'blocked_origin_mismatch';
           item.lastError =
-            'Bloccato: elemento creato per un altro server o dispositivo. Non verrà ritrasmesso.';
+            'Bloccato: creato con una precedente associazione o un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.';
           dirty = true;
         }
         result.blockedOrigin.push(item);
@@ -106,8 +106,9 @@ export class OutboxManager {
 
       item.state = 'sending';
       try {
+        const inkAbsPath = item.inkRelPath ? `${privateRoot}/${item.inkRelPath}` : undefined;
         let inkJson = item.inkJson;
-        if (!inkJson && item.inkRelPath) {
+        if (!inkJson && item.inkRelPath && !this.api.usesNativeHttp) {
           const loadedInk = await this.storage.readPrivateText(privateRoot, item.inkRelPath);
           if (loadedInk) {
             inkJson = loadedInk;
@@ -118,6 +119,7 @@ export class OutboxManager {
           meta: item.meta,
           imagePath: item.imageAbsPath,
           pagePath: item.pageAbsPath,
+          inkPath: inkAbsPath,
           inkJson,
         });
 
@@ -133,9 +135,10 @@ export class OutboxManager {
           state.activePrompts[res.prompt.id] = res.prompt;
           state.cachedPromptImages[res.prompt.id] = item.imageAbsPath;
 
-          // Bind pageKey to sessionId on first send so repeat rounds reuse the same thread.
+          // Attach sessionId ONLY to the exact opaque pageKey binding so an old offline retry
+          // can never re-bind a page slot that was reassigned to another project/thread.
           const pageKey = item.meta.target.pageKey;
-          const existingBinding = state.bindings[pageKey];
+          const existingBinding = Object.values(state.bindings).find((b) => b.pageKey === pageKey);
           if (existingBinding) {
             existingBinding.sessionId = res.prompt.sessionId;
             existingBinding.updatedAt = new Date(this.now()).toISOString();
@@ -179,6 +182,8 @@ export class OutboxManager {
             state.auth.revoked = true;
           }
           item.state = 'auth_required';
+          item.lastError =
+            'Token revocato: questo invio non verrà trasferito dopo la riassociazione. Riassocia il dispositivo e reinvia dal foglio originale.';
           item.nextRetryAt = currentTime;
           result.authRevoked = true;
           await persist();
@@ -200,6 +205,13 @@ export class OutboxManager {
         const liveIdx = state.outbox.findIndex((x) => x.id === itemId);
         if (liveIdx !== -1) {
           state.outbox.splice(liveIdx, 1);
+        }
+        // Clean up any uncommitted local binding for this rejected pageKey.
+        const rejectedPageKey = item.meta.target.pageKey;
+        for (const [slotKey, b] of Object.entries(state.bindings)) {
+          if (b.pageKey === rejectedPageKey && !b.sessionId) {
+            delete state.bindings[slotKey];
+          }
         }
         await this.storage.deletePrivateFile(privateRoot, item.imageRelPath).catch(() => {});
         if (item.pageRelPath) {

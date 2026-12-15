@@ -19,8 +19,9 @@ import type {
   SupernoteHostBridge,
 } from './types';
 import {
-  computePageKey,
+  computePageSlotKey,
   generateClientId,
+  generatePageKey,
   makeUniqueFileToken,
   normalizeDevicePath,
   utf8ByteLength,
@@ -46,7 +47,16 @@ export interface ActivePageContext {
   fileName: string;
   fileKind: FileKind;
   page: number;
-  pageKey: string;
+  /** Local deterministic lookup slot key for (filePath, page). Never sent to server. */
+  slotKey: string;
+  /** Opaque random server pageKey when this slot is bound; null when unbound. */
+  pageKey: string | null;
+  /** Observed total page count for NOTE files via getNoteTotalPageNum, if available. */
+  totalPages?: number;
+  /** True when page identity is uncertain (free NOTE or altered structure) and requires confirmation. */
+  bindingUncertain: boolean;
+  /** True when NOTE page count changed from the recorded binding (or could not be verified). */
+  structureChanged: boolean;
   width?: number;
   height?: number;
   binding: PageBinding | null;
@@ -55,6 +65,19 @@ export interface ActivePageContext {
 export interface PendingProjectPick {
   kind: PromptKind;
   context: ActivePageContext;
+  reason: 'unbound' | 'confirm_free_page' | 'structure_changed';
+  existingBinding: PageBinding | null;
+}
+
+export interface SendGestureOptions {
+  /** Explicitly choose a project for a new page or new thread (always generates a fresh opaque pageKey). */
+  projectKey?: string;
+  /** Explicitly confirm continuing the existing binding on an uncertain page/section. */
+  continueBinding?: boolean;
+  /** Guards against the active page slot changing while the destination picker was open. */
+  expectedSlotKey?: string;
+  /** Guards against the existing binding changing when confirming continuation. */
+  expectedPageKey?: string;
 }
 
 export interface OpenSectionResult {
@@ -397,6 +420,101 @@ export function selectSectionInkPath(
   return null;
 }
 
+export interface SheetSectionSelection {
+  section: SectionView | null;
+  removedInRevision: number | null;
+  removedSectionId: string | null;
+  removedSectionTitle: string | null;
+}
+
+/**
+ * Resolves the section to show in SheetView for the current revision and page binding.
+ * Never falls back to sections[0] if the bound section was removed in latestRevision.
+ */
+export function selectSheetSection(
+  latestRevision: RevisionView | null,
+  binding: PageBinding | null,
+): SheetSectionSelection {
+  if (!latestRevision) {
+    return {
+      section: null,
+      removedInRevision: null,
+      removedSectionId: null,
+      removedSectionTitle: null,
+    };
+  }
+  if (binding?.sectionId) {
+    const matched = latestRevision.sections.find((s) => s.id === binding.sectionId) ?? null;
+    if (matched) {
+      return {
+        section: matched,
+        removedInRevision: null,
+        removedSectionId: null,
+        removedSectionTitle: null,
+      };
+    }
+    return {
+      section: null,
+      removedInRevision: latestRevision.revision,
+      removedSectionId: binding.sectionId,
+      removedSectionTitle: binding.sectionTitle ?? null,
+    };
+  }
+  return {
+    section: latestRevision.sections[0] ?? null,
+    removedInRevision: null,
+    removedSectionId: null,
+    removedSectionTitle: null,
+  };
+}
+
+/**
+ * Evaluates whether a local slot binding's identity is trustworthy for one-tap send.
+ * - Dedicated Manual section notes (`mode === 'section'`) keep one-tap send while
+ *   `getNoteTotalPageNum` matches the exact created `pageCount` and page index is in bounds;
+ *   if altered or unreadable, identity is marked uncertain.
+ * - Free Supernote `.note` notebooks (`mode === 'page'`, `fileKind === 'NOTE'`) have no stable
+ *   SDK pageId and can be inserted, removed, moved, or reordered even at constant page count,
+ *   so identity is always uncertain and requires visible destination confirmation.
+ * - Fixed-page DOC files (PDF/EPUB) keep one-tap send once bound.
+ */
+export function evaluateBindingCertainty(
+  fileKind: FileKind,
+  page: number,
+  totalPages: number | undefined,
+  binding: PageBinding | null,
+): { bindingUncertain: boolean; structureChanged: boolean } {
+  if (!binding) {
+    return { bindingUncertain: false, structureChanged: false };
+  }
+  if (fileKind !== 'NOTE') {
+    return { bindingUncertain: false, structureChanged: false };
+  }
+  if (binding.mode === 'section') {
+    const expected = binding.pageCount;
+    const intact =
+      typeof expected === 'number' &&
+      expected >= 1 &&
+      typeof totalPages === 'number' &&
+      totalPages === expected &&
+      page >= 0 &&
+      page < expected;
+    return {
+      bindingUncertain: !intact,
+      structureChanged: !intact,
+    };
+  }
+  // Free NOTE notebook: always confirm destination (protects insert/delete/move/reorder at equal page count).
+  const expectedNotePages = binding.noteTotalPages;
+  const structureChanged =
+    typeof totalPages !== 'number' ||
+    (typeof expectedNotePages === 'number' && totalPages !== expectedNotePages);
+  return {
+    bindingUncertain: true,
+    structureChanged,
+  };
+}
+
 export function getLatestSectionAnnotation(
   section: SectionView,
   activePrompts: PromptRecord[],
@@ -632,18 +750,24 @@ export class ManualController {
       }
     }
 
-    // Cap bindings while preserving active page, active file pages, and outbox-referenced keys.
+    // Cap bindings while preserving active page slot, active file pages, and outbox-referenced pageKeys.
     const bindingEntries = Object.entries(this.state.bindings);
     if (bindingEntries.length > MAX_PERSISTED_BINDINGS) {
-      const protectedKeys = new Set<string>();
+      const protectedSlots = new Set<string>();
+      const protectedPageKeys = new Set<string>();
       if (this.activePage) {
-        protectedKeys.add(this.activePage.pageKey);
+        protectedSlots.add(this.activePage.slotKey);
       }
       for (const item of this.state.outbox) {
-        protectedKeys.add(item.meta.target.pageKey);
+        protectedPageKeys.add(item.meta.target.pageKey);
       }
       const evictable = bindingEntries
-        .filter(([pk, b]) => !protectedKeys.has(pk) && b.notePath !== this.activePage?.filePath)
+        .filter(
+          ([slotKey, b]) =>
+            !protectedSlots.has(slotKey) &&
+            !protectedPageKeys.has(b.pageKey) &&
+            b.notePath !== this.activePage?.filePath,
+        )
         .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
       const excess = bindingEntries.length - MAX_PERSISTED_BINDINGS;
       for (let i = 0; i < Math.min(excess, evictable.length); i++) {
@@ -740,11 +864,26 @@ export class ManualController {
         parsed.lastAccount ??
         (auth ? { origin: auth.origin, deviceId: auth.deviceId } : null);
 
+      const rawBindings =
+        parsed.bindings && typeof parsed.bindings === 'object' ? parsed.bindings : {};
+      const normalizedBindings: Record<string, PageBinding> = {};
+      for (const [key, b] of Object.entries(rawBindings)) {
+        if (!b || typeof b !== 'object') continue;
+        const slotKey =
+          typeof b.notePath === 'string' && typeof b.page === 'number'
+            ? computePageSlotKey(b.notePath, b.page)
+            : key;
+        normalizedBindings[slotKey] = {
+          ...b,
+          slotKey,
+        };
+      }
+
       this.state = {
         version: 1,
         auth,
         lastAccount,
-        bindings: parsed.bindings && typeof parsed.bindings === 'object' ? parsed.bindings : {},
+        bindings: normalizedBindings,
         recentNotes: Array.isArray(parsed.recentNotes) ? parsed.recentNotes : [],
         outbox: Array.isArray(parsed.outbox) ? parsed.outbox : [],
         activePrompts:
@@ -832,14 +971,13 @@ export class ManualController {
         const accountChanged = prevIdentity !== null && !isSameOriginAndDevice(prevIdentity, auth);
 
         // Protect outbox items from any other origin/device BEFORE touching other state.
+        // Pairing always mints a brand-new deviceId on the server, so queued items from a
+        // previous/revoked pairing are NEVER transferred to the new account.
         for (const item of this.state.outbox) {
           if (!isSameOriginAndDevice(item, auth)) {
             item.state = 'blocked_origin_mismatch';
             item.lastError =
-              'Bloccato: creato su un altro server o dispositivo. Rimuovilo manualmente.';
-          } else if (item.state === 'auth_required') {
-            item.state = 'pending';
-            item.nextRetryAt = this.now();
+              'Bloccato: creato prima della riassociazione o su un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.';
           }
         }
 
@@ -945,7 +1083,7 @@ export class ManualController {
     const filePath = normalizeDevicePath(pathResp.result);
     const page = pageResp.result;
     const fileKind = detectFileKind(filePath);
-    const pageKey = computePageKey(filePath, page);
+    const slotKey = computePageSlotKey(filePath, page);
 
     // Do NOT guess 1404x1872 when getPageSize fails; leave width/height undefined.
     let width: number | undefined;
@@ -963,7 +1101,26 @@ export class ManualController {
       height = sizeResp.result.height;
     }
 
-    const binding = this.state.bindings[pageKey] ?? null;
+    let totalPages: number | undefined;
+    if (fileKind === 'NOTE') {
+      const totalResp = await this.host.getNoteTotalPageNum(filePath).catch(() => null);
+      if (
+        totalResp?.success &&
+        typeof totalResp.result === 'number' &&
+        Number.isInteger(totalResp.result) &&
+        totalResp.result >= 1
+      ) {
+        totalPages = totalResp.result;
+      }
+    }
+
+    const binding = this.state.bindings[slotKey] ?? null;
+    const { bindingUncertain, structureChanged } = evaluateBindingCertainty(
+      fileKind,
+      page,
+      totalPages,
+      binding,
+    );
 
     // Clear stale document/session views if the user switched to a page bound to another document/session.
     if (binding?.documentId && this.activeDocumentDetail?.id !== binding.documentId) {
@@ -992,7 +1149,11 @@ export class ManualController {
       fileName: basenameOf(filePath),
       fileKind,
       page,
-      pageKey,
+      slotKey,
+      pageKey: binding?.pageKey ?? null,
+      totalPages,
+      bindingUncertain,
+      structureChanged,
       width,
       height,
       binding,
@@ -1055,7 +1216,7 @@ export class ManualController {
    */
   async sendGesture(
     kind: PromptKind,
-    opts: { projectKey?: string; expectedPageKey?: string } = {},
+    opts: SendGestureOptions = {},
   ): Promise<SendGestureResult> {
     await this.init();
     return this.runSerialized(() => this.sendGestureUnlocked(kind, opts));
@@ -1063,7 +1224,7 @@ export class ManualController {
 
   private async sendGestureUnlocked(
     kind: PromptKind,
-    opts: { projectKey?: string; expectedPageKey?: string } = {},
+    opts: SendGestureOptions = {},
   ): Promise<SendGestureResult> {
     this.blockedDocNotice = null;
     const pendingPick = this.pendingProjectPick;
@@ -1074,7 +1235,8 @@ export class ManualController {
       return { outcome: 'auth_required', message: msg };
     }
     if (this.state.auth.revoked) {
-      const msg = 'Token revocato: riassocia il dispositivo in Impostazioni.';
+      const msg =
+        'Token revocato: riassocia il dispositivo in Impostazioni e poi reinvia dal foglio originale.';
       this.setBanner('error', msg);
       return { outcome: 'auth_required', message: msg };
     }
@@ -1100,42 +1262,80 @@ export class ManualController {
       return { outcome: 'error', message: msg };
     }
 
-    // Block if the active page changed between project picker opening and send confirmation.
-    const expectedPageKey = opts.expectedPageKey ?? (opts.projectKey ? pendingPick?.context.pageKey : undefined);
+    const isConfirmingChoice = Boolean(opts.projectKey || opts.continueBinding);
+    // Block if the active page changed between destination picker opening and confirmation.
+    const expectedSlotKey =
+      opts.expectedSlotKey ?? (isConfirmingChoice ? pendingPick?.context.slotKey : undefined);
     if (
-      (expectedPageKey && ctx.pageKey !== expectedPageKey) ||
-      (opts.projectKey &&
+      (expectedSlotKey && ctx.slotKey !== expectedSlotKey) ||
+      (isConfirmingChoice &&
         pendingPick &&
         (ctx.filePath !== pendingPick.context.filePath || ctx.page !== pendingPick.context.page))
     ) {
       this.pendingProjectPick = null;
       const msg =
-        'La pagina attiva è cambiata durante la scelta del progetto. Riprova Invia sulla pagina desiderata.';
+        'La pagina attiva è cambiata durante la scelta della destinazione. Riprova Invia sulla pagina desiderata.';
       this.setBanner('warn', msg);
       return { outcome: 'error', message: msg };
     }
 
+    if (opts.continueBinding && opts.projectKey) {
+      const msg = 'Scelta destinazione non valida: scegli se continuare o avviare un nuovo thread.';
+      this.setBanner('error', msg);
+      return { outcome: 'error', message: msg };
+    }
+
     const binding = ctx.binding;
-    const needsProject = !binding && !opts.projectKey;
-    if (needsProject) {
+    if (opts.continueBinding) {
+      const expectedBindingPageKey = opts.expectedPageKey ?? pendingPick?.existingBinding?.pageKey;
+      if (!binding || (expectedBindingPageKey && binding.pageKey !== expectedBindingPageKey)) {
+        this.pendingProjectPick = null;
+        const msg =
+          'L’associazione precedente di questa pagina non è più disponibile. Scegli di nuovo il progetto.';
+        this.setBanner('warn', msg);
+        return { outcome: 'error', message: msg };
+      }
+    }
+
+    const needsDecision =
+      (!binding && !opts.projectKey) ||
+      (Boolean(binding) && ctx.bindingUncertain && !opts.projectKey && !opts.continueBinding);
+    if (needsDecision) {
       try {
         this.projects = await this.api.listProjects(this.state.auth);
       } catch (err) {
         if (err instanceof ManualApiError && err.isAuthRevoked) {
           this.state.auth.revoked = true;
           await this.persist();
-          const msg = 'Sessione revocata: riassocia il Nomad in Impostazioni.';
+          const msg =
+            'Sessione revocata: riassocia il Nomad in Impostazioni e poi reinvia dal foglio originale.';
           this.setBanner('error', msg);
           return { outcome: 'auth_required', message: msg };
         }
         // Keep cached projects if offline
       }
-      this.pendingProjectPick = { kind, context: ctx };
+      const reason: PendingProjectPick['reason'] = !binding
+        ? 'unbound'
+        : ctx.structureChanged
+          ? 'structure_changed'
+          : 'confirm_free_page';
+      this.pendingProjectPick = {
+        kind,
+        context: ctx,
+        reason,
+        existingBinding: binding,
+      };
       this.emit();
+      const pickMessage =
+        reason === 'unbound'
+          ? 'Scegli il progetto per questa nuova pagina.'
+          : reason === 'structure_changed'
+            ? 'Struttura del quaderno modificata: conferma se continuare nel thread precedente o sceglierne uno nuovo.'
+            : 'Conferma la destinazione della pagina libera (continua nello stesso progetto o avvia un nuovo thread).';
       return {
         outcome: 'needs_project',
         projects: [...this.projects],
-        message: 'Scegli il progetto per questa nuova pagina.',
+        message: pickMessage,
       };
     }
 
@@ -1283,17 +1483,27 @@ export class ManualController {
       }
 
       // Build target: never include local file paths or recognized text.
+      // Any explicit projectKey choice starts a fresh opaque random pageKey (never reusing an old index key).
+      const startingNewThread = Boolean(opts.projectKey);
+      const effectivePageKey = startingNewThread
+        ? generatePageKey()
+        : (binding?.pageKey ?? generatePageKey());
       const target: PromptMeta['target'] = {
-        pageKey: ctx.pageKey,
+        pageKey: effectivePageKey,
       };
-      if (binding?.mode === 'section' && binding.documentId && binding.revision && binding.sectionId) {
+      if (startingNewThread && opts.projectKey) {
+        target.projectKey = opts.projectKey;
+      } else if (
+        binding?.mode === 'section' &&
+        binding.documentId &&
+        binding.revision &&
+        binding.sectionId
+      ) {
         target.documentId = binding.documentId;
         target.revision = binding.revision;
         target.sectionId = binding.sectionId;
       } else if (binding?.mode === 'page' && !binding.sessionId && binding.projectKey) {
         target.projectKey = binding.projectKey;
-      } else if (!binding && opts.projectKey) {
-        target.projectKey = opts.projectKey;
       }
 
       const pageMeta: PromptMeta['page'] = {
@@ -1313,15 +1523,27 @@ export class ManualController {
         ...(rect ? { rect } : {}),
       };
 
-      // Persist binding immediately for new blank page so offline retries remember projectKey.
-      if (!binding && opts.projectKey) {
-        this.state.bindings[ctx.pageKey] = {
-          pageKey: ctx.pageKey,
+      // Update local slot binding (rolled back if persist fails).
+      const previousSlotBinding = this.state.bindings[ctx.slotKey];
+      if (startingNewThread && opts.projectKey) {
+        const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
+        this.state.bindings[ctx.slotKey] = {
+          pageKey: effectivePageKey,
+          slotKey: ctx.slotKey,
           mode: 'page',
           fileKind: ctx.fileKind,
           page: ctx.page,
           notePath: ctx.filePath,
           projectKey: opts.projectKey,
+          projectLabel: matchedProj?.label,
+          noteTotalPages: ctx.totalPages,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+      } else if (opts.continueBinding && binding && binding.mode === 'page') {
+        this.state.bindings[ctx.slotKey] = {
+          ...binding,
+          slotKey: ctx.slotKey,
+          noteTotalPages: ctx.totalPages ?? binding.noteTotalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
       }
@@ -1354,6 +1576,11 @@ export class ManualController {
         if (idx !== -1) {
           this.state.outbox.splice(idx, 1);
         }
+        if (previousSlotBinding) {
+          this.state.bindings[ctx.slotKey] = previousSlotBinding;
+        } else {
+          delete this.state.bindings[ctx.slotKey];
+        }
         await cleanupUncommittedOutboxFiles();
         throw persistErr;
       }
@@ -1379,7 +1606,8 @@ export class ManualController {
       }
 
       if (flush.authRevoked) {
-        const msg = 'Token revocato: riassocia il Nomad. Il disegno è al sicuro nella coda locale.';
+        const msg =
+          'Token revocato: riassocia il Nomad in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata e non viene trasferita al nuovo account).';
         this.setBanner('error', msg);
         return { outcome: 'auth_required', outboxItem, message: msg };
       }
@@ -1564,13 +1792,16 @@ export class ManualController {
       if (res.sent.length > 0) {
         this.setBanner('ok', `${res.sent.length} invio/i consegnato/i dalla coda.`);
       } else if (res.authRevoked) {
-        this.setBanner('error', 'Token revocato: riassocia il dispositivo in Impostazioni.');
+        this.setBanner(
+          'error',
+          'Token revocato: riassocia il dispositivo in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata).',
+        );
       } else if (res.dropped.length > 0) {
         this.setBanner('error', `Invio rifiutato: ${res.dropped[0]!.error.message}`);
       } else if (res.blockedOrigin.length > 0) {
         this.setBanner(
           'warn',
-          'Alcuni invii in coda appartengono a un altro server/dispositivo e sono bloccati.',
+          'Alcuni invii in coda appartengono a una precedente associazione o altro server e restano bloccati: rimuovili e reinvia dal foglio originale.',
         );
       }
       this.emit();
@@ -1725,7 +1956,10 @@ export class ManualController {
         if (this.state.auth && isSameOriginAndDevice(auth, this.state.auth)) {
           this.state.auth.revoked = true;
           await this.persist();
-          this.setBanner('error', 'Dispositivo revocato sul server. Riassocia in Impostazioni.');
+          this.setBanner(
+            'error',
+            'Dispositivo revocato sul server. Riassocia in Impostazioni; eventuali invii in coda andranno reinviati dal foglio originale.',
+          );
         }
         return;
       }
@@ -1930,10 +2164,11 @@ export class ManualController {
       // Verify every page 0..expectedPages-1 has an intact matching binding.
       let allPagesBound = true;
       for (let i = 0; i < expectedPages; i++) {
-        const pk = computePageKey(notePath, i);
-        const pb = this.state.bindings[pk];
+        const slotKey = computePageSlotKey(notePath, i);
+        const pb = this.state.bindings[slotKey];
         if (
           !pb ||
+          !pb.pageKey ||
           pb.mode !== 'section' ||
           pb.notePath !== notePath ||
           pb.documentId !== params.documentId ||
@@ -1951,12 +2186,12 @@ export class ManualController {
         continue;
       }
 
-      // Verify on-disk note actually contains at least expectedPages pages (reject partial/truncated notes).
+      // Verify on-disk note actually contains the exact expectedPages count (reject truncated or page-altered notes).
       const totalPagesResp = await this.host.getNoteTotalPageNum(notePath).catch(() => null);
       if (
         !totalPagesResp?.success ||
         typeof totalPagesResp.result !== 'number' ||
-        totalPagesResp.result < expectedPages
+        totalPagesResp.result !== expectedPages
       ) {
         continue;
       }
@@ -2117,19 +2352,22 @@ export class ManualController {
       if (
         !totalPagesResp?.success ||
         typeof totalPagesResp.result !== 'number' ||
-        totalPagesResp.result < tilesRes.tiles.length
+        totalPagesResp.result !== tilesRes.tiles.length
       ) {
         throw new Error(
-          'Verifica multipagina fallita: la nota creata ha meno pagine del previsto e non verrà associata.',
+          'Verifica multipagina fallita: la nota creata non ha il numero di pagine previsto e non verrà associata.',
         );
       }
 
-      // Bind every page of the newly created note to (documentId, revision, sectionId).
+      // Bind every page of the newly created note to (documentId, revision, sectionId)
+      // with its own fresh opaque random pageKey (never derived from path#index).
       const nowIso = new Date(this.now()).toISOString();
       for (let i = 0; i < tilesRes.tiles.length; i++) {
-        const pk = computePageKey(notePath, i);
-        this.state.bindings[pk] = {
-          pageKey: pk,
+        const slotKey = computePageSlotKey(notePath, i);
+        const pageKey = generatePageKey();
+        this.state.bindings[slotKey] = {
+          pageKey,
+          slotKey,
           mode: 'section',
           fileKind: 'NOTE',
           page: i,
@@ -2142,6 +2380,7 @@ export class ManualController {
           sectionTitle: section.title,
           pageIndex: i,
           pageCount: tilesRes.tiles.length,
+          noteTotalPages: tilesRes.tiles.length,
           updatedAt: nowIso,
         };
       }

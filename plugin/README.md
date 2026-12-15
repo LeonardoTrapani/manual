@@ -22,35 +22,48 @@ into dedicated, annotatable `.note` files without ever overwriting user original
 - **Core protocol, outbox & DOC ink engine** (`src/core/`):
   - `origin.ts`: strict HTTPS origin pinning (e.g. `https://machine.example.ts.net:8443`), blocking
     cross-origin URLs, embedded credentials, and HTTP 3xx redirects so the bearer token cannot leak.
-  - `crypto.ts`: pure-TS SHA-256 producing opaque, path-free `pageKey` values (`pk_<32 hex>`) and
+  - `crypto.ts`: pure-TS SHA-256 producing path-free local slot keys (`slot_<32 hex>`) for index
+    lookup, fresh random opaque `pageKey` values (`pk_<32 hex>`) per association (never reusing
+    index-derived keys on the server after page insertion/removal/reorder or binding eviction), and
     single-use-per-gesture `clientId` values; no local paths or T3 identifiers ever leave the device.
   - `outbox.ts`: durable private offline queue persisted before POSTing. Retries with exponential
     backoff using the original `clientId` (idempotent per server `(device, clientId)`), handles
     `200 replayed`, pauses on `401` revocation, drops permanent `4xx`, and **refuses** to retransmit
-    queued items if the device is re-paired to a different origin or `deviceId`.
+    or auto-transfer queued items after re-pairing (pairing always issues a new `deviceId`; blocked
+    items must be dismissed and re-sent from the original sheet).
   - `docInk.ts`: handles `PluginDocAPI.generateCurrentDocImage` potentially omitting handwriting ink.
     Reads `PluginFileAPI.getElements(page, notePath)` + `PluginFileAPI.getPageSize` (Android pixel
     coordinates), works around `sn-plugin-lib@0.2.5`'s `ElementDataAccessor.size() === -1` quirk for
     empty lists, respects `flagDraw` and `eraseLineTrailNums` so erased strokes are never drawn,
     composites valid ink onto the base DOC PNG, and blocks with a Lasso (`generateLassoPreview`)
     recommendation whenever ink state is ambiguous.
-  - `controller.ts`: coordinates pairing, allowlisted project selection on unbound pages, NOTE
-    `saveCurrentNote()` + `generateNotePng()`, Lasso `generateLassoPreview()` + `getLassoRect()`
-    with full-page context (no OCR/text sent), foreground-only polling (`stop`/`unmounted` pauses),
-    and non-destructive revision materialization (`MyStyle/Manual/` tiled templates +
+  - `controller.ts`: coordinates pairing, allowlisted project selection on unbound pages, explicit
+    destination confirmation on free `.note` notebooks (where Supernote exposes no stable page ID
+    across insertions/deletions/reorders) while preserving one-tap **Invia** on unaltered dedicated
+    Manual section notes verified via `getNoteTotalPageNum`, NOTE `saveCurrentNote()` +
+    `generateNotePng()`, Lasso `generateLassoPreview()` + `getLassoRect()` with full-page context
+    (no OCR/text sent), foreground-only polling (`stop`/`unmounted` pauses), and non-destructive
+    revision materialization (`MyStyle/Manual/` tiled templates +
     `Note/Manual/<docKey>/<sectionKey>_r<rev>.note` via `createNote` + `insertNotePage` + `openFile`).
+    Template PNGs in `MyStyle/Manual/` (and dedicated notes in `Note/Manual/`) intentionally
+    accumulate without a TTL or automatic deletion so earlier `.note` revisions and handwriting
+    history remain intact; remove old unused files manually if you want to reclaim storage.
 - **Minimal native Android module** (`android-native/src/io/manual/plugin/`):
-  - Because `sn-plugin-lib` has no generic file writer, binary downloader, or PNG compositor,
-    `ManualStoragePackage` (`ManualNativeStorage`) is compiled with JDK 21 and dexed via D8
-    (`r8-8.9.35.jar`) into `/app.npk` (`classes.dex`), declared in `PluginConfig.json` under
-    `nativeCodePackage` and `reactPackages` for Supernote's `DexClassLoader`.
+  - Because `sn-plugin-lib` has no generic file writer, binary downloader, or PNG compositor, and
+    React Native `0.79`'s XHR-backed `fetch` ignores `redirect: 'manual'`, `ManualStoragePackage`
+    (`ManualNativeStorage`) is compiled with JDK 21 and dexed via D8 (`r8-8.9.35.jar`) into
+    `/app.npk` (`classes.dex`), declared in `PluginConfig.json` under `nativeCodePackage` and
+    `reactPackages` for Supernote's `DexClassLoader`.
   - `PathGuard` confines private persistence and native source reads strictly to Supernote's
     Default Accessible Scope (`files/plugins/<pluginID>/data`, `0700`/`0600`), canonically
     verifying the `PluginManager.getPluginDirPath()` root against `Context.getFilesDir()` +
     `plugins` + the manifest `pluginID` (`manualnomad00001`, without hardcoding `/data/data` or
     the host package), and restricts shared writes strictly to `Note/Manual` and `MyStyle/Manual`.
-  - `OriginGuard` enforces HTTPS origin pinning, disables redirects on downloads, and validates PNG
-    headers before writing to disk.
+  - `OriginGuard` + `ManualHttpClient` enforce HTTPS origin pinning and
+    `HttpURLConnection.setInstanceFollowRedirects(false)` BEFORE following any 3xx redirect for
+    all production JSON calls, pairing, file-streamed multipart prompt uploads (streaming private
+    PNG/ink files from disk without loading 20 MB into JS), and section PNG downloads, with size
+    caps, timeouts, and PNG header validation.
 
 ## Permissions
 

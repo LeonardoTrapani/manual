@@ -9,6 +9,8 @@ import {
 } from 'sn-plugin-lib';
 import type {
   DrawableStrokePayload,
+  NativeHttpBridge,
+  NativeHttpResponse,
   NativeStorageBridge,
   SdkApiResponse,
   SdkElement,
@@ -128,6 +130,25 @@ interface RawNativeStorageModule {
     rootDir: string,
     relPath: string,
   ): Promise<{ path: string; width: number; height: number; byteLength: number }>;
+  requestJson(
+    method: 'GET' | 'POST',
+    url: string,
+    expectedOrigin: string,
+    bearerToken: string | null,
+    jsonBody: string | null,
+    timeoutMs: number,
+  ): Promise<NativeHttpResponse>;
+  uploadPromptMultipart(
+    url: string,
+    expectedOrigin: string,
+    bearerToken: string | null,
+    metaJson: string,
+    imageAbsPath: string,
+    imageFileName: string,
+    pageAbsPath: string | null,
+    inkAbsPath: string | null,
+    timeoutMs: number,
+  ): Promise<NativeHttpResponse>;
   compositeDocInkPng(
     basePngPath: string,
     strokes: DrawableStrokePayload[],
@@ -152,30 +173,37 @@ interface RawNativeStorageModule {
   }>;
 }
 
-export function createNativeStorageBridge(): NativeStorageBridge {
-  const requireModule = (): RawNativeStorageModule => {
-    const mod = NativeModules.ManualNativeStorage as RawNativeStorageModule | undefined;
-    if (!mod) {
-      throw new Error(
-        'Modulo nativo ManualNativeStorage non caricato. Verifica app.npk e reactPackages in PluginConfig.json.',
-      );
-    }
-    return mod;
-  };
+function requireNativeModule(): RawNativeStorageModule {
+  const mod = NativeModules.ManualNativeStorage as RawNativeStorageModule | undefined;
+  if (!mod) {
+    throw new Error(
+      'Modulo nativo ManualNativeStorage non caricato. Verifica app.npk e reactPackages in PluginConfig.json.',
+    );
+  }
+  return mod;
+}
 
+export function createNativeStorageBridge(): NativeStorageBridge {
   return {
-    getStorageRoots: () => requireModule().getStorageRoots(),
-    readPrivateText: (rootDir, relPath) => requireModule().readPrivateText(rootDir, relPath),
+    getStorageRoots: () => requireNativeModule().getStorageRoots(),
+    readPrivateText: (rootDir, relPath) => requireNativeModule().readPrivateText(rootDir, relPath),
     writePrivateText: (rootDir, relPath, content) =>
-      requireModule().writePrivateText(rootDir, relPath, content),
-    deletePrivateFile: (rootDir, relPath) => requireModule().deletePrivateFile(rootDir, relPath),
+      requireNativeModule().writePrivateText(rootDir, relPath, content),
+    deletePrivateFile: (rootDir, relPath) =>
+      requireNativeModule().deletePrivateFile(rootDir, relPath),
     copyFileToPrivate: (srcAbsPath, rootDir, relPath) =>
-      requireModule().copyFileToPrivate(srcAbsPath, rootDir, relPath),
-    fileInfo: (absPath) => requireModule().fileInfo(absPath),
+      requireNativeModule().copyFileToPrivate(srcAbsPath, rootDir, relPath),
+    fileInfo: (absPath) => requireNativeModule().fileInfo(absPath),
     downloadPngToPrivate: (url, bearerToken, expectedOrigin, rootDir, relPath) =>
-      requireModule().downloadPngToPrivate(url, bearerToken, expectedOrigin, rootDir, relPath),
+      requireNativeModule().downloadPngToPrivate(
+        url,
+        bearerToken,
+        expectedOrigin,
+        rootDir,
+        relPath,
+      ),
     compositeDocInkPng: (basePngPath, strokes, pageWidth, pageHeight, outRootDir, outRelPath) =>
-      requireModule().compositeDocInkPng(
+      requireNativeModule().compositeDocInkPng(
         basePngPath,
         strokes,
         pageWidth,
@@ -184,12 +212,48 @@ export function createNativeStorageBridge(): NativeStorageBridge {
         outRelPath,
       ),
     prepareTemplateTiles: (srcPngPath, targetWidth, targetHeight, externalRoot, baseRelPrefix) =>
-      requireModule().prepareTemplateTiles(
+      requireNativeModule().prepareTemplateTiles(
         srcPngPath,
         targetWidth,
         targetHeight,
         externalRoot,
         baseRelPrefix,
+      ),
+  };
+}
+
+export function createNativeHttpBridge(): NativeHttpBridge {
+  return {
+    requestJson: (method, url, expectedOrigin, bearerToken, jsonBody, timeoutMs) =>
+      requireNativeModule().requestJson(
+        method,
+        url,
+        expectedOrigin,
+        bearerToken,
+        jsonBody,
+        timeoutMs,
+      ),
+    uploadPromptMultipart: (
+      url,
+      expectedOrigin,
+      bearerToken,
+      metaJson,
+      imageAbsPath,
+      imageFileName,
+      pageAbsPath,
+      inkAbsPath,
+      timeoutMs,
+    ) =>
+      requireNativeModule().uploadPromptMultipart(
+        url,
+        expectedOrigin,
+        bearerToken,
+        metaJson,
+        imageAbsPath,
+        imageFileName,
+        pageAbsPath,
+        inkAbsPath,
+        timeoutMs,
       ),
   };
 }
