@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { pngInfo } from "../src/png.ts";
-import { figureTotalAtBottom, figureTotalAtTop, measureTotal, runLocusScenario, type ScenarioResult } from "./fixtures/locusScenario.ts";
+import {
+  figureTotalAtBottom,
+  figureTotalAtTop,
+  measureTotal,
+  runLocusScenario,
+  type ScenarioResult,
+} from "./fixtures/locusScenario.ts";
 import { deviceGet, startHarness, tool, type Harness } from "./helpers.ts";
 
 /**
@@ -25,7 +31,10 @@ describe("Locus wireframe → editable figure → arrow → Total moves up (no t
     assert.equal(info.width, 1404);
     const m = measureTotal(r.rev1Png);
     assert.ok(m.frameBottom - m.frameTop > 800, `phone frame found (${JSON.stringify(m)})`);
-    assert.ok(m.boxBottom - m.boxTop >= 110 && m.boxBottom - m.boxTop <= 130, `solid Total box found (${JSON.stringify(m)})`);
+    assert.ok(
+      m.boxBottom - m.boxTop >= 110 && m.boxBottom - m.boxTop <= 130,
+      `solid Total box found (${JSON.stringify(m)})`,
+    );
     assert.ok(m.relative > 0.8, `Total is at the bottom (${m.relative.toFixed(2)})`);
   });
 
@@ -45,50 +54,83 @@ describe("Locus wireframe → editable figure → arrow → Total moves up (no t
   });
 
   it("history is intact: revision 1 still renders and reads as before", async () => {
-    assert.ok(Buffer.from(r.rev1PngAfter).equals(Buffer.from(r.rev1Png)), "revision 1 PNG unchanged");
+    assert.ok(
+      Buffer.from(r.rev1PngAfter).equals(Buffer.from(r.rev1Png)),
+      "revision 1 PNG unchanged",
+    );
     const v1 = await tool(h, "manual_list", { documentId: r.documentId, revision: 1 });
     assert.deepEqual(v1.data.source.sections[0].figure, figureTotalAtBottom);
     const v2 = await tool(h, "manual_list", { documentId: r.documentId });
     assert.deepEqual(v2.data.source.sections[0].figure, figureTotalAtTop);
     const detail = await deviceGet(h, `/v1/device/documents/${r.documentId}`);
     assert.deepEqual(
-      detail.body.document.revisions.map((x: { revision: number; note: string | null; resolves: string[] }) => [x.revision, x.note, x.resolves]),
+      detail.body.document.revisions.map(
+        (x: { revision: number; note: string | null; resolves: string[] }) => [
+          x.revision,
+          x.note,
+          x.resolves,
+        ],
+      ),
       [
         [1, null, [r.round1AnnotationId]],
         [2, "Move Total to the top", [r.round2AnnotationId]],
       ],
     );
     const view = await deviceGet(h, `/v1/device/documents/${r.documentId}/revisions/2`);
-    assert.deepEqual(view.body.revision.sections[0].figure, figureTotalAtTop, "the device can read the figure source too");
+    assert.deepEqual(
+      view.body.revision.sections[0].figure,
+      figureTotalAtTop,
+      "the device can read the figure source too",
+    );
     assert.equal(view.body.revision.sections[0].annotations[0].status, "resolved");
+
     // The original sketch is still embedded in its own section.
-    const sketch = await deviceGet(h, `/v1/device/documents/${r.documentId}/revisions/2/sections/sketch.png`);
+    const sketch = await deviceGet(
+      h,
+      `/v1/device/documents/${r.documentId}/revisions/2/sections/sketch.png`,
+    );
+
     assert.ok(pngInfo(sketch.body)!.height > 936);
   });
 
   it("concurrent edits: figure changes merge per section and conflict on the same section", async () => {
-    const base = (await tool(h, "manual_list", { documentId: r.documentId, revision: 2 })).data.source.sections;
+    const base = (await tool(h, "manual_list", { documentId: r.documentId, revision: 2 })).data
+      .source.sections;
+
     const tweak = { ...figureTotalAtTop, caption: "Total on top (bigger)" };
+
     const a = await tool(h, "manual_update", {
       documentId: r.documentId,
       baseRevision: 2,
       sections: base.map((s: { id: string }) => (s.id === "screen" ? { ...s, figure: tweak } : s)),
     });
+
     assert.equal(a.data.revision, 3);
+
     const b = await tool(h, "manual_update", {
       documentId: r.documentId,
       baseRevision: 2,
-      sections: base.map((s: { id: string }) => (s.id === "sketch" ? { ...s, body: "Sketch kept for reference." } : s)),
+      sections: base.map((s: { id: string }) =>
+        s.id === "sketch" ? { ...s, body: "Sketch kept for reference." } : s,
+      ),
     });
+
     assert.equal(b.data.merged, true);
-    const merged = (await tool(h, "manual_list", { documentId: r.documentId })).data.source.sections;
+
+    const merged = (await tool(h, "manual_list", { documentId: r.documentId })).data.source
+      .sections;
+
     assert.equal(merged[0].figure.caption, "Total on top (bigger)");
     assert.equal(merged[1].body, "Sketch kept for reference.");
+
     const c = await tool(h, "manual_update", {
       documentId: r.documentId,
       baseRevision: 2,
-      sections: base.map((s: { id: string }) => (s.id === "screen" ? { ...s, figure: { ...figureTotalAtTop, caption: "Other" } } : s)),
+      sections: base.map((s: { id: string }) =>
+        s.id === "screen" ? { ...s, figure: { ...figureTotalAtTop, caption: "Other" } } : s,
+      ),
     });
+
     assert.equal(c.data.status, "conflict");
     assert.deepEqual(c.data.conflicts, [{ sectionId: "screen", reason: "both_changed" }]);
   });

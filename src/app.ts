@@ -18,17 +18,20 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
   const store = makeStore(db, config);
   const host = options.host ?? makeAgentHost(config.agentHost);
   const timeoutMs = config.agentHost.kind === "t3" ? config.agentHost.timeoutMs : 0;
+
   const dispatcher = makeDispatcher(store, host, {
     intervalMs: config.dispatchIntervalMs,
     // One host write is initialize + tools/list + the call, each bounded by timeoutMs.
     staleDispatchMs: 3 * timeoutMs + 30_000,
   });
+
   const layer = Layer.mergeAll(
     Layer.succeed(ConfigService, config),
     Layer.succeed(StoreService, store),
     Layer.succeed(DispatcherService, dispatcher),
     Layer.succeed(AgentHostService, host),
   );
+
   const runtime = ManagedRuntime.make(layer);
   const server = makeHttpServer(runtime);
 

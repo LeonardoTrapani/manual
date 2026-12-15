@@ -28,10 +28,13 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
   });
 
   const session = (id: string) => h.app.store.getSessionRow(id)!;
+
   const deliveries = () =>
-    h.app.db.all<{ kind: string; state: string; reason: string | null }>(
-      "SELECT kind, state, reason FROM deliveries ORDER BY created_at, rowid",
-    ).map((d) => ({ ...d }));
+    h.app.db
+      .all<{ kind: string; state: string; reason: string | null }>(
+        "SELECT kind, state, reason FROM deliveries ORDER BY created_at, rowid",
+      )
+      .map((d) => ({ ...d }));
 
   it("agent reads while start is in flight: the next note still wakes the thread", async () => {
     const r = await sendPrompt(h, note("race-0001", "locus"), locusWireframePng());
@@ -75,7 +78,11 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
 
     assert.equal(ch.count("send"), 1);
     assert.equal(session(sessionId).wake_pending, 0);
-    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "held", reason: "agent_busy" }, "follow-up waits for idle");
+    assert.deepEqual(
+      deliveries().at(-1),
+      { kind: "send", state: "held", reason: "agent_busy" },
+      "follow-up waits for idle",
+    );
     const view = (await deviceGet(h, `/v1/device/prompts/${late.body.prompt.id}`)).body.prompt;
     assert.equal(view.status, "queued");
 
@@ -84,7 +91,10 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await h.app.dispatcher.runOnce();
     assert.equal(ch.count("send"), 2, "race-0103 is not stranded");
     const { data } = await tool(h, "manual_annotations", { sessionId });
-    assert.deepEqual(data.annotations.map((a: { id: string }) => a.id), [late.body.prompt.id]);
+    assert.deepEqual(
+      data.annotations.map((a: { id: string }) => a.id),
+      [late.body.prompt.id],
+    );
   });
 
   it("no early read: notes coalesce while the thread works, and are delivered with the unread wake-up", async () => {
@@ -95,7 +105,10 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     const extra = await sendPrompt(h, note("race-0202"), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(ch.count("send"), 0, "the thread is busy with the unread wake-up");
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${extra.body.prompt.id}`)).body.prompt.status, "queued");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${extra.body.prompt.id}`)).body.prompt.status,
+      "queued",
+    );
     const { data } = await tool(h, "manual_annotations", { sessionId });
     assert.equal(data.annotations.length, 2, "the agent reads this note with the wake-up");
     ch.setState("ct-1", "idle");
@@ -149,11 +162,22 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await sendPrompt(h, note("race-0402"), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(deliveries().at(-1)!.reason, "needs_input");
-    ch.failStatus(new HostError({ code: "host_failed", message: "t3_thread_read failed", detail: "secret host output", ambiguous: false }));
+    ch.failStatus(
+      new HostError({
+        code: "host_failed",
+        message: "t3_thread_read failed",
+        detail: "secret host output",
+        ambiguous: false,
+      }),
+    );
     h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
     await h.app.dispatcher.runOnce();
     assert.equal(deliveries().at(-1)!.reason, "host_failed");
-    assert.ok(!JSON.stringify((await deviceGet(h, `/v1/device/sessions/${sessionId}`)).body).includes("secret host output"));
+    assert.ok(
+      !JSON.stringify((await deviceGet(h, `/v1/device/sessions/${sessionId}`)).body).includes(
+        "secret host output",
+      ),
+    );
     assert.equal(ch.count("send"), 0);
     ch.failStatus(null);
     ch.setState("ct-1", "idle");
@@ -163,8 +187,13 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     assert.equal(ch.count("send"), 1);
   });
 
-  const markerCount = (sessionText: string) => ch.texts("ct-1").filter((t) => t.includes(sessionText)).length;
-  const lastDeliveryId = () => h.app.db.get<{ id: string }>("SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!.id;
+  const markerCount = (sessionText: string) =>
+    ch.texts("ct-1").filter((t) => t.includes(sessionText)).length;
+
+  const lastDeliveryId = () =>
+    h.app.db.get<{ id: string }>(
+      "SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )!.id;
 
   /** Sends one note and lets its wake-up fail ambiguously at the host, applied or not. */
   const ambiguousSend = async (clientId: string, apply: boolean) => {
@@ -172,9 +201,21 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     const gate = ch.pause("send");
     const run = h.app.dispatcher.runOnce();
     await gate.reached.promise;
-    gate.release.resolve({ apply, fail: new HostError({ code: "host_timeout", message: "t3_thread_send timed out", ambiguous: true }) });
+    gate.release.resolve({
+      apply,
+      fail: new HostError({
+        code: "host_timeout",
+        message: "t3_thread_send timed out",
+        ambiguous: true,
+      }),
+    });
     await run;
-    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "dispatching", reason: "host_timeout" });
+    assert.deepEqual(deliveries().at(-1), {
+      kind: "send",
+      state: "dispatching",
+      reason: "host_timeout",
+    });
+
     return `manual-delivery: ${lastDeliveryId()}`;
   };
 
@@ -229,7 +270,11 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     ch.setNamespace("ns-3");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("send"), 3, "no blind retry");
-    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "failed", reason: "delivery_unconfirmed" });
+    assert.deepEqual(deliveries().at(-1), {
+      kind: "send",
+      state: "failed",
+      reason: "delivery_unconfirmed",
+    });
 
     // Applied, then a new sign-in: the marker is in the thread, recovered without any send.
     ch.setState("ct-1", "idle");
@@ -252,9 +297,16 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     const gate = ch.pause("send");
     const run = h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     await gate.reached.promise;
-    gate.release.resolve({ apply: false, fail: new HostError({ code: "host_auth_required", message: "revoked", ambiguous: false }) });
+    gate.release.resolve({
+      apply: false,
+      fail: new HostError({ code: "host_auth_required", message: "revoked", ambiguous: false }),
+    });
     await run;
-    const row = h.app.db.get<{ state: string; reason: string; unconfirmed: number }>("SELECT state, reason, unconfirmed FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!;
+
+    const row = h.app.db.get<{ state: string; reason: string; unconfirmed: number }>(
+      "SELECT state, reason, unconfirmed FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )!;
+
     assert.deepEqual({ ...row }, { state: "held", reason: "host_auth_required", unconfirmed: 1 });
     ch.setNamespace("ns-2");
     h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
@@ -270,7 +322,10 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     let gate = ch.pause("start");
     let run = h.app.dispatcher.runOnce();
     await gate.reached.promise;
-    gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
+    gate.release.resolve({
+      apply: true,
+      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+    });
     await run;
     // A copy carrying the same session marker does not matter: the receipt names the thread.
     ch.addThread("ct-copy", LOCUS, `Nomad: Locus [${sessionId}] (copy)`);
@@ -279,28 +334,52 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     assert.equal(ch.threads.size, 2, "no second thread from Manual");
     assert.equal(session(sessionId).thread_id, "ct-1");
 
-    const r2 = await sendPrompt(h, { ...note("race-0802"), target: { pageKey: "pk_race2", projectKey: "locus" } }, locusWireframePng());
+    const r2 = await sendPrompt(
+      h,
+      { ...note("race-0802"), target: { pageKey: "pk_race2", projectKey: "locus" } },
+      locusWireframePng(),
+    );
+
     const s2 = r2.body.prompt.sessionId as string;
     gate = ch.pause("start");
     run = h.app.dispatcher.runOnce();
     await gate.reached.promise;
-    gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
+    gate.release.resolve({
+      apply: true,
+      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+    });
     await run;
     // A copy with the same title but without the delivery marker is not evidence.
     ch.addThread("ct-copy2", LOCUS, `Nomad: Locus [${s2}] (copy)`);
     ch.setNamespace("ns-2");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("start"), 3, "no launch under the new sign-in");
-    const launched = [...ch.threads.entries()].find(([, t]) => t.title === `Nomad: Locus [${s2}]`)![0];
-    assert.equal(session(s2).thread_id, launched, "bound by title + delivery marker, not by title alone");
+
+    const launched = [...ch.threads.entries()].find(
+      ([, t]) => t.title === `Nomad: Locus [${s2}]`,
+    )![0];
+
+    assert.equal(
+      session(s2).thread_id,
+      launched,
+      "bound by title + delivery marker, not by title alone",
+    );
 
     // Two threads with the title and the marker (e.g. a fork): never guessed between.
-    const r3 = await sendPrompt(h, { ...note("race-0803"), target: { pageKey: "pk_race3", projectKey: "locus" } }, locusWireframePng());
+    const r3 = await sendPrompt(
+      h,
+      { ...note("race-0803"), target: { pageKey: "pk_race3", projectKey: "locus" } },
+      locusWireframePng(),
+    );
+
     const s3 = r3.body.prompt.sessionId as string;
     gate = ch.pause("start");
     run = h.app.dispatcher.runOnce();
     await gate.reached.promise;
-    gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
+    gate.release.resolve({
+      apply: true,
+      fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }),
+    });
     await run;
     const real = [...ch.threads.entries()].find(([, t]) => t.title === `Nomad: Locus [${s3}]`)!;
     ch.addThread("ct-fork", LOCUS, `Nomad: Locus [${s3}] (fork)`);
@@ -308,9 +387,17 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     ch.setNamespace("ns-3");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(session(s3).thread_id, null, "not bound to a guess");
-    assert.deepEqual(deliveries().at(-1), { kind: "start", state: "failed", reason: "delivery_unconfirmed" });
+    assert.deepEqual(deliveries().at(-1), {
+      kind: "start",
+      state: "failed",
+      reason: "delivery_unconfirmed",
+    });
     assert.equal(session(s3).launch_blocked, 1);
-    await sendPrompt(h, { ...note("race-0804"), target: { pageKey: "pk_race3" } }, moveTotalUpArrowPng());
+    await sendPrompt(
+      h,
+      { ...note("race-0804"), target: { pageKey: "pk_race3" } },
+      moveTotalUpArrowPng(),
+    );
     await h.app.dispatcher.runOnce();
     assert.equal(ch.count("start"), 4, "the next note on that page never launches a second thread");
   });

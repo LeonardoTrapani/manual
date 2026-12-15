@@ -1,15 +1,15 @@
-export type FileKind = 'NOTE' | 'DOC';
+export type FileKind = "NOTE" | "DOC";
 
-export type PromptKind = 'page' | 'lasso';
+export type PromptKind = "page" | "lasso";
 
 export type PromptStatus =
-  | 'queued'
-  | 'delivering'
-  | 'held'
-  | 'failed'
-  | 'delivered'
-  | 'seen'
-  | 'resolved';
+  | "queued"
+  | "delivering"
+  | "held"
+  | "failed"
+  | "delivered"
+  | "seen"
+  | "resolved";
 
 export interface AuthState {
   origin: string;
@@ -57,22 +57,22 @@ export interface PromptMeta {
 }
 
 export type PromptReason =
-  | 'needs_input'
-  | 'agent_busy'
-  | 'status_unknown'
-  | 'host_unavailable'
-  | 'host_timeout'
-  | 'host_failed'
-  | 'host_invalid_output'
-  | 'host_auth_required'
-  | 'host_permission_denied'
-  | 'host_unsupported'
-  | 'thread_not_sendable'
-  | 'delivery_unconfirmed'
-  | 'reconcile_pending'
-  | 'project_not_configured'
-  | 'thread_already_bound'
-  | 'already_read';
+  | "needs_input"
+  | "agent_busy"
+  | "status_unknown"
+  | "host_unavailable"
+  | "host_timeout"
+  | "host_failed"
+  | "host_invalid_output"
+  | "host_auth_required"
+  | "host_permission_denied"
+  | "host_unsupported"
+  | "thread_not_sendable"
+  | "delivery_unconfirmed"
+  | "reconcile_pending"
+  | "project_not_configured"
+  | "thread_already_bound"
+  | "already_read";
 
 export interface PromptRecord {
   id: string;
@@ -135,7 +135,7 @@ export interface RevisionView {
 }
 
 export interface AgentStatusView {
-  state: 'idle' | 'busy' | 'needs_input' | 'unknown';
+  state: "idle" | "busy" | "needs_input" | "unknown";
   observedAt: string | null;
   delivery: {
     state: string;
@@ -162,7 +162,7 @@ export interface PageBinding {
   pageKey: string;
   /** Local lookup slot key for (notePath, page). */
   slotKey?: string;
-  mode: 'page' | 'section';
+  mode: "page" | "section";
   fileKind: FileKind;
   page: number;
   notePath: string;
@@ -194,11 +194,11 @@ export interface RecentNoteEntry {
 }
 
 export type OutboxState =
-  | 'pending'
-  | 'sending'
-  | 'error'
-  | 'blocked_origin_mismatch'
-  | 'auth_required';
+  | "pending"
+  | "sending"
+  | "error"
+  | "blocked_origin_mismatch"
+  | "auth_required";
 
 export interface OutboxItem {
   id: string;
@@ -282,7 +282,7 @@ export interface NativeHttpResponse {
 
 export interface NativeHttpBridge {
   requestJson(
-    method: 'GET' | 'POST',
+    method: "GET" | "POST",
     url: string,
     expectedOrigin: string,
     bearerToken: string | null,
@@ -394,7 +394,10 @@ export interface SupernoteHostBridge {
   getCurrentFilePath(): Promise<SdkApiResponse<string>>;
   getCurrentPageNum(): Promise<SdkApiResponse<number>>;
   getNoteTotalPageNum(notePath: string): Promise<SdkApiResponse<number>>;
-  getPageSize(notePath: string, page: number): Promise<SdkApiResponse<{ width: number; height: number }>>;
+  getPageSize(
+    notePath: string,
+    page: number,
+  ): Promise<SdkApiResponse<{ width: number; height: number }>>;
   saveCurrentNote(): Promise<SdkApiResponse<boolean>>;
   generateNotePng(params: {
     notePath: string;

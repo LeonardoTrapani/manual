@@ -3,31 +3,55 @@
   "version": "0.1.0",
   "private": true,
   "description": "Local bridge between a Supernote Nomad plugin and coding agents: handwritten visual prompts in, published documents out.",
-  "type": "module",
   "license": "UNLICENSED",
-  "engines": {
-    "node": ">=24"
-  },
   "bin": {
     "manual": "./bin/manual.js"
   },
+  "type": "module",
   "scripts": {
+    "prepare": "vp config --no-agent",
     "start": "node src/cli.ts serve",
     "cli": "node src/cli.ts",
-    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
-    "typecheck": "tsc -p tsconfig.json",
-    "check": "pnpm typecheck && pnpm test",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\" \"tools/lint-ratchet/*.test.ts\"",
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "check": "vp fmt --check && node tools/lint-ratchet/run.ts",
+    "lint": "node tools/lint-ratchet/run.ts",
+    "lint:strict": "node tools/oxlint/anti-slop/modes/lint.ts push effect-tsgo --tsrs-lint vp lint",
+    "integrity": "node tools/lint-ratchet/run.ts integrity",
+    "knip": "knip",
+    "ready": "vp run --no-cache check && vp run -r typecheck && vp run --no-cache test && vp run knip",
+    "plugin:check": "pnpm --dir plugin check",
     "proof": "node scripts/export-proof.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "@resvg/resvg-js": "2.6.2",
-    "effect": "4.2.1",
-    "zod": "4.6.7"
+    "@modelcontextprotocol/sdk": "catalog:",
+    "@resvg/resvg-js": "catalog:",
+    "effect": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
-    "@types/node": "^24.19.5",
-    "typescript": "5.9.3"
+    "@effect/tsgo": "catalog:",
+    "@enfect/oxlint": "catalog:",
+    "@interfere/landmines": "catalog:",
+    "@oxlint/plugins": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript-eslint/parser": "catalog:",
+    "eslint-plugin-ai-guard": "catalog:",
+    "knip": "catalog:",
+    "oxlint-plugin-effect": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
-  "packageManager": "pnpm@11.24.0"
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.23.0",
+      "onFail": "download"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  }
 }

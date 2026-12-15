@@ -60,17 +60,21 @@ Edit the config:
 ```jsonc
 {
   "port": 8787,
-  "host": "127.0.0.1",                 // loopback only; anything else is refused
-  "dataDir": "~/.local/share/manual",  // SQLite database (images included)
+  "host": "127.0.0.1", // loopback only; anything else is refused
+  "dataDir": "~/.local/share/manual", // SQLite database (images included)
   "publicBaseUrl": "https://<machine>.<tailnet>.ts.net:8443",
   "projects": [
     // key/label are shown to the device; t3Project never leaves this machine
-    { "key": "locus", "label": "Locus", "t3Project": "<T3 project id listed by `manual t3-check`>" }
+    {
+      "key": "locus",
+      "label": "Locus",
+      "t3Project": "<T3 project id listed by `manual t3-check`>",
+    },
   ],
   "agentHost": { "kind": "t3", "url": "http://localhost:3773/mcp", "timeoutMs": 60000 },
   // or { "kind": "none" }: no wake-ups, agents poll manual_list / manual_annotations
-  "dispatch": { "intervalMs": 15000 },  // retry cadence for held/failed wake-ups
-  "render": { "fontFile": null, "fontFamily": "monospace" }
+  "dispatch": { "intervalMs": 15000 }, // retry cadence for held/failed wake-ups
+  "render": { "fontFile": null, "fontFamily": "monospace" },
 }
 ```
 
@@ -145,8 +149,7 @@ tailscale serve status            # check: only the :8443 entry is new
 tailscale serve --https=8443 off
 ```
 
-Do not use `tailscale serve reset` (it removes every Serve config, including
-443) and do not use Funnel: Manual is meant for your tailnet only.
+Do not use `tailscale serve reset` (it removes every Serve config, including 443) and do not use Funnel: Manual is meant for your tailnet only.
 
 ### Pair the Nomad
 
@@ -184,7 +187,7 @@ explicitly asks for Manual, never on a mere mention of the Nomad.
 
 ## How the T3 adapter works
 
-Manual only needs to *wake* a thread; images and documents travel over Manual's
+Manual only needs to _wake_ a thread; images and documents travel over Manual's
 own MCP server, so the agent side stays provider-agnostic. Manual is a client
 of T3's MCP endpoint (Streamable HTTP, OAuth bearer from `manual t3-login`) and
 uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
@@ -308,12 +311,12 @@ HTTP and OAuth) with synthetic data.
 `POST /mcp` with `Authorization: Bearer mnl_agt_…` (Streamable HTTP, JSON
 responses, stateless; `GET /mcp` returns 405).
 
-| tool | purpose |
-| --- | --- |
-| `manual_annotations` | pending, unresolved or all notes with their PNGs as MCP image content, position, page context, ink, and the targeted section (figure included) as the user saw it; marks unread ones seen |
-| `manual_publish` | new document (revision 1) from sections `{id?, title, body, figure?}`, for a session (`sessionId`) or bound to the calling thread (`threadId` + `projectKey`, verified with T3) |
-| `manual_update` | next revision from the full section list + `baseRevision`; section-level three-way merge (figures included), conflicts returned without writing; `resolves` marks notes done; reports notes that arrived meanwhile |
-| `manual_list` | host kind, allowlisted projects, sessions → documents → revisions, annotation status per section, editable source of any revision |
+| tool                 | purpose                                                                                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manual_annotations` | pending, unresolved or all notes with their PNGs as MCP image content, position, page context, ink, and the targeted section (figure included) as the user saw it; marks unread ones seen                          |
+| `manual_publish`     | new document (revision 1) from sections `{id?, title, body, figure?}`, for a session (`sessionId`) or bound to the calling thread (`threadId` + `projectKey`, verified with T3)                                    |
+| `manual_update`      | next revision from the full section list + `baseRevision`; section-level three-way merge (figures included), conflicts returned without writing; `resolves` marks notes done; reports notes that arrived meanwhile |
+| `manual_list`        | host kind, allowlisted projects, sessions → documents → revisions, annotation status per section, editable source of any revision                                                                                  |
 
 ### Figures
 
@@ -331,6 +334,55 @@ pages; longer sections are cut with a visible notice), at most 4 embedded
 note images per section (repeated references included; more are refused at
 publish time), 16 M decoded source pixels of embedded images per section, and
 embedded images scaled to at most 3744 px tall.
+
+## Develop
+
+Managed with [Vite+](https://viteplus.dev) (`vp`) and pnpm 12 (`devEngines`), with dependencies at exact
+versions from the catalog in `pnpm-workspace.yaml`. The root package is the server; future `apps/*` and
+`packages/*` packages join the workspace and extend `tsconfig.base.json`. The plugin (`plugin/`) stays a
+separate pnpm project with its own lockfile.
+
+```sh
+pnpm install          # also installs the git hooks (vp config)
+pnpm ready            # format check, lint ratchet, tsrs type check, tests, knip
+pnpm plugin:check     # plugin typecheck, native build (JDK 21), tests, .snplg package and verify
+```
+
+| Command            | What it does                                                                                  |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| `pnpm typecheck`   | `effect-tsgo tsrs --noEmit`: tsrs with the Effect language service (`tsconfig.effect.json`).  |
+| `pnpm lint`        | The lint ratchet (`tools/lint-ratchet`): the full config on new code, existing debt reported. |
+| `pnpm lint:strict` | The full config on every file, no comparison: the whole debt.                                 |
+| `pnpm integrity`   | Fails a change that weakens its own checks (disables, skipped tests, lowered rules).          |
+| `pnpm knip`        | Unused files, exports and dependencies.                                                       |
+| `vp fmt`           | Format (oxfmt). `skills/manual/SKILL.md` is excluded: it is installed byte for byte.          |
+
+Lint is [Oxlint](https://oxc.rs) through `effect-tsgo --tsrs-lint`, type-aware on tsrs, with the
+[anti-slop](https://github.com/K-Mistele/anti-slop) rules vendored in `tools/oxlint/anti-slop` (see its
+`UPSTREAM.md`; no rule calls the network). The Effect rule families cover the server, its tests and
+scripts, and every future `apps/*` and `packages/*`; the plugin and `tools/` get every other rule.
+
+### The lint ratchet
+
+Existing code still breaks many rules (see `pnpm lint:strict`), so `pnpm lint` compares instead of
+failing on all of it. It lints the change and each reference commit with the change's own config, maps
+every error through `git diff`, and fails on any error that a reference does not have, identical, on the
+same unchanged line. New files, new or changed lines and rules that are clean today get the full config;
+there is no baseline file and no disable comment.
+
+- Reference: the merge base with the target branch (`LINT_RATCHET_TARGET`, `BASE` in CI, else
+  `origin/HEAD`, `origin/main`, `main`) once it has `oxlint.config.ts`. Until then (bootstrap), the first
+  commit after that merge base that adds it. With neither it exits 2; it never compares HEAD with itself
+  unless HEAD is that bootstrap commit, and says so.
+- Also, every error must be in the previous push (`LINT_RATCHET_PREVIOUS` in CI, the branch's push or
+  upstream ref locally) when HEAD descends from it on the same merge base, and in HEAD for the pre-commit
+  hook (`--staged`, which lints the index, not the working tree). So a fixed line cannot regress.
+- Fails closed (exit 2) when git or the lint fails, prints no report, exceeds `LINT_RATCHET_TIMEOUT_MS`
+  (default 5 minutes; the whole process group is killed) or history is missing (shallow clones).
+- `pnpm integrity` uses the same reference.
+
+Hooks (`.vite-hooks`): pre-commit runs the ratchet on the index and formats staged files; pre-push runs
+the ratchet and integrity.
 
 ## Tests
 
@@ -409,8 +461,9 @@ Plugin tests:
   real local HTTP server, and `.snplg` packaging verification (see
   [plugin/README.md](plugin/README.md)).
 
-CI (`.github/workflows/ci.yml`) runs server typecheck/tests and plugin
-typecheck/tests/packaging on Ubuntu and macOS.
+CI (`.github/workflows/ci.yml`) runs `pnpm ready` and `pnpm integrity` on Ubuntu (the ratchet's debt goes
+to the step summary, and `pnpm lint:strict` runs as a non-blocking report), the server type check and tests
+on macOS, and the plugin typecheck/tests/packaging on Ubuntu and macOS.
 
 ## Limits (v1)
 

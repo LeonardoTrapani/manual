@@ -68,6 +68,7 @@ export interface AppConfig {
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+
 const LOOPBACK_URL_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
 /**
@@ -75,54 +76,87 @@ const LOOPBACK_URL_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
  * OAuth rule; a LAN/Tailscale http address cannot complete OAuth). No
  * credentials, query or fragment in the URL.
  */
-export const normalizeT3Url = (raw: string): string => {
+const normalizeT3Url = (raw: string): string => {
   let url: URL;
+
   try {
     url = new URL(raw);
   } catch {
     throw new Error(`Invalid config: agentHost.url is not a URL`);
   }
-  const ok = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_URL_HOSTS.has(url.hostname));
-  if (!ok) throw new Error("Invalid config: agentHost.url must be https://…, or http:// on localhost, 127.0.0.1 or [::1]");
-  if (url.username || url.password || url.search || url.hash || raw.includes("#") || raw.includes("?")) {
-    throw new Error("Invalid config: agentHost.url must not contain credentials, a query or a fragment");
+
+  const ok =
+    url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_URL_HOSTS.has(url.hostname));
+
+  if (!ok)
+    throw new Error(
+      "Invalid config: agentHost.url must be https://…, or http:// on localhost, 127.0.0.1 or [::1]",
+    );
+
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    raw.includes("#") ||
+    raw.includes("?")
+  ) {
+    throw new Error(
+      "Invalid config: agentHost.url must not contain credentials, a query or a fragment",
+    );
   }
+
   return url.href.replace(/\/+$/, "");
 };
 
 export const defaultConfigPath = (): string =>
   process.env.MANUAL_CONFIG ?? join(homedir(), ".config", "manual", "config.json");
 
-export const expandHome = (p: string): string => (p === "~" || p.startsWith("~/") ? join(homedir(), p.slice(1)) : p);
+export const expandHome = (p: string): string =>
+  p === "~" || p.startsWith("~/") ? join(homedir(), p.slice(1)) : p;
 
 export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig => {
   const rawHost = (raw as { agentHost?: Record<string, unknown> } | null)?.agentHost;
+
   if (rawHost && typeof rawHost === "object" && ("command" in rawHost || "baseDir" in rawHost)) {
     throw new Error(
       "Invalid config: agentHost.command/baseDir (the `t3` CLI adapter) were removed. Set agentHost.url to the T3 MCP URL and run `manual t3-login` (see README).",
     );
   }
+
   let file: typeof ConfigFile.Type;
+
   try {
     file = Schema.decodeUnknownSync(ConfigFile)(raw);
   } catch (e) {
     throw new Error(`Invalid config: ${String(e)}`);
   }
+
   const host = file.host ?? "127.0.0.1";
+
   if (!LOOPBACK.has(host)) {
-    throw new Error(`Invalid config: host must be a loopback address (127.0.0.1, ::1 or localhost), got ${host}`);
+    throw new Error(
+      `Invalid config: host must be a loopback address (127.0.0.1, ::1 or localhost), got ${host}`,
+    );
   }
+
   const port = file.port ?? 8787;
+
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid config: port");
   const keys = new Set<string>();
+
   for (const p of file.projects ?? []) {
     if (keys.has(p.key)) throw new Error(`Invalid config: duplicate project key ${p.key}`);
     keys.add(p.key);
   }
+
   const dataDirRaw = expandHome(file.dataDir ?? join(homedir(), ".local", "share", "manual"));
   const dataDir = isAbsolute(dataDirRaw) ? dataDirRaw : resolve(baseDir, dataDirRaw);
   const timeoutMs = file.agentHost?.kind === "t3" ? (file.agentHost.timeoutMs ?? 60_000) : 0;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error("Invalid config: agentHost.timeoutMs");
+
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0)
+    throw new Error("Invalid config: agentHost.timeoutMs");
+
   const agentHost: AgentHostConfig =
     file.agentHost?.kind === "t3"
       ? {
@@ -132,10 +166,15 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
           credentialsFile: join(dataDir, "t3-oauth.json"),
         }
       : { kind: "none" };
+
   const publicBaseUrl = file.publicBaseUrl ?? null;
+
   if (publicBaseUrl !== null && !/^https?:\/\/[^/]+$/.test(publicBaseUrl.replace(/\/$/, ""))) {
-    throw new Error("Invalid config: publicBaseUrl must be an origin like https://host.tailnet.ts.net:8443");
+    throw new Error(
+      "Invalid config: publicBaseUrl must be an origin like https://host.tailnet.ts.net:8443",
+    );
   }
+
   return {
     port,
     host,
@@ -153,6 +192,7 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
 
 export const loadConfig = (path = defaultConfigPath()): AppConfig => {
   if (!existsSync(path)) throw new Error(`Config not found at ${path}. Run \`manual init\` first.`);
+
   return resolveConfig(JSON.parse(readFileSync(path, "utf8")), resolve(path, ".."));
 };
 
@@ -161,7 +201,13 @@ export const exampleConfig = {
   host: "127.0.0.1",
   dataDir: "~/.local/share/manual",
   publicBaseUrl: null,
-  projects: [{ key: "example", label: "Example project", t3Project: "<T3 project id from `manual t3-check`>" }],
+  projects: [
+    {
+      key: "example",
+      label: "Example project",
+      t3Project: "<T3 project id from `manual t3-check`>",
+    },
+  ],
   agentHost: { kind: "t3", url: "http://localhost:3773/mcp", timeoutMs: 60000 },
   dispatch: { intervalMs: 15000 },
   render: { fontFile: null, fontFamily: "monospace" },

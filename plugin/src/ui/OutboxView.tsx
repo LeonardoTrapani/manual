@@ -1,7 +1,7 @@
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { describePromptStatusIt, type ControllerSnapshot } from '../core/controller';
-import { sharedStyles } from './theme';
+import React from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { describePromptStatusIt, type ControllerSnapshot } from "../core/controller";
+import { sharedStyles } from "./theme";
 
 interface OutboxViewProps {
   snap: ControllerSnapshot;
@@ -22,7 +22,7 @@ export function OutboxView({
             <Text style={sharedStyles.eyebrow}>CODA PRIVATA OFFLINE</Text>
             <Text style={sharedStyles.sectionTitle}>
               {snap.outbox.length === 0
-                ? 'Nessun invio in sospeso'
+                ? "Nessun invio in sospeso"
                 : `${snap.outbox.length} invio/i in coda`}
             </Text>
           </View>
@@ -46,7 +46,7 @@ export function OutboxView({
           <View key={item.id} style={[sharedStyles.subtleCard, styles.itemGap]}>
             <View style={sharedStyles.rowBetween}>
               <Text style={sharedStyles.bodyText}>
-                {item.kind === 'lasso' ? 'Lazo' : 'Pagina'} · {item.meta.page.fileKind} p.
+                {item.kind === "lasso" ? "Lazo" : "Pagina"} · {item.meta.page.fileKind} p.
                 {item.meta.page.page + 1}
               </Text>
               <View style={sharedStyles.pill}>
@@ -76,13 +76,14 @@ export function OutboxView({
         ) : (
           snap.activePrompts.slice(0, 20).map((prompt) => {
             const desc = describePromptStatusIt(prompt);
+
             return (
               <View key={prompt.id} style={[sharedStyles.subtleCard, styles.itemGap]}>
                 <View style={sharedStyles.rowBetween}>
                   <Text style={sharedStyles.bodyText}>
-                    {prompt.kind === 'lasso' ? 'Lazo' : 'Pagina'}
-                    {prompt.sectionId ? ` · ${prompt.sectionId}` : ''}
-                    {prompt.revision ? ` v${prompt.revision}` : ''}
+                    {prompt.kind === "lasso" ? "Lazo" : "Pagina"}
+                    {prompt.sectionId ? ` · ${prompt.sectionId}` : ""}
+                    {prompt.revision ? ` v${prompt.revision}` : ""}
                   </Text>
                   <View style={sharedStyles.pill}>
                     <Text style={sharedStyles.pillText}>{desc.label}</Text>
@@ -112,6 +113,6 @@ const styles = StyleSheet.create({
   },
   btnRow: {
     marginTop: 8,
-    flexDirection: 'row',
+    flexDirection: "row",
   },
 });

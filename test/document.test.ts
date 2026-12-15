@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { merge3, normalizeFigure, normalizeSource, parseBody, type DocSource } from "../src/document.ts";
+import {
+  merge3,
+  normalizeFigure,
+  normalizeSource,
+  parseBody,
+  type DocSource,
+} from "../src/document.ts";
 import { pngInfo } from "../src/png.ts";
 import { figureSvg, layoutSection, renderSectionPng, RENDER_LIMITS, wrap } from "../src/render.ts";
 
@@ -11,7 +17,10 @@ const doc = (sections: [string, string][], title = "T"): DocSource => ({
 
 describe("document model", () => {
   it("parses the Markdown subset into blocks", () => {
-    const blocks = parseBody("# Title\npara one\ncontinues\n\n- a\n- **b**\n1. x\n```\ncode\n```\n![sketch](annotation:ann_1)");
+    const blocks = parseBody(
+      "# Title\npara one\ncontinues\n\n- a\n- **b**\n1. x\n```\ncode\n```\n![sketch](annotation:ann_1)",
+    );
+
     assert.deepEqual(blocks, [
       { type: "heading", level: 1, text: "Title" },
       { type: "paragraph", text: "para one continues" },
@@ -23,53 +32,165 @@ describe("document model", () => {
   });
 
   it("assigns ids to new sections, keeps existing ones, rejects duplicates and bad ids", () => {
-    const s = normalizeSource("Doc", [{ id: "keep", title: "a", body: "" }, { title: "b", body: "" }]);
+    const s = normalizeSource("Doc", [
+      { id: "keep", title: "a", body: "" },
+      { title: "b", body: "" },
+    ]);
+
     assert.equal(s.sections[0]!.id, "keep");
     assert.match(s.sections[1]!.id, /^sec_[0-9a-f]{10}$/);
-    assert.throws(() => normalizeSource("Doc", [{ id: "x", title: "", body: "" }, { id: "x", title: "", body: "" }]), /duplicate/);
-    assert.throws(() => normalizeSource("Doc", [{ id: "../x", title: "", body: "" }]), /must match/);
+    assert.throws(
+      () =>
+        normalizeSource("Doc", [
+          { id: "x", title: "", body: "" },
+          { id: "x", title: "", body: "" },
+        ]),
+      /duplicate/,
+    );
+    assert.throws(
+      () => normalizeSource("Doc", [{ id: "../x", title: "", body: "" }]),
+      /must match/,
+    );
     assert.throws(() => normalizeSource("", [{ title: "", body: "" }]), /title/);
     assert.throws(() => normalizeSource("Doc", []), /non-empty/);
   });
 
   it("three-way merge: disjoint edits merge, overlapping edits conflict", () => {
-    const base = doc([["a", "1"], ["b", "1"], ["c", "1"]]);
-    const current = doc([["a", "2"], ["b", "1"], ["c", "1"]]);
-    const ours = doc([["a", "1"], ["b", "3"], ["c", "1"], ["d", "new"]]);
+    const base = doc([
+      ["a", "1"],
+      ["b", "1"],
+      ["c", "1"],
+    ]);
+
+    const current = doc([
+      ["a", "2"],
+      ["b", "1"],
+      ["c", "1"],
+    ]);
+
+    const ours = doc([
+      ["a", "1"],
+      ["b", "3"],
+      ["c", "1"],
+      ["d", "new"],
+    ]);
+
     const m = merge3(base, current, ours);
     assert.ok(m.ok);
-    assert.deepEqual(m.source.sections.map((s) => [s.id, s.body]), [["a", "2"], ["b", "3"], ["c", "1"], ["d", "new"]]);
+    assert.deepEqual(
+      m.source.sections.map((s) => [s.id, s.body]),
+      [
+        ["a", "2"],
+        ["b", "3"],
+        ["c", "1"],
+        ["d", "new"],
+      ],
+    );
 
-    const clash = merge3(base, current, doc([["a", "9"], ["b", "1"], ["c", "1"]]));
+    const clash = merge3(
+      base,
+      current,
+      doc([
+        ["a", "9"],
+        ["b", "1"],
+        ["c", "1"],
+      ]),
+    );
+
     assert.deepEqual(clash, { ok: false, conflicts: [{ sectionId: "a", reason: "both_changed" }] });
 
-    const delVsEdit = merge3(base, current, doc([["b", "1"], ["c", "1"]]));
-    assert.deepEqual(delVsEdit, { ok: false, conflicts: [{ sectionId: "a", reason: "deleted_here_changed_there" }] });
+    const delVsEdit = merge3(
+      base,
+      current,
+      doc([
+        ["b", "1"],
+        ["c", "1"],
+      ]),
+    );
 
-    const cleanDelete = merge3(base, current, doc([["a", "1"], ["b", "1"]]));
+    assert.deepEqual(delVsEdit, {
+      ok: false,
+      conflicts: [{ sectionId: "a", reason: "deleted_here_changed_there" }],
+    });
+
+    const cleanDelete = merge3(
+      base,
+      current,
+      doc([
+        ["a", "1"],
+        ["b", "1"],
+      ]),
+    );
+
     assert.ok(cleanDelete.ok);
-    assert.deepEqual(cleanDelete.source.sections.map((s) => s.id), ["a", "b"]);
+    assert.deepEqual(
+      cleanDelete.source.sections.map((s) => s.id),
+      ["a", "b"],
+    );
   });
 
   it("three-way merge: disjoint changes whose union is not a valid document conflict instead of being stored", () => {
-    const base = doc([["a", "1"], ["b", "1"]]);
+    const base = doc([
+      ["a", "1"],
+      ["b", "1"],
+    ]);
+
     const empty = merge3(base, doc([["b", "1"]]), doc([["a", "1"]]));
     assert.deepEqual(empty, { ok: false, conflicts: [{ sectionId: "*", reason: "merge_empty" }] });
-    const many = (prefix: string) => Array.from({ length: 150 }, (_, i): [string, string] => [`${prefix}${i}`, "x"]);
-    const tooMany = merge3(base, doc([["a", "1"], ["b", "1"], ...many("c")]), doc([["a", "1"], ["b", "1"], ...many("u")]));
-    assert.deepEqual(tooMany, { ok: false, conflicts: [{ sectionId: "*", reason: "merge_too_many_sections" }] });
-    const fits = merge3(base, doc([["a", "1"], ["b", "1"], ...many("c").slice(0, 99)]), doc([["a", "1"], ["b", "1"], ...many("u").slice(0, 99)]));
+
+    const many = (prefix: string) =>
+      Array.from({ length: 150 }, (_, i): [string, string] => [`${prefix}${i}`, "x"]);
+
+    const tooMany = merge3(
+      base,
+      doc([["a", "1"], ["b", "1"], ...many("c")]),
+      doc([["a", "1"], ["b", "1"], ...many("u")]),
+    );
+
+    assert.deepEqual(tooMany, {
+      ok: false,
+      conflicts: [{ sectionId: "*", reason: "merge_too_many_sections" }],
+    });
+
+    const fits = merge3(
+      base,
+      doc([["a", "1"], ["b", "1"], ...many("c").slice(0, 99)]),
+      doc([["a", "1"], ["b", "1"], ...many("u").slice(0, 99)]),
+    );
+
     assert.ok(fits.ok);
     assert.equal(fits.source.sections.length, 200);
   });
 
   it("three-way merge keeps the other side's reorder when we did not reorder", () => {
-    const base = doc([["a", "1"], ["b", "1"], ["c", "1"]]);
-    const current = doc([["c", "1"], ["a", "1"], ["b", "1"]]);
-    const ours = doc([["a", "1"], ["b", "2"], ["c", "1"]]);
+    const base = doc([
+      ["a", "1"],
+      ["b", "1"],
+      ["c", "1"],
+    ]);
+
+    const current = doc([
+      ["c", "1"],
+      ["a", "1"],
+      ["b", "1"],
+    ]);
+
+    const ours = doc([
+      ["a", "1"],
+      ["b", "2"],
+      ["c", "1"],
+    ]);
+
     const m = merge3(base, current, ours);
     assert.ok(m.ok);
-    assert.deepEqual(m.source.sections.map((s) => [s.id, s.body]), [["c", "1"], ["a", "1"], ["b", "2"]]);
+    assert.deepEqual(
+      m.source.sections.map((s) => [s.id, s.body]),
+      [
+        ["c", "1"],
+        ["a", "1"],
+        ["b", "2"],
+      ],
+    );
   });
 
   it("wraps monospace text without exceeding the column budget", () => {
@@ -80,21 +201,50 @@ describe("document model", () => {
 });
 
 describe("figures: validated vector primitives only", () => {
-  const fig = (shapes: unknown[], extra: Record<string, unknown> = {}) => ({ width: 400, height: 300, shapes, ...extra });
+  const fig = (shapes: unknown[], extra: Record<string, unknown> = {}) => ({
+    width: 400,
+    height: 300,
+    shapes,
+    ...extra,
+  });
+
   const rect = { type: "rect", x: 10, y: 10, width: 100, height: 50 };
 
   it("accepts rect, ellipse, line and text and keeps them verbatim", () => {
     const f = normalizeFigure(
-      fig([
-        { ...rect, id: "total", fill: "black", stroke: "none", radius: 4, dashed: true },
-        { type: "ellipse", cx: 200, cy: 150, rx: 40, ry: 20, fill: "gray" },
-        { type: "line", x1: 0, y1: 0, x2: 400, y2: 300, arrow: "end", strokeWidth: 2.5 },
-        { type: "text", x: 200, y: 40, text: "Total 24.70", anchor: "middle", weight: "bold", fill: "white" },
-      ], { caption: "c" }),
+      fig(
+        [
+          { ...rect, id: "total", fill: "black", stroke: "none", radius: 4, dashed: true },
+          { type: "ellipse", cx: 200, cy: 150, rx: 40, ry: 20, fill: "gray" },
+          { type: "line", x1: 0, y1: 0, x2: 400, y2: 300, arrow: "end", strokeWidth: 2.5 },
+          {
+            type: "text",
+            x: 200,
+            y: 40,
+            text: "Total 24.70",
+            anchor: "middle",
+            weight: "bold",
+            fill: "white",
+          },
+        ],
+        { caption: "c" },
+      ),
       "f",
     );
+
     assert.equal(f.shapes.length, 4);
-    assert.deepEqual(f.shapes[0], { type: "rect", id: "total", x: 10, y: 10, width: 100, height: 50, fill: "black", stroke: "none", radius: 4, dashed: true });
+    assert.deepEqual(f.shapes[0], {
+      type: "rect",
+      id: "total",
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 50,
+      fill: "black",
+      stroke: "none",
+      radius: 4,
+      dashed: true,
+    });
   });
 
   it("rejects anything outside the closed set: SVG, images, URLs, styles, unknown keys", () => {
@@ -114,11 +264,18 @@ describe("figures: validated vector primitives only", () => {
     bad(fig(Array.from({ length: 201 }, () => rect)), /at most 200 shapes/);
     bad({ width: 5000, height: 300, shapes: [] }, /width must be an integer/);
     bad({ width: 400, height: 1601, shapes: [] }, /height must be an integer/);
-    bad(fig(Array.from({ length: 40 }, () => ({ type: "text", x: 1, y: 1, text: "y".repeat(120) }))), /at most 4000 characters/);
+    bad(
+      fig(Array.from({ length: 40 }, () => ({ type: "text", x: 1, y: 1, text: "y".repeat(120) }))),
+      /at most 4000 characters/,
+    );
   });
 
   it("renders only generated markup; text is escaped and clipped to the figure box", () => {
-    const f = normalizeFigure(fig([{ type: "text", x: 1, y: 20, text: '</text><image href="x"/>&' }]), "f");
+    const f = normalizeFigure(
+      fig([{ type: "text", x: 1, y: 20, text: '</text><image href="x"/>&' }]),
+      "f",
+    );
+
     const svg = figureSvg(f, 72, 100, "fig");
     assert.ok(!svg.includes("<image"));
     assert.match(svg, /&lt;\/text&gt;&lt;image href=&quot;x&quot;\/&gt;&amp;/);
@@ -126,7 +283,10 @@ describe("figures: validated vector primitives only", () => {
   });
 
   it("sections: unknown keys and too many embedded images are refused at publish time", () => {
-    assert.throws(() => normalizeSource("D", [{ title: "a", body: "", html: "<b>" }]), /unknown key "html"/);
+    assert.throws(
+      () => normalizeSource("D", [{ title: "a", body: "", html: "<b>" }]),
+      /unknown key "html"/,
+    );
     const body = Array.from({ length: 5 }, () => "![x](annotation:ann_1)").join("\n");
     assert.throws(() => normalizeSource("D", [{ title: "a", body }]), /at most 4 per section/);
     const withFig = normalizeSource("D", [{ id: "s", title: "a", body: "", figure: fig([rect]) }]);
@@ -134,14 +294,38 @@ describe("figures: validated vector primitives only", () => {
   });
 
   it("merge treats a figure change as a change of its section", () => {
-    const base: DocSource = { title: "T", sections: [{ id: "a", title: "a", body: "", figure: normalizeFigure(fig([rect]), "f") }, { id: "b", title: "b", body: "1" }] };
+    const base: DocSource = {
+      title: "T",
+      sections: [
+        { id: "a", title: "a", body: "", figure: normalizeFigure(fig([rect]), "f") },
+        { id: "b", title: "b", body: "1" },
+      ],
+    };
+
     const moved = normalizeFigure(fig([{ ...rect, y: 200 }]), "f");
-    const current: DocSource = { title: "T", sections: [{ ...base.sections[0]!, figure: moved }, base.sections[1]!] };
-    const ours: DocSource = { title: "T", sections: [base.sections[0]!, { ...base.sections[1]!, body: "2" }] };
+
+    const current: DocSource = {
+      title: "T",
+      sections: [{ ...base.sections[0]!, figure: moved }, base.sections[1]!],
+    };
+
+    const ours: DocSource = {
+      title: "T",
+      sections: [base.sections[0]!, { ...base.sections[1]!, body: "2" }],
+    };
+
     const m = merge3(base, current, ours);
     assert.ok(m.ok);
     assert.deepEqual(m.source.sections[0]!.figure, moved);
-    const clash = merge3(base, current, { title: "T", sections: [{ ...base.sections[0]!, figure: normalizeFigure(fig([]), "f") }, base.sections[1]!] });
+
+    const clash = merge3(base, current, {
+      title: "T",
+      sections: [
+        { ...base.sections[0]!, figure: normalizeFigure(fig([]), "f") },
+        base.sections[1]!,
+      ],
+    });
+
     assert.deepEqual(clash, { ok: false, conflicts: [{ sectionId: "a", reason: "both_changed" }] });
   });
 });
@@ -154,8 +338,10 @@ describe("render budget: bounded before rasterizing", () => {
     b.write("IHDR", 12, "latin1");
     b.writeUInt32BE(w, 16);
     b.writeUInt32BE(h, 20);
+
     return new Uint8Array(b);
   };
+
   const input = (body: string, img: Uint8Array | null = null) => ({
     docTitle: "D",
     documentId: "doc_x",
@@ -165,7 +351,11 @@ describe("render budget: bounded before rasterizing", () => {
   });
 
   it("a very long body is cut at the height limit with a visible notice", () => {
-    const layout = layoutSection(input(Array.from({ length: 20_000 }, (_, i) => `line ${i}`).join("\n\n")), "Menlo");
+    const layout = layoutSection(
+      input(Array.from({ length: 20_000 }, (_, i) => `line ${i}`).join("\n\n")),
+      "Menlo",
+    );
+
     assert.equal(layout.truncated, true);
     assert.ok(layout.height <= RENDER_LIMITS.maxHeight);
     assert.match(layout.svg, /section truncated/);
@@ -190,7 +380,11 @@ describe("render budget: bounded before rasterizing", () => {
   });
 
   it("the rasterized worst case stays within the pixel cap", () => {
-    const png = renderSectionPng(input("x\n\n".repeat(25_000)), { fontFile: null, fontFamily: "monospace" });
+    const png = renderSectionPng(input("x\n\n".repeat(25_000)), {
+      fontFile: null,
+      fontFamily: "monospace",
+    });
+
     const info = pngInfo(png)!;
     assert.equal(info.width, 1404);
     assert.ok(info.height <= RENDER_LIMITS.maxHeight);

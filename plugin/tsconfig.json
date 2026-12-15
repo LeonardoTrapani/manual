@@ -7,15 +7,6 @@
     "jsx": "react-jsx",
     "types": ["react", "react-native"]
   },
-  "include": [
-    "App.tsx",
-    "src/**/*.ts",
-    "src/**/*.tsx",
-    "types/**/*.d.ts"
-  ],
-  "exclude": [
-    "node_modules",
-    "build",
-    "test"
-  ]
+  "include": ["App.tsx", "src/**/*.ts", "src/**/*.tsx", "types/**/*.d.ts"],
+  "exclude": ["node_modules", "build", "test"]
 }

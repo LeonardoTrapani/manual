@@ -1,28 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from 'react-native';
-import { PluginManager } from 'sn-plugin-lib';
-import { ManualApiClient } from './src/core/apiClient';
-import { ManualController, type ControllerSnapshot } from './src/core/controller';
-import { formatOriginHost } from './src/core/origin';
-import { hostActionQueue, type HostAction } from './src/bridge/eventBus';
+import React, { useEffect, useRef, useState } from "react";
+import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
+import { PluginManager } from "sn-plugin-lib";
+import { ManualApiClient } from "./src/core/apiClient";
+import { ManualController, type ControllerSnapshot } from "./src/core/controller";
+import { formatOriginHost } from "./src/core/origin";
+import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
   attachSupernoteListeners,
   createNativeHttpBridge,
   createNativeStorageBridge,
   createSupernoteHostBridge,
-} from './src/runtime/supernoteBridge';
-import { OutboxView } from './src/ui/OutboxView';
-import { PlansView } from './src/ui/PlansView';
-import { SettingsView } from './src/ui/SettingsView';
-import { SheetView } from './src/ui/SheetView';
-import { EINK, sharedStyles } from './src/ui/theme';
+} from "./src/runtime/supernoteBridge";
+import { OutboxView } from "./src/ui/OutboxView";
+import { PlansView } from "./src/ui/PlansView";
+import { SettingsView } from "./src/ui/SettingsView";
+import { SheetView } from "./src/ui/SheetView";
+import { EINK, sharedStyles } from "./src/ui/theme";
 
-type MainTab = 'sheet' | 'plans' | 'outbox' | 'settings';
+type MainTab = "sheet" | "plans" | "outbox" | "settings";
 
 const FOREGROUND_POLL_MS = 6_000;
 
 function App(): React.JSX.Element {
   const controllerRef = useRef<ManualController | null>(null);
+
   if (!controllerRef.current) {
     attachSupernoteListeners();
     const host = createSupernoteHostBridge();
@@ -31,10 +32,11 @@ function App(): React.JSX.Element {
     const api = new ManualApiClient({ allowLoopbackHttp: false, nativeHttp });
     controllerRef.current = new ManualController(host, storage, api);
   }
+
   const controller = controllerRef.current;
 
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
-  const [tab, setTab] = useState<MainTab>('sheet');
+  const [tab, setTab] = useState<MainTab>("sheet");
   const [isForeground, setIsForeground] = useState<boolean>(true);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
@@ -42,49 +44,55 @@ function App(): React.JSX.Element {
     const unsubscribe = controller.subscribe(setSnap);
 
     const handleAction = async (action: HostAction) => {
-      if (action.type === 'life_state') {
+      if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
           setIsForeground(true);
           await controller.refreshActivePage();
-          await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+          await controller.pollOnce({ permissionPrompt: "once_per_session" });
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
           controller.onForegroundSessionEnd();
         }
+
         return;
       }
 
-      if (action.type === 'open_settings') {
-        setTab('settings');
+      if (action.type === "open_settings") {
+        setTab("settings");
         const perms = await controller.checkPermissions();
         setPermissions(perms);
+
         return;
       }
 
-      if (action.type === 'open_panel') {
-        setTab('sheet');
+      if (action.type === "open_panel") {
+        setTab("sheet");
         await controller.refreshActivePage();
-        await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+        await controller.pollOnce({ permissionPrompt: "once_per_session" });
         setPermissions(await controller.checkPermissions());
+
         return;
       }
 
-      if (action.type === 'send_page') {
-        setTab('sheet');
-        const res = await controller.sendGesture('page');
-        if (res.outcome === 'auth_required') {
-          setTab('settings');
+      if (action.type === "send_page") {
+        setTab("sheet");
+        const res = await controller.sendGesture("page");
+
+        if (res.outcome === "auth_required") {
+          setTab("settings");
         }
+
         return;
       }
 
-      if (action.type === 'send_lasso') {
-        setTab('sheet');
-        const res = await controller.sendGesture('lasso');
-        if (res.outcome === 'auth_required') {
-          setTab('settings');
+      if (action.type === "send_lasso") {
+        setTab("sheet");
+        const res = await controller.sendGesture("lasso");
+
+        if (res.outcome === "auth_required") {
+          setTab("settings");
         }
       }
     };
@@ -94,16 +102,16 @@ function App(): React.JSX.Element {
     };
 
     const detachQueue = hostActionQueue.attach((action) => {
-      handleAction(action).catch((err) => reportError(err, 'Errore durante l’azione richiesta.'));
+      handleAction(action).catch((err) => reportError(err, "Errore durante l’azione richiesta."));
     });
 
     (async () => {
       await controller.init();
       setPermissions(await controller.checkPermissions());
       await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+      await controller.pollOnce({ permissionPrompt: "once_per_session" });
       setPermissions(await controller.checkPermissions());
-    })().catch((err) => reportError(err, 'Impossibile inizializzare il plugin Manual.'));
+    })().catch((err) => reportError(err, "Impossibile inizializzare il plugin Manual."));
 
     return () => {
       detachQueue();
@@ -120,13 +128,15 @@ function App(): React.JSX.Element {
     if (!isForeground || !authToken || authRevoked) {
       return;
     }
+
     const timer = setInterval(() => {
       controller.pollOnce().catch((err) => {
         controller.setErrorBanner(
-          err instanceof Error && err.message ? err.message : 'Errore durante la sincronizzazione.',
+          err instanceof Error && err.message ? err.message : "Errore durante la sincronizzazione.",
         );
       });
     }, FOREGROUND_POLL_MS);
+
     return () => clearInterval(timer);
   }, [controller, isForeground, authToken, authRevoked]);
 
@@ -139,11 +149,11 @@ function App(): React.JSX.Element {
   const handleManualRefresh = async () => {
     try {
       await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: 'always' });
+      await controller.pollOnce({ permissionPrompt: "always" });
       setPermissions(await controller.checkPermissions());
     } catch (err) {
       controller.setErrorBanner(
-        err instanceof Error && err.message ? err.message : 'Impossibile aggiornare lo stato.',
+        err instanceof Error && err.message ? err.message : "Impossibile aggiornare lo stato.",
       );
     }
   };
@@ -158,9 +168,9 @@ function App(): React.JSX.Element {
           <Text style={styles.hostLabel} numberOfLines={1}>
             {snap.auth
               ? snap.auth.revoked
-                ? 'Token revocato'
+                ? "Token revocato"
                 : formatOriginHost(snap.auth.origin)
-              : 'Non associato'}
+              : "Non associato"}
           </Text>
         </View>
         <View style={sharedStyles.row}>
@@ -176,10 +186,10 @@ function App(): React.JSX.Element {
       <View style={styles.navBar}>
         {(
           [
-            ['sheet', 'Foglio'],
-            ['plans', `Piani (${snap.documents.length})`],
-            ['outbox', snap.outbox.length > 0 ? `Coda (${snap.outbox.length})` : 'Coda'],
-            ['settings', 'Impostazioni'],
+            ["sheet", "Foglio"],
+            ["plans", `Piani (${snap.documents.length})`],
+            ["outbox", snap.outbox.length > 0 ? `Coda (${snap.outbox.length})` : "Coda"],
+            ["settings", "Impostazioni"],
           ] as Array<[MainTab, string]>
         ).map(([key, label]) => (
           <Pressable
@@ -202,27 +212,29 @@ function App(): React.JSX.Element {
       ) : null}
 
       <View style={styles.content}>
-        {tab === 'sheet' ? (
+        {tab === "sheet" ? (
           <SheetView
             snap={snap}
             onSendPage={() => {
-              controller.sendGesture('page').catch((err) => {
+              controller.sendGesture("page").catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Invio pagina non riuscito.',
+                  err instanceof Error && err.message ? err.message : "Invio pagina non riuscito.",
                 );
               });
             }}
             onSelectProject={(projectKey) => {
-              const kind = snap.pendingProjectPick?.kind ?? 'page';
+              const kind = snap.pendingProjectPick?.kind ?? "page";
               const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
               controller.sendGesture(kind, { projectKey, expectedSlotKey }).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Invio con progetto non riuscito.',
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "Invio con progetto non riuscito.",
                 );
               });
             }}
             onContinueBinding={() => {
-              const kind = snap.pendingProjectPick?.kind ?? 'page';
+              const kind = snap.pendingProjectPick?.kind ?? "page";
               const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
               const expectedPageKey = snap.pendingProjectPick?.existingBinding?.pageKey;
               controller
@@ -231,7 +243,7 @@ function App(): React.JSX.Element {
                   controller.setErrorBanner(
                     err instanceof Error && err.message
                       ? err.message
-                      : 'Invio sul thread esistente non riuscito.',
+                      : "Invio sul thread esistente non riuscito.",
                   );
                 });
             }}
@@ -240,74 +252,80 @@ function App(): React.JSX.Element {
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : 'Impossibile aprire la sezione annotabile.',
+                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
                 );
               });
             }}
             onOpenRecentNote={(notePath) => {
               controller.openRecentNote(notePath).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : 'Impossibile aprire la nota selezionata.',
+                  err instanceof Error ? err.message : "Impossibile aprire la nota selezionata.",
                 );
               });
             }}
-            onGoToSettings={() => setTab('settings')}
+            onGoToSettings={() => setTab("settings")}
           />
         ) : null}
 
-        {tab === 'plans' ? (
+        {tab === "plans" ? (
           <PlansView
             snap={snap}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Impossibile caricare il piano.',
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "Impossibile caricare il piano.",
                 );
               });
             }}
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : 'Impossibile aprire la sezione annotabile.',
+                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
                 );
               });
             }}
             onRefresh={() => {
               controller
-                .pollOnce({ permissionPrompt: 'always' })
+                .pollOnce({ permissionPrompt: "always" })
                 .then(async () => setPermissions(await controller.checkPermissions()))
                 .catch((err) => {
                   controller.setErrorBanner(
                     err instanceof Error && err.message
                       ? err.message
-                      : 'Aggiornamento piani non riuscito.',
+                      : "Aggiornamento piani non riuscito.",
                   );
                 });
             }}
           />
         ) : null}
 
-        {tab === 'outbox' ? (
+        {tab === "outbox" ? (
           <OutboxView
             snap={snap}
             onRetryAll={() => {
               controller.flushOutbox(true).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Impossibile ritentare la coda.',
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "Impossibile ritentare la coda.",
                 );
               });
             }}
             onDismissOutboxItem={(id) => {
               controller.dismissOutboxItem(id).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Impossibile rimuovere dalla coda.',
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "Impossibile rimuovere dalla coda.",
                 );
               });
             }}
           />
         ) : null}
 
-        {tab === 'settings' ? (
+        {tab === "settings" ? (
           <SettingsView
             snap={snap}
             permissions={permissions}
@@ -317,7 +335,7 @@ function App(): React.JSX.Element {
             onPair={async (origin, code, deviceName) => {
               await controller.pairDevice(origin, code, deviceName);
               setPermissions(await controller.checkPermissions());
-              setTab('sheet');
+              setTab("sheet");
             }}
             onUnpair={async () => {
               await controller.unpairDevice();
@@ -339,9 +357,9 @@ const styles = StyleSheet.create({
     backgroundColor: EINK.bg,
   },
   topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 16,
     paddingVertical: 12,
     borderBottomWidth: 1.5,
@@ -354,7 +372,7 @@ const styles = StyleSheet.create({
   },
   brand: {
     fontSize: 22,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
   },
   hostLabel: {
@@ -369,11 +387,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     minHeight: 40,
-    justifyContent: 'center',
+    justifyContent: "center",
   },
   headerBtnText: {
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
   },
   closeBtn: {
@@ -382,16 +400,16 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     width: 40,
     height: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
   },
   closeBtnText: {
     fontSize: 18,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
   },
   navBar: {
-    flexDirection: 'row',
+    flexDirection: "row",
     borderBottomWidth: 1.5,
     borderBottomColor: EINK.border,
     backgroundColor: EINK.surface,
@@ -399,8 +417,8 @@ const styles = StyleSheet.create({
   navTab: {
     flex: 1,
     minHeight: 46,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
     paddingHorizontal: 6,
     borderRightWidth: 1,
     borderRightColor: EINK.hairline,
@@ -410,16 +428,16 @@ const styles = StyleSheet.create({
   },
   navTabText: {
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
   },
   navTabTextActive: {
     color: EINK.inverseFg,
   },
   banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 12,
     paddingHorizontal: 16,
     paddingVertical: 10,
@@ -430,14 +448,14 @@ const styles = StyleSheet.create({
   bannerText: {
     flex: 1,
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: "600",
     color: EINK.fg,
   },
   bannerDismiss: {
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: "700",
     color: EINK.fg,
-    textDecorationLine: 'underline',
+    textDecorationLine: "underline",
   },
   content: {
     flex: 1,

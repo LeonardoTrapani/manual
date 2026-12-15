@@ -1,10 +1,23 @@
 import type { AppConfig, ProjectConfig } from "./config.ts";
 import type { Db } from "./db.ts";
-import { merge3, normalizeSource, type Conflict, type DocSource, type Section } from "./document.ts";
+import {
+  merge3,
+  normalizeSource,
+  type Conflict,
+  type DocSource,
+  type Section,
+} from "./document.ts";
 import { AppError, forbidden, notFound, unprocessable } from "./errors.ts";
-import { canonicalJson, newId, newPairingCode, newToken, normalizePairingCode, sha256 } from "./ids.ts";
+import {
+  canonicalJson,
+  newId,
+  newPairingCode,
+  newToken,
+  normalizePairingCode,
+  sha256,
+} from "./ids.ts";
 
-export const PAIRING_TTL_MS = 10 * 60_000;
+const PAIRING_TTL_MS = 10 * 60_000;
 
 export type CredentialKind = "device" | "agent";
 
@@ -26,7 +39,9 @@ export interface PromptMeta {
     readonly width?: number | undefined;
     readonly height?: number | undefined;
   };
-  readonly rect?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
+  readonly rect?:
+    | { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+    | undefined;
   readonly text?: string | undefined;
 }
 
@@ -145,7 +160,9 @@ const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOStrin
 
 export const makeStore = (db: Db, config: AppConfig) => {
   const now = () => Date.now();
-  const project = (key: string): ProjectConfig | undefined => config.projects.find((p) => p.key === key);
+
+  const project = (key: string): ProjectConfig | undefined =>
+    config.projects.find((p) => p.key === key);
 
   // ---------------------------------------------------------------- credentials
 
@@ -158,23 +175,32 @@ export const makeStore = (db: Db, config: AppConfig) => {
       t + PAIRING_TTL_MS,
       t,
     );
+
     return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
   };
 
   /** Invalidates every outstanding pairing code (used after too many failed attempts). */
-  const revokePairingCodes = () => db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
+  const revokePairingCodes = () =>
+    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
 
   const redeemPairingCode = (code: string, deviceName: string) =>
     db.tx(() => {
       const t = now();
       const hash = sha256(normalizePairingCode(code));
+
       const row = db.get<{ expires_at: number; used_at: number | null }>(
         "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
         hash,
       );
+
       if (!row || row.used_at !== null || row.expires_at < t) {
-        throw new AppError({ status: 401, code: "invalid_pairing_code", message: "Pairing code is invalid, used or expired" });
+        throw new AppError({
+          status: 401,
+          code: "invalid_pairing_code",
+          message: "Pairing code is invalid, used or expired",
+        });
       }
+
       db.run("UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?", t, hash);
       const id = newId("dev");
       const token = newToken("dev");
@@ -185,6 +211,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         sha256(token),
         t,
       );
+
       return { deviceId: id, token };
     });
 
@@ -198,6 +225,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       sha256(token),
       now(),
     );
+
     return { id, token };
   };
 
@@ -207,14 +235,23 @@ export const makeStore = (db: Db, config: AppConfig) => {
       "SELECT id, kind FROM credentials WHERE token_hash = ? AND revoked_at IS NULL",
       sha256(token),
     );
+
     if (!row || row.kind !== kind) return null;
     db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", now(), row.id);
+
     return row.id;
   };
 
   const listCredentials = () =>
     db
-      .all<{ id: string; kind: string; name: string; created_at: number; last_used_at: number | null; revoked_at: number | null }>(
+      .all<{
+        id: string;
+        kind: string;
+        name: string;
+        created_at: number;
+        last_used_at: number | null;
+        revoked_at: number | null;
+      }>(
         "SELECT id, kind, name, created_at, last_used_at, revoked_at FROM credentials ORDER BY created_at",
       )
       .map((r) => ({
@@ -227,7 +264,12 @@ export const makeStore = (db: Db, config: AppConfig) => {
       }));
 
   const revokeCredential = (id: string) => {
-    const r = db.run("UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now(), id);
+    const r = db.run(
+      "UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+      now(),
+      id,
+    );
+
     return Number(r.changes) > 0;
   };
 
@@ -245,6 +287,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       img.bytes,
       now(),
     );
+
     return id;
   };
 
@@ -256,10 +299,15 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   // ---------------------------------------------------------------- documents (read)
 
-  const getDocumentRow = (id: string) => db.get<DocumentRow>("SELECT * FROM documents WHERE id = ?", id);
+  const getDocumentRow = (id: string) =>
+    db.get<DocumentRow>("SELECT * FROM documents WHERE id = ?", id);
 
   const getRevisionRow = (documentId: string, revision: number) =>
-    db.get<RevisionRow>("SELECT * FROM revisions WHERE document_id = ? AND revision = ?", documentId, revision);
+    db.get<RevisionRow>(
+      "SELECT * FROM revisions WHERE document_id = ? AND revision = ?",
+      documentId,
+      revision,
+    );
 
   const sourceOf = (row: RevisionRow): DocSource => JSON.parse(row.source_json) as DocSource;
 
@@ -267,12 +315,14 @@ export const makeStore = (db: Db, config: AppConfig) => {
     const doc = getDocumentRow(documentId) ?? notFound("Document");
     const rev = revision ?? doc.latest_revision;
     const row = getRevisionRow(documentId, rev) ?? notFound("Revision");
+
     return { doc, row, source: sourceOf(row) };
   };
 
   // ---------------------------------------------------------------- sessions & wake scheduling
 
-  const getSessionRow = (id: string) => db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
+  const getSessionRow = (id: string) =>
+    db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
 
   /**
    * Ensures exactly one outstanding wake-up per session. A new note joins an
@@ -288,12 +338,16 @@ export const makeStore = (db: Db, config: AppConfig) => {
    */
   const scheduleWake = (sessionId: string, explicit = false): boolean => {
     const session = getSessionRow(sessionId)!;
+
     const open = db.get<{ id: string }>(
       "SELECT id FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
       sessionId,
     );
+
     if (open) return false;
+
     if (session.thread_id === null && session.launch_blocked === 1) return false;
+
     if (session.wake_pending === 1 && !explicit) return false;
     const t = now();
     const id = newId("dlv");
@@ -307,19 +361,25 @@ export const makeStore = (db: Db, config: AppConfig) => {
       t,
       t,
     );
+
     return true;
   };
 
   const latestDelivery = (sessionId: string) =>
-    db.get<DeliveryRow>("SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", sessionId);
+    db.get<DeliveryRow>(
+      "SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      sessionId,
+    );
 
   // ---------------------------------------------------------------- prompts (device)
 
   const promptView = (p: PromptRow) => {
     let status: string = p.status;
     let reason: string | null = null;
+
     if (p.status === "received") {
       const d = latestDelivery(p.session_id);
+
       if (!d || d.state === "pending" || d.state === "sent") status = "queued";
       else if (d.state === "dispatching") status = "delivering";
       else if (d.state === "held" && d.reason === "agent_busy") {
@@ -331,6 +391,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         reason = d.reason;
       }
     }
+
     return {
       id: p.id,
       clientId: p.client_id,
@@ -348,39 +409,63 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const resolveTarget = (deviceId: string, meta: PromptMeta) => {
     const t = meta.target;
+
     if (t.documentId) {
       const doc = getDocumentRow(t.documentId) ?? notFound("Document");
+
       if (t.revision !== undefined) {
         const rev = getRevisionRow(doc.id, t.revision) ?? notFound("Revision");
-        if (t.sectionId && !sourceOf(rev).sections.some((s) => s.id === t.sectionId)) notFound("Section");
+
+        if (t.sectionId && !sourceOf(rev).sections.some((s) => s.id === t.sectionId))
+          notFound("Section");
       } else if (t.sectionId) {
         const rev = getRevisionRow(doc.id, doc.latest_revision)!;
+
         if (!sourceOf(rev).sections.some((s) => s.id === t.sectionId)) notFound("Section");
       }
-      return { sessionId: doc.session_id, documentId: doc.id, revision: t.revision ?? doc.latest_revision, created: false };
+
+      return {
+        sessionId: doc.session_id,
+        documentId: doc.id,
+        revision: t.revision ?? doc.latest_revision,
+        created: false,
+      };
     }
+
     const bound = db.get<{ session_id: string }>(
       "SELECT session_id FROM page_bindings WHERE device_id = ? AND page_key = ?",
       deviceId,
       t.pageKey,
     );
+
     if (bound) {
       const s = getSessionRow(bound.session_id)!;
+
       if (t.projectKey !== undefined && t.projectKey !== s.project_key) {
         // Never file a note under another project than the one the user picked.
         throw new AppError({
           status: 409,
           code: "page_project_conflict",
-          message: "This page already belongs to a session of another project; use a new page for that project",
+          message:
+            "This page already belongs to a session of another project; use a new page for that project",
           details: { projectKey: s.project_key },
         });
       }
+
       return { sessionId: bound.session_id, documentId: null, revision: null, created: false };
     }
+
     if (!t.projectKey) {
-      return unprocessable("project_required", "A blank page needs target.projectKey from GET /v1/device/projects");
+      return unprocessable(
+        "project_required",
+        "A blank page needs target.projectKey from GET /v1/device/projects",
+      );
     }
-    const p = project(t.projectKey) ?? forbidden("project_not_allowed", `Project ${t.projectKey} is not in the allowlist`);
+
+    const p =
+      project(t.projectKey) ??
+      forbidden("project_not_allowed", `Project ${t.projectKey} is not in the allowlist`);
+
     const id = newId("ses");
     const ts = now();
     db.run(
@@ -392,6 +477,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       ts,
       ts,
     );
+
     return { sessionId: id, documentId: null, revision: null, created: true };
   };
 
@@ -404,6 +490,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   }) =>
     db.tx(() => {
       const { deviceId, meta } = input;
+
       const requestHash = sha256(
         [
           canonicalJson(meta),
@@ -412,11 +499,13 @@ export const makeStore = (db: Db, config: AppConfig) => {
           input.page ? sha256(input.page.bytes) : "",
         ].join("\n"),
       );
+
       const existing = db.get<PromptRow>(
         "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
         deviceId,
         meta.clientId,
       );
+
       if (existing) {
         if (existing.request_hash !== requestHash) {
           throw new AppError({
@@ -425,8 +514,10 @@ export const makeStore = (db: Db, config: AppConfig) => {
             message: "clientId was already used for a different prompt",
           });
         }
+
         return { prompt: promptView(existing), replayed: true, wakeScheduled: false };
       }
+
       const target = resolveTarget(deviceId, meta);
       const ts = now();
       db.run(
@@ -460,6 +551,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
       const wakeScheduled = scheduleWake(target.sessionId, true);
       const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
+
       return { prompt: promptView(row), replayed: false, wakeScheduled };
     });
 
@@ -470,6 +562,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const promptImage = (id: string, which: "image" | "page") => {
     const p = getPromptRow(id) ?? notFound("Prompt");
     const blobId = which === "image" ? p.image_blob_id : p.page_blob_id;
+
     return (blobId ? getBlob(blobId) : undefined) ?? notFound("Image");
   };
 
@@ -484,9 +577,19 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const sessionView = (id: string) => {
     const s = getSessionRow(id) ?? notFound("Session");
-    const prompts = db.all<PromptRow>("SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50", id);
-    const docs = db.all<DocumentRow>("SELECT * FROM documents WHERE session_id = ? ORDER BY created_at", id);
+
+    const prompts = db.all<PromptRow>(
+      "SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50",
+      id,
+    );
+
+    const docs = db.all<DocumentRow>(
+      "SELECT * FROM documents WHERE session_id = ? ORDER BY created_at",
+      id,
+    );
+
     const d = latestDelivery(id);
+
     return {
       id: s.id,
       projectKey: s.project_key,
@@ -507,13 +610,19 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const listDocuments = (sessionId?: string) =>
     (sessionId
-      ? db.all<DocumentRow>("SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC", sessionId)
+      ? db.all<DocumentRow>(
+          "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
+          sessionId,
+        )
       : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200")
     ).map(documentSummary);
 
   const revisionList = (documentId: string) =>
     db
-      .all<RevisionRow>("SELECT * FROM revisions WHERE document_id = ? ORDER BY revision", documentId)
+      .all<RevisionRow>(
+        "SELECT * FROM revisions WHERE document_id = ? ORDER BY revision",
+        documentId,
+      )
       .map((r) => ({
         revision: r.revision,
         baseRevision: r.base_revision,
@@ -525,21 +634,29 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const documentDetail = (documentId: string) => {
     const doc = getDocumentRow(documentId) ?? notFound("Document");
+
     return { ...documentSummary(doc), revisions: revisionList(documentId) };
   };
 
   const sectionAnnotations = (documentId: string) =>
-    db.all<PromptRow>("SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at", documentId);
+    db.all<PromptRow>(
+      "SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at",
+      documentId,
+    );
 
   // ---------------------------------------------------------------- agent side
 
   const annotationView = (p: PromptRow) => {
     const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
     let target: Record<string, unknown> | null = null;
+
     if (p.document_id) {
       const doc = getDocumentRow(p.document_id)!;
       const rev = p.revision === null ? undefined : getRevisionRow(p.document_id, p.revision);
-      const section = p.section_id && rev ? sourceOf(rev).sections.find((s) => s.id === p.section_id) : undefined;
+
+      const section =
+        p.section_id && rev ? sourceOf(rev).sections.find((s) => s.id === p.section_id) : undefined;
+
       target = {
         documentId: p.document_id,
         revision: p.revision,
@@ -548,12 +665,23 @@ export const makeStore = (db: Db, config: AppConfig) => {
         sectionId: p.section_id,
         // The section exactly as the user saw it when writing the note.
         sectionAtRevision: section
-          ? { title: section.title, body: section.body, ...(section.figure ? { figure: section.figure } : {}) }
+          ? {
+              title: section.title,
+              body: section.body,
+              ...(section.figure ? { figure: section.figure } : {}),
+            }
           : null,
       };
     }
+
     let ink: unknown = null;
-    if (p.ink_json) ink = p.ink_json.length <= 20_000 ? JSON.parse(p.ink_json) : { omitted: true, bytes: p.ink_json.length };
+
+    if (p.ink_json)
+      ink =
+        p.ink_json.length <= 20_000
+          ? JSON.parse(p.ink_json)
+          : { omitted: true, bytes: p.ink_json.length };
+
     return {
       id: p.id,
       kind: p.kind,
@@ -585,31 +713,45 @@ export const makeStore = (db: Db, config: AppConfig) => {
     db.tx(() => {
       const where: string[] = [];
       const params: (string | number)[] = [];
+
       if (q.sessionId) {
         if (!getSessionRow(q.sessionId)) notFound("Session");
         where.push("session_id = ?");
         params.push(q.sessionId);
       }
+
       if (q.documentId) {
         if (!getDocumentRow(q.documentId)) notFound("Document");
         where.push("document_id = ?");
         params.push(q.documentId);
       }
+
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
+
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
       const rows = db.all<PromptRow>(
         `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
         ...params,
         q.limit,
       );
-      const total = db.get<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params)!.n;
+
+      const total = db.get<{ n: number }>(
+        `SELECT count(*) AS n FROM prompts ${clause}`,
+        ...params,
+      )!.n;
+
       const views = rows.map(annotationView);
       const unread = rows.filter((r) => r.status === "received" || r.status === "delivered");
+
       if (q.status !== "all" && unread.length > 0) {
         const t = now();
         const sessions = new Set(unread.map((r) => r.session_id));
-        for (const r of unread) db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+
+        for (const r of unread)
+          db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+
         for (const s of sessions) {
           db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
           // A wake-up still in flight (or written, then held for reconciliation) was answered early:
@@ -619,13 +761,16 @@ export const makeStore = (db: Db, config: AppConfig) => {
             t,
             s,
           );
+
           const left = db.get<{ n: number }>(
             "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
             s,
           )!.n;
+
           if (left > 0) scheduleWake(s);
         }
       }
+
       return { annotations: views, remaining: total - rows.length, rows };
     });
 
@@ -637,14 +782,25 @@ export const makeStore = (db: Db, config: AppConfig) => {
       )
       .map((r) => r.id);
 
-  const applyResolves = (sessionId: string, ids: readonly string[], documentId: string, revision: number) => {
+  const applyResolves = (
+    sessionId: string,
+    ids: readonly string[],
+    documentId: string,
+    revision: number,
+  ) => {
     for (const id of ids) {
       const p = getPromptRow(id);
+
       if (!p || p.session_id !== sessionId) {
-        unprocessable("invalid_resolves", `Annotation ${id} does not belong to session ${sessionId}`);
+        unprocessable(
+          "invalid_resolves",
+          `Annotation ${id} does not belong to session ${sessionId}`,
+        );
       }
     }
+
     const t = now();
+
     for (const id of ids) {
       db.run(
         "UPDATE prompts SET status = 'resolved', resolved_revision = ?, resolved_at = ?, document_id = coalesce(document_id, ?) WHERE id = ?",
@@ -660,7 +816,12 @@ export const makeStore = (db: Db, config: AppConfig) => {
     documentId: string,
     revision: number,
     source: DocSource,
-    extra: { base: number | null; note: string | null; resolves: readonly string[]; merged: boolean },
+    extra: {
+      base: number | null;
+      note: string | null;
+      resolves: readonly string[];
+      merged: boolean;
+    },
   ) =>
     db.run(
       "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -674,7 +835,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
       now(),
     );
 
-  const viewPath = (documentId: string, revision: number) => `/v1/device/documents/${documentId}/revisions/${revision}`;
+  const viewPath = (documentId: string, revision: number) =>
+    `/v1/device/documents/${documentId}/revisions/${revision}`;
 
   /**
    * Session for a plan published from an agent thread that has none yet. The
@@ -683,14 +845,24 @@ export const makeStore = (db: Db, config: AppConfig) => {
    * from the same thread joins the existing session.
    */
   const bindAgentSession = (binding: AgentBinding): SessionRow => {
-    const p = project(binding.projectKey) ?? forbidden("project_not_allowed", `Project ${binding.projectKey} is not in the allowlist`);
+    const p =
+      project(binding.projectKey) ??
+      forbidden("project_not_allowed", `Project ${binding.projectKey} is not in the allowlist`);
+
     if (binding.threadId) {
-      const existing = db.get<SessionRow>("SELECT * FROM sessions WHERE thread_id = ?", binding.threadId);
+      const existing = db.get<SessionRow>(
+        "SELECT * FROM sessions WHERE thread_id = ?",
+        binding.threadId,
+      );
+
       if (existing) {
-        if (existing.project_key !== p.key) forbidden("thread_project_mismatch", "This thread belongs to another project's session");
+        if (existing.project_key !== p.key)
+          forbidden("thread_project_mismatch", "This thread belongs to another project's session");
+
         return existing;
       }
     }
+
     const id = newId("ses");
     const ts = now();
     db.run(
@@ -703,6 +875,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       ts,
       ts,
     );
+
     return getSessionRow(id)!;
   };
 
@@ -716,11 +889,16 @@ export const makeStore = (db: Db, config: AppConfig) => {
   }) =>
     db.tx(() => {
       const source = normalizeSource(input.title, input.sections);
+
       const session = input.sessionId
         ? (getSessionRow(input.sessionId) ?? notFound("Session"))
         : input.binding
           ? bindAgentSession(input.binding)
-          : unprocessable("session_required", "Pass sessionId, or threadId + projectKey to publish from an agent thread");
+          : unprocessable(
+              "session_required",
+              "Pass sessionId, or threadId + projectKey to publish from an agent thread",
+            );
+
       const id = newId("doc");
       const t = now();
       db.run(
@@ -731,8 +909,14 @@ export const makeStore = (db: Db, config: AppConfig) => {
         t,
         t,
       );
-      insertRevision(id, 1, source, { base: null, note: input.note, resolves: input.resolves, merged: false });
+      insertRevision(id, 1, source, {
+        base: null,
+        note: input.note,
+        resolves: input.resolves,
+        merged: false,
+      });
       applyResolves(session.id, input.resolves, id, 1);
+
       return {
         sessionId: session.id,
         documentId: id,
@@ -776,9 +960,11 @@ export const makeStore = (db: Db, config: AppConfig) => {
       const ours = normalizeSource(input.title ?? base.title, input.sections);
       let next: DocSource = ours;
       let merged = false;
+
       if (input.baseRevision !== doc.latest_revision) {
         const current = sourceOf(getRevisionRow(doc.id, doc.latest_revision)!);
         const m = merge3(base, current, ours);
+
         if (!m.ok) {
           return {
             status: "conflict",
@@ -788,11 +974,18 @@ export const makeStore = (db: Db, config: AppConfig) => {
             conflicts: m.conflicts,
           };
         }
+
         next = m.source;
         merged = true;
       }
+
       const revision = doc.latest_revision + 1;
-      insertRevision(doc.id, revision, next, { base: input.baseRevision, note: input.note, resolves: input.resolves, merged });
+      insertRevision(doc.id, revision, next, {
+        base: input.baseRevision,
+        note: input.note,
+        resolves: input.resolves,
+        merged,
+      });
       db.run(
         "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",
         revision,
@@ -801,6 +994,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         doc.id,
       );
       applyResolves(doc.session_id, input.resolves, doc.id, revision);
+
       return {
         status: "updated",
         documentId: doc.id,
@@ -828,12 +1022,17 @@ export const makeStore = (db: Db, config: AppConfig) => {
         pendingAnnotations: s.pending,
         /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
         seenUnresolvedAnnotations: s.seen,
-        documents: listDocuments(s.id).map((d) => ({ documentId: d.id, title: d.title, latestRevision: d.latestRevision })),
+        documents: listDocuments(s.id).map((d) => ({
+          documentId: d.id,
+          title: d.title,
+          latestRevision: d.latestRevision,
+        })),
         updatedAt: iso(s.updated_at),
       }));
 
   const agentDocument = (documentId: string, revision?: number) => {
     const { doc, row, source } = requireRevision(documentId, revision);
+
     const anns = sectionAnnotations(doc.id).map((p) => ({
       id: p.id,
       sectionId: p.section_id,
@@ -841,6 +1040,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       status: p.status,
       resolvedRevision: p.resolved_revision,
     }));
+
     return {
       documentId: doc.id,
       sessionId: doc.session_id,
@@ -858,6 +1058,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const revisionView = (documentId: string, revision: number) => {
     const { doc, row, source } = requireRevision(documentId, revision);
     const anns = sectionAnnotations(doc.id);
+
     return {
       documentId: doc.id,
       sessionId: doc.session_id,
@@ -883,6 +1084,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       revision,
       sectionId,
     );
+
     return r ? getBlob(r.blob_id) : undefined;
   };
 
@@ -901,6 +1103,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
   /** Image of an annotation of the same session, for `![](annotation:<id>)` blocks in documents. */
   const annotationPng = (id: string, sessionId: string): Uint8Array | null => {
     const p = getPromptRow(id);
+
     return p && p.session_id === sessionId ? (getBlob(p.image_blob_id)?.bytes ?? null) : null;
   };
 
@@ -930,7 +1133,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       hostResult?: unknown;
       fingerprint?: string | null;
       /** Namespace the write about to be made (or replayed) runs under. */
-      namespace?: string;
+      namespace?: string | undefined;
       /** T3 project (launch) or thread (send) the write about to be made goes to. */
       target?: string;
       unconfirmed?: boolean;
@@ -961,6 +1164,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       now(),
       id,
     );
+
     if (state === "failed") {
       // A wake-up that ends without knowing whether its launch created a thread
       // blocks further launches for the session (a second one could duplicate it).
@@ -974,7 +1178,10 @@ export const makeStore = (db: Db, config: AppConfig) => {
   };
 
   const unreadCount = (sessionId: string) =>
-    db.get<{ n: number }>("SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')", sessionId)!.n;
+    db.get<{ n: number }>(
+      "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
+      sessionId,
+    )!.n;
 
   /**
    * Records a delivered wake-up. wake_pending (which suppresses further
@@ -990,36 +1197,72 @@ export const makeStore = (db: Db, config: AppConfig) => {
   ): { readonly rescheduled: boolean } =>
     db.tx(() => {
       if (threadId) {
-        const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ? AND id != ?", threadId, delivery.session_id);
+        const other = db.get<{ id: string }>(
+          "SELECT id FROM sessions WHERE thread_id = ? AND id != ?",
+          threadId,
+          delivery.session_id,
+        );
+
         if (other) {
-          setDelivery(delivery.id, "failed", { reason: "thread_already_bound", hostResult, unconfirmed: false });
+          setDelivery(delivery.id, "failed", {
+            reason: "thread_already_bound",
+            hostResult,
+            unconfirmed: false,
+          });
+
           return { rescheduled: false };
         }
-        db.run("UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?", threadId, delivery.session_id);
+
+        db.run(
+          "UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?",
+          threadId,
+          delivery.session_id,
+        );
       }
+
       setDelivery(delivery.id, "sent", { hostResult, reason, unconfirmed: false });
       const consumed = getDelivery(delivery.id)?.consumed_at ?? null;
+
       if (unreadCount(delivery.session_id) === 0) {
         db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
+
         return { rescheduled: false };
       }
+
       if (consumed !== null) {
         db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
+
         return { rescheduled: scheduleWake(delivery.session_id) };
       }
+
       db.run("UPDATE sessions SET wake_pending = 1 WHERE id = ?", delivery.session_id);
-      db.run("UPDATE prompts SET status = 'delivered' WHERE session_id = ? AND status = 'received'", delivery.session_id);
+      db.run(
+        "UPDATE prompts SET status = 'delivered' WHERE session_id = ? AND status = 'received'",
+        delivery.session_id,
+      );
+
       return { rescheduled: false };
     });
 
   const recordAgentState = (sessionId: string, state: string) =>
-    db.run("UPDATE sessions SET agent_state = ?, agent_state_at = ? WHERE id = ?", state, now(), sessionId);
+    db.run(
+      "UPDATE sessions SET agent_state = ?, agent_state_at = ? WHERE id = ?",
+      state,
+      now(),
+      sessionId,
+    );
 
-  const getDelivery = (id: string) => db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
+  const getDelivery = (id: string) =>
+    db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
 
   /** Every delivery id of a session (their markers prove which thread got a wake-up). */
   const sessionDeliveryIds = (sessionId: string) =>
-    db.all<{ id: string }>("SELECT id FROM deliveries WHERE session_id = ? ORDER BY created_at, rowid", sessionId).map((r) => r.id);
+    db
+      .all<{ id: string }>(
+        "SELECT id FROM deliveries WHERE session_id = ? ORDER BY created_at, rowid",
+        sessionId,
+      )
+      .map((r) => r.id);
 
   /**
    * Why `manual recover` must not touch a session now, or null. Only a session
@@ -1029,15 +1272,29 @@ export const makeStore = (db: Db, config: AppConfig) => {
    */
   const recoverRefusal = (sessionId: string): AppError | null => {
     const s = getSessionRow(sessionId);
+
     if (!s) return new AppError({ status: 404, code: "not_found", message: "Session not found" });
-    if (s.thread_id !== null) return new AppError({ status: 409, code: "session_bound", message: `Session ${sessionId} is already bound to a thread` });
+
+    if (s.thread_id !== null)
+      return new AppError({
+        status: 409,
+        code: "session_bound",
+        message: `Session ${sessionId} is already bound to a thread`,
+      });
+
     if (s.launch_blocked !== 1) {
-      return new AppError({ status: 409, code: "nothing_to_recover", message: `Session ${sessionId} has no unconfirmed launch to recover; nothing was changed` });
+      return new AppError({
+        status: 409,
+        code: "nothing_to_recover",
+        message: `Session ${sessionId} has no unconfirmed launch to recover; nothing was changed`,
+      });
     }
+
     const open = db.get<{ state: string }>(
       "SELECT state FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
       sessionId,
     );
+
     if (open) {
       return new AppError({
         status: 409,
@@ -1045,6 +1302,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         message: `Session ${sessionId} has a wake-up in progress (${open.state}); nothing was changed. Retry once it has ended.`,
       });
     }
+
     return null;
   };
 
@@ -1057,14 +1315,36 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const recoverSession = (sessionId: string, threadId: string | null) =>
     db.tx(() => {
       const refusal = recoverRefusal(sessionId);
+
       if (refusal) throw refusal;
+
       if (threadId !== null) {
-        const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ?", threadId);
-        if (other) throw new AppError({ status: 409, code: "thread_already_bound", message: `Thread ${threadId} belongs to session ${other.id}` });
+        const other = db.get<{ id: string }>(
+          "SELECT id FROM sessions WHERE thread_id = ?",
+          threadId,
+        );
+
+        if (other)
+          throw new AppError({
+            status: 409,
+            code: "thread_already_bound",
+            message: `Thread ${threadId} belongs to session ${other.id}`,
+          });
       }
-      db.run("UPDATE sessions SET thread_id = ?, launch_blocked = 0, wake_pending = 0, updated_at = ? WHERE id = ?", threadId, now(), sessionId);
+
+      db.run(
+        "UPDATE sessions SET thread_id = ?, launch_blocked = 0, wake_pending = 0, updated_at = ? WHERE id = ?",
+        threadId,
+        now(),
+        sessionId,
+      );
       // Uncertain launches of this session are settled by the operator's decision.
-      db.run("UPDATE deliveries SET unconfirmed = 0, updated_at = ? WHERE session_id = ? AND state = 'failed'", now(), sessionId);
+      db.run(
+        "UPDATE deliveries SET unconfirmed = 0, updated_at = ? WHERE session_id = ? AND state = 'failed'",
+        now(),
+        sessionId,
+      );
+
       return { wakeScheduled: unreadCount(sessionId) > 0 && scheduleWake(sessionId, true) };
     });
 

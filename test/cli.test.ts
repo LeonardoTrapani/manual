@@ -7,8 +7,14 @@ import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-const SKILL = readFileSync(fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url)), "utf8");
-const run = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+
+const SKILL = readFileSync(
+  fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url)),
+  "utf8",
+);
+
+const run = (...args: string[]) =>
+  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
 
 describe("manual install-skill", () => {
   const dir = mkdtempSync(join(tmpdir(), "manual-skill-"));
@@ -38,9 +44,16 @@ describe("manual install-skill", () => {
     // The value contains ": " (manual-wake: v1), so it must be a quoted scalar: a JSON
     // string on one line is a valid YAML double-quoted scalar.
     const frontmatter = /^---\n([\s\S]*?)\n---\n/.exec(SKILL)![1]!;
-    assert.deepEqual(frontmatter.split("\n").map((l) => l.split(":")[0]), ["name", "description"], "two single-line keys");
+    assert.deepEqual(
+      frontmatter.split("\n").map((l) => l.split(":")[0]),
+      ["name", "description"],
+      "two single-line keys",
+    );
     const raw = /^description: (.*)$/m.exec(frontmatter)![1]!;
-    assert.ok(raw.startsWith('"') && raw.endsWith('"'), "the description is a double-quoted scalar");
+    assert.ok(
+      raw.startsWith('"') && raw.endsWith('"'),
+      "the description is a double-quoted scalar",
+    );
     const description = JSON.parse(raw) as string;
     assert.equal(typeof description, "string");
     assert.match(description, /"manual-wake: v1"/);

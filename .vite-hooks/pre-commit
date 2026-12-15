@@ -1,0 +1,3 @@
+# The commit is what is staged: gate the index (against the reference and HEAD), then format it.
+node tools/lint-ratchet/run.ts --staged
+vp staged

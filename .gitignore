@@ -4,3 +4,6 @@ data/
 *.sqlite-*
 manual.config.json
 .DS_Store
+dist/
+*.tsbuildinfo
+*.log

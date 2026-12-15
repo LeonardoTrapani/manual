@@ -4,14 +4,15 @@ import type {
   OutboxItem,
   PersistedState,
   PromptRecord,
-} from './types';
-import { isSameOriginAndDevice } from './origin';
-import { ManualApiClient, ManualApiError } from './apiClient';
+} from "./types";
+import { isSameOriginAndDevice } from "./origin";
+import { ManualApiClient, ManualApiError } from "./apiClient";
 
 const BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 
 export function computeBackoffMs(attempts: number): number {
   const idx = Math.max(0, Math.min(BACKOFF_MS.length - 1, attempts - 1));
+
   return BACKOFF_MS[idx];
 }
 
@@ -47,6 +48,7 @@ export class OutboxManager {
       () => undefined,
       () => undefined,
     );
+
     return run;
   }
 
@@ -74,28 +76,31 @@ export class OutboxManager {
 
     for (const itemId of snapshotIds) {
       const auth: AuthState | null = state.auth;
+
       if (!auth || auth.revoked) {
         break;
       }
 
       const item = state.outbox.find((x) => x.id === itemId);
+
       if (!item) {
         continue;
       }
 
       // Security invariant: never retransmit queued items to a different origin or device.
       if (!isSameOriginAndDevice(item, auth)) {
-        if (item.state !== 'blocked_origin_mismatch') {
-          item.state = 'blocked_origin_mismatch';
+        if (item.state !== "blocked_origin_mismatch") {
+          item.state = "blocked_origin_mismatch";
           item.lastError =
-            'Bloccato: creato con una precedente associazione o un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.';
+            "Bloccato: creato con una precedente associazione o un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.";
           dirty = true;
         }
+
         result.blockedOrigin.push(item);
         continue;
       }
 
-      if (item.state === 'blocked_origin_mismatch') {
+      if (item.state === "blocked_origin_mismatch") {
         result.blockedOrigin.push(item);
         continue;
       }
@@ -104,12 +109,15 @@ export class OutboxManager {
         continue;
       }
 
-      item.state = 'sending';
+      item.state = "sending";
+
       try {
         const inkAbsPath = item.inkRelPath ? `${privateRoot}/${item.inkRelPath}` : undefined;
         let inkJson = item.inkJson;
+
         if (!inkJson && item.inkRelPath && !this.api.usesNativeHttp) {
           const loadedInk = await this.storage.readPrivateText(privateRoot, item.inkRelPath);
+
           if (loadedInk) {
             inkJson = loadedInk;
           }
@@ -125,11 +133,13 @@ export class OutboxManager {
 
         // Remove ONLY this item by id so concurrently appended items are never overwritten or lost.
         const liveIdx = state.outbox.findIndex((x) => x.id === itemId);
+
         if (liveIdx !== -1) {
           state.outbox.splice(liveIdx, 1);
         }
 
         const sameAccountNow = state.auth !== null && isSameOriginAndDevice(item, state.auth);
+
         if (sameAccountNow) {
           // 202 (stored) or 200 (replayed): store prompt record and preserve local ink preview.
           state.activePrompts[res.prompt.id] = res.prompt;
@@ -139,13 +149,16 @@ export class OutboxManager {
           // can never re-bind a page slot that was reassigned to another project/thread.
           const pageKey = item.meta.target.pageKey;
           const existingBinding = Object.values(state.bindings).find((b) => b.pageKey === pageKey);
+
           if (existingBinding) {
             existingBinding.sessionId = res.prompt.sessionId;
             existingBinding.updatedAt = new Date(this.now()).toISOString();
           }
+
           // Record promptId on matching recent note entry if present.
           if (existingBinding?.notePath) {
             const entry = state.recentNotes.find((n) => n.notePath === existingBinding.notePath);
+
             if (entry && !entry.promptIds.includes(res.prompt.id)) {
               entry.promptIds.unshift(res.prompt.id);
             }
@@ -157,9 +170,11 @@ export class OutboxManager {
         if (item.pageRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.pageRelPath).catch(() => {});
         }
+
         if (item.inkRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.inkRelPath).catch(() => {});
         }
+
         await persist();
         dirty = false;
         result.sent.push({ item, prompt: res.prompt, replayed: res.replayed });
@@ -169,8 +184,8 @@ export class OutboxManager {
             ? err
             : new ManualApiError({
                 status: 0,
-                code: 'network_error',
-                message: err instanceof Error ? err.message : 'Errore invio',
+                code: "network_error",
+                message: err instanceof Error ? err.message : "Errore invio",
                 isNetworkError: true,
               });
 
@@ -181,9 +196,10 @@ export class OutboxManager {
           if (state.auth && isSameOriginAndDevice(item, state.auth)) {
             state.auth.revoked = true;
           }
-          item.state = 'auth_required';
+
+          item.state = "auth_required";
           item.lastError =
-            'Token revocato: questo invio non verrà trasferito dopo la riassociazione. Riassocia il dispositivo e reinvia dal foglio originale.';
+            "Token revocato: questo invio non verrà trasferito dopo la riassociazione. Riassocia il dispositivo e reinvia dal foglio originale.";
           item.nextRetryAt = currentTime;
           result.authRevoked = true;
           await persist();
@@ -193,7 +209,7 @@ export class OutboxManager {
 
         if (apiErr.isRetryable) {
           item.attempts += 1;
-          item.state = 'pending';
+          item.state = "pending";
           item.nextRetryAt = currentTime + computeBackoffMs(item.attempts);
           result.deferred.push({ item, error: apiErr });
           await persist();
@@ -203,23 +219,30 @@ export class OutboxManager {
 
         // Permanent 4xx (except 401 and 429): remove ONLY this item by id and clean its files.
         const liveIdx = state.outbox.findIndex((x) => x.id === itemId);
+
         if (liveIdx !== -1) {
           state.outbox.splice(liveIdx, 1);
         }
+
         // Clean up any uncommitted local binding for this rejected pageKey.
         const rejectedPageKey = item.meta.target.pageKey;
+
         for (const [slotKey, b] of Object.entries(state.bindings)) {
           if (b.pageKey === rejectedPageKey && !b.sessionId) {
             delete state.bindings[slotKey];
           }
         }
+
         await this.storage.deletePrivateFile(privateRoot, item.imageRelPath).catch(() => {});
+
         if (item.pageRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.pageRelPath).catch(() => {});
         }
+
         if (item.inkRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.inkRelPath).catch(() => {});
         }
+
         await persist();
         dirty = false;
         result.dropped.push({ item, error: apiErr });
@@ -229,6 +252,7 @@ export class OutboxManager {
     if (dirty) {
       await persist();
     }
+
     return result;
   }
 
@@ -239,18 +263,24 @@ export class OutboxManager {
     persist: () => Promise<void>,
   ): Promise<boolean> {
     const idx = state.outbox.findIndex((x) => x.id === itemId);
+
     if (idx === -1) {
       return false;
     }
+
     const [removed] = state.outbox.splice(idx, 1);
     await this.storage.deletePrivateFile(privateRoot, removed.imageRelPath).catch(() => {});
+
     if (removed.pageRelPath) {
       await this.storage.deletePrivateFile(privateRoot, removed.pageRelPath).catch(() => {});
     }
+
     if (removed.inkRelPath) {
       await this.storage.deletePrivateFile(privateRoot, removed.inkRelPath).catch(() => {});
     }
+
     await persist();
+
     return true;
   }
 }

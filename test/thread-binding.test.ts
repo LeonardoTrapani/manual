@@ -27,9 +27,12 @@ describe("publishing from an existing T3 thread", () => {
         project,
         status: "completed",
         pendingRequestCount: 0,
-        messages: [{ role: "user", text: "Let's plan the expenses screen. Put the plan on manual." }],
+        messages: [
+          { role: "user", text: "Let's plan the expenses screen. Put the plan on manual." },
+        ],
         ...extra,
       });
+
       s.threads["thread-77"] = thread("thread-77", "proj-locus");
       s.threads["thread-88"] = thread("thread-88", "proj-atlas");
       s.threads["thread-99"] = thread("thread-99", "proj-locus", { archived: true });
@@ -40,7 +43,8 @@ describe("publishing from an existing T3 thread", () => {
     await h.close();
   });
 
-  const publish = (args: Record<string, unknown>) => tool(h, "manual_publish", { title: "Expenses plan", sections: SECTIONS, ...args });
+  const publish = (args: Record<string, unknown>) =>
+    tool(h, "manual_publish", { title: "Expenses plan", sections: SECTIONS, ...args });
 
   it("manual_list exposes the host kind and allowlisted projects (keys and labels, no paths)", async () => {
     const { data } = await tool(h, "manual_list", {});
@@ -58,14 +62,25 @@ describe("publishing from an existing T3 thread", () => {
       assert.equal(r.result.isError, true, JSON.stringify(args));
       assert.equal(r.data.error, code, JSON.stringify(args));
     };
+
     await expectError({}, "session_required");
     await expectError({ projectKey: "secret", threadId: "thread-77" }, "project_not_allowed");
     await expectError({ projectKey: "locus" }, "thread_required");
     await expectError({ projectKey: "locus", threadId: "--project" }, "invalid_thread_id");
-    await expectError({ projectKey: "locus", threadId: "thread 77; rm -rf /" }, "invalid_thread_id");
-    await expectError({ sessionId: "ses_x", projectKey: "locus", threadId: "thread-77" }, "invalid_arguments");
     await expectError(
-      { projectKey: "locus", threadId: "thread-77", sections: [{ title: "x", body: "", figure: { width: 10, height: 10, shapes: [] } }] },
+      { projectKey: "locus", threadId: "thread 77; rm -rf /" },
+      "invalid_thread_id",
+    );
+    await expectError(
+      { sessionId: "ses_x", projectKey: "locus", threadId: "thread-77" },
+      "invalid_arguments",
+    );
+    await expectError(
+      {
+        projectKey: "locus",
+        threadId: "thread-77",
+        sections: [{ title: "x", body: "", figure: { width: 10, height: 10, shapes: [] } }],
+      },
       "invalid_figure",
     );
     assert.equal(h.t3.read().calls.length, 0, "nothing above reached the host");
@@ -84,9 +99,19 @@ describe("publishing from an existing T3 thread", () => {
     // Only reads, with the agent's thread id as the only argument it controls.
     for (const c of h.t3.read().calls) {
       assert.equal(c.tool, "t3_thread_read");
-      assert.deepEqual(Object.keys(c.args).sort(), ["limit", "maxCharsPerItem", "threadId", "view"]);
+      assert.deepEqual(Object.keys(c.args).sort(), [
+        "limit",
+        "maxCharsPerItem",
+        "threadId",
+        "view",
+      ]);
     }
-    assert.equal((await mcp(h, "tools/list", undefined, h.deviceToken)).status, 401, "device tokens cannot use MCP");
+
+    assert.equal(
+      (await mcp(h, "tools/list", undefined, h.deviceToken)).status,
+      401,
+      "device tokens cannot use MCP",
+    );
     const { data } = await tool(h, "manual_list", {});
     assert.deepEqual(data.sessions, [], "no session was created");
     assert.equal(h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM documents")!.n, 0);
@@ -109,7 +134,12 @@ describe("publishing from an existing T3 thread", () => {
     assert.equal(calls(h, "start").length, 0);
 
     // The same thread publishing again joins its session; another project is still refused.
-    const again = await publish({ projectKey: "locus", threadId: "thread-77", title: "Expenses plan, part 2" });
+    const again = await publish({
+      projectKey: "locus",
+      threadId: "thread-77",
+      title: "Expenses plan, part 2",
+    });
+
     assert.equal(again.data.sessionId, sessionId);
     const wrong = await publish({ projectKey: "atlas", threadId: "thread-77" });
     assert.equal(wrong.data.error, "thread_not_in_project");
@@ -119,7 +149,10 @@ describe("publishing from an existing T3 thread", () => {
     const docs = await deviceGet(h, "/v1/device/documents");
     assert.ok(docs.body.documents.some((d: { id: string }) => d.id === documentId));
     const view = await deviceGet(h, `/v1/device/documents/${documentId}/revisions/latest`);
-    assert.deepEqual(view.body.revision.sections.map((s: { id: string }) => s.id), ["goal", "steps"]);
+    assert.deepEqual(
+      view.body.revision.sections.map((s: { id: string }) => s.id),
+      ["goal", "steps"],
+    );
 
     const r = await sendPrompt(
       h,
@@ -132,6 +165,7 @@ describe("publishing from an existing T3 thread", () => {
       },
       moveTotalUpArrowPng(),
     );
+
     assert.equal(r.status, 202);
     assert.equal(r.body.prompt.sessionId, sessionId);
     await h.app.dispatcher.runOnce();
@@ -148,6 +182,7 @@ describe("publishing from an existing T3 thread", () => {
     assert.equal(data.annotations.length, 1);
     assert.equal(data.annotations[0].target.sectionId, "steps");
     assert.equal(data.annotations[0].text, null);
+
     const upd = await tool(h, "manual_update", {
       documentId,
       baseRevision: 1,
@@ -155,8 +190,12 @@ describe("publishing from an existing T3 thread", () => {
       resolves: [r.body.prompt.id],
       note: "Total before the list",
     });
+
     assert.equal(upd.data.revision, 2);
-    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "resolved");
+    assert.equal(
+      (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status,
+      "resolved",
+    );
   });
 });
 
@@ -170,9 +209,21 @@ describe("publishing without a host (agentHost none)", () => {
   });
 
   it("accepts an allowlisted project alone; refuses a thread it cannot verify", async () => {
-    const refused = await tool(h, "manual_publish", { projectKey: "locus", threadId: "thread-1", title: "P", sections: SECTIONS });
+    const refused = await tool(h, "manual_publish", {
+      projectKey: "locus",
+      threadId: "thread-1",
+      title: "P",
+      sections: SECTIONS,
+    });
+
     assert.equal(refused.data.error, "thread_binding_unavailable");
-    const ok = await tool(h, "manual_publish", { projectKey: "locus", title: "P", sections: SECTIONS });
+
+    const ok = await tool(h, "manual_publish", {
+      projectKey: "locus",
+      title: "P",
+      sections: SECTIONS,
+    });
+
     assert.equal(ok.data.revision, 1);
     assert.equal(h.app.store.getSessionRow(ok.data.sessionId)!.thread_id, null);
     assert.equal((await tool(h, "manual_list", {})).data.host, "none");

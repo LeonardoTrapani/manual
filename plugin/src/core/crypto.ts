@@ -16,15 +16,19 @@ const K = new Uint32Array([
 
 function utf8Encode(input: string): Uint8Array {
   const bytes: number[] = [];
+
   for (let i = 0; i < input.length; i++) {
     let code = input.charCodeAt(i);
+
     if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
       const next = input.charCodeAt(i + 1);
+
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
         i++;
       }
     }
+
     if (code < 0x80) {
       bytes.push(code);
     } else if (code < 0x800) {
@@ -40,6 +44,7 @@ function utf8Encode(input: string): Uint8Array {
       );
     }
   }
+
   return new Uint8Array(bytes);
 }
 
@@ -76,6 +81,7 @@ export function sha256Hex(input: string): string {
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
+
     for (let i = 16; i < 64; i++) {
       const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
       const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
@@ -119,13 +125,11 @@ export function sha256Hex(input: string): string {
     h7 = (h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((n) => n.toString(16).padStart(8, '0'))
-    .join('');
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((n) => n.toString(16).padStart(8, "0")).join("");
 }
 
 export function normalizeDevicePath(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/\/+/g, '/').trim();
+  return filePath.replace(/\\/g, "/").replace(/\/+/g, "/").trim();
 }
 
 /**
@@ -138,29 +142,39 @@ export function normalizeDevicePath(filePath: string): string {
 export function computePageSlotKey(filePath: string, page: number): string {
   const normalized = normalizeDevicePath(filePath);
   const digest = sha256Hex(`${normalized}#${page}`);
+
   return `slot_${digest.slice(0, 32)}`;
 }
 
 let pageKeyCounter = 0;
 
 function randomEntropyHex(): string {
-  const gCrypto = (
-    globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }
-  ).crypto;
-  if (gCrypto && typeof gCrypto.getRandomValues === 'function') {
+  const gCrypto = (globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } })
+    .crypto;
+
+  if (gCrypto && typeof gCrypto.getRandomValues === "function") {
     const buf = new Uint8Array(16);
     gCrypto.getRandomValues(buf);
-    let hex = '';
+    let hex = "";
+
     for (let i = 0; i < buf.length; i++) {
-      hex += buf[i]!.toString(16).padStart(2, '0');
+      hex += buf[i]!.toString(16).padStart(2, "0");
     }
+
     return hex;
   }
+
   const parts: string[] = [];
+
   for (let i = 0; i < 4; i++) {
-    parts.push(Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0'));
+    parts.push(
+      Math.floor(Math.random() * 0xffffffff)
+        .toString(16)
+        .padStart(8, "0"),
+    );
   }
-  return parts.join('');
+
+  return parts.join("");
 }
 
 /**
@@ -171,6 +185,7 @@ export function generatePageKey(): string {
   pageKeyCounter = (pageKeyCounter + 1) % 1_000_000;
   const seed = `pk:${Date.now()}:${pageKeyCounter}:${randomEntropyHex()}:${Math.random()}`;
   const digest = sha256Hex(seed);
+
   return `pk_${digest.slice(0, 32)}`;
 }
 
@@ -183,12 +198,15 @@ let clientCounter = 0;
 export function generateClientId(): string {
   clientCounter = (clientCounter + 1) % 100000;
   const ts = Date.now().toString(36);
+
   const randA = Math.floor(Math.random() * 0xffffffff)
     .toString(36)
-    .padStart(6, '0');
+    .padStart(6, "0");
+
   const randB = Math.floor(Math.random() * 0xffffffff)
     .toString(36)
-    .padStart(6, '0');
+    .padStart(6, "0");
+
   return `mnl_${ts}_${clientCounter.toString(36)}_${randA}${randB}`.slice(0, 48);
 }
 
@@ -203,8 +221,9 @@ export function utf8ByteLength(input: string): number {
  * Sanitizes an identifier into a safe filename token (no spaces or special chars,
  * compatible with Supernote MyStyle/Note filename rules).
  */
-export function sanitizeFileToken(value: string, fallback = 'item'): string {
-  const cleaned = value.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+export function sanitizeFileToken(value: string, fallback = "item"): string {
+  const cleaned = value.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+
   return (cleaned || fallback).slice(0, 48);
 }
 
@@ -212,11 +231,13 @@ export function sanitizeFileToken(value: string, fallback = 'item'): string {
  * Produces a collision-free, filesystem-safe filename token for IDs up to 64+ chars
  * (including case-insensitive Android external storage and punctuation variants).
  */
-export function makeUniqueFileToken(value: string, fallback = 'item'): string {
+export function makeUniqueFileToken(value: string, fallback = "item"): string {
   const digest = sha256Hex(value).slice(0, 12);
+
   const cleaned = value
-    .replace(/[^A-Za-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
     .slice(0, 32);
+
   return `${cleaned || fallback}_${digest}`;
 }

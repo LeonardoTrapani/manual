@@ -1,0 +1,35 @@
+# The root package (the Manual server) plus future apps/* and packages/* share this catalog.
+# The Supernote plugin (plugin/) stays a separate pnpm project with its own lockfile: Metro needs
+# its hoisted node_modules (plugin/.npmrc).
+packages:
+  - apps/*
+  - packages/*
+
+catalogMode: prefer
+
+# Exact versions only. Vite+ pins oxlint, @oxlint/plugins and tsrs; keep those three in step with it,
+# and @effect/tsgo on a release whose README lists them.
+catalog:
+  "@effect/tsgo": 0.73.7
+  "@enfect/oxlint": 0.10.0
+  # 0.2+ drops the `./testing` export the vendored anti-slop wrapper loads.
+  "@interfere/landmines": 0.1.1
+  "@modelcontextprotocol/sdk": 1.32.2
+  "@oxlint/plugins": 1.94.0
+  "@resvg/resvg-js": 2.6.2
+  # Node 24 is the runtime (engines), so its types stay on 24.
+  "@types/node": 24.19.5
+  "@typescript-eslint/parser": 8.74.0
+  effect: 4.2.1
+  eslint-plugin-ai-guard: 1.4.7
+  knip: 6.48.0
+  oxlint-plugin-effect: 0.32.4
+  tsrs: 7.1.0-beta.tsrs4
+  # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.
+  typescript: 6.0.3
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  vite-plus: 1.8.0
+  zod: 4.6.7
+
+overrides:
+  vite@*: "catalog:"

@@ -1,11 +1,11 @@
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   describePromptStatusIt,
   getLatestSectionAnnotation,
   type ControllerSnapshot,
-} from '../core/controller';
-import { EINK, sharedStyles } from './theme';
+} from "../core/controller";
+import { EINK, sharedStyles } from "./theme";
 
 interface PlansViewProps {
   snap: ControllerSnapshot;
@@ -46,6 +46,7 @@ export function PlansView({
       ) : (
         snap.documents.map((doc) => {
           const isSelected = rev?.documentId === doc.id;
+
           return (
             <Pressable
               key={doc.id}
@@ -72,6 +73,7 @@ export function PlansView({
           {rev.sections.map((section) => {
             const latestAnn = getLatestSectionAnnotation(section, snap.activePrompts);
             const status = latestAnn ? describePromptStatusIt(latestAnn) : null;
+
             return (
               <View key={section.id} style={sharedStyles.subtleCard}>
                 <View style={sharedStyles.rowBetween}>
@@ -83,7 +85,7 @@ export function PlansView({
                   ) : null}
                 </View>
                 <Text style={sharedStyles.mutedText} numberOfLines={3}>
-                  {section.body || section.figure?.caption || 'Contiene una figura vettoriale'}
+                  {section.body || section.figure?.caption || "Contiene una figura vettoriale"}
                 </Text>
                 <View style={styles.btnRow}>
                   <Pressable
@@ -126,7 +128,7 @@ const styles = StyleSheet.create({
   },
   btnRow: {
     marginTop: 10,
-    flexDirection: 'row',
+    flexDirection: "row",
     gap: 8,
   },
 });

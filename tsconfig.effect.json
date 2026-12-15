@@ -1,0 +1,7 @@
+{
+  // The Effect language service, for editors and `effect-tsgo tsrs`. Its diagnostics run as
+  // `effecttsgo/*` lint rules (see oxlint.config.ts), so they are off here.
+  "compilerOptions": {
+    "plugins": [{ "name": "@effect/language-service", "diagnostics": false }]
+  }
+}
