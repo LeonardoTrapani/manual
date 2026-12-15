@@ -127,7 +127,9 @@ GET /v1/device/prompts/{id}
 Prompt = {
   "id": "ann_…", "clientId": "…", "kind": "page" | "lasso",
   "status": "queued" | "delivering" | "held" | "failed" | "delivered" | "seen" | "resolved",
-  "reason": null | "needs_input" | "host_error: …" | "project_not_configured",
+  "reason": null | "needs_input" | "agent_busy" | "status_unknown" | "host_unavailable" | "host_timeout"
+          | "host_failed" | "host_invalid_output" | "delivery_unconfirmed" | "project_not_configured"
+          | "thread_already_bound",   // fixed codes only: never host output or paths
   "sessionId": "ses_…", "documentId": "doc_…" | null, "revision": 2 | null, "sectionId": "total" | null,
   "resolvedRevision": 3 | null, "createdAt": "…"
 }
@@ -135,11 +137,11 @@ Prompt = {
 
 | status | meaning for the user |
 | --- | --- |
-| `queued` | stored; waiting to wake the agent, or the agent is busy and will get it with the earlier wake-up |
+| `queued` | stored; waiting to wake the agent, or the agent is busy (`reason: "agent_busy"`) and will get it once its thread is idle, together with any other waiting notes |
 | `delivering` | the wake-up is being sent (or being reconciled after a crash) |
 | `held` + `needs_input` | the agent thread is waiting for an answer/approval in T3. Manual never answers for you; it retries automatically after you answer there |
-| `held` + `host_error…` | agent host unreachable; automatic retry with backoff |
-| `failed` | gave up (10 attempts or project removed); send a new prompt |
+| `held` + `status_unknown` / `host_*` | the agent host is unreachable or reported something unexpected; nothing is sent, automatic retry with backoff |
+| `failed` | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both |
 | `delivered` | the agent was woken up |
 | `seen` | the agent read the drawing |
 | `resolved` | addressed in document revision `resolvedRevision` |
@@ -156,6 +158,14 @@ GET /v1/device/sessions/{id}
   "documents": [DocumentSummary], "prompts": [Prompt] /* latest 50 */, "createdAt", "updatedAt"
 }}
 ```
+
+`agent.delivery.reason` uses the prompt reason codes plus `already_read` (the
+agent had read every note before the wake-up went out, so none was sent),
+`answered_pending_question` (the thread raised a question just before the
+send and took the wake-up as its answer) and `reconcile_pending` (an
+interrupted wake-up is being checked). Sessions created by an agent thread
+(see README, "Publishing from an existing T3 thread") have titles
+`Manual: <label> [ses_…]`.
 
 ## 6. Documents
 
@@ -178,6 +188,7 @@ GET /v1/device/documents/{id}/revisions/{n | latest}
   "documentId", "sessionId", "title", "revision", "latestRevision", "createdAt",
   "sections": [{
     "id": "total", "title": "Total", "body": "<markdown subset>",
+    "figure": null | {"width", "height", "caption"?, "shapes": [...]},   // editable vector drawing, see README
     "png": "/v1/device/documents/doc_…/revisions/2/sections/total.png",
     "annotations": [Prompt]               // notes made on this section, any revision
   }]
@@ -196,7 +207,12 @@ Showing content on the Nomad:
   save it and `insertImage` into a note page if the plugin can write files.
 - **Structured source**: `body` uses a tiny Markdown subset (headings, lists,
   code, paragraphs, `![caption](annotation:ann_…)`) if the plugin prefers
-  native RN text.
+  native RN text; `figure` holds validated shapes (`rect`, `ellipse`, `line`,
+  `text`) that the section PNG already draws above the body.
+
+Documents can also be published from an agent thread without any device
+prompt (the user asked the agent for Manual on the computer). They appear in
+`GET /v1/device/documents` like any other; notes on them wake that thread.
 
 To annotate a document, the plugin must remember which `(documentId, revision,
 sectionId)` it placed on which page (keyed by `pageKey`) and send them in

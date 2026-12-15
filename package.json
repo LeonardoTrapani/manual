@@ -16,7 +16,8 @@
     "cli": "node src/cli.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
-    "check": "pnpm typecheck && pnpm test"
+    "check": "pnpm typecheck && pnpm test",
+    "proof": "node scripts/export-proof.ts"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",

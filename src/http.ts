@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Cause, Effect, Schema, type ManagedRuntime } from "effect";
+import { AgentHostService } from "./agentHost.ts";
 import { AppError, toAppError } from "./errors.ts";
 import { handleMcp, SERVER_VERSION } from "./mcp.ts";
 import { pngInfo } from "./png.ts";
@@ -188,7 +189,7 @@ const sectionPng = (documentId: string, revision: number, sectionId: string) =>
     return { status: 200, bytes: png, mime: "image/png", cache: "private, max-age=31536000, immutable" } satisfies Reply;
   });
 
-type Services = StoreService | ConfigService | DispatcherService;
+type Services = StoreService | ConfigService | DispatcherService | AgentHostService;
 
 const route = (
   req: IncomingMessage,
@@ -225,9 +226,10 @@ const route = (
       if (origin && origin !== config.publicBaseUrl && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) {
         return yield* fail(403, "origin_not_allowed", "Origin not allowed");
       }
-      yield* authenticate(req, "agent");
+      const agentId = yield* authenticate(req, "agent");
+      const host = yield* AgentHostService;
       const body = yield* parseJsonBody(yield* readBody(req, LIMITS.jsonBytes));
-      const response = yield* attempt(() => handleMcp(store, body));
+      const response = yield* Effect.tryPromise({ try: () => handleMcp({ store, host, agentId }, body), catch: toAppError });
       return response === null ? { status: 202 } : ok(response);
     }
 

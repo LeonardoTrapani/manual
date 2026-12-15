@@ -1,5 +1,71 @@
 import { randomBytes } from "node:crypto";
 import { unprocessable } from "./errors.ts";
+import { canonicalJson } from "./ids.ts";
+
+/** E-ink palette: the only paint values a figure may use. */
+export type Paint = "black" | "gray" | "white" | "none";
+
+/**
+ * A small editable vector drawing attached to a section. Only these validated
+ * primitives exist: no raw SVG, no styles, no hrefs, no files or URLs.
+ * Coordinates are figure pixels with the origin at the top-left corner.
+ */
+export type Shape =
+  | {
+      readonly type: "rect";
+      readonly id?: string;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+      readonly fill?: Paint;
+      readonly stroke?: Paint;
+      readonly strokeWidth?: number;
+      readonly radius?: number;
+      readonly dashed?: boolean;
+    }
+  | {
+      readonly type: "ellipse";
+      readonly id?: string;
+      readonly cx: number;
+      readonly cy: number;
+      readonly rx: number;
+      readonly ry: number;
+      readonly fill?: Paint;
+      readonly stroke?: Paint;
+      readonly strokeWidth?: number;
+      readonly dashed?: boolean;
+    }
+  | {
+      readonly type: "line";
+      readonly id?: string;
+      readonly x1: number;
+      readonly y1: number;
+      readonly x2: number;
+      readonly y2: number;
+      readonly stroke?: Paint;
+      readonly strokeWidth?: number;
+      readonly dashed?: boolean;
+      readonly arrow?: "none" | "start" | "end" | "both";
+    }
+  | {
+      readonly type: "text";
+      readonly id?: string;
+      readonly x: number;
+      readonly y: number;
+      readonly text: string;
+      readonly size?: number;
+      readonly weight?: "normal" | "bold";
+      readonly anchor?: "start" | "middle" | "end";
+      readonly fill?: Paint;
+    };
+
+export interface Figure {
+  readonly width: number;
+  readonly height: number;
+  readonly caption?: string;
+  readonly shapes: readonly Shape[];
+}
 
 /** Editable source of a document: an ordered list of sections with stable ids. */
 export interface Section {
@@ -7,6 +73,8 @@ export interface Section {
   readonly title: string;
   /** Markdown subset: #/##/### headings, paragraphs, - or 1. lists, ``` code, ![alt](annotation:<id>) images. */
   readonly body: string;
+  /** Optional vector drawing rendered above the body. */
+  readonly figure?: Figure;
 }
 
 export interface DocSource {
@@ -25,11 +93,166 @@ export const SECTION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const MAX_SECTIONS = 200;
 const MAX_BODY = 50_000;
 const MAX_TITLE = 200;
+/** `![](annotation:…)` blocks per section: each one embeds a full PNG in the render. */
+export const MAX_IMAGES_PER_SECTION = 4;
+
+export const FIGURE_LIMITS = {
+  /** Fits inside the Nomad page margins (1404 - 2 * 72). */
+  maxWidth: 1260,
+  maxHeight: 1600,
+  minSide: 20,
+  maxShapes: 200,
+  maxTextLength: 120,
+  maxTotalText: 4_000,
+  maxStrokeWidth: 16,
+  maxRadius: 80,
+  minFontSize: 12,
+  maxFontSize: 96,
+} as const;
+
+const PAINTS = new Set<Paint>(["black", "gray", "white", "none"]);
+
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** Validates a figure: closed set of shapes and keys, finite in-bounds numbers, short plain text. */
+export const normalizeFigure = (raw: unknown, field: string): Figure => {
+  const bad = (msg: string): never => unprocessable("invalid_figure", `${field}: ${msg}`);
+  if (!isRecord(raw)) return bad("must be an object");
+  const only = (o: Record<string, unknown>, keys: readonly string[], where: string) => {
+    for (const k of Object.keys(o)) if (!keys.includes(k)) bad(`${where} has unknown key "${k}"`);
+  };
+  only(raw, ["width", "height", "caption", "shapes"], "figure");
+  const L = FIGURE_LIMITS;
+  const int = (v: unknown, where: string, min: number, max: number): number => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) bad(`${where} must be an integer in [${min}, ${max}]`);
+    return v as number;
+  };
+  const width = int(raw.width, "width", L.minSide, L.maxWidth);
+  const height = int(raw.height, "height", L.minSide, L.maxHeight);
+  const num = (v: unknown, where: string, min: number, max: number): number => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) bad(`${where} must be a number in [${min}, ${max}]`);
+    return Math.round((v as number) * 10) / 10;
+  };
+  const X = (v: unknown, where: string) => num(v, where, 0, width);
+  const Y = (v: unknown, where: string) => num(v, where, 0, height);
+  const paint = (v: unknown, where: string): Paint | undefined => {
+    if (v === undefined) return undefined;
+    if (typeof v !== "string" || !PAINTS.has(v as Paint)) bad(`${where} must be one of black, gray, white, none`);
+    return v as Paint;
+  };
+  const optBool = (v: unknown, where: string) => {
+    if (v === undefined) return undefined;
+    if (typeof v !== "boolean") bad(`${where} must be a boolean`);
+    return v as boolean;
+  };
+  const optEnum = <T extends string>(v: unknown, where: string, values: readonly T[]): T | undefined => {
+    if (v === undefined) return undefined;
+    if (typeof v !== "string" || !values.includes(v as T)) bad(`${where} must be one of ${values.join(", ")}`);
+    return v as T;
+  };
+  const optId = (v: unknown, where: string) => {
+    if (v === undefined) return undefined;
+    if (typeof v !== "string" || !SECTION_ID.test(v)) bad(`${where} must match ${SECTION_ID}`);
+    return v as string;
+  };
+  const text = (v: unknown, where: string, max: number) => {
+    if (typeof v !== "string" || v.length === 0 || v.length > max) bad(`${where} must be 1-${max} characters`);
+    // Plain single-line text only: control characters would break the layout.
+    if (/[\u0000-\u001f\u007f]/.test(v as string)) bad(`${where} must not contain control characters`);
+    return v as string;
+  };
+  const strokeW = (v: unknown, where: string) => (v === undefined ? undefined : num(v, where, 0, L.maxStrokeWidth));
+  const drop = <T extends Record<string, unknown>>(o: T): T =>
+    Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+
+  if (!Array.isArray(raw.shapes)) return bad("shapes must be an array");
+  if (raw.shapes.length > L.maxShapes) bad(`at most ${L.maxShapes} shapes`);
+  let totalText = 0;
+  const shapes = raw.shapes.map((s, i): Shape => {
+    const w = `shapes[${i}]`;
+    if (!isRecord(s)) return bad(`${w} must be an object`);
+    switch (s.type) {
+      case "rect": {
+        only(s, ["type", "id", "x", "y", "width", "height", "fill", "stroke", "strokeWidth", "radius", "dashed"], w);
+        const x = X(s.x, `${w}.x`);
+        const y = Y(s.y, `${w}.y`);
+        const rw = num(s.width, `${w}.width`, 1, width - x);
+        const rh = num(s.height, `${w}.height`, 1, height - y);
+        return drop({
+          type: "rect" as const,
+          id: optId(s.id, `${w}.id`),
+          x,
+          y,
+          width: rw,
+          height: rh,
+          fill: paint(s.fill, `${w}.fill`),
+          stroke: paint(s.stroke, `${w}.stroke`),
+          strokeWidth: strokeW(s.strokeWidth, `${w}.strokeWidth`),
+          radius: s.radius === undefined ? undefined : num(s.radius, `${w}.radius`, 0, L.maxRadius),
+          dashed: optBool(s.dashed, `${w}.dashed`),
+        });
+      }
+      case "ellipse": {
+        only(s, ["type", "id", "cx", "cy", "rx", "ry", "fill", "stroke", "strokeWidth", "dashed"], w);
+        const cx = X(s.cx, `${w}.cx`);
+        const cy = Y(s.cy, `${w}.cy`);
+        return drop({
+          type: "ellipse" as const,
+          id: optId(s.id, `${w}.id`),
+          cx,
+          cy,
+          rx: num(s.rx, `${w}.rx`, 1, Math.min(cx, width - cx)),
+          ry: num(s.ry, `${w}.ry`, 1, Math.min(cy, height - cy)),
+          fill: paint(s.fill, `${w}.fill`),
+          stroke: paint(s.stroke, `${w}.stroke`),
+          strokeWidth: strokeW(s.strokeWidth, `${w}.strokeWidth`),
+          dashed: optBool(s.dashed, `${w}.dashed`),
+        });
+      }
+      case "line":
+        only(s, ["type", "id", "x1", "y1", "x2", "y2", "stroke", "strokeWidth", "dashed", "arrow"], w);
+        return drop({
+          type: "line" as const,
+          id: optId(s.id, `${w}.id`),
+          x1: X(s.x1, `${w}.x1`),
+          y1: Y(s.y1, `${w}.y1`),
+          x2: X(s.x2, `${w}.x2`),
+          y2: Y(s.y2, `${w}.y2`),
+          stroke: paint(s.stroke, `${w}.stroke`),
+          strokeWidth: strokeW(s.strokeWidth, `${w}.strokeWidth`),
+          dashed: optBool(s.dashed, `${w}.dashed`),
+          arrow: optEnum(s.arrow, `${w}.arrow`, ["none", "start", "end", "both"] as const),
+        });
+      case "text": {
+        only(s, ["type", "id", "x", "y", "text", "size", "weight", "anchor", "fill"], w);
+        const t = text(s.text, `${w}.text`, L.maxTextLength);
+        totalText += t.length;
+        if (totalText > L.maxTotalText) bad(`at most ${L.maxTotalText} characters of text per figure`);
+        return drop({
+          type: "text" as const,
+          id: optId(s.id, `${w}.id`),
+          x: X(s.x, `${w}.x`),
+          y: Y(s.y, `${w}.y`),
+          text: t,
+          size: s.size === undefined ? undefined : num(s.size, `${w}.size`, L.minFontSize, L.maxFontSize),
+          weight: optEnum(s.weight, `${w}.weight`, ["normal", "bold"] as const),
+          anchor: optEnum(s.anchor, `${w}.anchor`, ["start", "middle", "end"] as const),
+          fill: paint(s.fill, `${w}.fill`),
+        });
+      }
+      default:
+        return bad(`${w}.type must be one of rect, ellipse, line, text`);
+    }
+  });
+  const caption = raw.caption === undefined ? undefined : text(raw.caption, "caption", MAX_TITLE);
+  return drop({ width, height, caption, shapes });
+};
 
 export interface SectionInput {
   readonly id?: string | undefined;
   readonly title: string;
   readonly body: string;
+  readonly figure?: unknown;
 }
 
 const asString = (v: unknown, field: string, max: number): string => {
@@ -59,11 +282,18 @@ export const normalizeSource = (title: unknown, sections: unknown): DocSource =>
     }
     if (seen.has(id)) unprocessable("invalid_source", `duplicate section id ${id}`);
     seen.add(id);
-    return {
-      id,
-      title: asString(s.title, `sections[${i}].title`, MAX_TITLE),
-      body: asString(s.body ?? "", `sections[${i}].body`, MAX_BODY),
-    };
+    for (const k of Object.keys(s)) {
+      if (!["id", "title", "body", "figure"].includes(k)) unprocessable("invalid_source", `sections[${i}] has unknown key "${k}"`);
+    }
+    const body = asString(s.body ?? "", `sections[${i}].body`, MAX_BODY);
+    const images = parseBody(body).filter((b) => b.type === "image").length;
+    if (images > MAX_IMAGES_PER_SECTION) {
+      unprocessable("invalid_source", `sections[${i}] embeds ${images} images; at most ${MAX_IMAGES_PER_SECTION} per section`);
+    }
+    const section: Section = { id, title: asString(s.title, `sections[${i}].title`, MAX_TITLE), body };
+    return s.figure === undefined || s.figure === null
+      ? section
+      : { ...section, figure: normalizeFigure(s.figure, `sections[${i}].figure`) };
   });
   return { title: t, sections: out };
 };
@@ -120,7 +350,8 @@ export interface Conflict {
   readonly reason: "both_changed" | "changed_here_deleted_there" | "deleted_here_changed_there";
 }
 
-const same = (a: Section, b: Section) => a.title === b.title && a.body === b.body;
+const same = (a: Section, b: Section) =>
+  a.title === b.title && a.body === b.body && canonicalJson(a.figure ?? null) === canonicalJson(b.figure ?? null);
 
 /**
  * Section-level three-way merge. `base` is the revision the agent started from,

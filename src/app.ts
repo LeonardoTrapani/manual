@@ -1,6 +1,6 @@
 import type { AddressInfo } from "node:net";
 import { Layer, ManagedRuntime } from "effect";
-import { makeAgentHost, type AgentHost } from "./agentHost.ts";
+import { AgentHostService, makeAgentHost, type AgentHost } from "./agentHost.ts";
 import type { AppConfig } from "./config.ts";
 import { openDb } from "./db.ts";
 import { makeDispatcher } from "./dispatcher.ts";
@@ -26,6 +26,7 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     Layer.succeed(ConfigService, config),
     Layer.succeed(StoreService, store),
     Layer.succeed(DispatcherService, dispatcher),
+    Layer.succeed(AgentHostService, host),
   );
   const runtime = ManagedRuntime.make(layer);
   const server = makeHttpServer(runtime);

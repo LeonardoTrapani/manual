@@ -41,6 +41,13 @@ if (fail === "spawn-error-like") {
   console.error("Error: server not running");
   process.exit(1);
 }
+if (fail === "garbage") {
+  // Exit 0 with output that is not the documented JSON.
+  state.failNext = null;
+  save();
+  console.log("Thread list unavailable (maintenance)");
+  process.exit(0);
+}
 if (fail === "hang") {
   state.failNext = null;
   save();
@@ -69,7 +76,7 @@ if (fail === "hang") {
     runCount: t.messages.length,
     itemCount: t.messages.length,
     pendingRequestCount: t.pendingRequestCount ?? 0,
-    archived: false,
+    archived: t.archived ?? false,
     settled: false,
     settledAt: null,
     snoozed: false,
@@ -95,6 +102,15 @@ if (fail === "hang") {
     if (!t) {
       console.error(`Thread ${positionals[0]} not found`);
       process.exit(1);
+    }
+    if (t.pendingQuestion) {
+      // Like the real CLI: a thread waiting on a question gets the message as its answer.
+      t.pendingQuestion = false;
+      t.pendingRequestCount = 0;
+      (t.answers ??= []).push(input);
+      save();
+      console.log(JSON.stringify({ threadId: t.threadId, requestId: "req-1", delivery: "answered" }));
+      process.exit(0);
     }
     t.messages.push({ role: "user", text: input });
     const delivery = t.status === "running" ? "queued" : "started";

@@ -30,6 +30,15 @@ export interface PromptMeta {
   readonly text?: string | undefined;
 }
 
+/** An agent thread asking to publish without a device-created session. */
+export interface AgentBinding {
+  readonly projectKey: string;
+  /** Host thread id, already verified against the project's thread list; null only without a host. */
+  readonly threadId: string | null;
+  /** Agent credential that created the binding. */
+  readonly agentId: string;
+}
+
 export interface UploadedImage {
   readonly bytes: Uint8Array;
   readonly width: number;
@@ -76,9 +85,30 @@ export interface DeliveryRow {
   reason: string | null;
   attempts: number;
   next_attempt_at: number;
+  consumed_at: number | null;
+  fingerprint: string | null;
   created_at: number;
   updated_at: number;
 }
+
+/**
+ * Device-visible delivery reasons. A fixed vocabulary: host stderr, paths and
+ * other diagnostics stay in the server log.
+ */
+export type DeliveryReason =
+  | "needs_input"
+  | "agent_busy"
+  | "status_unknown"
+  | "host_unavailable"
+  | "host_timeout"
+  | "host_failed"
+  | "host_invalid_output"
+  | "delivery_unconfirmed"
+  | "reconcile_pending"
+  | "project_not_configured"
+  | "thread_already_bound"
+  | "already_read"
+  | "answered_pending_question";
 
 interface DocumentRow {
   id: string;
@@ -269,7 +299,11 @@ export const makeStore = (db: Db, config: AppConfig) => {
       const d = latestDelivery(p.session_id);
       if (!d || d.state === "pending" || d.state === "sent") status = "queued";
       else if (d.state === "dispatching") status = "delivering";
-      else {
+      else if (d.state === "held" && d.reason === "agent_busy") {
+        // The agent is working: the note goes out with the next wake-up once it is idle.
+        status = "queued";
+        reason = d.reason;
+      } else {
         status = d.state; // held | failed
         reason = d.reason;
       }
@@ -478,7 +512,9 @@ export const makeStore = (db: Db, config: AppConfig) => {
         stale: p.revision !== null && p.revision < doc.latest_revision,
         sectionId: p.section_id,
         // The section exactly as the user saw it when writing the note.
-        sectionAtRevision: section ? { title: section.title, body: section.body } : null,
+        sectionAtRevision: section
+          ? { title: section.title, body: section.body, ...(section.figure ? { figure: section.figure } : {}) }
+          : null,
       };
     }
     let ink: unknown = null;
@@ -507,7 +543,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
   const agentAnnotations = (q: {
     readonly sessionId?: string | undefined;
     readonly documentId?: string | undefined;
-    readonly status: "pending" | "all";
+    /** pending: unread (marks them seen); unresolved: unread + seen but not resolved (marks unread seen); all: history, read-only. */
+    readonly status: "pending" | "unresolved" | "all";
     readonly limit: number;
   }) =>
     db.tx(() => {
@@ -524,6 +561,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         params.push(q.documentId);
       }
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
+      if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
       const rows = db.all<PromptRow>(
         `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
@@ -532,12 +570,15 @@ export const makeStore = (db: Db, config: AppConfig) => {
       );
       const total = db.get<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params)!.n;
       const views = rows.map(annotationView);
-      if (q.status === "pending" && rows.length > 0) {
+      const unread = rows.filter((r) => r.status === "received" || r.status === "delivered");
+      if (q.status !== "all" && unread.length > 0) {
         const t = now();
-        const sessions = new Set(rows.map((r) => r.session_id));
-        for (const r of rows) db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+        const sessions = new Set(unread.map((r) => r.session_id));
+        for (const r of unread) db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
         for (const s of sessions) {
           db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
+          // A wake-up still in flight was answered early: markSent must not re-arm wake_pending for it.
+          db.run("UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND state = 'dispatching'", t, s);
           const left = db.get<{ n: number }>(
             "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
             s,
@@ -595,16 +636,51 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const viewPath = (documentId: string, revision: number) => `/v1/device/documents/${documentId}/revisions/${revision}`;
 
+  /**
+   * Session for a plan published from an agent thread that has none yet. The
+   * caller has already verified with the host that `threadId` belongs to the
+   * project's configured T3 project. One session per thread: a second plan
+   * from the same thread joins the existing session.
+   */
+  const bindAgentSession = (binding: AgentBinding): SessionRow => {
+    const p = project(binding.projectKey) ?? forbidden("project_not_allowed", `Project ${binding.projectKey} is not in the allowlist`);
+    if (binding.threadId) {
+      const existing = db.get<SessionRow>("SELECT * FROM sessions WHERE thread_id = ?", binding.threadId);
+      if (existing) {
+        if (existing.project_key !== p.key) forbidden("thread_project_mismatch", "This thread belongs to another project's session");
+        return existing;
+      }
+    }
+    const id = newId("ses");
+    const ts = now();
+    db.run(
+      "INSERT INTO sessions (id, project_key, title, thread_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      id,
+      p.key,
+      `Manual: ${p.label} [${id}]`,
+      binding.threadId,
+      binding.agentId,
+      ts,
+      ts,
+    );
+    return getSessionRow(id)!;
+  };
+
   const publish = (input: {
-    readonly sessionId: string;
+    readonly sessionId?: string | undefined;
+    readonly binding?: AgentBinding | undefined;
     readonly title: unknown;
     readonly sections: unknown;
     readonly resolves: readonly string[];
     readonly note: string | null;
   }) =>
     db.tx(() => {
-      const session = getSessionRow(input.sessionId) ?? notFound("Session");
       const source = normalizeSource(input.title, input.sections);
+      const session = input.sessionId
+        ? (getSessionRow(input.sessionId) ?? notFound("Session"))
+        : input.binding
+          ? bindAgentSession(input.binding)
+          : unprocessable("session_required", "Pass sessionId, or threadId + projectKey to publish from an agent thread");
       const id = newId("doc");
       const t = now();
       db.run(
@@ -618,6 +694,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
       insertRevision(id, 1, source, { base: null, note: input.note, resolves: input.resolves, merged: false });
       applyResolves(session.id, input.resolves, id, 1);
       return {
+        sessionId: session.id,
         documentId: id,
         revision: 1,
         sections: source.sections.map((s) => ({ id: s.id, title: s.title })),
@@ -697,8 +774,10 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const listSessions = () =>
     db
-      .all<SessionRow & { pending: number }>(
-        `SELECT s.*, (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending
+      .all<SessionRow & { pending: number; seen: number }>(
+        `SELECT s.*,
+           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending,
+           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status = 'seen') AS seen
          FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
       )
       .map((s) => ({
@@ -707,6 +786,8 @@ export const makeStore = (db: Db, config: AppConfig) => {
         title: s.title,
         threadId: s.thread_id,
         pendingAnnotations: s.pending,
+        /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
+        seenUnresolvedAnnotations: s.seen,
         documents: listDocuments(s.id).map((d) => ({ documentId: d.id, title: d.title, latestRevision: d.latestRevision })),
         updatedAt: iso(s.updated_at),
       }));
@@ -748,6 +829,7 @@ export const makeStore = (db: Db, config: AppConfig) => {
         id: s.id,
         title: s.title,
         body: s.body,
+        figure: s.figure ?? null,
         png: `/v1/device/documents/${doc.id}/revisions/${row.revision}/sections/${s.id}.png`,
         annotations: anns.filter((a) => a.section_id === s.id).map(promptView),
       })),
@@ -794,25 +876,67 @@ export const makeStore = (db: Db, config: AppConfig) => {
       t - staleDispatchMs,
     );
 
-  const setDelivery = (id: string, state: DeliveryRow["state"], fields: { reason?: string | null; nextAt?: number; attempt?: boolean; hostResult?: unknown } = {}) =>
+  const setDelivery = (
+    id: string,
+    state: DeliveryRow["state"],
+    fields: { reason?: DeliveryReason | null; nextAt?: number; attempt?: boolean; hostResult?: unknown; fingerprint?: string | null } = {},
+  ) =>
     db.run(
       `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
-         attempts = attempts + ?, host_result = coalesce(?, host_result), updated_at = ? WHERE id = ?`,
+         attempts = attempts + ?, host_result = coalesce(?, host_result),
+         consumed_at = CASE WHEN ? THEN NULL ELSE consumed_at END,
+         fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
+         updated_at = ? WHERE id = ?`,
       state,
       fields.reason ?? null,
       fields.nextAt ?? null,
       fields.attempt ? 1 : 0,
       fields.hostResult === undefined ? null : JSON.stringify(fields.hostResult),
+      // A new attempt starts a new receipt window.
+      fields.attempt ? 1 : 0,
+      fields.fingerprint !== undefined ? 1 : 0,
+      fields.fingerprint ?? null,
       now(),
       id,
     );
 
-  const markSent = (delivery: DeliveryRow, threadId: string | null, hostResult: unknown) =>
+  const unreadCount = (sessionId: string) =>
+    db.get<{ n: number }>("SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')", sessionId)!.n;
+
+  /**
+   * Records a delivered wake-up. wake_pending (which suppresses further
+   * wake-ups) is only armed when the agent still has notes to read from this
+   * wake-up. If the agent already read the session while the call was in
+   * flight, notes that arrived after that read get a wake-up of their own.
+   */
+  const markSent = (
+    delivery: DeliveryRow,
+    threadId: string | null,
+    hostResult: unknown,
+    reason: DeliveryReason | null = null,
+  ): { readonly rescheduled: boolean } =>
     db.tx(() => {
-      setDelivery(delivery.id, "sent", { hostResult });
-      if (threadId) db.run("UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?", threadId, delivery.session_id);
+      if (threadId) {
+        const other = db.get<{ id: string }>("SELECT id FROM sessions WHERE thread_id = ? AND id != ?", threadId, delivery.session_id);
+        if (other) {
+          setDelivery(delivery.id, "failed", { reason: "thread_already_bound", hostResult });
+          return { rescheduled: false };
+        }
+        db.run("UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?", threadId, delivery.session_id);
+      }
+      setDelivery(delivery.id, "sent", { hostResult, reason });
+      const consumed = getDelivery(delivery.id)?.consumed_at ?? null;
+      if (unreadCount(delivery.session_id) === 0) {
+        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
+        return { rescheduled: false };
+      }
+      if (consumed !== null) {
+        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
+        return { rescheduled: scheduleWake(delivery.session_id) };
+      }
       db.run("UPDATE sessions SET wake_pending = 1 WHERE id = ?", delivery.session_id);
       db.run("UPDATE prompts SET status = 'delivered' WHERE session_id = ? AND status = 'received'", delivery.session_id);
+      return { rescheduled: false };
     });
 
   const recordAgentState = (sessionId: string, state: string) =>
@@ -820,8 +944,13 @@ export const makeStore = (db: Db, config: AppConfig) => {
 
   const getDelivery = (id: string) => db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
 
+  /** Allowlisted projects as agents and devices may see them: key and label, never the configured path. */
+  const listProjects = () => config.projects.map((p) => ({ key: p.key, label: p.label }));
+
   return {
     project,
+    listProjects,
+    unreadCount,
     createPairingCode,
     revokePairingCodes,
     redeemPairingCode,
