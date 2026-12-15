@@ -70,6 +70,30 @@ describe("security and validation", () => {
     assert.equal((await pair(h, old)).status, 401, "expired");
   });
 
+  it("a bound page never takes a note for another project (409, nothing stored)", async () => {
+    const first = await sendPrompt(h, meta("c-p1-0001", { pageKey: "pk_p1", projectKey: "locus" }), locusWireframePng());
+    assert.equal(first.status, 202);
+    const count = () => h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM prompts")!.n;
+    const before = count();
+    const other = await sendPrompt(h, meta("c-p1-0002", { pageKey: "pk_p1", projectKey: "atlas" }), locusWireframePng());
+    assert.equal(other.status, 409);
+    assert.equal(other.body.error.code, "page_project_conflict");
+    assert.equal(count(), before);
+    const same = await sendPrompt(h, meta("c-p1-0003", { pageKey: "pk_p1", projectKey: "locus" }), locusWireframePng());
+    const none = await sendPrompt(h, meta("c-p1-0004", { pageKey: "pk_p1" }), locusWireframePng());
+    assert.deepEqual([same.status, none.status], [202, 202]);
+    assert.equal(same.body.prompt.sessionId, first.body.prompt.sessionId);
+    assert.equal(none.body.prompt.sessionId, first.body.prompt.sessionId);
+  });
+
+  it("a pairing body that is not an object is a 422, not a crash", async () => {
+    for (const body of ["null", "[]", "\"code\"", "7"]) {
+      const r = await fetch(`${h.url}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body });
+      assert.equal(r.status, 422, body);
+      assert.equal(((await r.json()) as { error: { code: string } }).error.code, "invalid_pairing_request");
+    }
+  });
+
   it("repeated pairing failures lock pairing and revoke outstanding codes", async () => {
     const { code } = h.app.store.createPairingCode();
     let last = 0;

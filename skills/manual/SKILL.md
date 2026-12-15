@@ -144,4 +144,6 @@ sections meaningful stable ids (`"total"`, `"api-errors"`).
 writer changed the same section since your `baseRevision`. Call `manual_list`
 for the document, re-apply your change on top of the current sections, and
 retry with `baseRevision` = `currentRevision`. Edits to different sections are
-merged automatically (`merged: true`).
+merged automatically (`merged: true`), unless together they would leave no
+section (`merge_empty`) or more than 200 (`merge_too_many_sections`, section id
+`*`): then rebuild the full list from the current revision.

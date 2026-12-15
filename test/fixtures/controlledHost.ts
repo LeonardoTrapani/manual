@@ -38,7 +38,7 @@ export const LOCUS = "proj-locus";
 export const makeControlledHost = () => {
   const threads = new Map<string, Thread>();
   const calls: { op: "start" | "send" | "status" | "list"; threadId?: string; message?: string; namespace?: string | null }[] = [];
-  const receipts = new Map<string, { threadId: string | null; raw: unknown }>();
+  const receipts = new Map<string, { threadId: string | null; projectId: string | null; raw: unknown }>();
   let namespace = "ns-1";
   const gates: Partial<Record<"start" | "send", { reached: Deferred<void>; release: Deferred<Outcome> }>> = {};
   let statusFailure: HostError | null = null;
@@ -70,11 +70,11 @@ export const makeControlledHost = () => {
           if (!result && o.apply !== false) {
             const threadId = `ct-${++next}`;
             threads.set(threadId, { project, title, state: "busy", texts: [message], version: 1 });
-            result = { threadId, raw: { threadId } };
+            result = { threadId, projectId: project, raw: { threadId, projectId: project } };
             receipts.set(key, result);
           }
           if (o.fail) return Effect.fail(o.fail);
-          return result ? Effect.succeed(result) : Effect.succeed({ threadId: `ct-${++next}`, raw: null });
+          return result ? Effect.succeed(result) : Effect.succeed({ threadId: `ct-${++next}`, projectId: project, raw: null });
         },
       ),
     send: ({ threadId, message, requestKey, namespace: ns }) =>
@@ -92,7 +92,7 @@ export const makeControlledHost = () => {
             t.texts.push(message);
             t.version++;
             t.state = "busy";
-            result = { threadId, raw: { threadId, delivery: "started" } };
+            result = { threadId, projectId: t.project, raw: { threadId, delivery: "started" } };
             receipts.set(key, result);
           }
           if (o.fail) return Effect.fail(o.fail);

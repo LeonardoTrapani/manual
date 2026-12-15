@@ -15,6 +15,15 @@
  * other mode is refused while a question is pending
  * (`orchestratorMcpQuestionBlocksSend`).
  *
+ * Declared failures are encoded like Effect's McpServer (effect 4.2) does for a
+ * Toolkit failure: `isError: true` and the JSON-encoded
+ * `OrchestratorMcpFailure` as the only text block, without structuredContent.
+ * A client's writes are capped at the access it was approved with
+ * (McpInvocationContext.clientModeCeiling): a thread launched by it inherits
+ * that runtime mode, and a send to a thread running above it is refused with
+ * `runtime_mode_escalation_denied` before any receipt or dispatch
+ * (threadAccess.assertTargetWithinLimits).
+ *
  * Synthetic data only. State is in memory; `read()` returns a copy, `write()`
  * mutates it.
  */
@@ -44,6 +53,8 @@ export interface FakeThread {
   answers?: string[];
   /** Turns queued behind the active one (`mode: "queue"`). */
   queued?: string[];
+  /** T3 runtime mode; the user can raise it in T3. Default "full-access". */
+  runtimeMode?: string;
 }
 
 export interface FakeCall {
@@ -64,7 +75,8 @@ export interface FakeT3State {
    * Failure for the next tools/call: "error" (declared orchestration_error),
    * "denied" (capability_denied), "garbage" (non-JSON success), "hang" (no
    * answer, nothing applied), "apply-then-hang" (applied, reply lost),
-   * "unauthorized" (HTTP 401).
+   * "unauthorized" (HTTP 401), "code:<code>" (declared failure with that
+   * OrchestratorMcpFailure code, nothing applied).
    */
   failNext: string | null;
   /** When set, `failNext` waits for a call to this tool. */
@@ -81,6 +93,8 @@ export interface FakeT3Options {
   tokenTtlSeconds: number;
   /** Not T3 behaviour (T3 issues no refresh token): exercises the SDK refresh path. */
   issueRefreshTokens: boolean;
+  /** The session DELETE never answers (a wedged server). */
+  hangDelete: boolean;
 }
 
 const VERB: Record<string, string> = {
@@ -95,6 +109,9 @@ const VERB: Record<string, string> = {
 const WRITES = new Set(["t3_thread_launch", "t3_thread_send", "t3_pending_request"]);
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const SCOPES = ["orchestration:read", "orchestration:operate"];
+const RUNTIME_RANK: Record<string, number> = { "approval-required": 0, "auto-accept-edits": 1, auto: 2, "full-access": 3 };
+/** McpInvocationContext.clientModeCeiling: read-only clients never reach a write. */
+const ceilingOf = (access: FakeT3Options["approval"]) => (access === "full-access" ? "full-access" : "approval-required");
 
 const tools = (dropQueueMode: boolean) => {
   const env = { type: "string", description: "Linked environment to act in. Omit for this one." };
@@ -261,6 +278,7 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
     dropQueueMode: false,
     tokenTtlSeconds: 30 * 24 * 3600,
     issueRefreshTokens: false,
+    hangDelete: false,
     ...overrides,
   };
   const state: FakeT3State = { nextId: 0, threads: {}, calls: [], failNext: null };
@@ -321,7 +339,7 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
     activeRunId: ["running", "waiting"].includes(t.status) ? `run-${t.messages.length}` : null,
     providerInstanceId: "claude",
     model: "fake-model",
-    runtimeMode: "full-access",
+    runtimeMode: t.runtimeMode ?? "full-access",
     interactionMode: "default",
     linkedPullRequest: null,
     titleRegeneration: null,
@@ -348,6 +366,19 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
 
   const run = (tool: string, args: Record<string, unknown>, session: Session): ToolOutcome => {
     const ns = `client:${session.sessionId}`;
+    if (tool === "t3_thread_send") {
+      // loadScopedThread + assertTargetWithinLimits run before the receipt lookup.
+      const t = state.threads[String(args.threadId)];
+      if (!t) return failure("thread_not_found", `Thread ${String(args.threadId)} was not found.`);
+      const ceiling = ceilingOf(session.access);
+      const mode = t.runtimeMode ?? "full-access";
+      if ((RUNTIME_RANK[mode] ?? 99) > RUNTIME_RANK[ceiling]!) {
+        return failure(
+          "runtime_mode_escalation_denied",
+          `Thread "${t.threadId}" runs in ${mode}/default, above this caller's ${ceiling}/default limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.`,
+        );
+      }
+    }
     const key = typeof args.clientRequestId === "string" ? `${ns}|${tool}|${args.clientRequestId}` : null;
     if (key && receipts.has(key)) return { ok: true, data: receipts.get(key) as Record<string, unknown> };
     const remember = (data: Record<string, unknown>): ToolOutcome => {
@@ -415,7 +446,7 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
       }
       case "t3_thread_launch": {
         const project = options.projects.find((p) => p.id === args.projectId);
-        if (!project) return failure("project_not_found", `Project ${String(args.projectId)} was not found.`);
+        if (!project) return failure("invalid_request", `Project ${String(args.projectId)} was not found.`);
         const threadId = `thread-${++state.nextId}`;
         const message = typeof args.message === "string" ? args.message : null;
         state.threads[threadId] = {
@@ -425,6 +456,8 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
           status: message ? "running" : "idle",
           pendingRequestCount: 0,
           messages: message ? [{ role: "user", text: message }] : [],
+          // An omitted runtimeMode inherits the caller's limit.
+          runtimeMode: ceilingOf(session.access),
         };
         return remember({ threadId, link: `t3-thread://v2/env-fake/${threadId}`, projectId: project.id, modelSelection: { instanceId: "claude", model: "fake-model" }, runId: message ? "run-1" : null, status: message ? "running" : null });
       }
@@ -488,7 +521,7 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
       const encode = (o: ToolOutcome) =>
         o.ok
           ? { content: [{ type: "text" as const, text: JSON.stringify(o.data) }], structuredContent: o.data }
-          : { isError: true, content: [{ type: "text" as const, text: o.message }], structuredContent: { _tag: "OrchestratorMcpFailure", code: o.code, message: o.message } };
+          : { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ _tag: "OrchestratorMcpFailure", code: o.code, message: o.message }) }] };
       if (options.hiddenTools.includes(tool)) return encode(failure("invalid_request", `Unknown tool ${tool}`));
       if (WRITES.has(tool) && live.access === "read-only") {
         return encode(failure("capability_denied", "This tool changes the environment, and this MCP client was approved for read-only access."));
@@ -500,6 +533,7 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
         state.failTool = null;
       }
       if (fail === "error") return encode(failure("orchestration_error", "Unable to reach the orchestrator (synthetic)."));
+      if (fail?.startsWith("code:")) return encode(failure(fail.slice(5), `Refused (synthetic ${fail.slice(5)}).`));
       if (fail === "denied") return encode(failure("capability_denied", "This tool changes the environment, and this MCP client was approved for read-only access."));
       if (fail === "garbage") return { content: [{ type: "text" as const, text: "Thread list unavailable (maintenance)" }] };
       if (fail === "hang" || fail === "apply-then-hang") {
@@ -615,6 +649,11 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
       return json(res, 200, issue(pending!.access));
     }
     if (url.pathname === "/mcp") {
+      if (req.method === "DELETE" && options.hangDelete) {
+        await new Promise<void>((resolve) => hangs.push(resolve));
+        res.writeHead(200);
+        return res.end();
+      }
       const header = req.headers.authorization ?? "";
       const token = header.startsWith("Bearer ") ? header.slice(7) : null;
       const session = token ? sessionsByToken.get(token) : undefined;
