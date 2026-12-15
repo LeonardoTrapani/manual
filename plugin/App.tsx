@@ -45,9 +45,11 @@ function App(): React.JSX.Element {
         if (action.state === 2) {
           setIsForeground(true);
           await controller.refreshActivePage();
-          await controller.pollOnce();
+          await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+          setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
+          controller.onForegroundSessionEnd();
         }
         return;
       }
@@ -62,7 +64,8 @@ function App(): React.JSX.Element {
       if (action.type === 'open_panel') {
         setTab('sheet');
         await controller.refreshActivePage();
-        await controller.pollOnce();
+        await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+        setPermissions(await controller.checkPermissions());
         return;
       }
 
@@ -96,7 +99,8 @@ function App(): React.JSX.Element {
       await controller.init();
       setPermissions(await controller.checkPermissions());
       await controller.refreshActivePage();
-      await controller.pollOnce();
+      await controller.pollOnce({ permissionPrompt: 'once_per_session' });
+      setPermissions(await controller.checkPermissions());
     })().catch((err) => reportError(err, 'Impossibile inizializzare il plugin Manual.'));
 
     return () => {
@@ -122,13 +126,14 @@ function App(): React.JSX.Element {
 
   const handleClose = () => {
     setIsForeground(false);
+    controller.onForegroundSessionEnd();
     PluginManager.closePluginView().catch(() => {});
   };
 
   const handleManualRefresh = async () => {
     try {
       await controller.refreshActivePage();
-      await controller.pollOnce();
+      await controller.pollOnce({ permissionPrompt: 'always' });
       setPermissions(await controller.checkPermissions());
     } catch (err) {
       controller.setErrorBanner(
@@ -248,11 +253,16 @@ function App(): React.JSX.Element {
               });
             }}
             onRefresh={() => {
-              controller.pollOnce().catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : 'Aggiornamento piani non riuscito.',
-                );
-              });
+              controller
+                .pollOnce({ permissionPrompt: 'always' })
+                .then(async () => setPermissions(await controller.checkPermissions()))
+                .catch((err) => {
+                  controller.setErrorBanner(
+                    err instanceof Error && err.message
+                      ? err.message
+                      : 'Aggiornamento piani non riuscito.',
+                  );
+                });
             }}
           />
         ) : null}

@@ -12,18 +12,57 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Enforces strict path confinement for Manual's private storage and
+ * Enforces strict path confinement for Manual's private storage strictly inside
+ * Supernote's Default Accessible Scope (files/plugins/<pluginID>/data),
  * dedicated shared workspace folders (Note/Manual and MyStyle/Manual),
  * plus non-destructive atomic file replacement.
  */
 public final class PathGuard {
     public static final int MAX_PRIVATE_TEXT_BYTES = 4 * 1024 * 1024;
+    /** Must exactly match plugin/PluginConfig.json "pluginID". */
+    public static final String PLUGIN_ID = "manualnomad00001";
+    public static final String PLUGINS_DIR_NAME = "plugins";
+    public static final String PRIVATE_DATA_DIR_NAME = "data";
 
     private static final Set<String> ALLOWED_PUBLIC_SUBDIRS = new HashSet<String>(
         Arrays.asList("Note/Manual", "MyStyle/Manual")
     );
 
     private PathGuard() {}
+
+    /**
+     * Resolves the canonical Supernote SDK plugin directory derived from Context.getFilesDir():
+     * <filesDir>/plugins/<pluginId>, without hardcoding host data paths or package names.
+     */
+    public static File resolveExpectedPluginDir(File filesDir, String pluginId) throws IOException {
+        if (filesDir == null) {
+            throw new SecurityException("Application private files directory unavailable");
+        }
+        if (pluginId == null || pluginId.trim().isEmpty()) {
+            throw new SecurityException("Plugin ID is required");
+        }
+        validateRelativePath(pluginId);
+        if (pluginId.indexOf('/') >= 0) {
+            throw new SecurityException("Plugin ID must be a single path segment");
+        }
+        File filesCanon = filesDir.getCanonicalFile();
+        File pluginsDir = new File(filesCanon, PLUGINS_DIR_NAME).getCanonicalFile();
+        assertInside(filesCanon, pluginsDir);
+        File pluginDir = new File(pluginsDir, pluginId).getCanonicalFile();
+        assertInside(pluginsDir, pluginDir);
+        return pluginDir;
+    }
+
+    /**
+     * Resolves Manual's dedicated private data subdirectory inside the SDK plugin directory:
+     * <filesDir>/plugins/<pluginId>/data.
+     */
+    public static File resolveExpectedPluginDataRoot(File filesDir, String pluginId) throws IOException {
+        File pluginDir = resolveExpectedPluginDir(filesDir, pluginId);
+        File dataDir = new File(pluginDir, PRIVATE_DATA_DIR_NAME).getCanonicalFile();
+        assertInside(pluginDir, dataDir);
+        return dataDir;
+    }
 
     public static File resolvePrivateFile(String rootDir, String relPath) throws IOException {
         if (rootDir == null || rootDir.trim().isEmpty()) {
@@ -37,8 +76,9 @@ public final class PathGuard {
     }
 
     /**
-     * Resolves a private file strictly inside the Android Context-owned trustedPrivateRoot.
-     * Rejects any caller-supplied requestedRootDir that escapes or differs from trustedPrivateRoot.
+     * Resolves a private file strictly inside the Android Context-owned trustedPrivateRoot
+     * (<filesDir>/plugins/<pluginID>/data). Requires caller-supplied requestedRootDir
+     * (derived from PluginManager.getPluginDirPath() + "/data") to canonically match trustedPrivateRoot.
      */
     public static File resolveTrustedPrivateFile(
         File trustedPrivateRoot,
@@ -48,20 +88,19 @@ public final class PathGuard {
         if (trustedPrivateRoot == null) {
             throw new SecurityException("Trusted private storage root is unavailable");
         }
+        if (requestedRootDir == null || requestedRootDir.trim().isEmpty()) {
+            throw new SecurityException("Private storage root is required");
+        }
+        if (requestedRootDir.indexOf('\0') >= 0) {
+            throw new SecurityException("Invalid character in root path");
+        }
         validateRelativePath(relPath);
         File trustedCanon = trustedPrivateRoot.getCanonicalFile();
-        File effectiveRoot = trustedCanon;
-        if (requestedRootDir != null && !requestedRootDir.trim().isEmpty()) {
-            if (requestedRootDir.indexOf('\0') >= 0) {
-                throw new SecurityException("Invalid character in root path");
-            }
-            File reqCanon = new File(requestedRootDir).getCanonicalFile();
-            if (!reqCanon.equals(trustedCanon) && !isInside(trustedCanon, reqCanon)) {
-                throw new SecurityException("Untrusted private storage root");
-            }
-            effectiveRoot = reqCanon;
+        File reqCanon = new File(requestedRootDir).getCanonicalFile();
+        if (!reqCanon.equals(trustedCanon)) {
+            throw new SecurityException("Untrusted private storage root");
         }
-        File target = new File(effectiveRoot, relPath).getCanonicalFile();
+        File target = new File(reqCanon, relPath).getCanonicalFile();
         assertInside(trustedCanon, target);
         return target;
     }

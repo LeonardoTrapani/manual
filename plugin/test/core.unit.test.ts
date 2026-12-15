@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +26,8 @@ import {
   describePromptStatusIt,
   getLatestSectionAnnotation,
   ManualController,
+  PERM_FILE_WRITE,
+  PERM_INTERNET,
   selectSectionInkPath,
   selectSectionPrompts,
 } from '../build/test-dist/core/controller.js';
@@ -28,8 +38,14 @@ import {
   BUTTON_ID_SEND_PAGE,
   HostActionQueue,
 } from '../build/test-dist/bridge/eventBus.js';
-import { decodePng, getPixel, makeUnmarkedDocPagePng } from './pngCodec.ts';
-import { FakeSupernoteHost, makeSdkAccessor, NodeNativeStorage } from './nodeAdapters.ts';
+import { decodePng, getPixel, makeSyntheticSketchPng, makeUnmarkedDocPagePng } from './pngCodec.ts';
+import {
+  FakeSupernoteHost,
+  makeNodeMultipartBuilder,
+  makeSdkAccessor,
+  MANIFEST_PLUGIN_ID,
+  NodeNativeStorage,
+} from './nodeAdapters.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -138,7 +154,7 @@ describe('DOC ink extraction & PNG pixel compositing', () => {
   before(() => {
     tmpDir = mkdtempSync(join(tmpdir(), 'manual-doc-ink-'));
     storage = new NodeNativeStorage(join(tmpDir, 'files'), join(tmpDir, 'external'));
-    host = new FakeSupernoteHost(join(tmpDir, 'plugin'));
+    host = new FakeSupernoteHost(storage.pluginDir);
   });
 
   after(() => {
@@ -455,7 +471,7 @@ describe('state resilience, section ink isolation & service status mapping', () 
     const tmp = mkdtempSync(join(tmpdir(), 'manual-state-guard-'));
     try {
       const st = new NodeNativeStorage(join(tmp, 'files'), join(tmp, 'external'));
-      const h = new FakeSupernoteHost(join(tmp, 'plugin'));
+      const h = new FakeSupernoteHost(st.pluginDir);
       const api = new ManualApiClient({ allowLoopbackHttp: true });
 
       // Write corrupted JSON to state file
@@ -480,6 +496,272 @@ describe('state resilience, section ink isolation & service status mapping', () 
         /maximum allowed size/i,
       );
       assert.equal(existsSync(join(st.privateRoot, 'state', 'too-big.json')), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('confines private storage strictly to PluginManager.getPluginDirPath()/data matching manifest pluginID', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'manual-sdk-scope-'));
+    try {
+      const filesDir = join(tmp, 'files');
+      const st = new NodeNativeStorage(filesDir, join(tmp, 'external'));
+      const api = new ManualApiClient({ allowLoopbackHttp: true });
+
+      // Happy path: SDK returns files/plugins/<pluginID> -> controller uses <pluginDir>/data
+      const okHost = new FakeSupernoteHost(st.pluginDir);
+      const okCtrl = new ManualController(okHost, st, api);
+      await okCtrl.init();
+      assert.equal(okCtrl.getSnapshot().privateRoot, st.privateRoot);
+      assert.ok(
+        okCtrl.getSnapshot().privateRoot.endsWith(`/plugins/${MANIFEST_PLUGIN_ID}/data`),
+        `expected SDK plugin data dir, got ${okCtrl.getSnapshot().privateRoot}`,
+      );
+
+      // Symlink alias to files/plugins/<pluginID> (like /data/data/<host> -> /data/user/0/<host>) works canonically
+      const aliasPlugins = join(tmp, 'alias-files', 'plugins');
+      mkdirSync(aliasPlugins, { recursive: true });
+      const aliasPluginDir = join(aliasPlugins, MANIFEST_PLUGIN_ID);
+      symlinkSync(st.pluginDir, aliasPluginDir);
+      const aliasHost = new FakeSupernoteHost(aliasPluginDir);
+      const aliasCtrl = new ManualController(aliasHost, st, api);
+      await aliasCtrl.init();
+
+      // Missing getPluginDirPath() is rejected
+      const emptyHost = new FakeSupernoteHost('');
+      const emptyCtrl = new ManualController(emptyHost, st, api);
+      await assert.rejects(() => emptyCtrl.init(), /getPluginDirPath/i);
+
+      // Legacy forbidden filesDir/manual_plugin is rejected
+      const legacyHost = new FakeSupernoteHost(join(filesDir, 'manual_plugin'));
+      const legacyCtrl = new ManualController(legacyHost, st, api);
+      await assert.rejects(() => legacyCtrl.init(), /Untrusted private storage root/i);
+
+      // Different pluginID directory is rejected
+      const wrongIdHost = new FakeSupernoteHost(join(filesDir, 'plugins', 'otherplugin99999'));
+      const wrongIdCtrl = new ManualController(wrongIdHost, st, api);
+      await assert.rejects(() => wrongIdCtrl.init(), /Untrusted private storage root/i);
+
+      // Direct access to plugin root (without /data subdir) or legacy manual_plugin is rejected
+      await assert.rejects(
+        () => st.writePrivateText(st.pluginDir, 'PluginConfig.json', '{}'),
+        /Untrusted private storage root/i,
+      );
+      await assert.rejects(
+        () => st.writePrivateText(join(filesDir, 'manual_plugin'), 'state/manual-state.json', '{}'),
+        /Untrusted private storage root/i,
+      );
+
+      // Foreign source files (cache, legacy manual_plugin, plugin root manifest) are rejected
+      const foreignPng = makeSyntheticSketchPng(32, 32);
+      const cacheFile = join(tmp, 'cache', 'leaked.png');
+      mkdirSync(dirname(cacheFile), { recursive: true });
+      writeFileSync(cacheFile, foreignPng);
+      await assert.rejects(
+        () => st.copyFileToPrivate(cacheFile, st.privateRoot, 'outbox/x.png'),
+        /Untrusted source file path/i,
+      );
+      const rootManifestFile = join(st.pluginDir, 'PluginConfig.json');
+      writeFileSync(rootManifestFile, '{}', 'utf8');
+      await assert.rejects(() => st.fileInfo(rootManifestFile), /Untrusted source file path/i);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('requests FILE:WRITE before saveCurrentNote even after an expired one-time session', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'manual-save-perm-'));
+    try {
+      const st = new NodeNativeStorage(join(tmp, 'files'), join(tmp, 'external'));
+      const h = new FakeSupernoteHost(st.pluginDir);
+      h.currentFilePath = join(st.externalStorageDir, 'Note', 'Draft.note');
+      h.currentPage = 0;
+      h.notePngFactory = () => makeSyntheticSketchPng(200, 260);
+      h.lassoPngFactory = () => ({
+        png: makeSyntheticSketchPng(100, 120),
+        rect: { left: 10, top: 20, right: 110, bottom: 140 },
+      });
+
+      const fakeFetch = async () =>
+        new Response(
+          JSON.stringify({
+            prompt: {
+              id: 'ann_perm_1',
+              clientId: 'cid_perm_1',
+              kind: 'page',
+              status: 'queued',
+              reason: null,
+              sessionId: 'ses_perm_1',
+              documentId: null,
+              revision: null,
+              sectionId: null,
+              resolvedRevision: null,
+              createdAt: '2026-12-15T10:00:00Z',
+            },
+            replayed: false,
+          }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        );
+
+      const api = new ManualApiClient({
+        allowLoopbackHttp: true,
+        fetchImpl: fakeFetch,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+      });
+
+      // Seed paired auth state in private storage
+      await st.writePrivateText(
+        st.privateRoot,
+        'state/manual-state.json',
+        JSON.stringify({
+          version: 1,
+          auth: {
+            origin: 'http://127.0.0.1:9999',
+            deviceId: 'dev_perm',
+            token: 'mnl_dev_perm',
+            deviceName: 'Nomad',
+            pairedAt: '2026-12-15T09:00:00Z',
+          },
+          bindings: {},
+          recentNotes: [],
+          outbox: [],
+          activePrompts: {},
+          cachedSectionPngs: {},
+          cachedPromptImages: {},
+        }),
+      );
+
+      const ctrl = new ManualController(h, st, api);
+      await ctrl.init();
+
+      // Simulate expired one-time FILE:WRITE permission (hasPermission === 0) and user denies (0)
+      h.permissions[PERM_FILE_WRITE] = 0;
+      h.requestPermissionHandler = (perm) => (perm === PERM_FILE_WRITE ? 0 : 2);
+      h.callLog = [];
+      h.requestedPermissions = [];
+
+      const deniedPage = await ctrl.sendGesture('page', { projectKey: 'locus' });
+      assert.equal(deniedPage.outcome, 'permission_denied');
+      assert.ok(h.requestedPermissions.includes(PERM_FILE_WRITE));
+      assert.ok(!h.callLog.includes('saveCurrentNote'), 'saveCurrentNote must not run when FILE:WRITE denied');
+
+      // Lasso on NOTE also requires FILE:WRITE before saveCurrentNote
+      h.callLog = [];
+      h.requestedPermissions = [];
+      const deniedLasso = await ctrl.sendGesture('lasso', { projectKey: 'locus' });
+      assert.equal(deniedLasso.outcome, 'permission_denied');
+      assert.ok(h.requestedPermissions.includes(PERM_FILE_WRITE));
+      assert.ok(!h.callLog.includes('saveCurrentNote'));
+
+      // User grants "Allow this time only" (1) -> saveCurrentNote succeeds
+      h.permissions[PERM_FILE_WRITE] = 0;
+      h.requestPermissionHandler = (perm) => (perm === PERM_FILE_WRITE ? 1 : 2);
+      h.callLog = [];
+      h.requestedPermissions = [];
+      const okPage = await ctrl.sendGesture('page', { projectKey: 'locus' });
+      assert.equal(okPage.outcome, 'sent');
+      assert.ok(h.requestedPermissions.includes(PERM_FILE_WRITE));
+      assert.ok(h.callLog.includes('saveCurrentNote'));
+
+      // One-time session expires again -> next NOTE send re-checks & re-requests FILE:WRITE!
+      h.permissions[PERM_FILE_WRITE] = 0;
+      h.callLog = [];
+      h.requestedPermissions = [];
+      const okSecond = await ctrl.sendGesture('page');
+      assert.equal(okSecond.outcome, 'sent');
+      assert.ok(h.requestedPermissions.includes(PERM_FILE_WRITE));
+      assert.ok(h.callLog.includes('saveCurrentNote'));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('requests INTERNET on reopen when one-time session expired without looping automatic dialogs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'manual-poll-perm-'));
+    try {
+      const st = new NodeNativeStorage(join(tmp, 'files'), join(tmp, 'external'));
+      const h = new FakeSupernoteHost(st.pluginDir);
+      let docFetches = 0;
+      const fakeFetch = async (input: string) => {
+        if (input.includes('/v1/device/documents')) {
+          docFetches += 1;
+          return new Response(JSON.stringify({ documents: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+      const api = new ManualApiClient({
+        allowLoopbackHttp: true,
+        fetchImpl: fakeFetch,
+      });
+
+      await st.writePrivateText(
+        st.privateRoot,
+        'state/manual-state.json',
+        JSON.stringify({
+          version: 1,
+          auth: {
+            origin: 'http://127.0.0.1:9999',
+            deviceId: 'dev_poll',
+            token: 'mnl_dev_poll',
+            deviceName: 'Nomad',
+            pairedAt: '2026-12-15T09:00:00Z',
+          },
+          bindings: {},
+          recentNotes: [],
+          outbox: [],
+          activePrompts: {},
+          cachedSectionPngs: {},
+          cachedPromptImages: {},
+        }),
+      );
+
+      const ctrl = new ManualController(h, st, api);
+      await ctrl.init();
+
+      // 1. Expired one-time INTERNET permission on reopen, user cancels (-1)
+      h.permissions[PERM_INTERNET] = 0;
+      h.requestPermissionHandler = () => -1;
+      h.requestedPermissions = [];
+
+      await ctrl.pollOnce({ permissionPrompt: 'once_per_session' });
+      assert.deepEqual(h.requestedPermissions, [PERM_INTERNET], 'reopen prompts once');
+      assert.equal(docFetches, 0);
+
+      // 2. Duplicate reopen event in same foreground session + periodic interval ticks MUST NOT re-prompt!
+      await ctrl.pollOnce({ permissionPrompt: 'once_per_session' });
+      await ctrl.pollOnce(); // default 'never' (6s foreground interval)
+      await ctrl.pollOnce();
+      assert.deepEqual(h.requestedPermissions, [PERM_INTERNET], 'no repeated automatic dialogs');
+      assert.equal(docFetches, 0);
+
+      // 3. Explicit user refresh tap ('always') prompts once on demand
+      h.requestPermissionHandler = () => 0;
+      await ctrl.pollOnce({ permissionPrompt: 'always' });
+      assert.equal(h.requestedPermissions.length, 2);
+
+      // 4. Plugin closes (foreground session ends) and reopens -> prompts once again; user grants "Allow this time only" (1)
+      ctrl.onForegroundSessionEnd();
+      h.requestPermissionHandler = () => 1;
+      await ctrl.pollOnce({ permissionPrompt: 'once_per_session' });
+      assert.equal(h.requestedPermissions.length, 3);
+      assert.equal(docFetches, 1, 'poll runs immediately once granted');
+
+      // 5. Subsequent interval poll runs silently without prompting while permission is active
+      await ctrl.pollOnce();
+      assert.equal(h.requestedPermissions.length, 3);
+      assert.equal(docFetches, 2);
+
+      // 6. One-time permission expires later (even if stop event was missed) -> next reopen prompts again!
+      h.permissions[PERM_INTERNET] = 0;
+      await ctrl.pollOnce({ permissionPrompt: 'once_per_session' });
+      assert.equal(h.requestedPermissions.length, 4);
+      assert.equal(docFetches, 3);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -583,6 +865,50 @@ describe('state resilience, section ink isolation & service status mapping', () 
     assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'needs_input' }).label, 'In attesa di risposta');
     assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'status_unknown' }).label, 'Stato thread incerto');
     assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'host_timeout' }).label, 'Timeout host');
+
+    // Operator-wait T3 MCP OAuth / contract reasons (both held and delivering reconciliation):
+    // must point to t3-login / t3-check on the computer and explicitly exclude T3 OAuth on the tablet.
+    const authHeld = describePromptStatusIt({ ...base, status: 'held', reason: 'host_auth_required' });
+    assert.equal(authHeld.label, 'Accesso T3 richiesto');
+    assert.equal(authHeld.tone, 'warn');
+    assert.match(authHeld.detail, /t3-login/);
+    assert.match(authHeld.detail, /t3-check/);
+    assert.match(authHeld.detail, /computer/i);
+    assert.match(authHeld.detail, /nessun OAuth T3 sul tablet/i);
+
+    const permHeld = describePromptStatusIt({ ...base, status: 'held', reason: 'host_permission_denied' });
+    assert.equal(permHeld.label, 'Permessi T3 insufficienti');
+    assert.equal(permHeld.tone, 'warn');
+    assert.match(permHeld.detail, /t3-login/);
+    assert.match(permHeld.detail, /t3-check/);
+    assert.match(permHeld.detail, /computer/i);
+    assert.match(permHeld.detail, /nessun OAuth T3 sul tablet/i);
+
+    const unsupHeld = describePromptStatusIt({ ...base, status: 'held', reason: 'host_unsupported' });
+    assert.equal(unsupHeld.label, 'T3 non compatibile');
+    assert.equal(unsupHeld.tone, 'warn');
+    assert.match(unsupHeld.detail, /t3-check/);
+    assert.match(unsupHeld.detail, /computer/i);
+    assert.match(unsupHeld.detail, /nessun OAuth T3 sul tablet/i);
+
+    assert.equal(
+      describePromptStatusIt({ ...base, status: 'delivering', reason: 'host_auth_required' }).label,
+      'Accesso T3 richiesto',
+    );
+    assert.equal(
+      describePromptStatusIt({ ...base, status: 'delivering', reason: 'host_permission_denied' }).label,
+      'Permessi T3 insufficienti',
+    );
+    assert.equal(
+      describePromptStatusIt({ ...base, status: 'delivering', reason: 'host_unsupported' }).label,
+      'T3 non compatibile',
+    );
+
+    const notSendable = describePromptStatusIt({ ...base, status: 'failed', reason: 'thread_not_sendable' });
+    assert.equal(notSendable.label, 'Thread non scrivibile');
+    assert.equal(notSendable.tone, 'error');
+    assert.match(notSendable.detail, /sola lettura|archiviato/i);
+
     assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'delivery_unconfirmed' }).label, 'Consegna non confermata');
     assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'project_not_configured' }).label, 'Progetto rimosso');
     assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'thread_already_bound' }).label, 'Thread già associato');
@@ -590,7 +916,29 @@ describe('state resilience, section ink isolation & service status mapping', () 
 });
 
 describe('Java native PathGuard & OriginGuard (JVM verification)', () => {
-  it('enforces path confinement and HTTPS origin pinning in compiled Java bytecode', () => {
+  it('enforces SDK plugin dir confinement, manifest pluginID consistency, no foreign roots, and HTTPS origin pinning', () => {
+    const manifestCfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'PluginConfig.json'), 'utf8'));
+    assert.equal(typeof manifestCfg.pluginID, 'string');
+    assert.ok(manifestCfg.pluginID.length > 0, 'PluginConfig.json must define pluginID');
+
+    // Static hygiene check on Java sources: no hardcoded /data/data, host package, legacy manual_plugin, or foreign source roots
+    const moduleJava = readFileSync(
+      join(PLUGIN_ROOT, 'android-native', 'src', 'io', 'manual', 'plugin', 'ManualStorageModule.java'),
+      'utf8',
+    );
+    const guardJava = readFileSync(
+      join(PLUGIN_ROOT, 'android-native', 'src', 'io', 'manual', 'plugin', 'PathGuard.java'),
+      'utf8',
+    );
+    for (const src of [moduleJava, guardJava]) {
+      assert.ok(!src.includes('/data/data'), 'Java native code must not hardcode /data/data');
+      assert.ok(!src.includes('pluginhost'), 'Java native code must not hardcode host package');
+      assert.ok(!src.includes('manual_plugin'), 'Java native code must not reference forbidden filesDir/manual_plugin');
+      assert.ok(!src.includes('getCacheDir'), 'Java native code must not allow cacheDir as source root');
+      assert.ok(!src.includes('getExternalCacheDir'), 'Java native code must not allow externalCacheDir as source root');
+      assert.ok(!src.includes('getExternalFilesDir'), 'Java native code must not allow externalFilesDir as source root');
+    }
+
     const classesDir = join(PLUGIN_ROOT, 'build', 'native', 'classes');
     if (!existsSync(join(classesDir, 'io', 'manual', 'plugin', 'PathGuard.class'))) {
       // Skip only if native classes haven't been compiled yet; CI runs build:native first.
@@ -612,34 +960,112 @@ import java.util.Collections;
 public class GuardCheck {
   public static void main(String[] args) throws Exception {
     File base = new File(args[0]);
-    File trustedPrivate = new File(base, "files/manual_plugin");
+    String manifestPluginId = args[1];
+
+    // 1. Exact consistency between Java PathGuard.PLUGIN_ID and PluginConfig.json pluginID
+    if (!manifestPluginId.equals(PathGuard.PLUGIN_ID)) {
+      throw new AssertionError("PathGuard.PLUGIN_ID mismatch: " + PathGuard.PLUGIN_ID + " != " + manifestPluginId);
+    }
+
+    File filesDir = new File(base, "app_files");
+    File pluginDir = new File(new File(filesDir, "plugins"), manifestPluginId);
+    File legacyDir = new File(filesDir, "manual_plugin");
+    File otherPluginData = new File(new File(new File(filesDir, "plugins"), "otherplugin99999"), "data");
+    File cacheDir = new File(base, "cache");
     File trustedExt = new File(base, "external");
     File outsideDir = new File(base, "outside");
-    trustedPrivate.mkdirs();
+    pluginDir.mkdirs();
+    legacyDir.mkdirs();
+    otherPluginData.mkdirs();
+    cacheDir.mkdirs();
     trustedExt.mkdirs();
     outsideDir.mkdirs();
 
+    // 2. Context.getFilesDir() + plugins + pluginID + data
+    File trustedPrivate = PathGuard.resolveExpectedPluginDataRoot(filesDir, PathGuard.PLUGIN_ID);
+    File expectedData = new File(pluginDir, "data").getCanonicalFile();
+    if (!trustedPrivate.equals(expectedData)) {
+      throw new AssertionError("Expected SDK plugin data root mismatch: " + trustedPrivate + " != " + expectedData);
+    }
+    trustedPrivate.mkdirs();
+
+    // Exact canonical match succeeds
     File ok = PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "state/manual-state.json");
     if (!ok.getPath().endsWith("manual-state.json")) throw new AssertionError("bad private path");
 
-    // Reject untrusted rootDir passed from JS
+    // Symlink alias to files/plugins/<pluginID>/data (like Android /data/data -> /data/user/0) succeeds canonically
+    File aliasBase = new File(base, "data_data_alias");
+    aliasBase.mkdirs();
+    File aliasLink = new File(aliasBase, "files");
+    Files.createSymbolicLink(aliasLink.toPath(), filesDir.toPath());
+    File aliasDataRoot = new File(new File(new File(aliasLink, "plugins"), manifestPluginId), "data");
+    File okViaAlias = PathGuard.resolveTrustedPrivateFile(trustedPrivate, aliasDataRoot.getAbsolutePath(), "state/manual-state.json");
+    if (!okViaAlias.equals(ok)) throw new AssertionError("canonical alias should resolve identically");
+
+    // Reject null or empty requestedRootDir
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, null, "state/manual-state.json");
+      throw new AssertionError("null requestedRootDir should fail");
+    } catch (SecurityException expected) {}
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, "   ", "state/manual-state.json");
+      throw new AssertionError("empty requestedRootDir should fail");
+    } catch (SecurityException expected) {}
+
+    // Reject forbidden legacy filesDir/manual_plugin
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, legacyDir.getAbsolutePath(), "state/manual-state.json");
+      throw new AssertionError("legacy filesDir/manual_plugin should fail");
+    } catch (SecurityException expected) {}
+
+    // Reject plugin root without dedicated data subdir (protects PluginConfig.json / Manual.bundle / app.npk)
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, pluginDir.getAbsolutePath(), "PluginConfig.json");
+      throw new AssertionError("plugin root without data subdir should fail");
+    } catch (SecurityException expected) {}
+
+    // Reject another plugin's data dir
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, otherPluginData.getAbsolutePath(), "state/manual-state.json");
+      throw new AssertionError("other pluginID dir should fail");
+    } catch (SecurityException expected) {}
+
+    // Reject untrusted outside rootDir passed from JS
     try {
       PathGuard.resolveTrustedPrivateFile(trustedPrivate, outsideDir.getAbsolutePath(), "state/manual-state.json");
       throw new AssertionError("untrusted private root should fail");
     } catch (SecurityException expected) {}
 
+    // Reject traversal escaping data/ into pluginDir or outside
     try {
-      PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "../escape.txt");
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "../PluginConfig.json");
       throw new AssertionError("traversal should fail");
     } catch (SecurityException expected) {}
 
-    // Reject arbitrary source paths outside trusted roots
+    // Reject symlink escape from inside data/
+    File escapeLink = new File(trustedPrivate, "escape_dir");
+    Files.createSymbolicLink(escapeLink.toPath(), outsideDir.toPath());
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "escape_dir/secret.txt");
+      throw new AssertionError("symlink escape should fail");
+    } catch (SecurityException expected) {}
+    escapeLink.delete();
+
+    // Reject arbitrary source paths outside trusted SDK plugin data root (outside, cache, legacy, plugin root)
     File secretFile = new File(outsideDir, "secret.png");
     Files.write(secretFile.toPath(), "secret".getBytes(StandardCharsets.UTF_8));
-    try {
-      PathGuard.resolveTrustedSourceFile(Collections.singletonList(trustedPrivate), secretFile.getAbsolutePath());
-      throw new AssertionError("untrusted source file should fail");
-    } catch (SecurityException expected) {}
+    File cacheFile = new File(cacheDir, "cached.png");
+    Files.write(cacheFile.toPath(), "cache".getBytes(StandardCharsets.UTF_8));
+    File legacyFile = new File(legacyDir, "old.png");
+    Files.write(legacyFile.toPath(), "old".getBytes(StandardCharsets.UTF_8));
+    File pluginRootFile = new File(pluginDir, "icon.png");
+    Files.write(pluginRootFile.toPath(), "icon".getBytes(StandardCharsets.UTF_8));
+    for (File forbiddenSrc : new File[] { secretFile, cacheFile, legacyFile, pluginRootFile }) {
+      try {
+        PathGuard.resolveTrustedSourceFile(Collections.singletonList(trustedPrivate), forbiddenSrc.getAbsolutePath());
+        throw new AssertionError("untrusted source file should fail: " + forbiddenSrc);
+      } catch (SecurityException expected) {}
+    }
 
     File allowedSrc = new File(trustedPrivate, "capture/ok.png");
     allowedSrc.getParentFile().mkdirs();
@@ -690,7 +1116,7 @@ public class GuardCheck {
       const cpSep = process.platform === 'win32' ? ';' : ':';
       const out = execFileSync(
         javaBin,
-        ['-cp', `${classesDir}${cpSep}${harnessDir}`, 'GuardCheck', harnessDir],
+        ['-cp', `${classesDir}${cpSep}${harnessDir}`, 'GuardCheck', harnessDir, manifestCfg.pluginID],
         { encoding: 'utf8' },
       );
       assert.match(out, /JAVA_GUARDS_OK/);

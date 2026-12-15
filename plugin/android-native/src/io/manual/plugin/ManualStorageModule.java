@@ -62,9 +62,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
     public void getStorageRoots(Promise promise) {
         try {
             WritableMap result = Arguments.createMap();
-            File filesDir = getReactApplicationContext().getFilesDir();
             File extDir = Environment.getExternalStorageDirectory();
-            result.putString("filesDir", filesDir != null ? filesDir.getAbsolutePath() : "");
             result.putString("externalStorageDir", extDir != null ? extDir.getAbsolutePath() : "/storage/emulated/0");
             promise.resolve(result);
         } catch (Throwable t) {
@@ -555,30 +553,14 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
     }
 
     private File getTrustedPrivateRoot() throws IOException {
-        File filesDir = getReactApplicationContext().getFilesDir();
-        if (filesDir == null) {
-            throw new SecurityException("Application private files directory unavailable");
-        }
-        return new File(filesDir, "manual_plugin").getCanonicalFile();
+        return PathGuard.resolveExpectedPluginDataRoot(
+            getReactApplicationContext().getFilesDir(),
+            PathGuard.PLUGIN_ID
+        );
     }
 
     private List<File> getTrustedSourceRoots() throws IOException {
-        ReactApplicationContext ctx = getReactApplicationContext();
-        List<File> roots = new ArrayList<File>();
-        roots.add(getTrustedPrivateRoot());
-        File cacheDir = ctx.getCacheDir();
-        if (cacheDir != null) {
-            roots.add(cacheDir.getCanonicalFile());
-        }
-        File extCacheDir = ctx.getExternalCacheDir();
-        if (extCacheDir != null) {
-            roots.add(extCacheDir.getCanonicalFile());
-        }
-        File extFilesDir = ctx.getExternalFilesDir(null);
-        if (extFilesDir != null) {
-            roots.add(extFilesDir.getCanonicalFile());
-        }
-        return roots;
+        return Collections.singletonList(getTrustedPrivateRoot());
     }
 
     private File getTrustedExternalRoot() throws IOException {

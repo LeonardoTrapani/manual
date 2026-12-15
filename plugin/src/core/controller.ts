@@ -82,6 +82,16 @@ export interface SendGestureResult {
   message: string;
 }
 
+export interface PollOptions {
+  /**
+   * Controls whether pollOnce may request INTERNET permission when missing:
+   * - 'never' (default): silent check only (used by periodic foreground polling; never loops dialogs)
+   * - 'once_per_session': requests at most once per foreground session on open/reopen
+   * - 'always': requests on explicit user refresh taps
+   */
+  permissionPrompt?: 'never' | 'once_per_session' | 'always';
+}
+
 export interface ControllerSnapshot {
   initialized: boolean;
   privateRoot: string;
@@ -137,6 +147,38 @@ export function targetScreenPixels(deviceType: number): { width: number; height:
   return { width: 1404, height: 1872 };
 }
 
+function describeOperatorHostReasonIt(reason: string | null): {
+  label: string;
+  detail: string;
+  tone: 'info' | 'warn' | 'error' | 'ok';
+} | null {
+  if (reason === 'host_auth_required') {
+    return {
+      label: 'Accesso T3 richiesto',
+      detail:
+        'Accesso a T3 mancante, scaduto o revocato sul server. Esegui `manual t3-login` (e verifica con `manual t3-check`) sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.',
+      tone: 'warn',
+    };
+  }
+  if (reason === 'host_permission_denied') {
+    return {
+      label: 'Permessi T3 insufficienti',
+      detail:
+        'Accesso a T3 approvato in sola lettura o senza permessi di invio. Esegui `manual t3-login` e controlla con `manual t3-check` sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.',
+      tone: 'warn',
+    };
+  }
+  if (reason === 'host_unsupported') {
+    return {
+      label: 'T3 non compatibile',
+      detail:
+        'T3 sul computer non supporta gli strumenti o la modalità coda richiesti da Manual. Verifica con `manual t3-check` sul computer e aggiorna T3 (nessun OAuth T3 sul tablet).',
+      tone: 'warn',
+    };
+  }
+  return null;
+}
+
 export function describePromptStatusIt(prompt: PromptRecord): {
   label: string;
   detail: string;
@@ -157,7 +199,11 @@ export function describePromptStatusIt(prompt: PromptRecord): {
         detail: 'Salvato sul server, in attesa di svegliare l’agente.',
         tone: 'info',
       };
-    case 'delivering':
+    case 'delivering': {
+      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
+      if (operatorWait) {
+        return operatorWait;
+      }
       if (prompt.reason === 'reconcile_pending') {
         return {
           label: 'Verifica consegna',
@@ -170,7 +216,12 @@ export function describePromptStatusIt(prompt: PromptRecord): {
         detail: 'Risveglio del thread in corso.',
         tone: 'info',
       };
-    case 'held':
+    }
+    case 'held': {
+      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
+      if (operatorWait) {
+        return operatorWait;
+      }
       if (prompt.reason === 'needs_input') {
         return {
           label: 'In attesa di risposta',
@@ -222,7 +273,16 @@ export function describePromptStatusIt(prompt: PromptRecord): {
           : 'Consegna in pausa, riproverà in automatico.',
         tone: 'warn',
       };
+    }
     case 'failed':
+      if (prompt.reason === 'thread_not_sendable') {
+        return {
+          label: 'Thread non scrivibile',
+          detail:
+            'Il thread T3 è in sola lettura, archiviato, rimosso o fuori dal progetto configurato: nessun messaggio è stato inviato.',
+          tone: 'error',
+        };
+      }
       if (prompt.reason === 'delivery_unconfirmed') {
         return {
           label: 'Consegna non confermata',
@@ -363,6 +423,8 @@ export class ManualController {
   private initPromise: Promise<void> | null = null;
   private opChain: Promise<void> = Promise.resolve();
   private pollPromise: Promise<void> | null = null;
+  private pollPromiseIncludesPrompt = false;
+  private pollNetPromptedThisSession = false;
   private activePage: ActivePageContext | null = null;
   private projects: ProjectItem[] = [];
   private documents: DocumentSummary[] = [];
@@ -627,13 +689,21 @@ export class ManualController {
 
   private async doInit(): Promise<void> {
     this.stateLoadFailed = false;
-    const roots = await this.storage.getStorageRoots();
-    if (!roots?.filesDir || !roots.filesDir.trim()) {
-      throw new Error('Directory di archiviazione privata non disponibile.');
+    const rawPluginDir = await this.host.getPluginDirPath();
+    if (!rawPluginDir || !rawPluginDir.trim()) {
+      throw new Error(
+        'Directory privata del plugin (PluginManager.getPluginDirPath) non disponibile.',
+      );
     }
-    // Always confine private state under app filesDir/manual_plugin to match native PathGuard confinement.
-    this.privateRoot = `${normalizeDevicePath(roots.filesDir).replace(/\/+$/, '')}/manual_plugin`;
-    this.externalRoot = normalizeDevicePath(roots.externalStorageDir || '/storage/emulated/0');
+    const normalizedPluginDir = normalizeDevicePath(rawPluginDir).replace(/\/+$/, '');
+    if (!normalizedPluginDir || normalizedPluginDir === '/') {
+      throw new Error('Percorso della directory privata del plugin non valido.');
+    }
+    // Confine all private state inside Supernote's Default Accessible Scope: files/plugins/<pluginID>/data.
+    this.privateRoot = `${normalizedPluginDir}/data`;
+
+    const roots = await this.storage.getStorageRoots();
+    this.externalRoot = normalizeDevicePath(roots?.externalStorageDir || '/storage/emulated/0');
 
     let raw: string | null;
     try {
@@ -1078,6 +1148,21 @@ export class ManualController {
       }
     }
 
+    // NOTE capture calls PluginNoteAPI.saveCurrentNote(), which requires FILE:WRITE even after
+    // a previous "Allow this time only" permission session has expired.
+    if (ctx.fileKind === 'NOTE') {
+      const hasWrite = await this.ensurePermission(
+        PERM_FILE_WRITE,
+        'Manual salva la nota corrente prima di acquisire i tuoi tratti più recenti.',
+      );
+      if (!hasWrite) {
+        const msg =
+          'Permesso FILE:WRITE necessario per salvare la nota corrente prima di inviarla.';
+        this.setBanner('error', msg);
+        return { outcome: 'permission_denied', message: msg };
+      }
+    }
+
     this.pendingProjectPick = null;
     this.busy = true;
     this.emit();
@@ -1459,6 +1544,20 @@ export class ManualController {
   async flushOutbox(forceAll = false): Promise<void> {
     await this.init();
     return this.runSerialized(async () => {
+      if (forceAll && this.state.auth && !this.state.auth.revoked) {
+        const hasNet = await this.ensurePermission(
+          PERM_INTERNET,
+          'Manual richiede la rete HTTPS per ritentare gli invii in coda.',
+        );
+        if (!hasNet) {
+          this.setBanner(
+            'warn',
+            'Permesso INTERNET necessario per inviare gli elementi in coda.',
+          );
+          return;
+        }
+        this.pollNetPromptedThisSession = false;
+      }
       const res = await this.outbox.flush(this.state, this.privateRoot, () => this.persist(), {
         forceAll,
       });
@@ -1487,29 +1586,71 @@ export class ManualController {
   }
 
   /**
+   * Resets per-session reopen permission tracking when the plugin leaves foreground
+   * so reopening after an expired one-time permission session prompts cleanly once.
+   */
+  onForegroundSessionEnd(): void {
+    this.pollNetPromptedThisSession = false;
+  }
+
+  /**
    * Active foreground poll: serialized with gestures/re-pairing and coalesced across
    * overlapping interval ticks so slow networks (>6s) never duplicate or clobber state.
    */
-  async pollOnce(): Promise<void> {
+  async pollOnce(opts: PollOptions = {}): Promise<void> {
     await this.init();
-    if (this.pollPromise) {
-      return this.pollPromise;
+    const promptMode = opts.permissionPrompt ?? 'never';
+    while (this.pollPromise) {
+      if (
+        promptMode === 'never' ||
+        (promptMode === 'once_per_session' && this.pollPromiseIncludesPrompt)
+      ) {
+        return this.pollPromise;
+      }
+      await this.pollPromise.catch(() => {});
     }
-    this.pollPromise = this.runSerialized(() => this.doPollOnce()).finally(() => {
+    this.pollPromiseIncludesPrompt = promptMode !== 'never';
+    this.pollPromise = this.runSerialized(() => this.doPollOnce(promptMode)).finally(() => {
       this.pollPromise = null;
+      this.pollPromiseIncludesPrompt = false;
     });
     return this.pollPromise;
   }
 
-  private async doPollOnce(): Promise<void> {
+  private async doPollOnce(
+    promptMode: 'never' | 'once_per_session' | 'always',
+  ): Promise<void> {
     const auth = this.state.auth;
     if (!auth || auth.revoked) {
       return;
     }
 
-    const hasNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
-    if (hasNet <= 0) {
-      return;
+    const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
+    if (currentNet > 0) {
+      this.pollNetPromptedThisSession = false;
+    } else {
+      if (promptMode === 'never') {
+        return;
+      }
+      if (promptMode === 'once_per_session' && this.pollNetPromptedThisSession) {
+        return;
+      }
+      const granted = await this.host
+        .requestPermission(
+          PERM_INTERNET,
+          'Manual richiede la rete HTTPS per sincronizzare aggiornamenti e coda con il server.',
+        )
+        .catch(() => 0);
+      if (granted === 1 || granted === 2) {
+        this.pollNetPromptedThisSession = false;
+      } else {
+        this.pollNetPromptedThisSession = true;
+        this.setBanner(
+          'warn',
+          'Permesso INTERNET necessario per sincronizzare aggiornamenti e coda. Tocca Aggiorna o abilitalo in Impostazioni.',
+        );
+        return;
+      }
     }
 
     // 1. Flush any ready outbox retries.
@@ -1599,7 +1740,19 @@ export class ManualController {
 
   async loadDocument(documentId: string, compareRevision?: number): Promise<RevisionView | null> {
     await this.init();
-    return this.runSerialized(() => this.loadDocumentUnlocked(documentId, compareRevision));
+    return this.runSerialized(async () => {
+      if (this.state.auth && !this.state.auth.revoked) {
+        const hasNet = await this.ensurePermission(
+          PERM_INTERNET,
+          'Manual richiede la rete HTTPS per aprire il piano dal server.',
+        );
+        if (!hasNet) {
+          throw new Error('Permesso INTERNET necessario per caricare il piano.');
+        }
+        this.pollNetPromptedThisSession = false;
+      }
+      return this.loadDocumentUnlocked(documentId, compareRevision);
+    });
   }
 
   private async loadDocumentUnlocked(

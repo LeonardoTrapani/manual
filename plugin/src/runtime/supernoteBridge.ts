@@ -105,7 +105,7 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
 }
 
 interface RawNativeStorageModule {
-  getStorageRoots(): Promise<{ filesDir: string; externalStorageDir: string }>;
+  getStorageRoots(): Promise<{ externalStorageDir: string }>;
   readPrivateText(rootDir: string, relPath: string): Promise<string | null>;
   writePrivateText(rootDir: string, relPath: string, content: string): Promise<boolean>;
   deletePrivateFile(rootDir: string, relPath: string): Promise<boolean>;

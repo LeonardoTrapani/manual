@@ -44,20 +44,30 @@ into dedicated, annotatable `.note` files without ever overwriting user original
     `ManualStoragePackage` (`ManualNativeStorage`) is compiled with JDK 21 and dexed via D8
     (`r8-8.9.35.jar`) into `/app.npk` (`classes.dex`), declared in `PluginConfig.json` under
     `nativeCodePackage` and `reactPackages` for Supernote's `DexClassLoader`.
-  - `PathGuard` confines private persistence to the plugin's private directory (`0700`/`0600`) and
-    restricts shared writes strictly to `Note/Manual` and `MyStyle/Manual`.
+  - `PathGuard` confines private persistence and native source reads strictly to Supernote's
+    Default Accessible Scope (`files/plugins/<pluginID>/data`, `0700`/`0600`), canonically
+    verifying the `PluginManager.getPluginDirPath()` root against `Context.getFilesDir()` +
+    `plugins` + the manifest `pluginID` (`manualnomad00001`, without hardcoding `/data/data` or
+    the host package), and restricts shared writes strictly to `Note/Manual` and `MyStyle/Manual`.
   - `OriginGuard` enforces HTTPS origin pinning, disables redirects on downloads, and validates PNG
     headers before writing to disk.
 
 ## Permissions
 
 Declared statically in `PluginConfig.json` (`uses-permissions`) and checked/requested at runtime
-with `PluginManager.hasPermission` / `PluginManager.requestPermission`:
+with `PluginManager.hasPermission` / `PluginManager.requestPermission` (including re-requesting
+when a previous "Allow this time only" session expires):
 
-- `plugin.permission.INTERNET` — HTTPS pairing, prompt uploads, status polling, and section PNG downloads.
+- **Default Accessible Scope (no extra permission)**: private state, outbox, captures, and cached
+  PNGs live exclusively under `<PluginManager.getPluginDirPath()>/data` (`files/plugins/<pluginID>/data`).
+- `plugin.permission.INTERNET` — HTTPS pairing, prompt uploads, status polling, and section PNG
+  downloads. On plugin reopen, requested at most once per foreground session if missing (never
+  looping automatic dialogs on periodic polling ticks). T3 OAuth sign-in (`manual t3-login` /
+  `manual t3-check`) always runs on the computer, never on the tablet.
 - `plugin.permission.FILE:READ` — reading the active page/elements when the user taps **Invia**.
-- `plugin.permission.FILE:WRITE` — creating dedicated annotatable `.note` files in `Note/Manual/`
-  and page-sized PNG templates in `MyStyle/Manual/` without touching user originals.
+- `plugin.permission.FILE:WRITE` — saving the active note (`PluginNoteAPI.saveCurrentNote()`)
+  before NOTE capture, and creating dedicated annotatable `.note` files in `Note/Manual/` plus
+  page-sized PNG templates in `MyStyle/Manual/` without touching user originals.
 
 ## Requirements
 

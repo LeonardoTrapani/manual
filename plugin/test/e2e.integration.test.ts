@@ -8,19 +8,20 @@ import { after, before, describe, it } from 'node:test';
 import { startHarness, tool, type Harness } from '../../test/helpers.ts';
 
 import { ManualApiClient } from '../build/test-dist/core/apiClient.js';
-import { ManualController } from '../build/test-dist/core/controller.js';
+import { describePromptStatusIt, ManualController } from '../build/test-dist/core/controller.js';
 import { makeUniqueFileToken } from '../build/test-dist/core/crypto.js';
 import { decodePng, makeSyntheticSketchPng, makeUnmarkedDocPagePng } from './pngCodec.ts';
 import {
   FakeSupernoteHost,
   makeNodeMultipartBuilder,
   makeSdkAccessor,
+  MANIFEST_PLUGIN_ID,
   NodeNativeStorage,
 } from './nodeAdapters.ts';
 
 /**
  * Full reproducible end-to-end integration test against the real local Manual HTTP server
- * using synthetic data and fake T3 CLI:
+ * using synthetic data and local simulated T3 MCP OAuth server:
  *  - Pairing via real /v1/pair (one-time code)
  *  - Blank NOTE page -> allowlisted project picker -> saveCurrentNote + generateNotePng -> send
  *  - Agent reads real PNG over MCP -> publishes rev 1 with a tall section + Total section
@@ -57,7 +58,7 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     });
     originalNotePath = join(storage.externalStorageDir, 'Note', 'LocusSketch.note');
     docFilePath = join(storage.externalStorageDir, 'Document', 'Brief.pdf');
-    host = new FakeSupernoteHost(join(tmpDir, 'plugin'));
+    host = new FakeSupernoteHost(storage.pluginDir);
     host.notePngFactory = () => makeSyntheticSketchPng(702, 936);
     host.docPngFactory = () => makeUnmarkedDocPagePng(702, 936);
     host.lassoPngFactory = () => ({
@@ -85,6 +86,11 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     });
     controller = new ManualController(host, storage, api);
     await controller.init();
+    assert.equal(controller.getSnapshot().privateRoot, storage.privateRoot);
+    assert.ok(
+      controller.getSnapshot().privateRoot.endsWith(`/plugins/${MANIFEST_PLUGIN_ID}/data`),
+      'privateRoot must be confined inside files/plugins/<pluginID>/data',
+    );
   });
 
   after(async () => {
@@ -613,5 +619,29 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const revokedAttempt = await controller.sendGesture('page', { projectKey: 'atlas' });
     assert.equal(revokedAttempt.outcome, 'auth_required');
     assert.equal(controller.getSnapshot().auth?.revoked, true);
+  });
+
+  it('surfaces real server held host_auth_required with computer t3-login / t3-check guidance', async () => {
+    const { code } = h.app.store.createPairingCode();
+    await controller.pairDevice(h.url, code, 'Nomad T3 Auth Check');
+
+    const authCheckNote = join(storage.externalStorageDir, 'Note', 'T3AuthHeld.note');
+    host.currentFilePath = authCheckNote;
+    host.currentPage = 0;
+
+    h.t3.revokeAll();
+    const sent = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(sent.outcome, 'sent');
+    await h.app.dispatcher.runOnce();
+    await controller.pollOnce();
+
+    const p = controller.getSnapshot().activePrompts.find((x) => x.id === sent.prompt!.id);
+    assert.equal(p?.status, 'held');
+    assert.equal(p?.reason, 'host_auth_required');
+    const desc = describePromptStatusIt(p!);
+    assert.equal(desc.label, 'Accesso T3 richiesto');
+    assert.match(desc.detail, /t3-login/);
+    assert.match(desc.detail, /t3-check/);
+    assert.match(desc.detail, /nessun OAuth T3 sul tablet/i);
   });
 });
