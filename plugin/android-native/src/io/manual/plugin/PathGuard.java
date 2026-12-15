@@ -36,7 +36,8 @@ public final class PathGuard {
      */
     public static File resolveExpectedPluginDir(File filesDir, String pluginId) throws IOException {
         if (filesDir == null) {
-            throw new SecurityException("Application private files directory unavailable");
+            // An unavailable Android volume is retryable. A policy violation would discard the queued upload.
+            throw new IOException("Application private files directory unavailable");
         }
         if (pluginId == null || pluginId.trim().isEmpty()) {
             throw new SecurityException("Plugin ID is required");
