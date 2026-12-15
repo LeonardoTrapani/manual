@@ -1,6 +1,10 @@
 import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { describePromptStatusIt, type ControllerSnapshot } from '../core/controller';
+import {
+  describePromptStatusIt,
+  getLatestSectionAnnotation,
+  type ControllerSnapshot,
+} from '../core/controller';
 import { EINK, sharedStyles } from './theme';
 
 interface PlansViewProps {
@@ -66,7 +70,7 @@ export function PlansView({
           <Text style={sharedStyles.sectionTitle}>{rev.title}</Text>
           <View style={sharedStyles.divider} />
           {rev.sections.map((section) => {
-            const latestAnn = section.annotations[0];
+            const latestAnn = getLatestSectionAnnotation(section, snap.activePrompts);
             const status = latestAnn ? describePromptStatusIt(latestAnn) : null;
             return (
               <View key={section.id} style={sharedStyles.subtleCard}>
@@ -79,7 +83,7 @@ export function PlansView({
                   ) : null}
                 </View>
                 <Text style={sharedStyles.mutedText} numberOfLines={3}>
-                  {section.body}
+                  {section.body || section.figure?.caption || 'Contiene una figura vettoriale'}
                 </Text>
                 <View style={styles.btnRow}>
                   <Pressable

@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 
-import { computePageKey, generateClientId, sha256Hex } from '../build/test-dist/core/crypto.js';
+import {
+  computePageKey,
+  generateClientId,
+  makeUniqueFileToken,
+  sha256Hex,
+} from '../build/test-dist/core/crypto.js';
 import { normalizeOrigin, resolvePinnedUrl } from '../build/test-dist/core/origin.js';
 import { extractDocPageInk, safeAccessorSize } from '../build/test-dist/core/docInk.js';
+import {
+  describePromptStatusIt,
+  getLatestSectionAnnotation,
+  ManualController,
+  selectSectionInkPath,
+  selectSectionPrompts,
+} from '../build/test-dist/core/controller.js';
+import { ManualApiClient } from '../build/test-dist/core/apiClient.js';
 import {
   BUTTON_ID_MANUAL,
   BUTTON_ID_SEND_LASSO,
@@ -35,6 +48,37 @@ describe('crypto & origin security guards', () => {
 
     const cid = generateClientId();
     assert.match(cid, /^[A-Za-z0-9_-]{8,64}$/);
+  });
+
+  it('produces collision-free unique file tokens for 64-char IDs sharing a 48-char prefix', () => {
+    const prefix = 'a'.repeat(50);
+    const idA = `${prefix}_section_alpha`;
+    const idB = `${prefix}_section_beta1`;
+    assert.equal(idA.length, 64);
+    assert.equal(idB.length, 64);
+    const tokA = makeUniqueFileToken(idA, 'section');
+    const tokB = makeUniqueFileToken(idB, 'section');
+    assert.notEqual(tokA, tokB);
+    assert.match(tokA, /^[A-Za-z0-9_-]+_[a-f0-9]{12}$/);
+    assert.match(tokB, /^[A-Za-z0-9_-]+_[a-f0-9]{12}$/);
+
+    // Case-only and punctuation-only variants must also never collide on case-insensitive FS.
+    const tokUpper = makeUniqueFileToken('Summary', 'section');
+    const tokLower = makeUniqueFileToken('summary', 'section');
+    assert.notEqual(tokUpper.toLowerCase(), tokLower.toLowerCase());
+    assert.notEqual(makeUniqueFileToken('sec-1'), makeUniqueFileToken('sec_1'));
+  });
+
+  it('registers lasso editDataTypes with geometric shapes (5) and documents sideload steps', () => {
+    const indexSrc = readFileSync(join(PLUGIN_ROOT, 'index.js'), 'utf8');
+    assert.match(indexSrc, /editDataTypes:\s*\[\s*0,\s*1,\s*2,\s*3,\s*4,\s*5\s*\]/);
+
+    const readmeSrc = readFileSync(join(PLUGIN_ROOT, 'README.md'), 'utf8');
+    assert.ok(readmeSrc.includes('MyStyle'), 'README must mention MyStyle folder');
+    assert.ok(
+      readmeSrc.includes('Settings → Apps → Plugins → Add Plugin'),
+      'README must include Settings → Apps → Plugins → Add Plugin instructions',
+    );
   });
 
   it('enforces HTTPS origin pinning and blocks cross-origin/credential leaks', () => {
@@ -110,7 +154,9 @@ describe('DOC ink extraction & PNG pixel compositing', () => {
   it('overlays ONLY valid strokes onto an unmarked DOC PNG fixture, omitting flagDraw=false and erased trails', async () => {
     const W = 702;
     const H = 936;
-    const basePngPath = join(tmpDir, 'doc-unmarked.png');
+    const captureDir = join(storage.privateRoot, 'capture');
+    mkdirSync(captureDir, { recursive: true });
+    const basePngPath = join(captureDir, 'doc-unmarked.png');
     writeFileSync(basePngPath, makeUnmarkedDocPagePng(W, H));
 
     // Verify base DOC fixture is completely unmarked white in drawing region (y = 200, 350, 500, 650).
@@ -212,7 +258,7 @@ describe('DOC ink extraction & PNG pixel compositing', () => {
       extracted.strokes,
       W,
       H,
-      host.pluginDir,
+      storage.privateRoot,
       'outbox/doc_composited.png',
     );
     const comp = decodePng(readFileSync(out.path));
@@ -301,6 +347,245 @@ describe('DOC ink extraction & PNG pixel compositing', () => {
       assert.equal(resMissing.suggestLasso, true);
     }
     host.markPages = [];
+
+    // Case E: incomplete eraseLineTrailNums (getRange returns fewer items than size())
+    host.docElements = [
+      {
+        uuid: 'amb-erase-short',
+        type: 0,
+        numInPage: 1,
+        stroke: {
+          penColor: 0,
+          penType: 10,
+          points: makeSdkAccessor([{ x: 10, y: 10 }, { x: 20, y: 20 }]),
+          flagDraw: makeSdkAccessor([true, true]),
+          eraseLineTrailNums: {
+            async size() {
+              return 2;
+            },
+            async getRange() {
+              return [1]; // short read!
+            },
+          },
+        },
+      },
+    ];
+    const resShortErase = await extractDocPageInk(host, '/storage/emulated/0/Document/spec.pdf', 0, { width: W, height: H });
+    assert.equal(resShortErase.ok, false);
+    if (!resShortErase.ok) {
+      assert.equal(resShortErase.reason, 'incomplete_erase_trails');
+      assert.equal(resShortErase.suggestLasso, true);
+    }
+
+    // Case F: incomplete flagDraw (getRange returns fewer booleans than size() / non-boolean entry)
+    host.docElements = [
+      {
+        uuid: 'amb-flag-short',
+        type: 0,
+        numInPage: 1,
+        stroke: {
+          penColor: 0,
+          penType: 10,
+          points: makeSdkAccessor([{ x: 10, y: 10 }, { x: 20, y: 20 }]),
+          flagDraw: {
+            async size() {
+              return 2;
+            },
+            async getRange() {
+              return [true]; // incomplete!
+            },
+          },
+          eraseLineTrailNums: makeSdkAccessor([]),
+        },
+      },
+    ];
+    const resShortFlag = await extractDocPageInk(host, '/storage/emulated/0/Document/spec.pdf', 0, { width: W, height: H });
+    assert.equal(resShortFlag.ok, false);
+    if (!resShortFlag.ok) {
+      assert.equal(resShortFlag.reason, 'flag_draw_mismatch');
+      assert.equal(resShortFlag.suggestLasso, true);
+    }
+
+    // Case G: accessor throws read error -> blocked with read_error + elements still recycled
+    const recycledBefore = host.recycledUuids.length;
+    host.docElements = [
+      {
+        uuid: 'amb-throw',
+        type: 0,
+        numInPage: 1,
+        stroke: {
+          penColor: 0,
+          penType: 10,
+          points: {
+            async size() {
+              throw new Error('IPC binder failure');
+            },
+            async getRange() {
+              return [];
+            },
+          },
+          flagDraw: makeSdkAccessor([]),
+          eraseLineTrailNums: makeSdkAccessor([]),
+        },
+      },
+    ];
+    const resReadErr = await extractDocPageInk(host, '/storage/emulated/0/Document/spec.pdf', 0, { width: W, height: H });
+    assert.equal(resReadErr.ok, false);
+    if (!resReadErr.ok) {
+      assert.equal(resReadErr.reason, 'read_error');
+      assert.equal(resReadErr.suggestLasso, true);
+    }
+    assert.equal(host.recycledUuids[recycledBefore], 'amb-throw');
+
+    // Case H: getMarkPages failure must NOT be ignored when 0 strokes found
+    host.docElements = [];
+    host.markPagesResponseOverride = { success: false, error: { code: 500, message: 'mark read error' } };
+    const resMarkFail = await extractDocPageInk(host, '/storage/emulated/0/Document/spec.pdf', 0, { width: W, height: H });
+    host.markPagesResponseOverride = null;
+    assert.equal(resMarkFail.ok, false);
+    if (!resMarkFail.ok) {
+      assert.equal(resMarkFail.reason, 'marks_check_failed');
+      assert.equal(resMarkFail.suggestLasso, true);
+    }
+  });
+});
+
+describe('state resilience, section ink isolation & service status mapping', () => {
+  it('refuses to wipe corrupted or oversized state on init and blocks writing >4MB state', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'manual-state-guard-'));
+    try {
+      const st = new NodeNativeStorage(join(tmp, 'files'), join(tmp, 'external'));
+      const h = new FakeSupernoteHost(join(tmp, 'plugin'));
+      const api = new ManualApiClient({ allowLoopbackHttp: true });
+
+      // Write corrupted JSON to state file
+      const stateFile = join(st.privateRoot, 'state', 'manual-state.json');
+      mkdirSync(dirname(stateFile), { recursive: true });
+      writeFileSync(stateFile, '{corrupted_json', 'utf8');
+
+      const ctrl = new ManualController(h, st, api);
+      await assert.rejects(() => ctrl.init(), /corrotto/i);
+      // Original file must remain intact (never overwritten with emptyState!)
+      assert.equal(readFileSync(stateFile, 'utf8'), '{corrupted_json');
+
+      // Oversized (>4MB) state file must also reject init without wiping
+      writeFileSync(stateFile, 'x'.repeat(4 * 1024 * 1024 + 64), 'utf8');
+      const ctrl2 = new ManualController(h, st, api);
+      await assert.rejects(() => ctrl2.init(), /maximum allowed size|leggere lo stato/i);
+      assert.ok(readFileSync(stateFile).byteLength > 4 * 1024 * 1024);
+
+      // Direct writePrivateText > 4MB is rejected before writing
+      await assert.rejects(
+        () => st.writePrivateText(st.privateRoot, 'state/too-big.json', 'a'.repeat(4 * 1024 * 1024 + 1)),
+        /maximum allowed size/i,
+      );
+      assert.equal(existsSync(join(st.privateRoot, 'state', 'too-big.json')), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents ink from another document leaking into SheetView even when sectionId matches', () => {
+    const docBRev = {
+      documentId: 'doc_B',
+      sessionId: 'ses_B',
+      title: 'Doc B',
+      revision: 1,
+      latestRevision: 1,
+      createdAt: '2026-12-15T10:00:00Z',
+      sections: [
+        {
+          id: 'summary',
+          title: 'Summary B',
+          body: 'Body B',
+          png: '/v1/device/documents/doc_B/revisions/1/sections/summary.png',
+          annotations: [],
+        },
+      ],
+    };
+    const promptFromDocA = {
+      id: 'ann_from_doc_A',
+      clientId: 'cid_doc_A_001',
+      kind: 'page' as const,
+      status: 'resolved' as const,
+      reason: null,
+      sessionId: 'ses_A',
+      documentId: 'doc_A',
+      revision: 1,
+      sectionId: 'summary', // Same sectionId, DIFFERENT document!
+      resolvedRevision: 2,
+      createdAt: '2026-12-15T09:00:00Z',
+    };
+    const promptFromSesA = {
+      id: 'ann_from_ses_A',
+      clientId: 'cid_ses_A_001',
+      kind: 'page' as const,
+      status: 'delivered' as const,
+      reason: null,
+      sessionId: 'ses_A',
+      documentId: null,
+      revision: null,
+      sectionId: null,
+      resolvedRevision: null,
+      createdAt: '2026-12-15T09:05:00Z',
+    };
+    const cached = {
+      ann_from_doc_A: '/private/outbox/doc_A_ink.png',
+      ann_from_ses_A: '/private/outbox/ses_A_ink.png',
+    };
+
+    const prompts = selectSectionPrompts(docBRev, docBRev.sections[0]!, [promptFromDocA, promptFromSesA]);
+    assert.equal(prompts.length, 0);
+    const inkPath = selectSectionInkPath(docBRev, docBRev.sections[0]!, [promptFromDocA, promptFromSesA], cached);
+    assert.equal(inkPath, null, 'must never display ink from another document or session');
+
+    // When a prompt belongs to doc_B + summary, it IS selected (and newest wins)
+    const olderB = {
+      ...promptFromDocA,
+      id: 'ann_B_old',
+      sessionId: 'ses_B',
+      documentId: 'doc_B',
+      createdAt: '2026-12-15T10:01:00Z',
+    };
+    const newerB = {
+      ...promptFromDocA,
+      id: 'ann_B_new',
+      sessionId: 'ses_B',
+      documentId: 'doc_B',
+      createdAt: '2026-12-15T10:05:00Z',
+    };
+    const secWithAnns = { ...docBRev.sections[0]!, annotations: [olderB, newerB] };
+    assert.equal(getLatestSectionAnnotation(secWithAnns, [])?.id, 'ann_B_new');
+    assert.equal(
+      selectSectionInkPath(docBRev, secWithAnns, [olderB, newerB], {
+        ...cached,
+        ann_B_old: '/private/outbox/old_B.png',
+        ann_B_new: '/private/outbox/new_B.png',
+      }),
+      '/private/outbox/new_B.png',
+    );
+  });
+
+  it('describes all service statuses and fixed delivery reasons from latest server contract', () => {
+    const base = {
+      id: 'ann_1',
+      clientId: 'cid_12345678',
+      kind: 'page' as const,
+      sessionId: 'ses_1',
+      documentId: null,
+      revision: null,
+      sectionId: null,
+      resolvedRevision: null,
+      createdAt: '2026-12-15T10:00:00Z',
+    };
+    assert.equal(describePromptStatusIt({ ...base, status: 'queued', reason: 'agent_busy' }).label, 'Agente occupato');
+    assert.equal(describePromptStatusIt({ ...base, status: 'delivering', reason: 'reconcile_pending' }).label, 'Verifica consegna');
+    assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'needs_input' }).label, 'In attesa di risposta');
+    assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'status_unknown' }).label, 'Stato thread incerto');
+    assert.equal(describePromptStatusIt({ ...base, status: 'held', reason: 'host_timeout' }).label, 'Timeout host');
+    assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'delivery_unconfirmed' }).label, 'Consegna non confermata');
+    assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'project_not_configured' }).label, 'Progetto rimosso');
+    assert.equal(describePromptStatusIt({ ...base, status: 'failed', reason: 'thread_already_bound' }).label, 'Thread già associato');
   });
 });
 
@@ -321,21 +606,70 @@ describe('Java native PathGuard & OriginGuard (JVM verification)', () => {
         `import io.manual.plugin.OriginGuard;
 import io.manual.plugin.PathGuard;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Collections;
 public class GuardCheck {
   public static void main(String[] args) throws Exception {
-    File root = new File(args[0]);
-    File ok = PathGuard.resolvePrivateFile(root.getAbsolutePath(), "state/manual-state.json");
+    File base = new File(args[0]);
+    File trustedPrivate = new File(base, "files/manual_plugin");
+    File trustedExt = new File(base, "external");
+    File outsideDir = new File(base, "outside");
+    trustedPrivate.mkdirs();
+    trustedExt.mkdirs();
+    outsideDir.mkdirs();
+
+    File ok = PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "state/manual-state.json");
     if (!ok.getPath().endsWith("manual-state.json")) throw new AssertionError("bad private path");
+
+    // Reject untrusted rootDir passed from JS
     try {
-      PathGuard.resolvePrivateFile(root.getAbsolutePath(), "../escape.txt");
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, outsideDir.getAbsolutePath(), "state/manual-state.json");
+      throw new AssertionError("untrusted private root should fail");
+    } catch (SecurityException expected) {}
+
+    try {
+      PathGuard.resolveTrustedPrivateFile(trustedPrivate, trustedPrivate.getAbsolutePath(), "../escape.txt");
       throw new AssertionError("traversal should fail");
     } catch (SecurityException expected) {}
+
+    // Reject arbitrary source paths outside trusted roots
+    File secretFile = new File(outsideDir, "secret.png");
+    Files.write(secretFile.toPath(), "secret".getBytes(StandardCharsets.UTF_8));
     try {
-      PathGuard.resolvePublicWorkspaceFile(root.getAbsolutePath(), "Document", "a.png");
+      PathGuard.resolveTrustedSourceFile(Collections.singletonList(trustedPrivate), secretFile.getAbsolutePath());
+      throw new AssertionError("untrusted source file should fail");
+    } catch (SecurityException expected) {}
+
+    File allowedSrc = new File(trustedPrivate, "capture/ok.png");
+    allowedSrc.getParentFile().mkdirs();
+    Files.write(allowedSrc.toPath(), "ok".getBytes(StandardCharsets.UTF_8));
+    File resolvedSrc = PathGuard.resolveTrustedSourceFile(Collections.singletonList(trustedPrivate), allowedSrc.getAbsolutePath());
+    if (!resolvedSrc.equals(allowedSrc.getCanonicalFile())) throw new AssertionError("trusted source should resolve");
+
+    // Atomic replace without deleting target first
+    File stateFile = new File(trustedPrivate, "state/manual-state.json");
+    stateFile.getParentFile().mkdirs();
+    PathGuard.writeAtomic(stateFile, "v1-initial".getBytes(StandardCharsets.UTF_8), true);
+    PathGuard.writeAtomic(stateFile, "v2-replaced".getBytes(StandardCharsets.UTF_8), true);
+    String content = new String(Files.readAllBytes(stateFile.toPath()), StandardCharsets.UTF_8);
+    if (!"v2-replaced".equals(content)) throw new AssertionError("atomic replace content mismatch: " + content);
+    for (File sibling : stateFile.getParentFile().listFiles()) {
+      if (sibling.getName().contains(".tmp.")) throw new AssertionError("leftover tmp file: " + sibling.getName());
+    }
+
+    // Public workspace root & subdir confinement
+    try {
+      PathGuard.resolveTrustedPublicWorkspaceFile(trustedExt, outsideDir.getAbsolutePath(), "MyStyle/Manual", "a.png");
+      throw new AssertionError("untrusted external root should fail");
+    } catch (SecurityException expected) {}
+    try {
+      PathGuard.resolveTrustedPublicWorkspaceFile(trustedExt, trustedExt.getAbsolutePath(), "Document", "a.png");
       throw new AssertionError("disallowed subdir should fail");
     } catch (SecurityException expected) {}
-    File tile = PathGuard.resolvePublicWorkspaceFile(root.getAbsolutePath(), "MyStyle/Manual", "doc_p0.png");
+    File tile = PathGuard.resolveTrustedPublicWorkspaceFile(trustedExt, trustedExt.getAbsolutePath(), "MyStyle/Manual", "doc_p0.png");
     if (!tile.getPath().contains("MyStyle")) throw new AssertionError("bad template tile path");
+
     OriginGuard.validatePinnedHttpsUrl("https://machine.example.ts.net:8443/v1/device/documents/d/revisions/1/sections/s.png", "https://machine.example.ts.net:8443");
     try {
       OriginGuard.validatePinnedHttpsUrl("https://evil.example:8443/x.png", "https://machine.example.ts.net:8443");

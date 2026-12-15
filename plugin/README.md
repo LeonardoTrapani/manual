@@ -12,8 +12,8 @@ into dedicated, annotatable `.note` files without ever overwriting user original
 
 - **Entry & SDK wiring** (`index.js`, `src/runtime/supernoteBridge.ts`, `src/bridge/eventBus.ts`):
   - Registers component `Manual` via `AppRegistry.registerComponent`, initializes `PluginManager.init()`,
-    and registers `Manual` (sidebar), `Invia` (sidebar), `Invia` (lasso toolbar on `NOTE` and `DOC`),
-    and the plugin config button.
+    and registers `Manual` (sidebar), `Invia` (sidebar), `Invia` (lasso toolbar on `NOTE` and `DOC`
+    with `editDataTypes: [0, 1, 2, 3, 4, 5]`, including geometric shapes), and the plugin config button.
   - Attaches button, config-button, and lifecycle listeners at module load via `HostActionQueue` so
     both cold-start and warm-start button presses are delivered reliably without duplicates.
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
@@ -38,7 +38,7 @@ into dedicated, annotatable `.note` files without ever overwriting user original
     `saveCurrentNote()` + `generateNotePng()`, Lasso `generateLassoPreview()` + `getLassoRect()`
     with full-page context (no OCR/text sent), foreground-only polling (`stop`/`unmounted` pauses),
     and non-destructive revision materialization (`MyStyle/Manual/` tiled templates +
-    `Note/Manual/<docId>/<sectionId>_r<rev>.note` via `createNote` + `insertNotePage` + `openFile`).
+    `Note/Manual/<docKey>/<sectionKey>_r<rev>.note` via `createNote` + `insertNotePage` + `openFile`).
 - **Minimal native Android module** (`android-native/src/io/manual/plugin/`):
   - Because `sn-plugin-lib` has no generic file writer, binary downloader, or PNG compositor,
     `ManualStoragePackage` (`ManualNativeStorage`) is compiled with JDK 21 and dexed via D8
@@ -93,15 +93,22 @@ pnpm verify:package     # Verify PluginConfig.json, icons, production bundle, an
 
 The installable artifact is written to `plugin/build/outputs/Manual.snplg`.
 
+## Installing on Supernote
+
+1. Copy `plugin/build/outputs/Manual.snplg` into the `MyStyle` folder on your Supernote device
+   (via USB transfer, Supernote Partner, or Supernote Cloud).
+2. On the Supernote, open **Settings → Apps → Plugins → Add Plugin** and select `Manual.snplg`
+   from `MyStyle`.
+
 ## On-Device Hardware Verification Checklist
 
 Automated tests cover the full protocol against the real local Manual HTTP server, real PNG pixel
 compositing, multi-page template slicing, Java path/origin guards, and `.snplg` packaging, but the
 following Supernote firmware behaviors must be verified directly on physical Nomad/Manta hardware:
 
-1. **Sideload & DexClassLoader**: install `plugin/build/outputs/Manual.snplg` in Supernote Plugin
-   Manager, open **Manual**, and confirm `NativeModules.ManualNativeStorage` loads from `/app.npk`
-   (no "Modulo nativo non caricato" banner).
+1. **Sideload & DexClassLoader**: copy `plugin/build/outputs/Manual.snplg` to `MyStyle`, install it
+   via **Settings → Apps → Plugins → Add Plugin**, open **Manual**, and confirm
+   `NativeModules.ManualNativeStorage` loads from `/app.npk` (no "Modulo nativo non caricato" banner).
 2. **Permissions flow**: verify the Supernote host prompts for `INTERNET`, `FILE:READ`, and
    `FILE:WRITE` when declared under `uses-permissions`, including "Allow once", "Always allow", and
    recovery after "Don't allow".

@@ -157,10 +157,30 @@ export function generateClientId(): string {
 }
 
 /**
+ * Computes exact UTF-8 byte length without relying on Node Buffer or TextEncoder.
+ */
+export function utf8ByteLength(input: string): number {
+  return utf8Encode(input).length;
+}
+
+/**
  * Sanitizes an identifier into a safe filename token (no spaces or special chars,
  * compatible with Supernote MyStyle/Note filename rules).
  */
 export function sanitizeFileToken(value: string, fallback = 'item'): string {
   const cleaned = value.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
   return (cleaned || fallback).slice(0, 48);
+}
+
+/**
+ * Produces a collision-free, filesystem-safe filename token for IDs up to 64+ chars
+ * (including case-insensitive Android external storage and punctuation variants).
+ */
+export function makeUniqueFileToken(value: string, fallback = 'item'): string {
+  const digest = sha256Hex(value).slice(0, 12);
+  const cleaned = value
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return `${cleaned || fallback}_${digest}`;
 }

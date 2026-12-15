@@ -1,16 +1,24 @@
 package io.manual.plugin;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
  * Enforces strict path confinement for Manual's private storage and
- * dedicated shared workspace folders (Note/Manual and MyStyle/Manual).
+ * dedicated shared workspace folders (Note/Manual and MyStyle/Manual),
+ * plus non-destructive atomic file replacement.
  */
 public final class PathGuard {
+    public static final int MAX_PRIVATE_TEXT_BYTES = 4 * 1024 * 1024;
+
     private static final Set<String> ALLOWED_PUBLIC_SUBDIRS = new HashSet<String>(
         Arrays.asList("Note/Manual", "MyStyle/Manual")
     );
@@ -26,6 +34,62 @@ public final class PathGuard {
         File target = new File(root, relPath).getCanonicalFile();
         assertInside(root, target);
         return target;
+    }
+
+    /**
+     * Resolves a private file strictly inside the Android Context-owned trustedPrivateRoot.
+     * Rejects any caller-supplied requestedRootDir that escapes or differs from trustedPrivateRoot.
+     */
+    public static File resolveTrustedPrivateFile(
+        File trustedPrivateRoot,
+        String requestedRootDir,
+        String relPath
+    ) throws IOException {
+        if (trustedPrivateRoot == null) {
+            throw new SecurityException("Trusted private storage root is unavailable");
+        }
+        validateRelativePath(relPath);
+        File trustedCanon = trustedPrivateRoot.getCanonicalFile();
+        File effectiveRoot = trustedCanon;
+        if (requestedRootDir != null && !requestedRootDir.trim().isEmpty()) {
+            if (requestedRootDir.indexOf('\0') >= 0) {
+                throw new SecurityException("Invalid character in root path");
+            }
+            File reqCanon = new File(requestedRootDir).getCanonicalFile();
+            if (!reqCanon.equals(trustedCanon) && !isInside(trustedCanon, reqCanon)) {
+                throw new SecurityException("Untrusted private storage root");
+            }
+            effectiveRoot = reqCanon;
+        }
+        File target = new File(effectiveRoot, relPath).getCanonicalFile();
+        assertInside(trustedCanon, target);
+        return target;
+    }
+
+    /**
+     * Validates that a source file path resides strictly inside one of the trusted source roots.
+     */
+    public static File resolveTrustedSourceFile(List<File> allowedRoots, String srcAbsPath) throws IOException {
+        if (srcAbsPath == null || srcAbsPath.trim().isEmpty()) {
+            throw new SecurityException("Source path is required");
+        }
+        if (srcAbsPath.indexOf('\0') >= 0) {
+            throw new SecurityException("Invalid character in source path");
+        }
+        if (allowedRoots == null || allowedRoots.isEmpty()) {
+            throw new SecurityException("No trusted source roots configured");
+        }
+        File src = new File(srcAbsPath).getCanonicalFile();
+        for (File root : allowedRoots) {
+            if (root == null) {
+                continue;
+            }
+            File rootCanon = root.getCanonicalFile();
+            if (isInside(rootCanon, src)) {
+                return src;
+            }
+        }
+        throw new SecurityException("Untrusted source file path");
     }
 
     public static File resolvePublicWorkspaceFile(
@@ -46,6 +110,31 @@ public final class PathGuard {
         return target;
     }
 
+    /**
+     * Resolves a workspace file under Android's trusted external storage root only.
+     */
+    public static File resolveTrustedPublicWorkspaceFile(
+        File trustedExternalRoot,
+        String requestedExternalRoot,
+        String allowedSubdir,
+        String relPath
+    ) throws IOException {
+        if (trustedExternalRoot == null) {
+            throw new SecurityException("Trusted external storage root is unavailable");
+        }
+        File trustedCanon = trustedExternalRoot.getCanonicalFile();
+        if (requestedExternalRoot != null && !requestedExternalRoot.trim().isEmpty()) {
+            if (requestedExternalRoot.indexOf('\0') >= 0) {
+                throw new SecurityException("Invalid character in external root");
+            }
+            File reqCanon = new File(requestedExternalRoot).getCanonicalFile();
+            if (!reqCanon.equals(trustedCanon)) {
+                throw new SecurityException("Untrusted external storage root");
+            }
+        }
+        return resolvePublicWorkspaceFile(trustedCanon.getPath(), allowedSubdir, relPath);
+    }
+
     public static void validateRelativePath(String relPath) {
         if (relPath == null || relPath.isEmpty()) {
             throw new SecurityException("Relative path cannot be empty");
@@ -64,12 +153,79 @@ public final class PathGuard {
         }
     }
 
-    public static void assertInside(File canonicalRoot, File canonicalTarget) {
+    public static boolean isInside(File canonicalRoot, File canonicalTarget) {
         String rootPath = canonicalRoot.getPath();
         String targetPath = canonicalTarget.getPath();
         String prefix = rootPath.endsWith(File.separator) ? rootPath : rootPath + File.separator;
-        if (!targetPath.startsWith(prefix)) {
+        return targetPath.startsWith(prefix);
+    }
+
+    public static void assertInside(File canonicalRoot, File canonicalTarget) {
+        if (!isInside(canonicalRoot, canonicalTarget)) {
             throw new SecurityException("Path escapes confined root");
+        }
+    }
+
+    /**
+     * Atomically replaces target with data via temp file + fsync + Files.move(REPLACE_EXISTING, ATOMIC_MOVE)
+     * without ever deleting target before replacement.
+     */
+    public static void writeAtomic(File target, byte[] data, boolean lockDown) throws IOException {
+        File parent = target.getParentFile();
+        if (parent == null) {
+            throw new IOException("Target has no parent directory");
+        }
+        File tmp = new File(
+            parent,
+            target.getName() + ".tmp." + System.nanoTime() + "." + Thread.currentThread().getId()
+        );
+        FileOutputStream fos = null;
+        try {
+            if (!tmp.createNewFile() && !tmp.exists()) {
+                throw new IOException("Unable to create temp file");
+            }
+            if (lockDown) {
+                lockDownPrivateFile(tmp);
+            }
+            fos = new FileOutputStream(tmp);
+            fos.write(data);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+                // Best-effort fsync on filesystems that support it.
+            }
+            fos.close();
+            fos = null;
+
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                );
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                );
+            }
+
+            if (lockDown) {
+                lockDownPrivateFile(target);
+            }
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (tmp.exists()) {
+                tmp.delete();
+            }
         }
     }
 

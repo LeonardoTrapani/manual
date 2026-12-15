@@ -15,9 +15,12 @@ export type DocInkBlockReason =
   | 'invalid_page_size'
   | 'unsupported_elements'
   | 'flag_draw_mismatch'
+  | 'incomplete_erase_trails'
   | 'incomplete_points'
   | 'coordinate_scale_mismatch'
   | 'marks_missing_from_elements'
+  | 'marks_check_failed'
+  | 'read_error'
   | 'no_visible_ink';
 
 export interface DocInkExtractionOk {
@@ -41,14 +44,23 @@ export type DocInkExtractionResult = DocInkExtractionOk | DocInkExtractionBlocke
 /**
  * In sn-plugin-lib@0.2.5, ElementDataAccessor.size() returns -1 when the
  * underlying native list has length 0 (`if (result) { this._size = result }`).
- * Treat any value <= 0 as an empty list.
+ * Accept -1 and 0 as empty, positive integers as length, and reject invalid/corrupt values.
  */
 export async function safeAccessorSize<T>(accessor?: SdkDataAccessor<T> | null): Promise<number> {
-  if (!accessor || typeof accessor.size !== 'function') {
+  if (!accessor) {
     return 0;
   }
+  if (typeof accessor.size !== 'function') {
+    throw new Error('Accessor size() non disponibile');
+  }
   const n = await accessor.size();
-  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  if (n === -1 || n === 0) {
+    return 0;
+  }
+  if (typeof n === 'number' && Number.isFinite(n) && Number.isInteger(n) && n > 0) {
+    return n;
+  }
+  throw new Error(`Lunghezza accessor non valida: ${String(n)}`);
 }
 
 export async function readAllAccessorItems<T>(
@@ -62,10 +74,11 @@ export async function readAllAccessorItems<T>(
   for (let start = 0; start < total; start += CHUNK_SIZE) {
     const count = Math.min(CHUNK_SIZE, total - start);
     const chunk = await accessor.getRange(start, count);
-    if (Array.isArray(chunk)) {
-      for (const item of chunk) {
-        out.push(item);
-      }
+    if (!Array.isArray(chunk)) {
+      throw new Error('Risposta getRange non valida');
+    }
+    for (const item of chunk) {
+      out.push(item);
     }
   }
   return out;
@@ -203,16 +216,32 @@ export async function extractDocPageInk(
       }
       const stroke = el.stroke;
       if (!stroke) {
-        continue;
+        return {
+          ok: false,
+          reason: 'incomplete_points',
+          suggestLasso: true,
+          userMessage:
+            'Dati del tratto mancanti sulla pagina DOC. Usa il Lazo e premi Invia per acquisire l’immagine esatta.',
+        };
       }
       const eraseSize = await safeAccessorSize(stroke.eraseLineTrailNums);
       if (eraseSize > 0 && stroke.eraseLineTrailNums) {
         eraserElementUuids.add(el.uuid);
         const erasedNums = await readAllAccessorItems(stroke.eraseLineTrailNums, eraseSize);
+        if (
+          erasedNums.length !== eraseSize ||
+          erasedNums.some((num) => typeof num !== 'number' || !Number.isFinite(num))
+        ) {
+          return {
+            ok: false,
+            reason: 'incomplete_erase_trails',
+            suggestLasso: true,
+            userMessage:
+              'Elenco dei tratti cancellati incompleto su questa pagina DOC. Usa il Lazo e premi Invia per evitare tratti già cancellati.',
+          };
+        }
         for (const num of erasedNums) {
-          if (typeof num === 'number' && Number.isFinite(num)) {
-            erasedTrailNums.add(num);
-          }
+          erasedTrailNums.add(num);
         }
       }
     }
@@ -230,7 +259,13 @@ export async function extractDocPageInk(
       }
       const stroke = el.stroke;
       if (!stroke?.points) {
-        continue;
+        return {
+          ok: false,
+          reason: 'incomplete_points',
+          suggestLasso: true,
+          userMessage:
+            'Punti del tratto non disponibili sulla pagina DOC. Usa il Lazo e premi Invia.',
+        };
       }
 
       const pointCount = await safeAccessorSize(stroke.points);
@@ -238,7 +273,17 @@ export async function extractDocPageInk(
         continue;
       }
       const points = await readAllAccessorItems(stroke.points, pointCount);
-      if (points.length !== pointCount) {
+      if (
+        points.length !== pointCount ||
+        points.some(
+          (pt) =>
+            !pt ||
+            typeof pt.x !== 'number' ||
+            typeof pt.y !== 'number' ||
+            !Number.isFinite(pt.x) ||
+            !Number.isFinite(pt.y),
+        )
+      ) {
         return {
           ok: false,
           reason: 'incomplete_points',
@@ -251,14 +296,23 @@ export async function extractDocPageInk(
       const flagCount = await safeAccessorSize(stroke.flagDraw);
       let flags: boolean[] | null = null;
       if (flagCount > 0 && stroke.flagDraw) {
-        flags = await readAllAccessorItems(stroke.flagDraw, flagCount);
-        if (flags.length !== pointCount) {
+        if (flagCount !== pointCount) {
           return {
             ok: false,
             reason: 'flag_draw_mismatch',
             suggestLasso: true,
             userMessage:
               'Stato dei tratti cancellati ambiguo su questa pagina DOC. Usa il Lazo e premi Invia per inviare solo i segni visibili.',
+          };
+        }
+        flags = await readAllAccessorItems(stroke.flagDraw, flagCount);
+        if (flags.length !== pointCount || flags.some((f) => typeof f !== 'boolean')) {
+          return {
+            ok: false,
+            reason: 'flag_draw_mismatch',
+            suggestLasso: true,
+            userMessage:
+              'Stato dei tratti cancellati incompleto su questa pagina DOC. Usa il Lazo e premi Invia per inviare solo i segni visibili.',
           };
         }
       }
@@ -304,20 +358,25 @@ export async function extractDocPageInk(
     }
 
     if (drawableStrokes.length === 0) {
-      // Double-check getMarkPages: if the DOC reports marks on this page yet we got 0 strokes, block as ambiguous.
-      try {
-        const marksResp = await host.getMarkPages(filePath);
-        if (marksResp?.success && Array.isArray(marksResp.result) && marksResp.result.includes(page)) {
-          return {
-            ok: false,
-            reason: 'marks_missing_from_elements',
-            suggestLasso: true,
-            userMessage:
-              'La pagina DOC risulta annotata ma i tratti non sono leggibili. Seleziona i segni con il Lazo e premi Invia.',
-          };
-        }
-      } catch {
-        // Ignore getMarkPages failure and fall through to no_visible_ink
+      // Double-check getMarkPages: never ignore failure; block as ambiguous if marks exist or check fails.
+      const marksResp = await host.getMarkPages(filePath);
+      if (!marksResp?.success || !Array.isArray(marksResp.result)) {
+        return {
+          ok: false,
+          reason: 'marks_check_failed',
+          suggestLasso: true,
+          userMessage:
+            'Impossibile verificare se la pagina DOC contiene annotazioni. Usa il Lazo e premi Invia.',
+        };
+      }
+      if (marksResp.result.includes(page)) {
+        return {
+          ok: false,
+          reason: 'marks_missing_from_elements',
+          suggestLasso: true,
+          userMessage:
+            'La pagina DOC risulta annotata ma i tratti non sono leggibili. Seleziona i segni con il Lazo e premi Invia.',
+        };
       }
 
       return {
@@ -336,6 +395,14 @@ export async function extractDocPageInk(
       segmentCount: totalSegments,
       erasedTrailCount: erasedTrailNums.size,
       inkJson: buildCompactInkJson(drawableStrokes),
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: 'read_error',
+      suggestLasso: true,
+      userMessage:
+        'Errore durante la lettura dei tratti sulla pagina DOC. Usa il Lazo e premi Invia per acquisire i segni fedelmente.',
     };
   } finally {
     for (const el of elements) {

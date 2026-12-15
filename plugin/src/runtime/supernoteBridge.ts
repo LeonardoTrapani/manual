@@ -80,6 +80,8 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
     closePluginView: () => PluginManager.closePluginView(),
     getCurrentFilePath: async () => asApiResponse<string>(await PluginCommAPI.getCurrentFilePath()),
     getCurrentPageNum: async () => asApiResponse<number>(await PluginCommAPI.getCurrentPageNum()),
+    getNoteTotalPageNum: async (notePath) =>
+      asApiResponse<number>(await PluginFileAPI.getNoteTotalPageNum(notePath)),
     getPageSize: async (notePath, page) =>
       asApiResponse<{ width: number; height: number }>(await PluginFileAPI.getPageSize(notePath, page)),
     saveCurrentNote: async () => asApiResponse<boolean>(await PluginNoteAPI.saveCurrentNote()),
