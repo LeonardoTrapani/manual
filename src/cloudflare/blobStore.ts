@@ -1,7 +1,8 @@
-// The blob port for a Worker host: images (lasso, page context, renders) go to R2, since a Durable
-// Object's SQLite keeps values far below the 10 MiB the device protocol allows per image.
+// The object store of a Worker host: images (lasso, page context, renders) go to R2, since a Durable
+// Object's SQLite keeps values far below the 10 MiB the device protocol allows per image. Which
+// object belongs to which row is decided in r2Blobs.ts; here are only the bucket's own failures.
 
-import { Context, Effect, Layer, Option } from "effect";
+import { Context, Duration, Effect, Layer, Option, Predicate, Schedule } from "effect";
 
 import { AppError } from "../core/errors.ts";
 import { LIMITS } from "../protocol/device.ts";
@@ -14,9 +15,15 @@ export interface R2BucketLike {
   put: (
     key: string,
     value: Uint8Array,
-    options: { readonly httpMetadata: { readonly contentType: string } },
+    options: {
+      readonly httpMetadata: { readonly contentType: string };
+      /** R2 refuses the object when its bytes do not have this digest. */
+      readonly sha256: string;
+    },
   ) => Promise<{ readonly key: string } | R2Missing>;
   get: (key: string) => Promise<R2ObjectLike | R2Missing>;
+  /** Deletes every key, those already gone included. */
+  delete: (keys: Array<string>) => Promise<void>;
 }
 
 interface R2ObjectLike {
@@ -24,10 +31,19 @@ interface R2ObjectLike {
   arrayBuffer: () => Promise<ArrayBuffer>;
 }
 
-export interface StoredBlob {
+interface ObjectBody {
   readonly bytes: Uint8Array;
   readonly mime: string;
 }
+
+/**
+ * R2 fails now and then under load. Every operation here is safe to repeat (one key, one value), so
+ * a short blip never reaches the tablet; a longer outage does, as a 503 it retries on its own.
+ */
+const RETRY = Schedule.exponential(Duration.millis(50), 3).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 2 }),
+);
 
 const tooLarge = (bytes: number) =>
   new AppError({
@@ -54,43 +70,69 @@ const notStored = (key: string) =>
 export class BlobStore extends Context.Service<
   BlobStore,
   {
-    readonly put: (key: string, blob: StoredBlob) => Effect.Effect<void, AppError>;
-    readonly get: (key: string) => Effect.Effect<Option.Option<StoredBlob>, AppError>;
+    readonly put: (
+      key: string,
+      object: ObjectBody & { readonly sha256: string },
+    ) => Effect.Effect<void, AppError>;
+    readonly get: (key: string) => Effect.Effect<Option.Option<ObjectBody>, AppError>;
+    readonly remove: (keys: ReadonlyArray<string>) => Effect.Effect<void, AppError>;
   }
 >()("manual/cloudflare/blobStore") {
   /** Blobs in `bucket`, each at most the protocol's image limit. */
   static readonly make = (bucket: R2BucketLike) =>
     Effect.sync(() => {
-      const put = Effect.fn("BlobStore.put")(function* (key: string, blob: StoredBlob) {
-        if (blob.bytes.byteLength > LIMITS.imageBytes)
-          return yield* tooLarge(blob.bytes.byteLength);
-
-        const stored = yield* Effect.tryPromise({
-          try: () => bucket.put(key, blob.bytes, { httpMetadata: { contentType: blob.mime } }),
+      const write = (key: string, object: ObjectBody & { readonly sha256: string }) =>
+        Effect.tryPromise({
+          try: () =>
+            bucket.put(key, object.bytes, {
+              httpMetadata: { contentType: object.mime },
+              sha256: object.sha256,
+            }),
           catch: unavailable,
+        }).pipe(
+          // R2 resolves with null when it did not write the object: never report that as stored.
+          Effect.filterOrFail(Predicate.isNotNull, () => notStored(key)),
+          Effect.retry(RETRY),
+          Effect.asVoid,
+        );
+
+      const put = Effect.fn("BlobStore.put")(
+        (key: string, object: ObjectBody & { readonly sha256: string }) =>
+          object.bytes.byteLength > LIMITS.imageBytes
+            ? Effect.fail(tooLarge(object.bytes.byteLength))
+            : write(key, object),
+      );
+
+      const read = (key: string) =>
+        Effect.gen(function* () {
+          const found = yield* Effect.tryPromise({
+            try: () => bucket.get(key),
+            catch: unavailable,
+          });
+
+          const object = Option.fromNullOr(found);
+
+          if (Option.isNone(object)) return Option.none<ObjectBody>();
+
+          const buffer = yield* Effect.tryPromise({
+            try: () => object.value.arrayBuffer(),
+            catch: unavailable,
+          });
+
+          const mime = object.value.httpMetadata?.contentType ?? "application/octet-stream";
+
+          return Option.some<ObjectBody>({ bytes: new Uint8Array(buffer), mime });
         });
 
-        // R2 resolves with null when it did not write the object: never report that as stored.
-        if (Option.isNone(Option.fromNullOr(stored))) return yield* notStored(key);
-      });
+      const get = Effect.fn("BlobStore.get")((key: string) => Effect.retry(read(key), RETRY));
 
-      const get = Effect.fn("BlobStore.get")(function* (key: string) {
-        const found = yield* Effect.tryPromise({ try: () => bucket.get(key), catch: unavailable });
-        const object = Option.fromNullOr(found);
+      const remove = Effect.fn("BlobStore.remove")((keys: ReadonlyArray<string>) =>
+        Effect.tryPromise({ try: () => bucket.delete([...keys]), catch: unavailable }).pipe(
+          Effect.retry(RETRY),
+        ),
+      );
 
-        if (Option.isNone(object)) return Option.none<StoredBlob>();
-
-        const buffer = yield* Effect.tryPromise({
-          try: () => object.value.arrayBuffer(),
-          catch: unavailable,
-        });
-
-        const mime = object.value.httpMetadata?.contentType ?? "application/octet-stream";
-
-        return Option.some<StoredBlob>({ bytes: new Uint8Array(buffer), mime });
-      });
-
-      return { put, get };
+      return { put, get, remove };
     });
 
   static readonly layer = (bucket: R2BucketLike) => Layer.effect(this, this.make(bucket));

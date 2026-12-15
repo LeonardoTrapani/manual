@@ -1,0 +1,53 @@
+import { Effect, Layer } from "effect";
+import * as Arr from "effect/Array";
+import { AppError } from "manual/src/core/errors.ts";
+import { Rasterizer } from "manual/src/render/rasterizer.ts";
+import { layoutSection, type SectionRenderInput } from "manual/src/render/render.ts";
+
+import type { RenderJob } from "../renderer/contract.ts";
+import { BAND_ROWS, CLOUD_LIMITS, FONT_FAMILY } from "../renderer/limits.ts";
+
+/** resvg asks for an image by name only when the name is a URL; this one never resolves. */
+const hrefOf = (annotationId: string) => `https://annotation.invalid/${annotationId}`;
+
+const unavailable = (cause: unknown) =>
+  new AppError({
+    status: 503,
+    code: "render_unavailable",
+    message: "The section could not be drawn",
+    cause,
+  });
+
+/** The job that draws a section: its layout, and the images the layout kept. */
+const jobOf = (input: SectionRenderInput): RenderJob => {
+  const used = new Map<string, Uint8Array>();
+
+  const href = (annotationId: string, png: Uint8Array) => {
+    used.set(hrefOf(annotationId), png);
+
+    return hrefOf(annotationId);
+  };
+
+  const { band, height, width } = layoutSection(input, FONT_FAMILY, { limits: CLOUD_LIMITS, href });
+
+  const bands = Arr.makeBy(Math.ceil(height / BAND_ROWS), (index) => {
+    const top = index * BAND_ROWS;
+    const rows = Math.min(BAND_ROWS, height - top);
+
+    return { svg: band(top, rows), rows };
+  });
+
+  return {
+    width,
+    bands,
+    images: Arr.map(Arr.fromIterable(used), ([name, png]) => ({ href: name, png })),
+  };
+};
+
+/** Lays sections out here and has `render` (the renderer Worker) draw them. */
+export const remoteRasterizerLayer = (render: (job: RenderJob) => Promise<Uint8Array>) =>
+  Layer.succeed(Rasterizer, {
+    sectionPng: Effect.fn("Rasterizer.sectionPng")((input: SectionRenderInput) =>
+      Effect.tryPromise({ try: () => render(jobOf(input)), catch: unavailable }),
+    ),
+  });

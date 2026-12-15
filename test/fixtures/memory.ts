@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type { DurableObjectStorageLike } from "../../src/cloudflare/durableObjectSql.ts";
+import { stagedBlob, uploadedImage } from "../../src/core/blobs.ts";
 
 const FORBIDDEN = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b/iu;
 
@@ -54,3 +55,7 @@ export const pngOfSize = (size: number) => {
 
   return bytes;
 };
+
+/** `bytes` as a stored image: the store keeps its size and bytes as given. */
+export const inlineImage = (bytes: Uint8Array) =>
+  stagedBlob(uploadedImage({ bytes, width: 512, height: 512 }), bytes);

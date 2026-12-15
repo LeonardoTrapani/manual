@@ -1,4 +1,5 @@
-import { Option } from "effect";
+import { Optic, Option } from "effect";
+import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import {
   MAX_IMAGES_PER_SECTION,
@@ -8,6 +9,7 @@ import {
   type Section,
   type Shape,
 } from "../core/document.ts";
+import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "./png.ts";
 
 /** Nomad portrait width in pixels; height grows with the section. */
@@ -21,16 +23,38 @@ const CHAR_EM = 0.6; // advance width of a monospace glyph, in em
  * Hard caps checked while laying out, before anything is rasterized, so a
  * hostile or careless source cannot make one render arbitrarily expensive.
  */
-export const RENDER_LIMITS = {
+export interface RenderLimits {
+  readonly maxHeight: number;
+  readonly maxImages: number;
+  readonly maxEmbeddedPixels: number;
+  readonly maxEmbeddedBytes: number;
+  readonly maxImageHeight: number;
+}
+
+export const RENDER_LIMITS: RenderLimits = {
   /** Five Nomad pages (1872 px each): at most 1404 x 9360 RGBA pixels per render. */
   maxHeight: 5 * 1872,
   /** Rendered `![](annotation:…)` images per section, repeated references included. */
   maxImages: MAX_IMAGES_PER_SECTION,
   /** Decoded source pixels of all embedded images together. */
   maxEmbeddedPixels: 16_000_000,
+  /** PNG bytes of all embedded images together: every image at the protocol's own limit. */
+  maxEmbeddedBytes: MAX_IMAGES_PER_SECTION * LIMITS.imageBytes,
   /** Displayed height of one embedded image (scaled down to fit). */
   maxImageHeight: 2 * 1872,
-} as const;
+};
+
+/** How a platform draws the layout, where it differs from resvg's native binding. */
+export interface LayoutOptions {
+  readonly limits: RenderLimits;
+  /** The `href` of an embedded image: its bytes as a data URI, or a name the platform resolves. */
+  readonly href: (annotationId: string, png: Uint8Array) => string;
+}
+
+const INLINE_LAYOUT: LayoutOptions = {
+  limits: RENDER_LIMITS,
+  href: (_annotationId, png) => `data:image/png;base64,${Base64.encode(png)}`,
+};
 
 export interface SectionRenderInput {
   readonly docTitle: string;
@@ -130,9 +154,29 @@ export const figureSvg = (figure: Figure, x: number, y: number, clipId: string):
   `<clipPath id="${clipId}"><rect width="${figure.width}" height="${figure.height}"/></clipPath>` +
   `<g transform="translate(${n(x)} ${n(y)})" clip-path="url(#${clipId})">${figure.shapes.map(shapeSvg).join("")}</g>`;
 
+/** The figure on a white ground, which gives it the bounds of its box whatever it contains: see `band`. */
+const onWhite = (figure: Figure) =>
+  Optic.id<Figure>()
+    .key("shapes")
+    .modify((elements) => [
+      {
+        type: "rect",
+        x: 0,
+        y: 0,
+        width: figure.width,
+        height: figure.height,
+        fill: "white",
+        stroke: "none",
+      },
+      ...elements,
+    ])(figure);
+
 export interface SectionLayout {
   readonly svg: string;
+  readonly width: number;
   readonly height: number;
+  /** The part of the section from `top` down, for a platform that draws it a band at a time. */
+  readonly band: (top: number, rows: number) => string;
   /** true when blocks were dropped to stay within RENDER_LIMITS. */
   readonly truncated: boolean;
   readonly embeddedImages: number;
@@ -143,9 +187,12 @@ export interface SectionLayout {
  * expensive parts (height, embedded images) are budgeted here, before the
  * rasterizer sees anything.
  */
-export const layoutSection = (input: SectionRenderInput, fontFamily: string): SectionLayout => {
+export const layoutSection = (
+  input: SectionRenderInput,
+  fontFamily: string,
+  { limits: L, href }: LayoutOptions = INLINE_LAYOUT,
+): SectionLayout => {
   const inner = PAGE_WIDTH - 2 * MARGIN;
-  const L = RENDER_LIMITS;
   // Room kept free at the bottom for the truncation notice and the footer.
   const budget = L.maxHeight - 200;
   const parts: string[] = [];
@@ -153,6 +200,8 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
   let truncated = false;
   let images = 0;
   let embeddedPixels = 0;
+  let embeddedBytes = 0;
+  let drawing = { top: 0, bottom: 0, svg: "" };
   const fits = (h: number) => y + h <= budget;
 
   const text = (x: number, size: number, weight: string, lines: string[], lh = 1.4) => {
@@ -186,7 +235,11 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
   if (figure) {
     y += 24;
-    parts.push(figureSvg(figure, MARGIN, y, "fig"));
+    drawing = {
+      top: y,
+      bottom: y + figure.height,
+      svg: figureSvg(onWhite(figure), MARGIN, y, "fig"),
+    };
     y += figure.height;
 
     if (figure.caption) text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
@@ -254,7 +307,10 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
         const pixels = info.width * info.height;
 
-        if (embeddedPixels + pixels > L.maxEmbeddedPixels) {
+        if (
+          embeddedPixels + pixels > L.maxEmbeddedPixels ||
+          embeddedBytes + png.byteLength > L.maxEmbeddedBytes
+        ) {
           text(MARGIN, 28, "normal", [`[image omitted: too large to embed]`]);
           break;
         }
@@ -270,9 +326,10 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
         images++;
         embeddedPixels += pixels;
+        embeddedBytes += png.byteLength;
         y += 8;
         parts.push(
-          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="data:image/png;base64,${Base64.encode(png)}"/>`,
+          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="${esc(href(block.annotationId, png))}"/>`,
           `<rect x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="#000" stroke-width="2"/>`,
         );
         y += h;
@@ -299,7 +356,18 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
     `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="20" font-weight="normal" xml:space="preserve">${esc(`${input.documentId} · rev ${input.revision} · ${input.section.id}`)}</text>`,
   );
   const height = Math.min(L.maxHeight, Math.ceil(y + MARGIN / 2));
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PAGE_WIDTH}" height="${height}" viewBox="0 0 ${PAGE_WIDTH} ${height}" font-family="${esc(fontFamily)}"><rect width="100%" height="100%" fill="#fff"/><g fill="#000">${parts.join("")}</g></svg>`;
+  const ground = `<rect width="${PAGE_WIDTH}" height="${height}" fill="#fff"/>`;
 
-  return { svg, height, truncated, embeddedImages: images };
+  // resvg aborts on a clipped group that is wholly outside what it draws: only the figure is one.
+  const band = (top: number, rows: number) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${PAGE_WIDTH}" height="${rows}" viewBox="0 ${top} ${PAGE_WIDTH} ${rows}" font-family="${esc(fontFamily)}">${ground}<g fill="#000">${drawing.bottom > top && drawing.top < top + rows ? drawing.svg : ""}${Arr.join(parts, "")}</g></svg>`;
+
+  return {
+    svg: band(0, height),
+    width: PAGE_WIDTH,
+    height,
+    band,
+    truncated,
+    embeddedImages: images,
+  };
 };

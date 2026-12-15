@@ -1,6 +1,8 @@
-import { Clock, Context, Effect, Layer } from "effect";
+import { Clock, Context, Effect, Layer, Option } from "effect";
+import * as Arr from "effect/Array";
+import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
-import { Database, type Db } from "./db.ts";
+import { Database, type Db, type SqlNull } from "./db.ts";
 import {
   merge3,
   normalizeSource,
@@ -55,10 +57,13 @@ interface AgentBinding {
   readonly agentId: string;
 }
 
-export interface UploadedImage {
-  readonly bytes: Uint8Array;
-  readonly width: number;
-  readonly height: number;
+/** What identifies a device upload: the same values are the same upload, sent again. */
+interface PromptUpload {
+  readonly deviceId: string;
+  readonly meta: PromptMeta;
+  readonly ink: Option.Option<string>;
+  readonly image: Pick<StagedBlob, "sha256">;
+  readonly page: Option.Option<Pick<StagedBlob, "sha256">>;
 }
 
 interface SessionRow {
@@ -69,6 +74,10 @@ interface SessionRow {
   wake_pending: number;
   /** 1: an unidentified launch may exist; never launch again for this session (see `manual recover`). */
   launch_blocked: number;
+  /** Manual Cloud: the connector installation allowed to wake the session's thread, if any. */
+  wake_owner: string | SqlNull;
+  /** Manual Cloud: 1 when that installation has a thread for the session. */
+  wake_linked: number;
   agent_state: string | null;
   agent_state_at: number | null;
   created_at: number;
@@ -94,6 +103,9 @@ interface PromptRow {
   device_created_at: string | null;
   created_at: number;
 }
+
+/** The images of an annotation, by blob id. */
+export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
 export interface DeliveryRow {
   id: string;
@@ -275,27 +287,23 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- blobs
 
-  const putBlob = (mime: string, img: UploadedImage) => {
-    const id = newId("blob");
+  const putBlob = (blob: StagedBlob) => {
     db.run(
       "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id,
-      mime,
-      sha256(img.bytes),
-      img.width,
-      img.height,
-      img.bytes,
+      blob.id,
+      blob.mime,
+      blob.sha256,
+      blob.width,
+      blob.height,
+      blob.inline,
       now(),
     );
 
-    return id;
+    return blob.id;
   };
 
   const getBlob = (id: string) =>
-    db.get<{ mime: string; bytes: Uint8Array; width: number | null; height: number | null }>(
-      "SELECT mime, bytes, width, height FROM blobs WHERE id = ?",
-      id,
-    );
+    db.get<StoredBlob>("SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?", id);
 
   // ---------------------------------------------------------------- documents (read)
 
@@ -481,42 +489,54 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return { sessionId: id, documentId: null, revision: null, created: true };
   };
 
-  const createPrompt = (input: {
-    readonly deviceId: string;
-    readonly meta: PromptMeta;
-    readonly ink: string | null;
-    readonly image: UploadedImage;
-    readonly page: UploadedImage | null;
-  }) =>
+  const requestHashOf = (upload: PromptUpload) =>
+    sha256(
+      Arr.join(
+        [
+          canonicalJson(upload.meta),
+          Option.getOrElse(upload.ink, () => ""),
+          upload.image.sha256,
+          Option.match(upload.page, { onNone: () => "", onSome: (page) => page.sha256 }),
+        ],
+        "\n",
+      ),
+    );
+
+  /**
+   * The note this upload already created, if it is a retry; a 409 when its clientId belongs to
+   * another note. Lets a caller answer a retry before it stores any bytes again.
+   */
+  const replayedPrompt = (upload: PromptUpload) => {
+    const existing = db.get<PromptRow>(
+      "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
+      upload.deviceId,
+      upload.meta.clientId,
+    );
+
+    if (existing === undefined) return undefined;
+
+    if (existing.request_hash !== requestHashOf(upload)) {
+      throw new AppError({
+        status: 409,
+        code: "idempotency_conflict",
+        message: "clientId was already used for a different prompt",
+      });
+    }
+
+    return { prompt: promptView(existing), replayed: true, wakeScheduled: false };
+  };
+
+  const createPrompt = (
+    input: Omit<PromptUpload, "image" | "page"> & {
+      readonly image: StagedBlob;
+      readonly page: Option.Option<StagedBlob>;
+    },
+  ) =>
     db.tx(() => {
       const { deviceId, meta } = input;
+      const replayed = replayedPrompt(input);
 
-      const requestHash = sha256(
-        [
-          canonicalJson(meta),
-          input.ink ?? "",
-          sha256(input.image.bytes),
-          input.page ? sha256(input.page.bytes) : "",
-        ].join("\n"),
-      );
-
-      const existing = db.get<PromptRow>(
-        "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
-        deviceId,
-        meta.clientId,
-      );
-
-      if (existing) {
-        if (existing.request_hash !== requestHash) {
-          throw new AppError({
-            status: 409,
-            code: "idempotency_conflict",
-            message: "clientId was already used for a different prompt",
-          });
-        }
-
-        return { prompt: promptView(existing), replayed: true, wakeScheduled: false };
-      }
+      if (replayed !== undefined) return replayed;
 
       const target = resolveTarget(deviceId, meta);
       const ts = now();
@@ -535,16 +555,16 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         id,
         deviceId,
         meta.clientId,
-        requestHash,
+        requestHashOf(input),
         target.sessionId,
         meta.kind,
         target.documentId,
         target.revision,
         meta.target.sectionId ?? null,
         JSON.stringify({ page: meta.page, rect: meta.rect ?? null, text: meta.text ?? null }),
-        input.ink,
-        putBlob("image/png", input.image),
-        input.page ? putBlob("image/png", input.page) : null,
+        Option.getOrNull(input.ink),
+        putBlob(input.image),
+        Option.getOrNull(Option.map(input.page, putBlob)),
         meta.createdAt ?? null,
         ts,
       );
@@ -595,7 +615,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       projectKey: s.project_key,
       projectLabel: project(s.project_key)?.label ?? s.project_key,
       title: s.title,
-      threadLinked: s.thread_id !== null,
+      threadLinked: s.thread_id !== null || s.wake_linked === 1,
       agent: {
         state: s.agent_state ?? "unknown",
         observedAt: iso(s.agent_state_at),
@@ -700,15 +720,17 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   };
 
   /**
-   * Returns annotations for the agent. With status "pending" the returned
-   * annotations are marked seen and the session's wake-up is consumed.
+   * Annotations for the agent, oldest first, without changing anything: the caller reads their
+   * images, then reports what it hands over with `markSeen`. A failure in between loses no note.
    */
   const agentAnnotations = (q: {
     readonly sessionId?: string | undefined;
     readonly documentId?: string | undefined;
-    /** pending: unread (marks them seen); unresolved: unread + seen but not resolved (marks unread seen); all: history, read-only. */
+    /** pending: unread; unresolved: unread + seen but not resolved; all: history. */
     readonly status: "pending" | "unresolved" | "all";
     readonly limit: number;
+    /** How many of the rows found fit in one answer, counted from the first. */
+    readonly fitting: (rows: ReadonlyArray<AnnotationImages>) => number;
   }) =>
     db.tx(() => {
       const where: string[] = [];
@@ -731,7 +753,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-      const rows = db.all<PromptRow>(
+      const found = db.all<PromptRow>(
         `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
         ...params,
         q.limit,
@@ -742,36 +764,40 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ...params,
       )!.n;
 
-      const views = rows.map(annotationView);
-      const unread = rows.filter((r) => r.status === "received" || r.status === "delivered");
+      const rows = found.slice(0, q.fitting(found));
 
-      if (q.status !== "all" && unread.length > 0) {
-        const t = now();
-        const sessions = new Set(unread.map((r) => r.session_id));
+      return { annotations: Arr.map(rows, annotationView), remaining: total - rows.length, rows };
+    });
 
-        for (const r of unread)
-          db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+  /** Marks the unread ones of these annotations seen and consumes their sessions' wake-ups. */
+  const markSeen = (ids: ReadonlyArray<string>) =>
+    db.tx(() => {
+      const unread = Arr.flatMap(ids, (id) =>
+        Arr.filter(
+          Arr.fromNullishOr(getPromptRow(id)),
+          (row) => row.status === "received" || row.status === "delivered",
+        ),
+      );
 
-        for (const s of sessions) {
-          db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
-          // A wake-up still in flight (or written, then held for reconciliation) was answered early:
-          // markSent must not re-arm wake_pending for it.
-          db.run(
-            "UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND (state = 'dispatching' OR (state = 'held' AND unconfirmed = 1))",
-            t,
-            s,
-          );
+      if (unread.length === 0) return;
+      const t = now();
+      const sessions = new Set(Arr.map(unread, (row) => row.session_id));
 
-          const left = db.get<{ n: number }>(
-            "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
-            s,
-          )!.n;
+      for (const r of unread)
+        db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
 
-          if (left > 0) scheduleWake(s);
-        }
+      for (const s of sessions) {
+        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
+        // A wake-up still in flight (or written, then held for reconciliation) was answered early:
+        // markSent must not re-arm wake_pending for it.
+        db.run(
+          "UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND (state = 'dispatching' OR (state = 'held' AND unconfirmed = 1))",
+          t,
+          s,
+        );
+
+        if (unreadCount(s) > 0) scheduleWake(s);
       }
-
-      return { annotations: views, remaining: total - rows.length, rows };
     });
 
   const pendingIn = (sessionId: string) =>
@@ -1088,23 +1114,26 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return r ? getBlob(r.blob_id) : undefined;
   };
 
-  const putRender = (documentId: string, revision: number, sectionId: string, img: UploadedImage) =>
+  /** Caches a render, in place of one whose bytes were lost. */
+  const putRender = (documentId: string, revision: number, sectionId: string, blob: StagedBlob) =>
     db.tx(() => {
-      const blobId = putBlob("image/png", img);
+      const previous = getRender(documentId, revision, sectionId);
       db.run(
-        "INSERT OR IGNORE INTO renders (document_id, revision, section_id, blob_id) VALUES (?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO renders (document_id, revision, section_id, blob_id) VALUES (?, ?, ?, ?)",
         documentId,
         revision,
         sectionId,
-        blobId,
+        putBlob(blob),
       );
+
+      if (previous !== undefined) db.run("DELETE FROM blobs WHERE id = ?", previous.id);
     });
 
   /** Image of an annotation of the same session, for `![](annotation:<id>)` blocks in documents. */
-  const annotationPng = (id: string, sessionId: string): Uint8Array | null => {
+  const annotationImage = (id: string, sessionId: string) => {
     const p = getPromptRow(id);
 
-    return p && p.session_id === sessionId ? (getBlob(p.image_blob_id)?.bytes ?? null) : null;
+    return p?.session_id === sessionId ? getBlob(p.image_blob_id) : undefined;
   };
 
   // ---------------------------------------------------------------- deliveries (dispatcher)
@@ -1244,6 +1273,19 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       return { rescheduled: false };
     });
 
+  /**
+   * Ends a wake-up because every note was read when someone looked. That may have been a while ago
+   * (a connector's report, sent again): notes that arrived since joined this wake-up, nobody was told
+   * of them, and they get one of their own.
+   */
+  const closeRead = (delivery: DeliveryRow) =>
+    db.tx(() => {
+      setDelivery(delivery.id, "sent", { reason: "already_read", unconfirmed: false });
+      db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
+
+      if (unreadCount(delivery.session_id) > 0) scheduleWake(delivery.session_id);
+    });
+
   const recordAgentState = (sessionId: string, state: string) =>
     db.run(
       "UPDATE sessions SET agent_state = ?, agent_state_at = ? WHERE id = ?",
@@ -1362,6 +1404,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     authenticate,
     listCredentials,
     revokeCredential,
+    replayedPrompt,
     createPrompt,
     getPrompt,
     promptImage,
@@ -1373,8 +1416,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     requireRevision,
     getRender,
     putRender,
-    annotationPng,
+    annotationImage,
     agentAnnotations,
+    markSeen,
     getBlob,
     publish,
     update,
@@ -1383,6 +1427,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     dueDeliveries,
     setDelivery,
     markSent,
+    closeRead,
     recordAgentState,
     getDelivery,
     sessionDeliveryIds,

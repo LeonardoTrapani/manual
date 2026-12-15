@@ -2,10 +2,12 @@
 
 This is the contract between the Supernote plugin (React Native, `sn-plugin-lib`)
 and the Manual server. The plugin is the only device client. Agents use the MCP
-endpoint instead (see the README).
+endpoint instead (see the README). Manual Cloud's connector has a protocol of its own
+(`src/protocol/connector.ts`, [CONNECTOR.md](CONNECTOR.md)).
 
 - Base URL: the Tailscale Serve origin, e.g. `https://<machine>.<tailnet>.ts.net:8443`.
   The server itself is reachable only on that machine's loopback, in a container too.
+  On [Manual Cloud](CLOUD.md) it is the Worker's HTTPS origin, and nothing else below changes.
 - All bodies are JSON (UTF-8) unless noted. Times are ISO-8601 UTC strings.
 - Errors always look like `{"error": {"code": "...", "message": "...", "details"?: ...}}`.
 - IDs are opaque strings (`ses_…`, `doc_…`, `ann_…`). Do not parse them.
@@ -13,7 +15,8 @@ endpoint instead (see the README).
 ## 1. Pairing
 
 The user runs `manual pair` on the computer and gets a code like `HA6S-JSAY`
-(valid 10 minutes, single use, case-insensitive, dashes optional).
+(valid 10 minutes, single use, case-insensitive, dashes optional). Manual Cloud's operator hands out a
+longer one, `7K2M9Q-HA6S-JSAY`: send whatever the user types. Tokens are opaque too.
 
 ```
 POST /v1/pair
@@ -234,15 +237,16 @@ only ever reads revisions, so it never sees a conflict; it just shows
 
 ## 7. Errors
 
-| HTTP | code                                                                                           | when                                                                                     |
-| ---- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                             | malformed body / ink is not JSON                                                         |
-| 401  | `unauthorized`, `invalid_pairing_code`                                                         | missing/revoked token, bad code                                                          |
-| 403  | `project_not_allowed`                                                                          | project key not in allowlist                                                             |
-| 404  | `not_found`                                                                                    | unknown prompt/session/document/revision/section/route                                   |
-| 409  | `idempotency_conflict`, `page_project_conflict`                                                | clientId reused for different content; bound page, different `projectKey`                |
-| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                        | body > 24 MB, image > 10 MB, ink > 512 KB                                                |
-| 415  | `multipart_required`, `unsupported_image`                                                      | not multipart / not a PNG                                                                |
-| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
-| 429  | `pairing_locked`                                                                               | pairing brute-force lock                                                                 |
-| 500  | `internal`                                                                                     | bug; retry later                                                                         |
+| HTTP | code                                                                                                        | when                                                                                     |
+| ---- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                                          | malformed body / ink is not JSON                                                         |
+| 401  | `unauthorized`, `invalid_pairing_code`                                                                      | missing/revoked token, bad code                                                          |
+| 403  | `project_not_allowed`, `https_required`                                                                     | project key not in allowlist; plain HTTP (Manual Cloud)                                  |
+| 404  | `not_found`                                                                                                 | unknown prompt/session/document/revision/section/route                                   |
+| 409  | `idempotency_conflict`, `page_project_conflict`                                                             | clientId reused for different content; bound page, different `projectKey`                |
+| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                                     | body > 24 MB, image > 10 MB, ink > 512 KB                                                |
+| 415  | `multipart_required`, `unsupported_image`                                                                   | not multipart / not a PNG                                                                |
+| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request`              | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
+| 429  | `pairing_locked`                                                                                            | pairing brute-force lock                                                                 |
+| 500  | `internal`                                                                                                  | bug; retry later                                                                         |
+| 503  | `blob_store_unavailable`, `alarm_unavailable`, `render_unavailable`, `request_timeout`, `space_unavailable` | Manual Cloud only: a short outage; retry with the same `clientId`                        |

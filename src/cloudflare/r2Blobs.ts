@@ -1,0 +1,188 @@
+// Blobs in R2 for a Durable Object. A row in the object's SQLite and an object in R2 cannot commit
+// together, so the order makes every interruption harmless:
+//
+// 1. the object is recorded in `r2_objects`, then written to R2;
+// 2. the store's transaction writes the `blobs` row that refers to it.
+//
+// An object without a row is an orphan: a refused note, a failed write, a crash in between. The
+// request that staged it deletes it at once, and the Durable Object's alarm again later: a write
+// that was interrupted, or whose answer was lost, can still land after the first delete. A row never
+// exists without an object that R2 acknowledged.
+
+import { Clock, Context, Duration, Effect, Layer, Option } from "effect";
+import * as Arr from "effect/Array";
+
+import { Blobs, stagedBlob, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
+import { Database } from "../core/db.ts";
+import { AppError, attempt } from "../core/errors.ts";
+import { BlobStore } from "./blobStore.ts";
+
+/** A Durable Object without a pending alarm says null. */
+type NoAlarm = null;
+
+/** The alarm of a Durable Object: at most one pending time. */
+export interface AlarmLike {
+  getAlarm: () => Promise<number | NoAlarm>;
+  setAlarm: (scheduledTime: number) => Promise<void>;
+}
+
+export interface R2BlobsOptions {
+  /** Everything this space stores is under it: no other space's keys can be named from here. */
+  readonly prefix: string;
+  readonly alarm: AlarmLike;
+}
+
+/** Longer than any request lives: an object this old without a row will never get one. */
+const ORPHAN_AGE = Duration.minutes(15);
+
+/** Keys deleted per pass; R2 takes at most 1000 in one call. */
+const SWEEP_BATCH = 500;
+
+/**
+ * Image bytes in one answer to an agent. In base64, inside its JSON, an answer takes several times
+ * its size, and the isolate has 128 MB. A single annotation is always answered whole.
+ */
+export const ANSWER_BYTES = 10 * 1024 * 1024;
+
+const NO_BYTES = new Uint8Array(0);
+
+const alarmFailed = (cause: unknown) =>
+  new AppError({ status: 503, code: "alarm_unavailable", message: "Alarm failed", cause });
+
+const ORPHANS = `FROM r2_objects WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.id = r2_objects.id)`;
+
+/** How many leading sizes fit in `budget` together, and at least one. */
+const fittingSizes = (sizes: ReadonlyArray<number>, budget: number) => {
+  const ends = Arr.drop(
+    Arr.scan(sizes, 0, (sum, size) => sum + size),
+    1,
+  );
+
+  return Math.max(1, Arr.takeWhile(ends, (end) => end <= budget).length);
+};
+
+export class R2Blobs extends Context.Service<
+  R2Blobs,
+  {
+    readonly blobs: (typeof Blobs)["Service"];
+    /** Deletes old orphans and asks for the next alarm while any orphan is left. */
+    readonly sweep: Effect.Effect<void, AppError>;
+  }
+>()("manual/cloudflare/r2Blobs") {
+  static readonly make = Effect.fn("R2Blobs.make")(function* ({ alarm, prefix }: R2BlobsOptions) {
+    const db = yield* Database;
+    const objects = yield* BlobStore;
+
+    yield* attempt(() =>
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS r2_objects (id TEXT PRIMARY KEY, size INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+      ),
+    );
+
+    const keyOf = (id: string) => `${prefix}${id}`;
+
+    const forget = (ids: ReadonlyArray<string>) =>
+      attempt(() =>
+        db.tx(() => Arr.forEach(ids, (id) => db.run("DELETE FROM r2_objects WHERE id = ?", id))),
+      );
+
+    const removeObjects = (ids: ReadonlyArray<string>) =>
+      Effect.andThen(objects.remove(Arr.map(ids, keyOf)), forget(ids));
+
+    /** Makes sure an alarm will look for orphans, without moving one already set. */
+    const armSweep = Effect.gen(function* () {
+      const pending = yield* Effect.tryPromise({ try: () => alarm.getAlarm(), catch: alarmFailed });
+
+      if (Option.isSome(Option.fromNullOr(pending))) return;
+      const at = (yield* Clock.currentTimeMillis) + Duration.toMillis(ORPHAN_AGE);
+
+      yield* Effect.tryPromise({ try: () => alarm.setAlarm(at), catch: alarmFailed });
+    });
+
+    const isStored = (id: string) =>
+      attempt(() => db.get("SELECT 1 AS found FROM blobs WHERE id = ?", id) !== undefined);
+
+    /** Runs when the request ends, however it ends. The record of an orphan stays for the sweep. */
+    const settle = (id: string) =>
+      Effect.flatMap(isStored(id), (stored) =>
+        stored ? Effect.void : objects.remove([keyOf(id)]),
+      ).pipe(
+        Effect.catch((error) => Effect.logWarning("manual: orphan left for the sweep", error)),
+      );
+
+    const stage = Effect.fn("Blobs.stage")(function* (image: UploadedImage) {
+      const blob = stagedBlob(image, NO_BYTES);
+      const now = yield* Clock.currentTimeMillis;
+
+      yield* armSweep;
+      yield* Effect.acquireRelease(
+        attempt(() =>
+          db.run(
+            "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
+            blob.id,
+            image.bytes.byteLength,
+            now,
+          ),
+        ),
+        () => settle(blob.id),
+      );
+      yield* objects.put(keyOf(blob.id), {
+        bytes: image.bytes,
+        mime: blob.mime,
+        sha256: image.sha256,
+      });
+
+      return blob;
+    });
+
+    const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>
+      Effect.map(
+        objects.get(keyOf(blob.id)),
+        Option.map((object) => object.bytes),
+      ),
+    );
+
+    const sizeOf = (id: string) =>
+      db.get<{ size: number }>("SELECT size FROM r2_objects WHERE id = ?", id)?.size ?? 0;
+
+    const fitting = (answers: ReadonlyArray<ReadonlyArray<string>>) =>
+      fittingSizes(
+        Arr.map(answers, (ids) => Arr.reduce(ids, 0, (sum, id) => sum + sizeOf(id))),
+        ANSWER_BYTES,
+      );
+
+    const sweep = Effect.gen(function* () {
+      const before = (yield* Clock.currentTimeMillis) - Duration.toMillis(ORPHAN_AGE);
+
+      const old = yield* attempt(() =>
+        db.all<{ id: string }>(
+          `SELECT id ${ORPHANS} AND created_at <= ? LIMIT ?`,
+          before,
+          SWEEP_BATCH,
+        ),
+      );
+
+      const removed =
+        old.length === 0 ? Effect.void : removeObjects(Arr.map(old, (object) => object.id));
+
+      yield* Effect.catch(removed, (error) =>
+        Effect.logWarning("manual: orphans not deleted, trying again later", error),
+      );
+
+      const left = yield* attempt(() => db.all(`SELECT id ${ORPHANS} LIMIT 1`));
+
+      if (left.length > 0) yield* armSweep;
+    }).pipe(Effect.withSpan("R2Blobs.sweep"));
+
+    return { blobs: { stage, load, fitting }, sweep };
+  });
+
+  static readonly layer = (options: R2BlobsOptions) => Layer.effect(this, this.make(options));
+
+  /** The same, also as the port the service reads and writes its images through. */
+  static readonly blobsLayer = (options: R2BlobsOptions) =>
+    Layer.effect(
+      Blobs,
+      Effect.map(this, (r2) => r2.blobs),
+    ).pipe(Layer.provideMerge(this.layer(options)));
+}

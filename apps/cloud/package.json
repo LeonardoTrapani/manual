@@ -1,0 +1,32 @@
+{
+  "name": "@manual/cloud",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Manual on Cloudflare: one HTTPS Worker, one Durable Object per space, a private R2 bucket.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "operator": "node scripts/operator.ts",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@resvg/resvg-wasm": "catalog:",
+    "alchemy": "catalog:",
+    "dejavu-fonts-ttf": "catalog:",
+    "effect": "catalog:",
+    "manual": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "@types/node": "catalog:",
+    "tsrs": "catalog:"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

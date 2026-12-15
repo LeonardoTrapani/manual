@@ -1,0 +1,27 @@
+{
+  "name": "@manual/connector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wakes T3 threads on this machine for the notes of a Manual Cloud space, over outbound HTTPS only.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "connector": "node src/main.ts",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "effect": "catalog:",
+    "manual": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "catalog:",
+    "@manual/cloud": "workspace:*",
+    "@types/node": "catalog:",
+    "tsrs": "catalog:"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

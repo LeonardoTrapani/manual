@@ -10,6 +10,13 @@
     ".": {
       // The VPS stack: Alchemy's CLI loads it.
       "entry": ["alchemy.run.ts", "scripts/*.ts"]
+    },
+    "apps/cloud": {
+      // The Cloudflare stack, loaded by Alchemy's CLI (and by the tests through it).
+      "entry": ["alchemy.run.ts", "scripts/*.ts"]
+    },
+    "apps/connector": {
+      "entry": ["test/**/*.test.ts"]
     }
   }
 }

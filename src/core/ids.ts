@@ -1,22 +1,24 @@
 import { createHash, randomBytes } from "node:crypto";
+import * as Arr from "effect/Array";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 export const newId = (prefix: string): string =>
   `${prefix}_${randomBytes(9).toString("base64url")}`;
 
-export const newToken = (kind: "dev" | "agt"): string =>
+/** A tablet's token, an agent's, or (Manual Cloud only) a connector's or the operator's. */
+export const newToken = (kind: "dev" | "agt" | "con" | "opr"): string =>
   `mnl_${kind}_${randomBytes(32).toString("base64url")}`;
 
+/** `length` random Crockford base32 characters, 5 bits each. */
+export const newCrockford = (length: number): string =>
+  Arr.join(
+    Arr.map(Arr.fromIterable(randomBytes(length)), (byte) => CROCKFORD[byte & 31] ?? ""),
+    "",
+  );
+
 /** 8 Crockford base32 characters (40 bits), shown as XXXX-XXXX. */
-export const newPairingCode = (): string => {
-  const bytes = randomBytes(8);
-  let out = "";
-
-  for (let i = 0; i < 8; i++) out += CROCKFORD[bytes[i]! & 31];
-
-  return `${out.slice(0, 4)}-${out.slice(4)}`;
-};
+export const newPairingCode = (): string => `${newCrockford(4)}-${newCrockford(4)}`;
 
 export const normalizePairingCode = (code: string): string =>
   code

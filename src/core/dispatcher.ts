@@ -1,4 +1,4 @@
-// Wake-up delivery. SQLite is the queue: every decision below is a store transaction, and the
+// Wake-up delivery. SQLite is the queue: every decision below is a queue transaction, and the
 // dispatcher only asks the host about deliveries that are due. One worker fiber runs passes one at a
 // time; requests made while it works coalesce into the next pass. Time comes from Effect's Clock,
 // so tests move it with TestClock instead of waiting.
@@ -36,7 +36,8 @@ import {
   type WakeHost,
 } from "./host.ts";
 import { toAppError } from "./errors.ts";
-import { Repository, type DeliveryReason, type DeliveryRow, type Store } from "./store.ts";
+import type { DeliveryReason, DeliveryRow } from "./store.ts";
+import { WakePermit, WakeQueue, type WakeQueuePort } from "./wakeQueue.ts";
 
 const MAX_ATTEMPTS = 10;
 
@@ -94,6 +95,11 @@ export interface DispatcherOptions {
   readonly intervalMs: number;
   /** A `dispatching` row older than this is assumed interrupted and gets reconciled. */
   readonly staleDispatchMs: number;
+  /**
+   * Keeps a wake-up queued for as long as the host is switched off, instead of failing it after
+   * MAX_ATTEMPTS. Only for a host that refused the connection: nothing can have reached it.
+   */
+  readonly outlastsOutages?: boolean;
 }
 
 export class DispatchSettings extends Context.Service<DispatchSettings, DispatcherOptions>()(
@@ -175,8 +181,17 @@ const logFailure = (delivery: DeliveryRow, error: HostError) => {
   return Effect.logWarning(`manual: delivery ${delivery.id}: ${error.message}${detail}`);
 };
 
-/** One wake-up attempt for each due delivery, against the store and the host. */
-const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
+interface Services {
+  readonly store: WakeQueuePort;
+  readonly host: WakeHost;
+  readonly permit: (typeof WakePermit)["Service"];
+  readonly settings: DispatcherOptions;
+}
+
+/** One wake-up attempt for each due delivery, against the queue and the host. */
+const deliveries = ({ host, permit, settings, store }: Services) => {
+  const { intervalMs } = settings;
+
   const recheck = Effect.map(
     Clock.currentTimeMillis,
     (now) => now + Math.max(Duration.toMillis(Duration.seconds(5)), intervalMs),
@@ -235,7 +250,9 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
       });
     }
 
-    if (exhausted) {
+    const outlasted = settings.outlastsOutages === true && error.code === "host_unavailable";
+
+    if (exhausted && !outlasted) {
       return store.setDelivery(delivery.id, "failed", {
         reason: context.replay ? "delivery_unconfirmed" : error.code,
         unconfirmed: context.replay,
@@ -388,6 +405,32 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
     return recorded.rescheduled;
   });
 
+  /** Whether the queue's owner lets this write happen; when not, the delivery waits as it is. */
+  const permitted = Effect.fnUntraced(function* (delivery: DeliveryRow) {
+    if (yield* permit.ask(delivery)) return true;
+
+    store.setDelivery(delivery.id, "held", {
+      reason: "host_unavailable",
+      nextAt: yield* recheck,
+      unconfirmed: delivery.unconfirmed === 1,
+    });
+
+    return false;
+  });
+
+  /** Asks for a first write, and closes the wake-up if the notes were read in the meantime. */
+  const firstWrite = Effect.fnUntraced(function* (delivery: DeliveryRow) {
+    const granted = yield* permitted(delivery);
+
+    if (!granted) return false;
+
+    if (store.unreadCount(delivery.session_id) > 0) return true;
+
+    store.setDelivery(delivery.id, "sent", { reason: "already_read", unconfirmed: false });
+
+    return false;
+  });
+
   /** Re-sends an unconfirmed write under its own namespace, after checking the thread still fits. */
   const replay = Effect.fnUntraced(function* (
     delivery: DeliveryRow,
@@ -426,6 +469,8 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
         return false;
       }
     }
+
+    if (!(yield* permitted(delivery))) return false;
 
     // Same key, same namespace: the host replays its receipt or applies the write once.
     store.setDelivery(delivery.id, "dispatching", { replayAttempt: true, unconfirmed: true });
@@ -527,6 +572,8 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
       return false;
     }
 
+    if (!(yield* firstWrite(delivery))) return false;
+
     store.setDelivery(delivery.id, "dispatching", {
       attempt: true,
       fingerprint: Option.getOrNull(status.fingerprint),
@@ -551,6 +598,8 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
 
       return false;
     }
+
+    if (!(yield* firstWrite(delivery))) return false;
 
     store.setDelivery(delivery.id, "dispatching", {
       attempt: true,
@@ -613,17 +662,17 @@ const deliveries = (store: Store, host: WakeHost, intervalMs: number) => {
       hostProject: hostProject.value,
     };
 
-    if (delivery.state === "dispatching" || delivery.unconfirmed === 1) {
-      const settled = yield* settleUncertain(delivery, session, project);
-
-      if (Option.isSome(settled)) return settled.value;
-    }
-
     if (Option.isNone(session.threadId) && row.value.launch_blocked === 1) {
       // An earlier launch for this session may have created a thread: never launch a second one.
       store.setDelivery(delivery.id, "failed", { reason: "delivery_unconfirmed" });
 
       return false;
+    }
+
+    if (delivery.state === "dispatching" || delivery.unconfirmed === 1) {
+      const settled = yield* settleUncertain(delivery, session, project);
+
+      if (Option.isSome(settled)) return settled.value;
     }
 
     if (store.unreadCount(session.id) === 0) {
@@ -658,13 +707,14 @@ export class Dispatcher extends Context.Service<
   }
 >()("manual/core/dispatcher", {
   make: Effect.gen(function* () {
-    const store = yield* Repository;
+    const store = yield* WakeQueue;
     const host = yield* ThreadWaker;
+    const permit = yield* WakePermit;
     const settings = yield* DispatchSettings;
     const scope = yield* Effect.scope;
     const tickets = yield* Queue.unbounded<Ticket>();
     const started = yield* Ref.make(false);
-    const processOne = deliveries(store, host, settings.intervalMs);
+    const processOne = deliveries({ store, host, permit, settings });
 
     const projectOf = (row: { readonly project_key: string }) =>
       Option.fromUndefinedOr(store.project(row.project_key));
@@ -754,7 +804,10 @@ export class Dispatcher extends Context.Service<
     };
   }),
 }) {
-  static readonly layer = Layer.effect(this, this.make);
+  /** The dispatcher of a queue someone else provides. */
+  static readonly overQueue = Layer.effect(this, this.make);
+
+  static readonly layer = Layer.effect(this, this.make).pipe(Layer.provide(WakeQueue.layer));
 }
 
 type RecoverResult =
@@ -775,7 +828,7 @@ class RecoverError extends Schema.TaggedError<RecoverError, { readonly brand: un
  * that the host has no thread for the session (archived ones included), and a new launch is allowed.
  */
 export const recoverWith = Effect.fnUntraced(function* (
-  store: Store,
+  store: WakeQueuePort,
   host: WakeHost,
   sessionId: string,
   threadId: Option.Option<string>,

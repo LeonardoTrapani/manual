@@ -46,11 +46,11 @@ const SETUP = "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_
  * The SQL port over the database file in `dataDir` (created 0700 if needed), not yet migrated. A
  * file that SQLite refuses to set up (damaged, or not a database) is closed before failing.
  */
-const nodeSqlPort = (dataDir: string) =>
+const nodeSqlPort = (dataDir: string, file: string) =>
   Effect.sync(() => {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
-    return new DatabaseSync(join(dataDir, "manual.sqlite"));
+    return new DatabaseSync(join(dataDir, file));
   }).pipe(
     Effect.tap((raw) =>
       Effect.sync(() => raw.exec(SETUP)).pipe(Effect.onError(() => Effect.sync(() => raw.close()))),
@@ -59,4 +59,5 @@ const nodeSqlPort = (dataDir: string) =>
   );
 
 /** The service's database: opened and migrated when the layer builds, closed when it is released. */
-export const nodeDatabaseLayer = (dataDir: string) => Database.layer(nodeSqlPort(dataDir));
+export const nodeDatabaseLayer = (dataDir: string, file = "manual.sqlite") =>
+  Database.layer(nodeSqlPort(dataDir, file));

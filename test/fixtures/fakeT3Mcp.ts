@@ -1065,6 +1065,22 @@ export const startFakeT3 = async (overrides: Partial<FakeT3Options> = {}) => {
     revokeAll: () => {
       for (const s of sessionsByToken.values()) s.revoked = true;
     },
+    /** T3 is switched off: nothing listens on its port, and nothing it knew is lost. */
+    switchOff: () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+
+      http.close(() => resolve());
+      http.closeAllConnections();
+
+      return promise;
+    },
+    switchOn: () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+
+      http.listen(Number(new URL(origin).port), "127.0.0.1", () => resolve());
+
+      return promise;
+    },
     /**
      * The user's browser on this machine: opens the sign-in URL, approves (per
      * `options.approval`) and follows the redirect back to the loopback callback.

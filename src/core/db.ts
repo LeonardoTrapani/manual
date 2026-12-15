@@ -7,7 +7,7 @@ import { Context, Effect, Layer } from "effect";
 import * as Arr from "effect/Array";
 
 /** SQL NULL: a column value of the driver, not a missing TypeScript value. */
-type SqlNull = null;
+export type SqlNull = null;
 
 /** A value SQLite binds or returns. */
 export type SqlValue = SqlNull | number | bigint | string | Uint8Array;
@@ -200,6 +200,36 @@ const MIGRATIONS: ReadonlyArray<string> = [
    WHERE thread_id IS NULL
      AND EXISTS (SELECT 1 FROM deliveries d WHERE d.session_id = sessions.id AND d.state = 'failed'
                  AND (d.reason = 'delivery_unconfirmed' OR d.unconfirmed = 1));
+  `,
+  `
+  -- The connector of a Manual Cloud space: the one authority that wakes threads for it. Its
+  -- credential opens the connector routes only, so it is not in the credentials table.
+  CREATE TABLE connectors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER,
+    -- The installation that claimed the credential, for good.
+    installation TEXT,
+    -- Replaced at every start of the installation: a copy or an old backup of it is found out.
+    fence TEXT,
+    one INTEGER NOT NULL DEFAULT 1 CHECK (one = 1)
+  );
+  CREATE UNIQUE INDEX connectors_active ON connectors(one) WHERE revoked_at IS NULL;
+  -- The installation that was allowed to write to a host for this session: its thread, if any, is
+  -- known to that installation alone.
+  ALTER TABLE sessions ADD COLUMN wake_owner TEXT;
+  ALTER TABLE sessions ADD COLUMN wake_linked INTEGER NOT NULL DEFAULT 0;
+  -- MCP sessions, only of the clients that asked for events (docs/EVENTS.md).
+  CREATE TABLE mcp_sessions (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    subscribed INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER NOT NULL
+  );
+  CREATE INDEX mcp_sessions_agent ON mcp_sessions(agent_id, last_used_at);
   `,
 ];
 

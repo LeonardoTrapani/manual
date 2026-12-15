@@ -21,6 +21,8 @@ export const notFound = (what: string) => fail(404, "not_found", `${what} not fo
 
 export const forbidden = (code: string, message: string) => fail(403, code, message);
 
+export const conflict = (code: string, message: string) => fail(409, code, message);
+
 export const toAppError = (cause: unknown): AppError =>
   cause instanceof AppError
     ? cause

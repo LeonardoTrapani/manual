@@ -58,14 +58,17 @@ endpoint, the optional T3 host adapter, a container with its
 
 ## Choosing a setup
 
-| Setup                    | Where Manual runs       | `agentHost` | Who picks up a note                                       |
-| ------------------------ | ----------------------- | ----------- | --------------------------------------------------------- |
-| [Mac, no T3](#setup)     | `pnpm start` on the Mac | `none`      | Any MCP client, when you ask it to read Manual            |
-| [Mac with T3](#setup)    | `pnpm start` next to T3 | `t3`        | The T3 thread, woken by Manual                            |
-| [Mixed](#mixed-projects) | `pnpm start` next to T3 | `t3`        | T3 for projects with a `t3Project`, MCP clients otherwise |
-| [VPS](#vps-docker)       | A container, always on  | `none`      | Any MCP client in your tailnet                            |
+| Setup                              | Where Manual runs                       | `agentHost`            | Who picks up a note                                       |
+| ---------------------------------- | --------------------------------------- | ---------------------- | --------------------------------------------------------- |
+| [Mac, no T3](#setup)               | `pnpm start` on the Mac                 | `none`                 | Any MCP client, when you ask it to read Manual            |
+| [Mac with T3](#setup)              | `pnpm start` next to T3                 | `t3`                   | The T3 thread, woken by Manual                            |
+| [Mixed](#mixed-projects)           | `pnpm start` next to T3                 | `t3`                   | T3 for projects with a `t3Project`, MCP clients otherwise |
+| [VPS](#vps-docker)                 | A container, always on                  | `none`                 | Any MCP client in your tailnet                            |
+| [Cloud](docs/CLOUD.md)             | Cloudflare, for several separate spaces | `none`                 | Any MCP client, over public HTTPS                         |
+| [Cloud with T3](docs/CONNECTOR.md) | Cloudflare, and a connector next to T3  | `t3`, in the connector | The T3 thread, woken by the connector                     |
 
-All of them can serve several MCP clients at once, each with its own token.
+All of them can serve several MCP clients at once, each with its own token. A client that stays connected can
+ask for [events](docs/EVENTS.md) instead of polling.
 
 ## Setup
 
@@ -580,25 +583,22 @@ embedded images scaled to at most 3744 px tall.
 | `src/app.ts`, `src/http.ts`, `src/db.ts`  | Node composition: `node:http`, `node:sqlite`                                                        | Node          |
 | `src/cli.ts`, `src/config.ts`             | Commands and `config.json`, T3's settings included: the core gets only projects and the origin      | Node          |
 | `src/container.ts`                        | The container's bind and its isolation check                                                        | Node          |
-| `src/cloudflare/`                         | Adapters for a future Worker host; nothing in the server uses them                                  | Worker        |
+| `src/cloudflare/`                         | The SQL and image ports over a Durable Object and R2                                                | Worker        |
+| `apps/cloud/`                             | Manual Cloud: gateway, spaces, renderer, operator commands and their stack                          | Worker        |
+| `apps/connector/`                         | The [connector](docs/CONNECTOR.md): wakes T3 for a Manual Cloud space, over outbound HTTPS          | Node          |
 | `alchemy.run.ts`, `deploy/`, `Dockerfile` | The VPS stack, its example config and the image                                                     | VPS           |
 
 \* No socket, file or native module. One Node built-in is left: `src/core/ids.ts` and
 `src/core/document.ts` use `node:crypto` (random ids, SHA-256), so a Worker needs the `nodejs_compat`
 flag. `test/cloudflare.test.ts` fails if another one, or a native module, gets in.
 
-### Cloudflare: ports only
+### Cloudflare
 
-Manual does not run on Cloudflare yet. What exists is tested with stand-ins, not in a Worker
-(`test/cloudflare.test.ts`): the same handler, store and MCP endpoint over Durable-Object-shaped
-storage (`durableObjectSql.ts`), and an R2-shaped blob store (`blobStore.ts`). Still to build:
-
-- A Worker entry, the Durable Object class, bindings, a wake-up alarm and a stack to deploy them.
-- Blobs: images and cached renders are SQL rows today, on every host. `BlobStore` is not wired in,
-  and a Durable Object's row limit is far below the 10 MB an image may have.
-- A rasterizer: resvg's native binary does not load in a Worker, so `Rasterizer` needs a WebAssembly
-  layer and a bundled font. The test provides a stand-in for it.
-- T3 sign-in, which relies on a loopback callback and a credentials file.
+[Manual Cloud](docs/CLOUD.md) (`apps/cloud`) runs the same handler, store and MCP endpoint in a Durable
+Object. Three ports differ: SQL over the object's storage (`durableObjectSql.ts`), image bytes in R2
+(`blobStore.ts`, `r2Blobs.ts`) where a local Manual keeps them in the row, and a rasterizer in
+WebAssembly. T3's sign-in, projects and wake-ups stay on the machine of the [connector](docs/CONNECTOR.md),
+which runs the same dispatcher over a local copy of the space's queue.
 
 ## Upgrading an existing install
 
@@ -610,8 +610,9 @@ server or a CLI command opens the database, so [back it up](#back-up-and-restore
 ## Develop
 
 Managed with [Vite+](https://viteplus.dev) (`vp`) and pnpm 12 (`devEngines`), with dependencies at exact
-versions from the catalog in `pnpm-workspace.yaml`. The root package is the server; future `apps/*` and
-`packages/*` packages join the workspace and extend `tsconfig.base.json`. The plugin (`plugin/`) stays a
+versions from the catalog in `pnpm-workspace.yaml`. The root package is the server,
+`apps/cloud` is Manual Cloud and `apps/connector` its connector; other `apps/*` and `packages/*` packages join the workspace and extend
+`tsconfig.base.json`. The plugin (`plugin/`) stays a
 separate pnpm project with its own lockfile.
 
 ```sh
@@ -634,7 +635,7 @@ pnpm plugin:check     # plugin typecheck, native build (JDK 21), tests, .snplg p
 Lint is [Oxlint](https://oxc.rs) through `effect-tsgo --tsrs-lint`, type-aware on tsrs, with the
 [anti-slop](https://github.com/K-Mistele/anti-slop) rules vendored in `tools/oxlint/anti-slop` (see its
 `UPSTREAM.md`; no rule calls the network). The Effect rule families cover the server, its tests and
-scripts, and every future `apps/*` and `packages/*`; the plugin and `tools/` get every other rule.
+scripts, and every `apps/*` and `packages/*`; the plugin and `tools/` get every other rule.
 
 ### The lint ratchet
 
@@ -672,7 +673,9 @@ pnpm test
 All tests use synthetic data in temporary directories and a local simulated
 T3 MCP server on 127.0.0.1 (OAuth sign-in included); no real T3, account,
 network service or device is touched. `pnpm test` never runs Docker or Alchemy's
-CLI; the container has its own [smoke test](#check-the-container-locally).
+CLI; the container has its own [smoke test](#check-the-container-locally). `pnpm ready` also runs
+Manual Cloud's and the connector's tests, which start the cloud's stack in `workerd` on loopback
+([docs/CLOUD.md](docs/CLOUD.md#develop)).
 
 - `test/flow.test.ts` — the end-to-end scenario: a hand-drawn "Locus"
   wireframe (real PNG) on a blank page starts a thread; the agent reads the
@@ -722,6 +725,16 @@ CLI; the container has its own [smoke test](#check-the-container-locally).
 - `test/cloudflare.test.ts` — the portable handler, store and MCP endpoint over
   Durable-Object-shaped storage, with another rasterizer than resvg and no other Node built-in than
   `node:crypto`; the R2-shaped blob store.
+- `test/r2Blobs.test.ts` — images in R2 with rows in SQLite when R2 fails: short blips, outages, lost
+  page images, refused notes, orphans, lost renders, and answers split by size.
+- `apps/cloud/test/` — Manual Cloud on `workerd`: two rounds with the official MCP client and a restart,
+  spaces and roles kept apart, 10 MiB images, retries, the operator's commands, drawing in bands, events for a subscribed MCP client.
+- `apps/connector/test/` — real spaces and gateway, the connector and a T3 with OAuth: 101 sessions after days
+  off, every answer lost in turn, kills and restarts, copies and old backups, recovery on a new machine,
+  changed destinations, another T3 with the same ids, reports that come late, projects that left, failed links,
+  isolation and leaks, the real command line, and one round on `workerd`.
+- `test/mcp-events.test.ts` — MCP events with the official SDK: negotiation, catching up after a disconnection
+  and a restart, paging, and who may not have them.
 - `test/http.test.ts` — request bodies over real sockets: 413 chunked or declared, bodies refused
   unread, a client that leaves, and backpressure.
 - `test/db.test.ts` — a database that cannot be set up or migrated is closed.

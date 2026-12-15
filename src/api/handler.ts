@@ -3,48 +3,53 @@
 // device routes (docs/PROTOCOL.md) and the MCP endpoint share one authentication model: a device
 // token for the tablet, an agent token for MCP clients. Agent-host credentials never reach here.
 
-import { Cause, Clock, Context, Effect, Layer, Option, Predicate, Ref, Schema } from "effect";
+import {
+  Clock,
+  Context,
+  Effect,
+  Layer,
+  Option,
+  Predicate,
+  Ref,
+  Result,
+  Schema,
+  Stream,
+} from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
+import { Blobs, uploadedImage, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
 import { Dispatcher } from "../core/dispatcher.ts";
-import { AppError, attempt, toAppError } from "../core/errors.ts";
-import { jsonText, parseJson } from "../core/json.ts";
-import { Repository, type Store, type UploadedImage } from "../core/store.ts";
+import { parseBody } from "../core/document.ts";
+import { AppError, attempt } from "../core/errors.ts";
+import { parseJson } from "../core/json.ts";
+import { Repository, type Store } from "../core/store.ts";
+import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
+import {
+  bearerToken,
+  emptyResponse,
+  errorResponse,
+  failWith,
+  jsonResponse,
+  NOSNIFF,
+  readBody,
+  readJson,
+  releaseUnread,
+  unreadable,
+} from "./web.ts";
 
 const IMMUTABLE = "private, max-age=31536000, immutable";
 
-const NOSNIFF = { "X-Content-Type-Options": "nosniff" } as const;
-
 const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u;
-
-const BEARER = /^Bearer\s+(\S+)$/iu;
 
 const PAIRING_WINDOW_MS = 10 * 60_000;
 
 const PAIRING_MAX_FAILURES = 10;
-
-const failWith = (status: number, code: string, message: string) =>
-  Effect.fail(new AppError({ status, code, message }));
-
-const jsonResponse = <A>(value: A, status = 200) =>
-  Effect.map(
-    jsonText(value),
-    (text) =>
-      new Response(text, {
-        status,
-        headers: {
-          ...NOSNIFF,
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      }),
-  );
 
 const bytesResponse = (bytes: Uint8Array, mime: string) =>
   new Response(bytes, {
@@ -56,103 +61,6 @@ const bytesResponse = (bytes: Uint8Array, mime: string) =>
       "Cache-Control": IMMUTABLE,
     },
   });
-
-const emptyResponse = (status: number) =>
-  new Response(undefined, { status, headers: { ...NOSNIFF, "Content-Length": "0" } });
-
-const tooLarge = (limit: number) =>
-  new AppError({ status: 413, code: "payload_too_large", message: `Body exceeds ${limit} bytes` });
-
-const unreadable = (cause: unknown) =>
-  new AppError({ status: 400, code: "bad_body", message: "Body could not be read", cause });
-
-/** Stops reading a body: what is left is drained or dropped by the platform. */
-const release = (source: { readonly cancel: () => Promise<void> }) =>
-  Effect.tryPromise({ try: () => source.cancel(), catch: unreadable }).pipe(Effect.ignore);
-
-/** Releases a body no one read, as when the request was refused before needing it. */
-const releaseUnread = (request: Request) =>
-  Option.fromNullOr(request.body).pipe(
-    Option.filter(() => !request.bodyUsed),
-    Option.match({ onNone: () => Effect.void, onSome: release }),
-  );
-
-/** What was read so far: the first `size` bytes of `buffer`, which may have room to spare. */
-interface Collected {
-  readonly buffer: Uint8Array;
-  readonly size: number;
-}
-
-/**
- * `sofar` followed by `chunk`, within `limit`. The room at least doubles when it runs out, so a
- * body costs time and memory in proportion to its size, however small its chunks are.
- */
-const extend = (sofar: Collected, chunk: Uint8Array, limit: number): Collected => {
-  const size = sofar.size + chunk.byteLength;
-
-  if (size <= sofar.buffer.byteLength) {
-    sofar.buffer.set(chunk, sofar.size);
-
-    return { buffer: sofar.buffer, size };
-  }
-
-  const buffer = new Uint8Array(Math.min(limit, Math.max(size, 2 * sofar.buffer.byteLength)));
-
-  buffer.set(sofar.buffer.subarray(0, sofar.size));
-  buffer.set(chunk, sofar.size);
-
-  return { buffer, size };
-};
-
-/** Reads the stream to its end, giving up (and releasing it) as soon as it exceeds `limit`. */
-const collect = (
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  limit: number,
-  sofar: Collected,
-): Effect.Effect<Uint8Array, AppError> =>
-  Effect.tryPromise({
-    try: () => reader.read(),
-    catch: unreadable,
-  }).pipe(
-    Effect.flatMap((next) => {
-      if (next.done) return Effect.succeed(sofar.buffer.subarray(0, sofar.size));
-
-      if (sofar.size + next.value.byteLength > limit) {
-        return Effect.andThen(release(reader), Effect.fail(tooLarge(limit)));
-      }
-
-      return collect(reader, limit, extend(sofar, next.value, limit));
-    }),
-  );
-
-/** The request body, at most `limit` bytes (413 beyond, whether declared or streamed). */
-const readBody = (request: Request, limit: number) => {
-  const declared = Option.fromNullOr(request.headers.get("content-length")).pipe(
-    Option.map(Number),
-    Option.getOrElse(() => 0),
-  );
-
-  return Option.fromNullOr(request.body).pipe(
-    Option.match({
-      onNone: () => Effect.succeed(new Uint8Array(0)),
-      onSome: (body) =>
-        declared > limit
-          ? Effect.andThen(release(body), Effect.fail(tooLarge(limit)))
-          : collect(body.getReader(), limit, { buffer: new Uint8Array(0), size: 0 }),
-    }),
-  );
-};
-
-const textOf = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
-
-const readJson = (request: Request, limit: number) =>
-  Effect.flatMap(readBody(request, limit), (bytes) => parseJson(textOf(bytes)));
-
-const bearerToken = (request: Request) =>
-  Option.fromNullOr(request.headers.get("authorization")).pipe(
-    Option.flatMap(Str.match(BEARER)),
-    Option.flatMap((match) => Arr.get(match, 1)),
-  );
 
 const authenticate = (store: Store, request: Request, kind: "device" | "agent") =>
   Effect.gen(function* () {
@@ -197,7 +105,7 @@ const imagePart = (form: FormData, name: string) =>
       return yield* failWith(415, "unsupported_image", `"${name}" must be a PNG image`);
     }
 
-    return Option.some<UploadedImage>({ bytes, ...info.value });
+    return Option.some(uploadedImage({ bytes, ...info.value }));
   });
 
 const inkPart = (form: FormData) =>
@@ -259,11 +167,35 @@ const metaOf = (form: FormData) =>
 
 interface Services {
   readonly store: Store;
+  readonly blobs: (typeof Blobs)["Service"];
   readonly dispatcher: (typeof Dispatcher)["Service"];
   readonly mcp: (typeof McpEndpoint)["Service"];
+  readonly inbox: (typeof Inbox)["Service"];
   readonly rasterizer: (typeof Rasterizer)["Service"];
   readonly config: (typeof ManualConfig)["Service"];
 }
+
+/** A note as it was uploaded. */
+type PromptUpload = Omit<Parameters<Store["createPrompt"]>[0], "image" | "page"> & {
+  readonly image: UploadedImage;
+  readonly page: Option.Option<UploadedImage>;
+};
+
+/**
+ * Stores a note once: a retry is answered from its row, before any bytes are written again. The
+ * images are staged first and the row commits them; whatever ends without a row leaves nothing.
+ */
+const storePrompt = ({ blobs, store }: Services, upload: PromptUpload) =>
+  Effect.gen(function* () {
+    const replayed = yield* attempt(() => Option.fromUndefinedOr(store.replayedPrompt(upload)));
+
+    if (Option.isSome(replayed)) return replayed.value;
+
+    const image = yield* blobs.stage(upload.image);
+    const page = yield* Effect.transposeOption(Option.map(upload.page, blobs.stage));
+
+    return yield* attempt(() => store.createPrompt({ ...upload, image, page }));
+  }).pipe(Effect.scoped);
 
 const createPrompt = (services: Services, request: Request, deviceId: string) =>
   Effect.gen(function* () {
@@ -292,15 +224,15 @@ const createPrompt = (services: Services, request: Request, deviceId: string) =>
 
     const page = yield* imagePart(form, "page");
 
-    const result = yield* attempt(() =>
-      services.store.createPrompt({
-        deviceId,
-        meta,
-        ink: Option.getOrNull(ink),
-        image: image.value,
-        page: Option.getOrNull(page),
-      }),
-    );
+    const result = yield* storePrompt(services, {
+      deviceId,
+      meta,
+      ink,
+      image: image.value,
+      page,
+    });
+
+    if (!result.replayed) yield* services.inbox.changed;
 
     if (result.wakeScheduled) yield* services.dispatcher.kick;
 
@@ -310,37 +242,85 @@ const createPrompt = (services: Services, request: Request, deviceId: string) =>
     );
   });
 
-const sectionPng = (services: Services, target: readonly [string, number, string]) =>
-  Effect.gen(function* () {
-    const [documentId, revision, sectionId] = target;
-    const { store } = services;
+/** The stored image as a response, 404 when its bytes are gone. */
+const storedImage = ({ blobs }: Services, blob: StoredBlob) =>
+  Effect.flatMap(
+    blobs.load(blob),
+    Option.match({
+      onNone: () => failWith(404, "not_found", "Image not found"),
+      onSome: (bytes) => Effect.succeed(bytesResponse(bytes, blob.mime)),
+    }),
+  );
 
-    const cached = yield* attempt(() =>
-      Option.fromNullishOr(store.getRender(documentId, revision, sectionId)),
+/** The bytes of every stored image a section embeds, by annotation. */
+const embeddedImages = ({ blobs, store }: Services, body: string, sessionId: string) =>
+  Effect.gen(function* () {
+    const ids = Arr.filterMap(parseBody(body), (block) =>
+      block.type === "image" ? Result.succeed(block.annotationId) : Result.failVoid,
     );
 
-    if (Option.isSome(cached)) return bytesResponse(cached.value.bytes, "image/png");
+    const images = yield* Effect.forEach(
+      Arr.dedupe(ids),
+      (id) =>
+        Effect.gen(function* () {
+          const row = yield* attempt(() =>
+            Option.fromUndefinedOr(store.annotationImage(id, sessionId)),
+          );
+
+          const bytes = yield* Effect.transposeOption(Option.map(row, blobs.load));
+
+          return [id, Option.flatten(bytes)] as const;
+        }),
+      { concurrency: 1 },
+    );
+
+    return new Map(images);
+  });
+
+const cacheRender = ({ blobs, store }: Services, target: SectionTarget, png: Uint8Array) =>
+  Option.match(pngInfo(png), {
+    onNone: () => Effect.void,
+    onSome: (info) =>
+      blobs.stage(uploadedImage({ bytes: png, ...info })).pipe(
+        Effect.flatMap((blob) => attempt(() => store.putRender(...target, blob))),
+        Effect.scoped,
+        // The render is already made: without its cache the next request draws it again.
+        Effect.catch((error) => Effect.logWarning("manual: render not cached", error)),
+      ),
+  });
+
+type SectionTarget = readonly [documentId: string, revision: number, sectionId: string];
+
+const sectionPng = (services: Services, target: SectionTarget) =>
+  Effect.gen(function* () {
+    const [documentId, revision, sectionId] = target;
+    const { blobs, store } = services;
+
+    const row = yield* attempt(() => Option.fromUndefinedOr(store.getRender(...target)));
+
+    const cached = yield* Effect.transposeOption(Option.map(row, blobs.load)).pipe(
+      Effect.map(Option.flatten),
+    );
+
+    if (Option.isSome(cached)) return bytesResponse(cached.value, "image/png");
 
     const { doc, source } = yield* attempt(() => store.requireRevision(documentId, revision));
     const section = Arr.findFirst(source.sections, (candidate) => candidate.id === sectionId);
 
     if (Option.isNone(section)) return yield* failWith(404, "not_found", "Section not found");
 
+    const images = yield* embeddedImages(services, section.value.body, doc.session_id);
+
     const png = yield* services.rasterizer.sectionPng({
       docTitle: source.title,
       documentId: doc.id,
       revision,
       section: section.value,
-      annotationImage: (id) => store.annotationPng(id, doc.session_id),
+      annotationImage: (id) =>
+        Option.fromUndefinedOr(images.get(id)).pipe(Option.flatten, Option.getOrNull),
     });
 
-    const info = pngInfo(png);
-
-    if (Option.isSome(info)) {
-      const rendered = { bytes: png, ...info.value };
-
-      yield* attempt(() => store.putRender(documentId, revision, sectionId, rendered));
-    }
+    yield* cacheRender(services, target, png);
 
     return bytesResponse(png, "image/png");
   });
@@ -411,8 +391,104 @@ const pair = (store: Store, guard: PairingGuard, request: Request) =>
     );
   });
 
+/** The agent behind an MCP request, whose page (if a browser sent it) may call this service. */
+const admittedAgent = (services: Services, request: Request) => {
+  const origin = Option.fromNullOr(request.headers.get("origin"));
+
+  const allowed = Option.match(origin, {
+    onNone: () => true,
+    onSome: (value) =>
+      Option.contains(services.config.publicBaseUrl, value) || LOOPBACK_ORIGIN.test(value),
+  });
+
+  return allowed
+    ? authenticate(services.store, request, "agent")
+    : failWith(403, "origin_not_allowed", "Origin not allowed");
+};
+
+/** A client opts in to events with this header on every request: `Manual-Events: inbox`. */
+const wantsEvents = (request: Request) => request.headers.get("manual-events") === "inbox";
+
+const SESSION_HEADER = "mcp-session-id";
+
+const Initialize = Schema.Struct({ method: Schema.Literal("initialize") });
+
+/** What an SSE stream resumes from: the id of the last event received, when it is one of ours. */
+const lastEvent = (request: Request) =>
+  Option.fromNullOr(request.headers.get("last-event-id")).pipe(
+    Option.flatMap(Str.match(/^\d{1,15}$/u)),
+    Option.match({ onNone: () => 0, onSome: ([id]) => Number(id) }),
+  );
+
+/** The MCP endpoint with a session, for a client that asked for events. */
+const eventfulMcp = (services: Services, request: Request) =>
+  Effect.gen(function* () {
+    const { inbox } = services;
+    const agentId = yield* admittedAgent(services, request);
+    const named = Option.fromNullOr(request.headers.get(SESSION_HEADER));
+
+    const session = Effect.gen(function* () {
+      if (Option.isNone(named)) {
+        return yield* failWith(
+          400,
+          "session_required",
+          "Initialize first, then send Mcp-Session-Id",
+        );
+      }
+
+      const known = yield* inbox.resume(agentId, named.value);
+
+      return known
+        ? named.value
+        : yield* failWith(404, "session_not_found", "No such session: initialize again");
+    });
+
+    const rpc = Effect.gen(function* () {
+      const body = yield* readJson(request, LIMITS.jsonBytes);
+      const starting = Schema.is(Initialize)(body);
+      const id = yield* starting ? inbox.start(agentId) : session;
+      const answer = yield* services.mcp.handle({ agentId, body, session: id });
+
+      const response = yield* Option.match(answer, {
+        onNone: () => Effect.succeed(emptyResponse(202)),
+        onSome: (value) => jsonResponse(value),
+      });
+
+      if (starting) response.headers.set(SESSION_HEADER, id);
+
+      return response;
+    });
+
+    const stream = Effect.gen(function* () {
+      const id = yield* session;
+
+      const body = yield* Stream.toReadableStreamEffect(
+        inbox.stream(agentId, id, lastEvent(request)),
+      );
+
+      return new Response(body, {
+        headers: { ...NOSNIFF, "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+      });
+    });
+
+    switch (request.method) {
+      case "POST":
+        return yield* rpc;
+      case "GET":
+        return yield* stream;
+      case "DELETE":
+        yield* Effect.flatMap(session, inbox.end);
+
+        return emptyResponse(204);
+      default:
+        return yield* failWith(405, "method_not_allowed", "Use POST, GET or DELETE");
+    }
+  });
+
 const mcp = (services: Services, request: Request) =>
   Effect.gen(function* () {
+    if (wantsEvents(request)) return yield* eventfulMcp(services, request);
+
     if (request.method !== "POST") {
       const response = yield* jsonResponse(
         { error: { code: "method_not_allowed", message: "Use POST" } },
@@ -424,17 +500,7 @@ const mcp = (services: Services, request: Request) =>
       return response;
     }
 
-    const origin = Option.fromNullOr(request.headers.get("origin"));
-
-    const allowed = Option.match(origin, {
-      onNone: () => true,
-      onSome: (value) =>
-        Option.contains(services.config.publicBaseUrl, value) || LOOPBACK_ORIGIN.test(value),
-    });
-
-    if (!allowed) return yield* failWith(403, "origin_not_allowed", "Origin not allowed");
-
-    const agentId = yield* authenticate(services.store, request, "agent");
+    const agentId = yield* admittedAgent(services, request);
     const body = yield* readJson(request, LIMITS.jsonBytes);
     const response = yield* services.mcp.handle({ agentId, body });
 
@@ -468,9 +534,9 @@ const deviceReads = (services: Services, url: URL) => {
     [
       DeviceRoute.promptImage,
       ([id = "", which = ""]: ReadonlyArray<string>) =>
-        Effect.map(
+        Effect.flatMap(
           attempt(() => store.promptImage(id, which === "page" ? "page" : "image")),
-          (blob) => bytesResponse(blob.bytes, blob.mime),
+          (blob) => storedImage(services, blob),
         ),
     ],
     [
@@ -553,28 +619,6 @@ const device = (services: Services, request: Request, url: URL) =>
     return yield* read(groups);
   });
 
-const errorResponse = (cause: Cause.Cause<AppError>, request: Request) => {
-  const error = cause.pipe(Cause.squash, toAppError);
-  const internal = error.status >= 500;
-
-  const logged = internal
-    ? Effect.logError("manual: request failed", request.method, request.url, cause)
-    : Effect.void;
-
-  const body = {
-    error: {
-      code: error.code,
-      message: error.message,
-      details: internal ? undefined : error.details,
-    },
-  };
-
-  return logged.pipe(
-    Effect.andThen(jsonResponse(body, error.status)),
-    Effect.orElseSucceed(() => emptyResponse(500)),
-  );
-};
-
 export class ManualApi extends Context.Service<
   ManualApi,
   {
@@ -585,8 +629,10 @@ export class ManualApi extends Context.Service<
   make: Effect.gen(function* () {
     const services: Services = {
       store: yield* Repository,
+      blobs: yield* Blobs,
       dispatcher: yield* Dispatcher,
       mcp: yield* McpEndpoint,
+      inbox: yield* Inbox,
       rasterizer: yield* Rasterizer,
       config: yield* ManualConfig,
     };

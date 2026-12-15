@@ -17,7 +17,7 @@ import {
   type WakeHost,
 } from "../core/host.ts";
 import { recoverWith } from "../core/dispatcher.ts";
-import type { Store } from "../core/store.ts";
+import type { WakeQueuePort } from "../core/wakeQueue.ts";
 import { loadT3Credential, OPERATE_SCOPE, T3AuthRequired, type T3Credential } from "./auth.ts";
 
 export { HostError, type HostThread, type HostThreadState };
@@ -903,7 +903,7 @@ export const agentHostLayer = (host: AgentHost) => {
 
 /** `manual recover` over an adapter: see `recoverWith`. */
 export const recoverSession = (
-  store: Store,
+  store: WakeQueuePort,
   host: AgentHost,
   input: { readonly sessionId: string; readonly threadId: Option.Option<string> },
 ) => recoverWith(store, portsOf(host), input.sessionId, input.threadId);

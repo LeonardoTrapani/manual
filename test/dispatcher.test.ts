@@ -8,7 +8,7 @@ import { ManualConfig, type ServiceConfig } from "../src/core/config.ts";
 import { Dispatcher, DispatchSettings } from "../src/core/dispatcher.ts";
 import { HostError, NoHost, ThreadWaker, type WakeHost } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
-import { durableObjectStorage, pngOfSize } from "./fixtures/memory.ts";
+import { durableObjectStorage, inlineImage, pngOfSize } from "./fixtures/memory.ts";
 
 /**
  * The dispatcher on a virtual clock: paced passes, exponential retries, and concurrent requests
@@ -62,9 +62,9 @@ const writeNote = (clientId: string) =>
         target: { pageKey: `pk_${clientId}`, projectKey: "locus" },
         page: { fileKind: "NOTE", page: 0 },
       },
-      ink: null,
-      image: { bytes: pngOfSize(64), width: 512, height: 512 },
-      page: null,
+      ink: Option.none(),
+      image: inlineImage(pngOfSize(64)),
+      page: Option.none(),
     });
   });
 

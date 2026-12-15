@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Context, Effect, FiberSet, Layer } from "effect";
+import { Context, Effect, FiberSet, Layer, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { ManualApi } from "./api/handler.ts";
@@ -78,9 +78,40 @@ const write = (res: ServerResponse, response: Response, body: Uint8Array) => {
   res.end(body);
 };
 
+/** Sends an event stream as it is produced, until either side ends it. */
+const pump = (res: ServerResponse, response: Response, body: ReadableStream<Uint8Array>) => {
+  const closed = Effect.callback<void>((resume) => {
+    res.once("close", () => resume(Effect.void));
+  });
+
+  const sent = Stream.fromReadableStream({ evaluate: () => body, onError: toAppError }).pipe(
+    Stream.runForEach((chunk) =>
+      Effect.sync(() => {
+        res.write(chunk);
+      }),
+    ),
+    Effect.andThen(Effect.sync(() => res.end())),
+  );
+
+  return Effect.sync(() => {
+    response.headers.forEach((value, name) => {
+      res.setHeader(name, value);
+    });
+
+    res.writeHead(response.status);
+  }).pipe(Effect.andThen(Effect.raceFirst(sent, closed)));
+};
+
+const isEventStream = (response: Response) =>
+  response.headers.get("content-type") === "text/event-stream";
+
 const reply = (api: (typeof ManualApi)["Service"], req: IncomingMessage, res: ServerResponse) =>
   Effect.gen(function* () {
     const response = yield* api.handle(toRequest(req));
+
+    if (isEventStream(response) && response.body !== null) {
+      return yield* pump(res, response, response.body);
+    }
 
     const body = yield* Effect.tryPromise({
       try: () => response.arrayBuffer(),

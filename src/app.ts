@@ -4,6 +4,7 @@ import * as Str from "effect/String";
 
 import { ServiceLayer } from "./api/layer.ts";
 import { serviceConfig, type AppConfig } from "./config.ts";
+import { Blobs } from "./core/blobs.ts";
 import { ManualConfig } from "./core/config.ts";
 import { Database } from "./core/db.ts";
 import { DispatchSettings, Dispatcher } from "./core/dispatcher.ts";
@@ -38,6 +39,7 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     Layer.succeed(ManualConfig, serviceConfig(config)),
     Layer.succeed(DispatchSettings, settingsOf(config)),
     nodeDatabaseLayer(config.dataDir),
+    Blobs.inlineLayer,
   );
 
   const layer = NodeRequests.layer.pipe(
