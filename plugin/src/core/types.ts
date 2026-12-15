@@ -96,6 +96,12 @@ export interface SectionView {
   id: string;
   title: string;
   body: string;
+  figure?: {
+    width: number;
+    height: number;
+    caption?: string;
+    shapes: unknown[];
+  } | null;
   png: string;
   annotations: PromptRecord[];
 }
@@ -181,6 +187,8 @@ export interface OutboxItem {
   imageAbsPath: string;
   pageRelPath?: string;
   pageAbsPath?: string;
+  inkRelPath?: string;
+  /** Legacy inline ink JSON (kept optional only for migrating pre-existing state). */
   inkJson?: string;
   createdAt: string;
   attempts: number;
@@ -199,6 +207,7 @@ export interface CachedImageInfo {
 export interface PersistedState {
   version: 1;
   auth: AuthState | null;
+  lastAccount?: { origin: string; deviceId: string } | null;
   bindings: Record<string, PageBinding>;
   recentNotes: RecentNoteEntry[];
   outbox: OutboxItem[];
@@ -334,6 +343,7 @@ export interface SupernoteHostBridge {
   closePluginView(): Promise<boolean>;
   getCurrentFilePath(): Promise<SdkApiResponse<string>>;
   getCurrentPageNum(): Promise<SdkApiResponse<number>>;
+  getNoteTotalPageNum(notePath: string): Promise<SdkApiResponse<number>>;
   getPageSize(notePath: string, page: number): Promise<SdkApiResponse<{ width: number; height: number }>>;
   saveCurrentNote(): Promise<SdkApiResponse<boolean>>;
   generateNotePng(params: {

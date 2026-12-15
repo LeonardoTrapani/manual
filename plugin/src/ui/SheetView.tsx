@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { describePromptStatusIt, type ControllerSnapshot } from '../core/controller';
+import {
+  describePromptStatusIt,
+  selectSectionInkPath,
+  selectSectionPrompts,
+  type ControllerSnapshot,
+} from '../core/controller';
 import { EINK, sharedStyles } from './theme';
 
 type PreviewTab = 'latest' | 'previous' | 'ink' | 'history';
@@ -59,29 +64,21 @@ export function SheetView({
   const latestCachedImg = currentSection ? snap.cachedSectionPngs[currentSection.png] : undefined;
   const prevCachedImg = previousSection ? snap.cachedSectionPngs[previousSection.png] : undefined;
 
-  const sectionPrompts = useMemo(() => {
-    if (!currentSection) {
-      return snap.activePrompts.slice(0, 5);
-    }
-    if (currentSection.annotations.length > 0) {
-      return currentSection.annotations;
-    }
-    return snap.activePrompts.filter(
-      (p) => p.sectionId === currentSection.id || p.documentId === latestRevision?.documentId,
-    );
-  }, [currentSection, latestRevision?.documentId, snap.activePrompts]);
+  const sectionPrompts = useMemo(
+    () => selectSectionPrompts(latestRevision, currentSection, snap.activePrompts),
+    [currentSection, latestRevision, snap.activePrompts],
+  );
 
-  const latestInkPath = useMemo(() => {
-    for (const p of sectionPrompts) {
-      const localPath = snap.cachedPromptImages[p.id];
-      if (localPath) return localPath;
-    }
-    for (const p of snap.activePrompts) {
-      const localPath = snap.cachedPromptImages[p.id];
-      if (localPath) return localPath;
-    }
-    return null;
-  }, [sectionPrompts, snap.activePrompts, snap.cachedPromptImages]);
+  const latestInkPath = useMemo(
+    () =>
+      selectSectionInkPath(
+        latestRevision,
+        currentSection,
+        snap.activePrompts,
+        snap.cachedPromptImages,
+      ),
+    [currentSection, latestRevision, snap.activePrompts, snap.cachedPromptImages],
+  );
 
   const hasNewerRevision =
     Boolean(binding?.revision && latestRevision && latestRevision.revision > binding.revision);
@@ -255,7 +252,11 @@ export function SheetView({
               </View>
             ) : (
               <View style={sharedStyles.subtleCard}>
-                <Text style={sharedStyles.bodyText}>{currentSection.body}</Text>
+                <Text style={sharedStyles.bodyText}>
+                  {currentSection.body ||
+                    currentSection.figure?.caption ||
+                    'Sezione grafica (anteprima PNG non ancora in cache).'}
+                </Text>
               </View>
             )
           ) : null}
@@ -271,7 +272,11 @@ export function SheetView({
               </View>
             ) : previousSection ? (
               <View style={sharedStyles.subtleCard}>
-                <Text style={sharedStyles.bodyText}>{previousSection.body}</Text>
+                <Text style={sharedStyles.bodyText}>
+                  {previousSection.body ||
+                    previousSection.figure?.caption ||
+                    'Sezione grafica (anteprima PNG non ancora in cache).'}
+                </Text>
               </View>
             ) : (
               <Text style={sharedStyles.mutedText}>

@@ -65,6 +65,24 @@ export function SettingsView({
     }
   };
 
+  const handleUnpair = async () => {
+    setLocalError(null);
+    try {
+      await onUnpair();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Dissociazione non riuscita');
+    }
+  };
+
+  const handleRequestPermission = async (perm: string, rationale: string) => {
+    setLocalError(null);
+    try {
+      await onRequestPermission(perm, rationale);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Richiesta permesso non riuscita');
+    }
+  };
+
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
       {snap.auth ? (
@@ -79,7 +97,7 @@ export function SettingsView({
             {snap.auth.revoked ? 'Revocato (riassocia)' : 'Attivo'}
           </Text>
           <View style={styles.spacer} />
-          <Pressable style={sharedStyles.secondaryBtn} onPress={onUnpair}>
+          <Pressable style={sharedStyles.secondaryBtn} onPress={handleUnpair}>
             <Text style={sharedStyles.secondaryBtnText}>Dissocia dispositivo</Text>
           </Pressable>
         </View>
@@ -178,7 +196,7 @@ export function SettingsView({
             </View>
             <Pressable
               style={sharedStyles.secondaryBtn}
-              onPress={() => onRequestPermission(item.key, item.rationale)}
+              onPress={() => handleRequestPermission(item.key, item.rationale)}
             >
               <Text style={sharedStyles.secondaryBtnText}>Richiedi</Text>
             </Pressable>

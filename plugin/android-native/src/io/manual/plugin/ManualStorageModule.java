@@ -22,13 +22,13 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -78,12 +78,13 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
             @Override
             public void run() {
                 try {
-                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
                     if (!target.exists() || !target.isFile()) {
                         promise.resolve(null);
                         return;
                     }
-                    byte[] bytes = readAllBytes(target, 4 * 1024 * 1024);
+                    byte[] bytes = readAllBytes(target, PathGuard.MAX_PRIVATE_TEXT_BYTES);
                     promise.resolve(new String(bytes, UTF8));
                 } catch (Throwable t) {
                     promise.reject("READ_ERROR", safeMessage(t));
@@ -103,9 +104,18 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
             @Override
             public void run() {
                 try {
-                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
-                    ensurePrivateParent(target);
-                    writeAtomic(target, (content == null ? "" : content).getBytes(UTF8), true);
+                    byte[] bytes = (content == null ? "" : content).getBytes(UTF8);
+                    if (bytes.length > PathGuard.MAX_PRIVATE_TEXT_BYTES) {
+                        promise.reject(
+                            "WRITE_TOO_LARGE",
+                            "Private text exceeds maximum allowed size (" + PathGuard.MAX_PRIVATE_TEXT_BYTES + " bytes)"
+                        );
+                        return;
+                    }
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
+                    ensurePrivateParent(trustedRoot, target);
+                    PathGuard.writeAtomic(target, bytes, true);
                     promise.resolve(true);
                 } catch (Throwable t) {
                     promise.reject("WRITE_ERROR", safeMessage(t));
@@ -120,7 +130,8 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
             @Override
             public void run() {
                 try {
-                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
                     if (!target.exists()) {
                         promise.resolve(true);
                         return;
@@ -144,19 +155,20 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
             @Override
             public void run() {
                 try {
-                    if (srcAbsPath == null || srcAbsPath.isEmpty()) {
-                        promise.reject("COPY_ERROR", "Source path is empty");
-                        return;
-                    }
-                    File src = new File(srcAbsPath).getCanonicalFile();
+                    File src = PathGuard.resolveTrustedSourceFile(getTrustedSourceRoots(), srcAbsPath);
                     if (!src.exists() || !src.isFile()) {
                         promise.reject("FILE_NOT_FOUND", "Source file does not exist");
                         return;
                     }
-                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
-                    ensurePrivateParent(target);
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
+                    ensurePrivateParent(trustedRoot, target);
                     byte[] bytes = readAllBytes(src, MAX_DOWNLOAD_BYTES);
-                    writeAtomic(target, bytes, true);
+                    if (!OriginGuard.isPng(bytes)) {
+                        promise.reject("INVALID_PNG", "Source file is not a valid PNG");
+                        return;
+                    }
+                    PathGuard.writeAtomic(target, bytes, true);
 
                     WritableMap out = Arguments.createMap();
                     out.putString("path", target.getAbsolutePath());
@@ -183,7 +195,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                         promise.resolve(out);
                         return;
                     }
-                    File f = new File(absPath);
+                    File f = PathGuard.resolveTrustedSourceFile(getTrustedSourceRoots(), absPath);
                     if (!f.exists() || !f.isFile()) {
                         out.putBoolean("exists", false);
                         out.putDouble("byteLength", 0);
@@ -225,8 +237,9 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                 HttpURLConnection conn = null;
                 try {
                     URI uri = OriginGuard.validatePinnedHttpsUrl(urlStr, expectedOrigin);
-                    File target = PathGuard.resolvePrivateFile(rootDir, relPath);
-                    ensurePrivateParent(target);
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File target = PathGuard.resolveTrustedPrivateFile(trustedRoot, rootDir, relPath);
+                    ensurePrivateParent(trustedRoot, target);
 
                     conn = (HttpURLConnection) uri.toURL().openConnection();
                     conn.setInstanceFollowRedirects(false);
@@ -254,7 +267,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                         promise.reject("INVALID_PNG", "Downloaded payload is not a valid PNG");
                         return;
                     }
-                    writeAtomic(target, bytes, true);
+                    PathGuard.writeAtomic(target, bytes, true);
 
                     WritableMap out = Arguments.createMap();
                     out.putString("path", target.getAbsolutePath());
@@ -327,10 +340,20 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                         promise.reject("INVALID_SIZE", "Page dimensions must be positive");
                         return;
                     }
-                    File outFile = PathGuard.resolvePrivateFile(outRootDir, outRelPath);
-                    ensurePrivateParent(outFile);
+                    File srcFile = PathGuard.resolveTrustedSourceFile(getTrustedSourceRoots(), basePngPath);
+                    if (!srcFile.exists() || !srcFile.isFile()) {
+                        promise.reject("FILE_NOT_FOUND", "Base DOC PNG does not exist");
+                        return;
+                    }
+                    if (!OriginGuard.isPng(readHeader(srcFile, 32))) {
+                        promise.reject("INVALID_PNG", "Base DOC file is not a valid PNG");
+                        return;
+                    }
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File outFile = PathGuard.resolveTrustedPrivateFile(trustedRoot, outRootDir, outRelPath);
+                    ensurePrivateParent(trustedRoot, outFile);
 
-                    decoded = BitmapFactory.decodeFile(basePngPath);
+                    decoded = BitmapFactory.decodeFile(srcFile.getAbsolutePath());
                     if (decoded == null) {
                         promise.reject("DECODE_ERROR", "Unable to decode base DOC PNG");
                         return;
@@ -381,7 +404,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                     }
 
                     byte[] pngBytes = encodeBitmapPng(mutable);
-                    writeAtomic(outFile, pngBytes, true);
+                    PathGuard.writeAtomic(outFile, pngBytes, true);
 
                     WritableMap out = Arguments.createMap();
                     out.putString("path", outFile.getAbsolutePath());
@@ -438,7 +461,21 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                         promise.reject("INVALID_SIZE", "Target tile size must be positive");
                         return;
                     }
-                    src = BitmapFactory.decodeFile(srcPngPath);
+                    File trustedRoot = getTrustedPrivateRoot();
+                    File trustedExtRoot = getTrustedExternalRoot();
+                    File srcFile = PathGuard.resolveTrustedSourceFile(
+                        Collections.singletonList(trustedRoot),
+                        srcPngPath
+                    );
+                    if (!srcFile.exists() || !srcFile.isFile()) {
+                        promise.reject("FILE_NOT_FOUND", "Section PNG does not exist");
+                        return;
+                    }
+                    if (!OriginGuard.isPng(readHeader(srcFile, 32))) {
+                        promise.reject("INVALID_PNG", "Section file is not a valid PNG");
+                        return;
+                    }
+                    src = BitmapFactory.decodeFile(srcFile.getAbsolutePath());
                     if (src == null) {
                         promise.reject("DECODE_ERROR", "Unable to decode section PNG");
                         return;
@@ -468,7 +505,8 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                                 canvas.drawBitmap(scaled, srcRect, dstRect, null);
                             }
                             String relName = baseRelPrefix + "_p" + pageIdx + ".png";
-                            File outFile = PathGuard.resolvePublicWorkspaceFile(
+                            File outFile = PathGuard.resolveTrustedPublicWorkspaceFile(
+                                trustedExtRoot,
                                 externalRoot,
                                 "MyStyle/Manual",
                                 relName
@@ -478,7 +516,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                                 parent.mkdirs();
                             }
                             byte[] pngBytes = encodeBitmapPng(tile);
-                            writeAtomic(outFile, pngBytes, false);
+                            PathGuard.writeAtomic(outFile, pngBytes, false);
                             tilePaths.add(outFile.getAbsolutePath());
                         } finally {
                             tile.recycle();
@@ -516,52 +554,55 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
         });
     }
 
-    private static void ensurePrivateParent(File target) throws IOException {
+    private File getTrustedPrivateRoot() throws IOException {
+        File filesDir = getReactApplicationContext().getFilesDir();
+        if (filesDir == null) {
+            throw new SecurityException("Application private files directory unavailable");
+        }
+        return new File(filesDir, "manual_plugin").getCanonicalFile();
+    }
+
+    private List<File> getTrustedSourceRoots() throws IOException {
+        ReactApplicationContext ctx = getReactApplicationContext();
+        List<File> roots = new ArrayList<File>();
+        roots.add(getTrustedPrivateRoot());
+        File cacheDir = ctx.getCacheDir();
+        if (cacheDir != null) {
+            roots.add(cacheDir.getCanonicalFile());
+        }
+        File extCacheDir = ctx.getExternalCacheDir();
+        if (extCacheDir != null) {
+            roots.add(extCacheDir.getCanonicalFile());
+        }
+        File extFilesDir = ctx.getExternalFilesDir(null);
+        if (extFilesDir != null) {
+            roots.add(extFilesDir.getCanonicalFile());
+        }
+        return roots;
+    }
+
+    private File getTrustedExternalRoot() throws IOException {
+        File extDir = Environment.getExternalStorageDirectory();
+        if (extDir == null) {
+            extDir = new File("/storage/emulated/0");
+        }
+        return extDir.getCanonicalFile();
+    }
+
+    private static void ensurePrivateParent(File trustedRoot, File target) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) {
             if (!parent.mkdirs() && !parent.exists()) {
                 throw new IOException("Unable to create parent directory");
             }
-            PathGuard.lockDownPrivateDir(parent);
         }
-    }
-
-    private static void writeAtomic(File target, byte[] data, boolean lockDown) throws IOException {
-        File tmp = new File(target.getParentFile(), target.getName() + ".tmp." + System.nanoTime());
-        FileOutputStream fos = null;
-        try {
-            fos = new FileOutputStream(tmp);
-            fos.write(data);
-            fos.flush();
-            try {
-                fos.getFD().sync();
-            } catch (IOException ignored) {
-                // Best-effort fsync on filesystems that support it.
+        File cur = parent;
+        while (cur != null) {
+            PathGuard.lockDownPrivateDir(cur);
+            if (cur.equals(trustedRoot)) {
+                break;
             }
-            fos.close();
-            fos = null;
-            if (lockDown) {
-                PathGuard.lockDownPrivateFile(tmp);
-            }
-            if (target.exists() && !target.delete()) {
-                throw new IOException("Unable to replace target file");
-            }
-            if (!tmp.renameTo(target)) {
-                throw new IOException("Atomic rename failed");
-            }
-            if (lockDown) {
-                PathGuard.lockDownPrivateFile(target);
-            }
-        } finally {
-            if (fos != null) {
-                try {
-                    fos.close();
-                } catch (IOException ignored) {
-                }
-            }
-            if (tmp.exists()) {
-                tmp.delete();
-            }
+            cur = cur.getParentFile();
         }
     }
 

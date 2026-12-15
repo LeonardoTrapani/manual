@@ -84,8 +84,12 @@ function App(): React.JSX.Element {
       }
     };
 
+    const reportError = (err: unknown, fallback: string) => {
+      controller.setErrorBanner(err instanceof Error && err.message ? err.message : fallback);
+    };
+
     const detachQueue = hostActionQueue.attach((action) => {
-      handleAction(action).catch(() => {});
+      handleAction(action).catch((err) => reportError(err, 'Errore durante l’azione richiesta.'));
     });
 
     (async () => {
@@ -93,7 +97,7 @@ function App(): React.JSX.Element {
       setPermissions(await controller.checkPermissions());
       await controller.refreshActivePage();
       await controller.pollOnce();
-    })().catch(() => {});
+    })().catch((err) => reportError(err, 'Impossibile inizializzare il plugin Manual.'));
 
     return () => {
       detachQueue();
@@ -107,7 +111,11 @@ function App(): React.JSX.Element {
       return;
     }
     const timer = setInterval(() => {
-      controller.pollOnce().catch(() => {});
+      controller.pollOnce().catch((err) => {
+        controller.setErrorBanner(
+          err instanceof Error && err.message ? err.message : 'Errore durante la sincronizzazione.',
+        );
+      });
     }, FOREGROUND_POLL_MS);
     return () => clearInterval(timer);
   }, [controller, isForeground, snap.auth]);
@@ -118,9 +126,15 @@ function App(): React.JSX.Element {
   };
 
   const handleManualRefresh = async () => {
-    await controller.refreshActivePage();
-    await controller.pollOnce();
-    setPermissions(await controller.checkPermissions());
+    try {
+      await controller.refreshActivePage();
+      await controller.pollOnce();
+      setPermissions(await controller.checkPermissions());
+    } catch (err) {
+      controller.setErrorBanner(
+        err instanceof Error && err.message ? err.message : 'Impossibile aggiornare lo stato.',
+      );
+    }
   };
 
   return (
@@ -181,11 +195,20 @@ function App(): React.JSX.Element {
           <SheetView
             snap={snap}
             onSendPage={() => {
-              controller.sendGesture('page').catch(() => {});
+              controller.sendGesture('page').catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Invio pagina non riuscito.',
+                );
+              });
             }}
             onSelectProject={(projectKey) => {
               const kind = snap.pendingProjectPick?.kind ?? 'page';
-              controller.sendGesture(kind, { projectKey }).catch(() => {});
+              const expectedPageKey = snap.pendingProjectPick?.context.pageKey;
+              controller.sendGesture(kind, { projectKey, expectedPageKey }).catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Invio con progetto non riuscito.',
+                );
+              });
             }}
             onCancelProjectPick={() => controller.cancelProjectPick()}
             onDismissDocNotice={() => controller.clearBlockedDocNotice()}
@@ -211,7 +234,11 @@ function App(): React.JSX.Element {
           <PlansView
             snap={snap}
             onSelectDocument={(docId) => {
-              controller.loadDocument(docId).catch(() => {});
+              controller.loadDocument(docId).catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Impossibile caricare il piano.',
+                );
+              });
             }}
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
@@ -221,7 +248,11 @@ function App(): React.JSX.Element {
               });
             }}
             onRefresh={() => {
-              controller.pollOnce().catch(() => {});
+              controller.pollOnce().catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Aggiornamento piani non riuscito.',
+                );
+              });
             }}
           />
         ) : null}
@@ -230,10 +261,18 @@ function App(): React.JSX.Element {
           <OutboxView
             snap={snap}
             onRetryAll={() => {
-              controller.flushOutbox(true).catch(() => {});
+              controller.flushOutbox(true).catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Impossibile ritentare la coda.',
+                );
+              });
             }}
             onDismissOutboxItem={(id) => {
-              controller.dismissOutboxItem(id).catch(() => {});
+              controller.dismissOutboxItem(id).catch((err) => {
+                controller.setErrorBanner(
+                  err instanceof Error && err.message ? err.message : 'Impossibile rimuovere dalla coda.',
+                );
+              });
             }}
           />
         ) : null}

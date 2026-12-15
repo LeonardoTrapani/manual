@@ -28,6 +28,8 @@ export interface FlushResult {
  * (never regenerating clientId), and automatic 4xx vs 5xx/offline classification.
  */
 export class OutboxManager {
+  private flushChain: Promise<void> = Promise.resolve();
+
   constructor(
     private readonly api: ManualApiClient,
     private readonly storage: NativeStorageBridge,
@@ -35,6 +37,20 @@ export class OutboxManager {
   ) {}
 
   async flush(
+    state: PersistedState,
+    privateRoot: string,
+    persist: () => Promise<void>,
+    opts: { forceAll?: boolean } = {},
+  ): Promise<FlushResult> {
+    const run = this.flushChain.then(() => this.flushUnlocked(state, privateRoot, persist, opts));
+    this.flushChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async flushUnlocked(
     state: PersistedState,
     privateRoot: string,
     persist: () => Promise<void>,
@@ -48,74 +64,101 @@ export class OutboxManager {
       authRevoked: false,
     };
 
-    const auth: AuthState | null = state.auth;
-    if (!auth || auth.revoked) {
+    if (!state.auth || state.auth.revoked) {
       return result;
     }
 
     const currentTime = this.now();
-    const remaining: OutboxItem[] = [];
-    let stopForAuth = false;
+    const snapshotIds = state.outbox.map((item) => item.id);
+    let dirty = false;
 
-    for (const item of state.outbox) {
-      if (stopForAuth) {
-        remaining.push(item);
+    for (const itemId of snapshotIds) {
+      const auth: AuthState | null = state.auth;
+      if (!auth || auth.revoked) {
+        break;
+      }
+
+      const item = state.outbox.find((x) => x.id === itemId);
+      if (!item) {
         continue;
       }
 
       // Security invariant: never retransmit queued items to a different origin or device.
       if (!isSameOriginAndDevice(item, auth)) {
-        item.state = 'blocked_origin_mismatch';
-        item.lastError =
-          'Bloccato: elemento creato per un altro server o dispositivo. Non verrà ritrasmesso.';
+        if (item.state !== 'blocked_origin_mismatch') {
+          item.state = 'blocked_origin_mismatch';
+          item.lastError =
+            'Bloccato: elemento creato per un altro server o dispositivo. Non verrà ritrasmesso.';
+          dirty = true;
+        }
         result.blockedOrigin.push(item);
-        remaining.push(item);
         continue;
       }
 
       if (item.state === 'blocked_origin_mismatch') {
         result.blockedOrigin.push(item);
-        remaining.push(item);
         continue;
       }
 
       if (!opts.forceAll && item.nextRetryAt > currentTime) {
-        remaining.push(item);
         continue;
       }
 
       item.state = 'sending';
       try {
+        let inkJson = item.inkJson;
+        if (!inkJson && item.inkRelPath) {
+          const loadedInk = await this.storage.readPrivateText(privateRoot, item.inkRelPath);
+          if (loadedInk) {
+            inkJson = loadedInk;
+          }
+        }
+
         const res = await this.api.sendPrompt(auth, {
           meta: item.meta,
           imagePath: item.imageAbsPath,
           pagePath: item.pageAbsPath,
-          inkJson: item.inkJson,
+          inkJson,
         });
 
-        // 202 (stored) or 200 (replayed): drop from queue and store prompt record.
-        state.activePrompts[res.prompt.id] = res.prompt;
-        // Preserve a local copy of the sent ink image so the revision screen can display it immediately.
-        state.cachedPromptImages[res.prompt.id] = item.imageAbsPath;
-
-        // Bind pageKey to sessionId on first send so repeat rounds reuse the same thread.
-        const pageKey = item.meta.target.pageKey;
-        const existingBinding = state.bindings[pageKey];
-        if (existingBinding) {
-          existingBinding.sessionId = res.prompt.sessionId;
-          existingBinding.updatedAt = new Date(this.now()).toISOString();
+        // Remove ONLY this item by id so concurrently appended items are never overwritten or lost.
+        const liveIdx = state.outbox.findIndex((x) => x.id === itemId);
+        if (liveIdx !== -1) {
+          state.outbox.splice(liveIdx, 1);
         }
-        // Record promptId on matching recent note entry if present.
-        if (existingBinding?.notePath) {
-          const entry = state.recentNotes.find((n) => n.notePath === existingBinding.notePath);
-          if (entry && !entry.promptIds.includes(res.prompt.id)) {
-            entry.promptIds.unshift(res.prompt.id);
+
+        const sameAccountNow = state.auth !== null && isSameOriginAndDevice(item, state.auth);
+        if (sameAccountNow) {
+          // 202 (stored) or 200 (replayed): store prompt record and preserve local ink preview.
+          state.activePrompts[res.prompt.id] = res.prompt;
+          state.cachedPromptImages[res.prompt.id] = item.imageAbsPath;
+
+          // Bind pageKey to sessionId on first send so repeat rounds reuse the same thread.
+          const pageKey = item.meta.target.pageKey;
+          const existingBinding = state.bindings[pageKey];
+          if (existingBinding) {
+            existingBinding.sessionId = res.prompt.sessionId;
+            existingBinding.updatedAt = new Date(this.now()).toISOString();
           }
+          // Record promptId on matching recent note entry if present.
+          if (existingBinding?.notePath) {
+            const entry = state.recentNotes.find((n) => n.notePath === existingBinding.notePath);
+            if (entry && !entry.promptIds.includes(res.prompt.id)) {
+              entry.promptIds.unshift(res.prompt.id);
+            }
+          }
+        } else {
+          await this.storage.deletePrivateFile(privateRoot, item.imageRelPath).catch(() => {});
         }
 
         if (item.pageRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.pageRelPath).catch(() => {});
         }
+        if (item.inkRelPath) {
+          await this.storage.deletePrivateFile(privateRoot, item.inkRelPath).catch(() => {});
+        }
+        await persist();
+        dirty = false;
         result.sent.push({ item, prompt: res.prompt, replayed: res.replayed });
       } catch (err) {
         const apiErr =
@@ -132,35 +175,48 @@ export class OutboxManager {
         item.lastError = apiErr.message;
 
         if (apiErr.isAuthRevoked) {
-          auth.revoked = true;
+          if (state.auth && isSameOriginAndDevice(item, state.auth)) {
+            state.auth.revoked = true;
+          }
           item.state = 'auth_required';
           item.nextRetryAt = currentTime;
-          remaining.push(item);
           result.authRevoked = true;
-          stopForAuth = true;
-          continue;
+          await persist();
+          dirty = false;
+          break;
         }
 
         if (apiErr.isRetryable) {
           item.attempts += 1;
           item.state = 'pending';
           item.nextRetryAt = currentTime + computeBackoffMs(item.attempts);
-          remaining.push(item);
           result.deferred.push({ item, error: apiErr });
+          await persist();
+          dirty = false;
           continue;
         }
 
-        // Permanent 4xx (except 401 and 429): drop from queue per PROTOCOL.md and report error.
+        // Permanent 4xx (except 401 and 429): remove ONLY this item by id and clean its files.
+        const liveIdx = state.outbox.findIndex((x) => x.id === itemId);
+        if (liveIdx !== -1) {
+          state.outbox.splice(liveIdx, 1);
+        }
         await this.storage.deletePrivateFile(privateRoot, item.imageRelPath).catch(() => {});
         if (item.pageRelPath) {
           await this.storage.deletePrivateFile(privateRoot, item.pageRelPath).catch(() => {});
         }
+        if (item.inkRelPath) {
+          await this.storage.deletePrivateFile(privateRoot, item.inkRelPath).catch(() => {});
+        }
+        await persist();
+        dirty = false;
         result.dropped.push({ item, error: apiErr });
       }
     }
 
-    state.outbox = remaining;
-    await persist();
+    if (dirty) {
+      await persist();
+    }
     return result;
   }
 
@@ -178,6 +234,9 @@ export class OutboxManager {
     await this.storage.deletePrivateFile(privateRoot, removed.imageRelPath).catch(() => {});
     if (removed.pageRelPath) {
       await this.storage.deletePrivateFile(privateRoot, removed.pageRelPath).catch(() => {});
+    }
+    if (removed.inkRelPath) {
+      await this.storage.deletePrivateFile(privateRoot, removed.inkRelPath).catch(() => {});
     }
     await persist();
     return true;

@@ -12,6 +12,8 @@ import type {
 } from '../src/core/types';
 import { createBlankRgba, decodePng, drawLineOnRgba, encodePng } from './pngCodec.ts';
 
+const MAX_PRIVATE_TEXT_BYTES = 4 * 1024 * 1024;
+
 function ensureInside(rootDir: string, relPath: string): string {
   if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.split('/').includes('..')) {
     throw new Error(`Path traversal rejected: ${relPath}`);
@@ -24,12 +26,28 @@ function ensureInside(rootDir: string, relPath: string): string {
   return canonTarget;
 }
 
+function isPngBuffer(buf: Buffer | Uint8Array): boolean {
+  return (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[12] === 0x49 &&
+    buf[13] === 0x48 &&
+    buf[14] === 0x44 &&
+    buf[15] === 0x52
+  );
+}
+
 /**
  * Node implementation of NativeStorageBridge matching Android ManualStorageModule semantics
- * (confined paths, atomic writes, pinned origin downloads, real PNG compositing & tiling).
+ * (trusted root & source confinement, 4MB private text cap, atomic writes, pinned origin downloads,
+ * real PNG compositing & tiling).
  */
 export class NodeNativeStorage implements NativeStorageBridge {
   readonly filesDir: string;
+  readonly privateRoot: string;
   readonly externalStorageDir: string;
   private readonly opts: { allowLoopbackHttp?: boolean };
 
@@ -38,11 +56,35 @@ export class NodeNativeStorage implements NativeStorageBridge {
     externalStorageDir: string,
     opts: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
   ) {
-    this.filesDir = filesDir;
-    this.externalStorageDir = externalStorageDir;
+    this.filesDir = resolve(filesDir);
+    this.privateRoot = resolve(this.filesDir, 'manual_plugin');
+    this.externalStorageDir = resolve(externalStorageDir);
     this.opts = opts;
-    mkdirSync(filesDir, { recursive: true });
-    mkdirSync(externalStorageDir, { recursive: true });
+    mkdirSync(this.privateRoot, { recursive: true });
+    mkdirSync(this.externalStorageDir, { recursive: true });
+  }
+
+  private resolveTrustedPrivate(rootDir: string, relPath: string): string {
+    const reqRoot = resolve(rootDir);
+    if (reqRoot !== this.privateRoot && !reqRoot.startsWith(`${this.privateRoot}/`)) {
+      throw new Error(`Untrusted private storage root: ${rootDir}`);
+    }
+    const target = ensureInside(reqRoot, relPath);
+    if (!target.startsWith(`${this.privateRoot}/`)) {
+      throw new Error(`Path escapes trusted private root: ${target}`);
+    }
+    return target;
+  }
+
+  private resolveTrustedSource(srcAbsPath: string): string {
+    if (!srcAbsPath || srcAbsPath.includes('\0')) {
+      throw new Error('Source path is required');
+    }
+    const canon = resolve(srcAbsPath);
+    if (!canon.startsWith(`${this.privateRoot}/`)) {
+      throw new Error(`Untrusted source file path: ${srcAbsPath}`);
+    }
+    return canon;
   }
 
   async getStorageRoots() {
@@ -50,20 +92,28 @@ export class NodeNativeStorage implements NativeStorageBridge {
   }
 
   async readPrivateText(rootDir: string, relPath: string): Promise<string | null> {
-    const target = ensureInside(rootDir, relPath);
+    const target = this.resolveTrustedPrivate(rootDir, relPath);
     if (!existsSync(target)) return null;
-    return readFileSync(target, 'utf8');
+    const buf = readFileSync(target);
+    if (buf.byteLength > MAX_PRIVATE_TEXT_BYTES) {
+      throw new Error('File exceeds maximum allowed size');
+    }
+    return buf.toString('utf8');
   }
 
   async writePrivateText(rootDir: string, relPath: string, content: string): Promise<boolean> {
-    const target = ensureInside(rootDir, relPath);
+    const bytes = Buffer.from(content ?? '', 'utf8');
+    if (bytes.byteLength > MAX_PRIVATE_TEXT_BYTES) {
+      throw new Error('Private text exceeds maximum allowed size');
+    }
+    const target = this.resolveTrustedPrivate(rootDir, relPath);
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, content, 'utf8');
+    writeFileSync(target, bytes);
     return true;
   }
 
   async deletePrivateFile(rootDir: string, relPath: string): Promise<boolean> {
-    const target = ensureInside(rootDir, relPath);
+    const target = this.resolveTrustedPrivate(rootDir, relPath);
     if (existsSync(target)) {
       rmSync(target, { force: true });
     }
@@ -71,24 +121,30 @@ export class NodeNativeStorage implements NativeStorageBridge {
   }
 
   async copyFileToPrivate(srcAbsPath: string, rootDir: string, relPath: string) {
-    const target = ensureInside(rootDir, relPath);
+    const src = this.resolveTrustedSource(srcAbsPath);
+    if (!existsSync(src)) {
+      throw new Error('Source file does not exist');
+    }
+    const srcBytes = readFileSync(src);
+    if (!isPngBuffer(srcBytes)) {
+      throw new Error('Source file is not a valid PNG');
+    }
+    const target = this.resolveTrustedPrivate(rootDir, relPath);
     mkdirSync(dirname(target), { recursive: true });
-    copyFileSync(srcAbsPath, target);
+    copyFileSync(src, target);
     return { path: target, byteLength: statSync(target).size };
   }
 
   async fileInfo(absPath: string) {
-    if (!absPath || !existsSync(absPath)) {
+    if (!absPath) {
       return { exists: false, byteLength: 0, isPng: false };
     }
-    const buf = readFileSync(absPath);
-    const isPng =
-      buf.length >= 24 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf.subarray(12, 16).toString('ascii') === 'IHDR';
+    const canon = this.resolveTrustedSource(absPath);
+    if (!existsSync(canon)) {
+      return { exists: false, byteLength: 0, isPng: false };
+    }
+    const buf = readFileSync(canon);
+    const isPng = isPngBuffer(buf);
     if (!isPng) {
       return { exists: true, byteLength: buf.length, isPng: false };
     }
@@ -133,7 +189,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
     const decoded = decodePng(bytes);
-    const target = ensureInside(rootDir, relPath);
+    const target = this.resolveTrustedPrivate(rootDir, relPath);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, bytes);
     return {
@@ -152,7 +208,8 @@ export class NodeNativeStorage implements NativeStorageBridge {
     outRootDir: string,
     outRelPath: string,
   ) {
-    const img = decodePng(readFileSync(basePngPath));
+    const src = this.resolveTrustedSource(basePngPath);
+    const img = decodePng(readFileSync(src));
     const sx = img.width / pageWidth;
     const sy = img.height / pageHeight;
     const avgScale = (sx + sy) / 2;
@@ -181,7 +238,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
       }
     }
 
-    const outPath = ensureInside(outRootDir, outRelPath);
+    const outPath = this.resolveTrustedPrivate(outRootDir, outRelPath);
     mkdirSync(dirname(outPath), { recursive: true });
     const encoded = encodePng(img);
     writeFileSync(outPath, encoded);
@@ -200,7 +257,10 @@ export class NodeNativeStorage implements NativeStorageBridge {
     externalRoot: string,
     baseRelPrefix: string,
   ) {
-    const src = decodePng(readFileSync(srcPngPath));
+    const src = decodePng(readFileSync(this.resolveTrustedSource(srcPngPath)));
+    if (resolve(externalRoot) !== this.externalStorageDir) {
+      throw new Error(`Untrusted external storage root: ${externalRoot}`);
+    }
     const tw = Math.round(targetWidth);
     const th = Math.round(targetHeight);
     const overlap = 32;
@@ -223,7 +283,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
           tile.data[dIdx + 3] = src.data[sIdx + 3]!;
         }
       }
-      const outPath = ensureInside(join(externalRoot, 'MyStyle', 'Manual'), `${baseRelPrefix}_p${pageIdx}.png`);
+      const outPath = ensureInside(join(this.externalStorageDir, 'MyStyle', 'Manual'), `${baseRelPrefix}_p${pageIdx}.png`);
       mkdirSync(dirname(outPath), { recursive: true });
       writeFileSync(outPath, encodePng(tile));
       tiles.push(outPath);
@@ -268,7 +328,12 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   };
   currentFilePath = '';
   currentPage = 0;
-  pageSize = { width: 1404, height: 1872 };
+  pageSize: { width: number; height: number } | null = { width: 1404, height: 1872 };
+  pageSizeError: string | null = null;
+  markPagesResponseOverride: SdkApiResponse<number[]> | null = null;
+  failInsertNotePageAt: number | null = null;
+  onGenerateNotePng: (() => void) | null = null;
+  onGenerateLassoPreview: (() => void) | null = null;
 
   notePngFactory: (notePath: string, page: number) => Buffer = () => Buffer.alloc(0);
   docPngFactory: (page: number) => Buffer = () => Buffer.alloc(0);
@@ -328,7 +393,29 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
     return { success: true, result: this.currentPage };
   }
 
+  async getNoteTotalPageNum(notePath: string) {
+    const rec = this.createdNotes.find((n) => n.notePath === notePath);
+    if (rec) {
+      return { success: true, result: rec.pages.length };
+    }
+    if (existsSync(notePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(notePath, 'utf8')) as { pages?: unknown[] };
+        if (Array.isArray(parsed?.pages)) {
+          return { success: true, result: parsed.pages.length };
+        }
+      } catch {
+        // Unknown or binary file on disk: pretend single page or unreadable
+      }
+      return { success: true, result: 1 };
+    }
+    return { success: false, error: { code: 404, message: 'Note not found' } };
+  }
+
   async getPageSize() {
+    if (this.pageSizeError || !this.pageSize) {
+      return { success: false, error: { code: 500, message: this.pageSizeError || 'getPageSize failed' } };
+    }
     return { success: true, result: { ...this.pageSize } };
   }
 
@@ -339,6 +426,9 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
 
   async generateNotePng(params: { notePath: string; page: number; times: number; pngPath: string; type: number }) {
     this.callLog.push(`generateNotePng:${params.page}`);
+    if (this.onGenerateNotePng) {
+      this.onGenerateNotePng();
+    }
     mkdirSync(dirname(params.pngPath), { recursive: true });
     writeFileSync(params.pngPath, this.notePngFactory(params.notePath, params.page));
     return { success: true, result: true };
@@ -360,6 +450,9 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   }
 
   async getMarkPages() {
+    if (this.markPagesResponseOverride) {
+      return this.markPagesResponseOverride;
+    }
     return { success: true, result: [...this.markPages] };
   }
 
@@ -369,6 +462,9 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
 
   async generateLassoPreview(imagePath: string): Promise<SdkApiResponse<SdkLassoPreview>> {
     this.callLog.push('generateLassoPreview');
+    if (this.onGenerateLassoPreview) {
+      this.onGenerateLassoPreview();
+    }
     const { png, rect } = this.lassoPngFactory();
     mkdirSync(dirname(imagePath), { recursive: true });
     writeFileSync(imagePath, png);
@@ -393,12 +489,16 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
 
   async insertNotePage(params: { notePath: string; page: number; template: string }) {
     this.callLog.push(`insertNotePage:${params.page}`);
+    if (this.failInsertNotePageAt !== null && params.page === this.failInsertNotePageAt) {
+      return { success: false, error: { code: 500, message: 'Simulated insertNotePage failure' } };
+    }
     if (!existsSync(params.template)) {
       return { success: false, error: { code: 802, message: 'Background template file does not exist!' } };
     }
     const rec = this.createdNotes.find((n) => n.notePath === params.notePath);
     if (rec) {
       rec.pages.push(params.template);
+      writeFileSync(params.notePath, JSON.stringify({ template: rec.pages[0], pages: rec.pages }));
     }
     return { success: true, result: true };
   }

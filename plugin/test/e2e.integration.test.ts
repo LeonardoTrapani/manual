@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -9,6 +9,7 @@ import { startHarness, tool, type Harness } from '../../test/helpers.ts';
 
 import { ManualApiClient } from '../build/test-dist/core/apiClient.js';
 import { ManualController } from '../build/test-dist/core/controller.js';
+import { makeUniqueFileToken } from '../build/test-dist/core/crypto.js';
 import { decodePng, makeSyntheticSketchPng, makeUnmarkedDocPagePng } from './pngCodec.ts';
 import {
   FakeSupernoteHost,
@@ -39,6 +40,8 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
   let api: ManualApiClient;
   let controller: ManualController;
   let simulateOffline = false;
+  let slowPromptGate: Promise<void> | null = null;
+  let promptPostCount = 0;
 
   let originalNotePath = '';
   let docFilePath = '';
@@ -65,6 +68,12 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const guardedFetch = async (input: string, init?: RequestInit) => {
       if (simulateOffline) {
         throw new Error('ECONNREFUSED simulated offline');
+      }
+      if (input.endsWith('/v1/device/prompts') && init?.method === 'POST') {
+        promptPostCount += 1;
+        if (slowPromptGate) {
+          await slowPromptGate;
+        }
       }
       return fetch(input, init);
     };
@@ -223,9 +232,10 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const savedClientId = queued.outboxItem!.clientId;
     assert.equal(controller.getSnapshot().outbox.length, 1);
 
-    // Reload a fresh controller instance from private disk to prove outbox persistence survives restart!
+    // Reload a fresh controller instance from private disk (with concurrent init() calls!)
+    // to prove outbox persistence survives restart and concurrent init() is serialized.
     const reloaded = new ManualController(host, storage, api);
-    await reloaded.init();
+    await Promise.all([reloaded.init(), reloaded.init(), reloaded.init()]);
     assert.equal(reloaded.getSnapshot().outbox.length, 1);
     assert.equal(reloaded.getSnapshot().outbox[0]!.clientId, savedClientId);
 
@@ -323,9 +333,20 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     assert.equal(rev2Snap.activePrompts.find((p) => p.id === prompt2!.id)?.status, 'resolved');
     assert.ok(rev2Snap.cachedPromptImages[prompt2!.id], 'sent ink image preserved locally');
 
+    // Reopen fresh controller: poll caches BOTH rev 2 and previous rev 1 section PNGs
+    const reopened = new ManualController(host, storage, api);
+    await reopened.init();
+    await reopened.refreshActivePage();
+    await reopened.pollOnce();
+    const reopenedSnap = reopened.getSnapshot();
+    const rev2Total = reopenedSnap.activeRevisionView?.sections.find((s) => s.id === 'total');
+    const rev1Total = reopenedSnap.previousRevisionView?.sections.find((s) => s.id === 'total');
+    assert.ok(rev2Total && reopenedSnap.cachedSectionPngs[rev2Total.png], 'latest rev 2 PNG cached');
+    assert.ok(rev1Total && reopenedSnap.cachedSectionPngs[rev1Total.png], 'previous rev 1 PNG cached on reopen');
+
     // Open rev 2 on a new note -> rev 1 note stays untouched!
     const r1Path = host.currentFilePath;
-    const openedRev2 = await reloaded.openSectionForAnnotation({
+    const openedRev2 = await reopened.openSectionForAnnotation({
       documentId,
       revision: 2,
       sectionId: 'total',
@@ -334,11 +355,11 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     assert.ok(existsSync(r1Path), 'rev 1 note must never be overwritten or deleted');
     assert.ok(existsSync(openedRev2.notePath), 'rev 2 note created separately');
 
-    // Sync controller ref to reloaded state for remaining tests
-    controller = reloaded;
+    // Sync controller ref to reopened state for remaining tests
+    controller = reopened;
   });
 
-  it('sends a DOC page with composited ink strokes (no missing ink) to the real server', async () => {
+  it('sends a DOC page with composited ink strokes (no missing ink), cleans capture PNGs, and offloads ink JSON', async () => {
     host.currentFilePath = docFilePath;
     host.currentPage = 2;
     host.pageSize = { width: 702, height: 936 };
@@ -361,11 +382,29 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
       },
     ];
 
-    const res = await controller.sendGesture('page', { projectKey: 'atlas' });
-    assert.equal(res.outcome, 'sent');
-    assert.ok(res.prompt);
+    // Queue offline first to verify ink JSON is stored in outbox/*_ink.json instead of manual-state.json
+    simulateOffline = true;
+    const queuedDoc = await controller.sendGesture('page', { projectKey: 'atlas' });
+    assert.equal(queuedDoc.outcome, 'queued_offline');
+    assert.ok(queuedDoc.outboxItem?.inkRelPath, 'ink payload stored in dedicated private file');
+    assert.equal(queuedDoc.outboxItem?.inkJson, undefined, 'ink payload not inlined in state');
+    const stateText = readFileSync(join(storage.privateRoot, 'state', 'manual-state.json'), 'utf8');
+    assert.ok(!stateText.includes('android_px'), 'heavy ink JSON must not accumulate inside manual-state.json');
 
-    const { result, data } = await tool(h, 'manual_annotations', { sessionId: res.prompt!.sessionId });
+    // Temporary capture PNGs must be cleaned up immediately after capture
+    const captureDir = join(storage.privateRoot, 'capture');
+    const leftoverCaptures = existsSync(captureDir) ? readdirSync(captureDir) : [];
+    assert.deepEqual(leftoverCaptures, [], 'no temporary capture PNGs left behind');
+
+    // Now deliver and verify server received composited DOC ink pixels
+    simulateOffline = false;
+    await controller.flushOutbox(true);
+    const sentPrompt = controller
+      .getSnapshot()
+      .activePrompts.find((p) => p.clientId === queuedDoc.outboxItem!.clientId);
+    assert.ok(sentPrompt);
+
+    const { result, data } = await tool(h, 'manual_annotations', { sessionId: sentPrompt!.sessionId });
     assert.equal(data.annotations.length, 1);
     assert.equal(data.annotations[0].page.fileKind, 'DOC');
     assert.equal(data.annotations[0].page.page, 2);
@@ -377,15 +416,177 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     assert.ok(receivedPng.data[idx]! < 20, 'server received composited DOC ink pixels');
   });
 
-  it('never retransmits queued outbox items to a different device/origin and handles 401 revocation', async () => {
+  it('refuses to guess DOC page size when getPageSize fails, blocks full-page send, and allows Lasso', async () => {
+    host.currentFilePath = join(storage.externalStorageDir, 'Document', 'UnknownSize.pdf');
+    host.currentPage = 0;
+    host.pageSizeError = 'native getPageSize failed';
+
+    const blocked = await controller.sendGesture('page', { projectKey: 'atlas' });
+    assert.equal(blocked.outcome, 'blocked_doc_ink');
+    assert.equal(blocked.blockedDoc?.reason, 'invalid_page_size');
+    assert.equal(blocked.blockedDoc?.suggestLasso, true);
+
+    // Lasso on the same DOC succeeds without guessing page width/height
+    const lassoSent = await controller.sendGesture('lasso', { projectKey: 'atlas' });
+    host.pageSizeError = null;
+    host.pageSize = { width: 1404, height: 1872 };
+    assert.equal(lassoSent.outcome, 'sent');
+    assert.ok(lassoSent.prompt);
+    const { data } = await tool(h, 'manual_annotations', { sessionId: lassoSent.prompt!.sessionId });
+    assert.equal(data.annotations.length, 1);
+    assert.equal(data.annotations[0].page.width, undefined, 'must not invent guessed width');
+    assert.equal(data.annotations[0].page.height, undefined, 'must not invent guessed height');
+  });
+
+  it('blocks sends when active page changes between project pick and send, or mid-capture', async () => {
+    const pageA = join(storage.externalStorageDir, 'Note', 'PageA.note');
+    const pageB = join(storage.externalStorageDir, 'Note', 'PageB.note');
+    host.currentFilePath = pageA;
+    host.currentPage = 0;
+
+    // 1. User opens project pick on PageA, then flips to PageB before picking project -> blocked!
+    const pick = await controller.sendGesture('page');
+    assert.equal(pick.outcome, 'needs_project');
+    host.currentFilePath = pageB;
+    const mismatch = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(mismatch.outcome, 'error');
+    assert.match(mismatch.message, /cambiata/i);
+    assert.equal(controller.getSnapshot().outbox.length, 0);
+
+    // 2. Page switches mid-capture (during generateNotePng) -> blocked, temp & outbox files cleaned!
+    host.currentFilePath = pageA;
+    host.currentPage = 0;
+    host.onGenerateNotePng = () => {
+      host.currentFilePath = pageB;
+      host.currentPage = 1;
+    };
+    const midSwitch = await controller.sendGesture('page', { projectKey: 'locus' });
+    host.onGenerateNotePng = null;
+    assert.equal(midSwitch.outcome, 'error');
+    assert.match(midSwitch.message, /cambiata durante l’acquisizione/i);
+    assert.equal(controller.getSnapshot().outbox.length, 0);
+    const captureDir = join(storage.privateRoot, 'capture');
+    assert.deepEqual(existsSync(captureDir) ? readdirSync(captureDir) : [], []);
+  });
+
+  it('serializes slow network poll/flush with concurrent gesture without duplicates or lost items', async () => {
+    const slowNote = join(storage.externalStorageDir, 'Note', 'SlowNet.note');
+    host.currentFilePath = slowNote;
+    host.currentPage = 0;
+
+    // Queue item 1 offline
+    simulateOffline = true;
+    const q1 = await controller.sendGesture('page', { projectKey: 'locus' });
+    assert.equal(q1.outcome, 'queued_offline');
+    simulateOffline = false;
+
+    // Gate POST /v1/device/prompts to simulate a >6s slow network request
+    let releaseGate!: () => void;
+    slowPromptGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const postsBefore = promptPostCount;
+
+    // Start pollOnce (flushes item 1, blocks on slow network)
+    const p1 = controller.pollOnce();
+    // Second overlapping poll tick while first is in flight
+    const p2 = controller.pollOnce();
+    // User triggers a second gesture while poll is still flushing item 1!
+    const g2 = controller.sendGesture('page');
+
+    // Release slow network gate so everything completes cleanly in serialized order
+    await new Promise((r) => setTimeout(r, 25));
+    releaseGate();
+    slowPromptGate = null;
+
+    const [, , g2Res] = await Promise.all([p1, p2, g2]);
+    assert.equal(g2Res.outcome, 'sent');
+    assert.equal(controller.getSnapshot().outbox.length, 0);
+    // Exactly 2 POSTs total (item 1 + item 2): zero duplicates, zero lost items!
+    assert.equal(promptPostCount - postsBefore, 2);
+  });
+
+  it('uses unique keys for long section IDs and never reuses unknown or partial multi-page notes', async () => {
+    const prefix = 's'.repeat(50);
+    const secA = `${prefix}_variant_one1`;
+    const secB = `${prefix}_variant_two2`;
+    const longBody = Array.from({ length: 42 }, (_, i) => `- Punto ${i + 1}: contenuto lungo per multipagina`).join('\n');
+
+    const pubLong = await tool(h, 'manual_publish', {
+      sessionId,
+      title: 'Sezioni Lunghe',
+      sections: [
+        { id: secA, title: 'Variante Uno', body: longBody },
+        { id: secB, title: 'Variante Due', body: 'Breve sezione B' },
+      ],
+    });
+    const longDocId = pubLong.data.documentId;
+
+    // 1. Place an UNKNOWN/UNBOUND file at the expected base note path for secB -> must NEVER be reused or overwritten!
+    const uniqueDoc = makeUniqueFileToken(longDocId, 'doc');
+    const uniqueSecB = makeUniqueFileToken(secB, 'section');
+    const noteDir = join(storage.externalStorageDir, 'Note', 'Manual', uniqueDoc);
+    mkdirSync(noteDir, { recursive: true });
+    const foreignPath = join(noteDir, `${uniqueSecB}_r1.note`);
+    writeFileSync(foreignPath, 'FOREIGN_UNBOUND_NOTE_DO_NOT_REUSE', 'utf8');
+
+    const openedB = await controller.openSectionForAnnotation({
+      documentId: longDocId,
+      revision: 1,
+      sectionId: secB,
+    });
+    assert.equal(openedB.reusedExisting, false);
+    assert.notEqual(openedB.notePath, foreignPath, 'must never reuse unknown unbound file');
+    assert.equal(readFileSync(foreignPath, 'utf8'), 'FOREIGN_UNBOUND_NOTE_DO_NOT_REUSE');
+
+    // 2. Simulate partial multi-page creation failure on secA (fails at insertNotePage page 1)
+    host.failInsertNotePageAt = 1;
+    await assert.rejects(
+      () =>
+        controller.openSectionForAnnotation({
+          documentId: longDocId,
+          revision: 1,
+          sectionId: secA,
+        }),
+      /Impossibile inserire la pagina 2|Simulated insertNotePage failure/,
+    );
+    host.failInsertNotePageAt = null;
+
+    // Next open of secA must NOT reuse the partial 1-page note left on disk; must create complete multi-page note
+    const openedA = await controller.openSectionForAnnotation({
+      documentId: longDocId,
+      revision: 1,
+      sectionId: secA,
+    });
+    assert.equal(openedA.reusedExisting, false);
+    assert.ok(openedA.pageCount >= 2, 'complete multi-page note created');
+    assert.notEqual(openedA.notePath, openedB.notePath, '64-char section IDs never collide');
+
+    // Reopening secA now reuses the verified multi-page note!
+    const reopenedA = await controller.openSectionForAnnotation({
+      documentId: longDocId,
+      revision: 1,
+      sectionId: secA,
+    });
+    assert.equal(reopenedA.reusedExisting, true);
+    assert.equal(reopenedA.notePath, openedA.notePath);
+    assert.equal(reopenedA.pageCount, openedA.pageCount);
+  });
+
+  it('re-pairing to a different device invalidates old account state while keeping outbox protected, and handles 401 revocation', async () => {
     // Queue an item offline under current deviceId
+    host.currentFilePath = docFilePath;
+    host.currentPage = 2;
     simulateOffline = true;
     const queued = await controller.sendGesture('page');
     assert.equal(queued.outcome, 'queued_offline');
     const oldDeviceId = controller.getSnapshot().auth!.deviceId;
+    const protectedOutboxImage = queued.outboxItem!.imageAbsPath;
+    assert.ok(existsSync(protectedOutboxImage));
     simulateOffline = false;
 
-    // Pair a brand new deviceId -> old outbox item MUST be blocked and NEVER transmitted!
+    // Pair a brand new deviceId -> old outbox item MUST be blocked and NEVER transmitted,
+    // AND old bindings/prompts/cached PNGs/active views MUST be invalidated!
     const { code } = h.app.store.createPairingCode();
     const newAuth = await controller.pairDevice(h.url, code, 'Nomad Re-paired');
     assert.notEqual(newAuth.deviceId, oldDeviceId);
@@ -394,6 +595,14 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
     const snap = controller.getSnapshot();
     assert.equal(snap.outbox.length, 1);
     assert.equal(snap.outbox[0]!.state, 'blocked_origin_mismatch');
+    assert.ok(existsSync(protectedOutboxImage), 'protected outbox image must remain intact');
+    assert.equal(snap.activePrompts.length, 0, 'old account prompts invalidated');
+    assert.equal(Object.keys(snap.cachedSectionPngs).length, 0, 'old cached section PNGs invalidated');
+    assert.equal(Object.keys(snap.cachedPromptImages).length, 0, 'old cached prompt images invalidated');
+    assert.equal(snap.activeDocumentDetail, null, 'old active document cleared');
+    assert.equal(snap.activeRevisionView, null, 'old active revision cleared');
+    assert.equal(snap.activeSession, null, 'old active session cleared');
+    assert.equal(snap.activePage?.binding ?? null, null, 'old page binding cleared');
 
     // Clean up blocked item
     await controller.dismissOutboxItem(snap.outbox[0]!.id);
@@ -401,7 +610,7 @@ describe('Manual plugin end-to-end against real local HTTP server', () => {
 
     // Revoke new device token -> sendGesture must pause & mark auth.revoked
     h.app.store.revokeCredential(newAuth.deviceId);
-    const revokedAttempt = await controller.sendGesture('page');
+    const revokedAttempt = await controller.sendGesture('page', { projectKey: 'atlas' });
     assert.equal(revokedAttempt.outcome, 'auth_required');
     assert.equal(controller.getSnapshot().auth?.revoked, true);
   });

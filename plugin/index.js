@@ -37,6 +37,6 @@ PluginManager.registerButton(2, ['NOTE', 'DOC'], {
   id: BUTTON_ID_SEND_LASSO,
   name: 'Invia',
   icon: Image.resolveAssetSource(require('./assets/icon_send.png')).uri,
-  editDataTypes: [0, 1, 2, 3, 4],
+  editDataTypes: [0, 1, 2, 3, 4, 5],
   showType: 1,
 });
