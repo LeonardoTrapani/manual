@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { HostError } from "../src/agentHost.ts";
-import { makeControlledHost, type ControlledHost } from "./fixtures/controlledHost.ts";
+import { LOCUS, makeControlledHost, type ControlledHost } from "./fixtures/controlledHost.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
 import { deviceGet, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -39,7 +39,7 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     const gate = ch.pause("start");
     const run = h.app.dispatcher.runOnce(); // not awaited, like kick()
     await gate.reached.promise;
-    // The new agent reads before `t3 thread start` has returned.
+    // The new agent reads before `t3_thread_launch` has returned.
     const early = await tool(h, "manual_annotations", { sessionId, includePageImages: true });
     assert.equal(early.data.annotations.length, 1);
     gate.release.resolve({});
@@ -126,11 +126,11 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     await sendPrompt(h, note("race-0402"), moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(deliveries().at(-1)!.reason, "needs_input");
-    ch.failStatus(new HostError({ code: "host_failed", message: "t3 thread show exited with 1", detail: "secret stderr", ambiguous: false }));
+    ch.failStatus(new HostError({ code: "host_failed", message: "t3_thread_read failed", detail: "secret host output", ambiguous: false }));
     h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
     await h.app.dispatcher.runOnce();
     assert.equal(deliveries().at(-1)!.reason, "host_failed");
-    assert.ok(!JSON.stringify((await deviceGet(h, `/v1/device/sessions/${sessionId}`)).body).includes("secret stderr"));
+    assert.ok(!JSON.stringify((await deviceGet(h, `/v1/device/sessions/${sessionId}`)).body).includes("secret host output"));
     assert.equal(ch.count("send"), 0);
     ch.failStatus(null);
     ch.setState("ct-1", "idle");
@@ -140,65 +140,134 @@ describe("races between a wake-up in flight, agent reads and new notes", () => {
     assert.equal(ch.count("send"), 1);
   });
 
-  it("ambiguous send: resend only when the thread provably did not move", async () => {
+  const markerCount = (sessionText: string) => ch.texts("ct-1").filter((t) => t.includes(sessionText)).length;
+  const lastDeliveryId = () => h.app.db.get<{ id: string }>("SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!.id;
+
+  /** Sends one note and lets its wake-up fail ambiguously at the host, applied or not. */
+  const ambiguousSend = async (clientId: string, apply: boolean) => {
+    await sendPrompt(h, note(clientId), moveTotalUpArrowPng());
+    const gate = ch.pause("send");
+    const run = h.app.dispatcher.runOnce();
+    await gate.reached.promise;
+    gate.release.resolve({ apply, fail: new HostError({ code: "host_timeout", message: "t3_thread_send timed out", ambiguous: true }) });
+    await run;
+    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "dispatching", reason: "host_timeout" });
+    return `manual-delivery: ${lastDeliveryId()}`;
+  };
+
+  it("ambiguous send, same sign-in: the stored clientRequestId is replayed and T3's receipt prevents a duplicate", async () => {
     const r = await sendPrompt(h, note("race-0501", "locus"), locusWireframePng());
     const sessionId = r.body.prompt.sessionId as string;
     await h.app.dispatcher.runOnce();
     await tool(h, "manual_annotations", { sessionId });
     ch.setState("ct-1", "idle");
-    const ambiguous = new HostError({ code: "host_timeout", message: "t3 thread send timed out", ambiguous: true });
 
-    // Not applied, thread unchanged: evidence of non-delivery, so exactly one resend.
-    await sendPrompt(h, note("race-0502"), moveTotalUpArrowPng());
-    let gate = ch.pause("send");
-    let run = h.app.dispatcher.runOnce();
-    await gate.reached.promise;
-    gate.release.resolve({ apply: false, fail: ambiguous });
-    await run;
-    assert.deepEqual(deliveries().at(-1), { kind: "send", state: "dispatching", reason: "host_timeout" });
+    // Applied, reply lost: the replay is answered from the receipt.
+    let marker = await ambiguousSend("race-0502", true);
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(ch.count("send"), 2, "one replay");
+    assert.equal(markerCount(marker), 1, "no second message");
+    assert.equal(deliveries().at(-1)!.state, "sent");
+    const keys = ch.calls.filter((c) => c.op === "send").map((c) => c.namespace);
+    assert.deepEqual(keys, ["ns-1", "ns-1"]);
+
+    // Not applied: the replay applies it exactly once.
+    await tool(h, "manual_annotations", { sessionId });
+    ch.setState("ct-1", "idle");
+    marker = await ambiguousSend("race-0503", false);
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(ch.count("send"), 4);
+    assert.equal(markerCount(marker), 1);
+    assert.equal(deliveries().at(-1)!.state, "sent");
+  });
+
+  it("ambiguous send, then a new sign-in: the old key means nothing to T3, so only evidence decides", async () => {
+    const r = await sendPrompt(h, note("race-0601", "locus"), locusWireframePng());
+    const sessionId = r.body.prompt.sessionId as string;
+    await h.app.dispatcher.runOnce();
+    await tool(h, "manual_annotations", { sessionId });
+    ch.setState("ct-1", "idle");
+
+    // Not applied, thread unchanged: evidence of non-delivery, so exactly one new send under the new sign-in.
+    let marker = await ambiguousSend("race-0602", false);
+    ch.setNamespace("ns-2");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("send"), 2);
+    assert.equal(ch.calls.filter((c) => c.op === "send").at(-1)!.namespace, "ns-2");
+    assert.equal(markerCount(marker), 1);
     assert.equal(deliveries().at(-1)!.state, "sent");
 
     // Not applied, but the user typed in the thread meanwhile: no proof either way, so no resend.
     await tool(h, "manual_annotations", { sessionId });
     ch.setState("ct-1", "idle");
-    await sendPrompt(h, note("race-0503"), moveTotalUpArrowPng());
-    gate = ch.pause("send");
-    run = h.app.dispatcher.runOnce();
-    await gate.reached.promise;
-    gate.release.resolve({ apply: false, fail: ambiguous });
-    await run;
+    marker = await ambiguousSend("race-0603", false);
     ch.touch("ct-1");
+    ch.setNamespace("ns-3");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("send"), 3, "no blind retry");
     assert.deepEqual(deliveries().at(-1), { kind: "send", state: "failed", reason: "delivery_unconfirmed" });
 
-    // Applied, then the call failed: the marker is found, the delivery is recovered without a resend.
-    await sendPrompt(h, note("race-0504"), moveTotalUpArrowPng());
-    gate = ch.pause("send");
-    run = h.app.dispatcher.runOnce();
-    await gate.reached.promise;
-    gate.release.resolve({ apply: true, fail: ambiguous });
-    await run;
+    // Applied, then a new sign-in: the marker is in the thread, recovered without any send.
+    ch.setState("ct-1", "idle");
+    marker = await ambiguousSend("race-0604", true);
+    ch.setNamespace("ns-4");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
     assert.equal(ch.count("send"), 4);
+    assert.equal(markerCount(marker), 1);
     assert.equal(deliveries().at(-1)!.state, "sent");
   });
 
-  it("ambiguous start: binds only a unique match, never guesses between several", async () => {
-    const r = await sendPrompt(h, note("race-0601", "locus"), locusWireframePng());
+  it("a replay that fails definitely stays unconfirmed: a later sign-in still goes through evidence", async () => {
+    const r = await sendPrompt(h, note("race-0701", "locus"), locusWireframePng());
     const sessionId = r.body.prompt.sessionId as string;
-    const gate = ch.pause("start");
-    const run = h.app.dispatcher.runOnce();
+    await h.app.dispatcher.runOnce();
+    await tool(h, "manual_annotations", { sessionId });
+    ch.setState("ct-1", "idle");
+    const marker = await ambiguousSend("race-0702", true);
+    // The replay is refused before reaching T3 (e.g. the sign-in was revoked meanwhile).
+    const gate = ch.pause("send");
+    const run = h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    await gate.reached.promise;
+    gate.release.resolve({ apply: false, fail: new HostError({ code: "host_auth_required", message: "revoked", ambiguous: false }) });
+    await run;
+    const row = h.app.db.get<{ state: string; reason: string; unconfirmed: number }>("SELECT state, reason, unconfirmed FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!;
+    assert.deepEqual({ ...row }, { state: "held", reason: "host_auth_required", unconfirmed: 1 });
+    ch.setNamespace("ns-2");
+    h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
+    await h.app.dispatcher.runOnce();
+    assert.equal(ch.count("send"), 2, "no send under the new sign-in: the marker proves delivery");
+    assert.equal(markerCount(marker), 1);
+    assert.equal(deliveries().at(-1)!.state, "sent");
+  });
+
+  it("ambiguous start: the same sign-in replays the launch; after a new sign-in only a unique title match binds", async () => {
+    const r = await sendPrompt(h, note("race-0801", "locus"), locusWireframePng());
+    const sessionId = r.body.prompt.sessionId as string;
+    let gate = ch.pause("start");
+    let run = h.app.dispatcher.runOnce();
     await gate.reached.promise;
     gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
     await run;
-    // A second thread carrying the same session marker (e.g. a copy) makes the match ambiguous.
-    ch.addThread("ct-copy", "/srv/projects/locus", `Nomad: Locus [${sessionId}] (copy)`);
+    // A copy carrying the same session marker does not matter: the receipt names the thread.
+    ch.addThread("ct-copy", LOCUS, `Nomad: Locus [${sessionId}] (copy)`);
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
-    assert.equal(ch.count("start"), 1, "no second start");
-    assert.equal(session(sessionId).thread_id, null, "not bound to a guess");
+    assert.equal(ch.count("start"), 2, "one replay");
+    assert.equal(ch.threads.size, 2, "no second thread from Manual");
+    assert.equal(session(sessionId).thread_id, "ct-1");
+
+    const r2 = await sendPrompt(h, { ...note("race-0802"), target: { pageKey: "pk_race2", projectKey: "locus" } }, locusWireframePng());
+    const s2 = r2.body.prompt.sessionId as string;
+    gate = ch.pause("start");
+    run = h.app.dispatcher.runOnce();
+    await gate.reached.promise;
+    gate.release.resolve({ apply: true, fail: new HostError({ code: "host_timeout", message: "timed out", ambiguous: true }) });
+    await run;
+    ch.addThread("ct-copy2", LOCUS, `Nomad: Locus [${s2}] (copy)`);
+    ch.setNamespace("ns-2");
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(ch.count("start"), 3, "no launch under the new sign-in");
+    assert.equal(session(s2).thread_id, null, "not bound to a guess");
     assert.deepEqual(deliveries().at(-1), { kind: "start", state: "failed", reason: "delivery_unconfirmed" });
   });
 });

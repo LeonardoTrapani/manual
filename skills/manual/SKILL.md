@@ -64,7 +64,8 @@ Only after an explicit request for Manual.
 3. Call `manual_publish` with `{"threadId", "projectKey", "title",
    "sections"}`. The server checks with T3 that the thread belongs to that
    project; any mismatch is refused (`thread_not_in_project`,
-   `project_not_allowed`, `host_unavailable`) and nothing is written: report
+   `thread_archived`, `thread_read_only`, `project_not_allowed`,
+   `host_unavailable`) and nothing is written: report
    the error, do not retry with other values. If `host` is `"none"`, pass only
    `projectKey`.
 4. Note the returned `sessionId` and `documentId`. When the user writes on the

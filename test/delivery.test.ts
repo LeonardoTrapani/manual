@@ -11,7 +11,8 @@ const page = (clientId: string, pageKey = "pk_page", extra: Record<string, unkno
   page: { fileKind: "NOTE", page: 0 },
 });
 
-const calls = (h: Harness, sub: string) => h.t3.read().calls.filter((c) => c.argv[1] === sub);
+/** T3 tool calls by verb: start (t3_thread_launch), send, read, list, pending_request. */
+const calls = (h: Harness, verb: string) => h.t3.read().calls.filter((c) => c.argv[1] === verb);
 
 /** Moves every held delivery's retry time into the past. */
 const makeDue = (h: Harness) => h.app.db.run("UPDATE deliveries SET next_attempt_at = 0 WHERE state = 'held'");
@@ -54,8 +55,8 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
 
   it("busy thread: notes wait until it is idle, then go out as one wake-up", async () => {
     const sessionId = await startSession();
-    // Thread is still running (fake keeps status "running" after start): sending now could
-    // land as the answer to a question the running turn raises, so Manual holds.
+    // Thread is still running (the test server keeps status "running" after the launch):
+    // Manual waits for idle, so every note made meanwhile goes out as one wake-up.
     const first = await sendPrompt(h, { ...page("c-busy-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0, "nothing sent to a running thread");
@@ -88,15 +89,15 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
   it("status errors and unknown states fail closed and never reach the device as raw stderr", async () => {
     const sessionId = await startSession();
     setStatus(h, "completed");
-    h.t3.write((s) => (s.failNext = "spawn-error-like")); // `t3 thread show` exits 1 with a message on stderr
+    h.t3.write((s) => (s.failNext = "error")); // t3_thread_read answers with a declared orchestration_error
     const r = await sendPrompt(h, { ...page("c-stat-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 0);
     const p = (await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt;
     assert.deepEqual([p.status, p.reason], ["held", "host_failed"]);
     const session = (await deviceGet(h, `/v1/device/sessions/${sessionId}`)).body.session;
-    assert.ok(!JSON.stringify(session).includes("server not running"), "stderr is not exposed");
-    assert.ok(!JSON.stringify(session).includes("/srv/projects"), "paths are not exposed");
+    assert.ok(!JSON.stringify(session).includes("synthetic"), "host text is not exposed");
+    assert.ok(!JSON.stringify(session).includes("proj-locus"), "T3 project ids are not exposed");
 
     setStatus(h, "mystery-state");
     makeDue(h);
@@ -110,19 +111,28 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     assert.equal(calls(h, "send").length, 1);
   });
 
-  it("a question raised after the idle check: the answered send is recorded, never repeated", async () => {
-    await startSession();
+  it("a question raised between the status read and the send: queued as a new turn, never taken as the answer", async () => {
+    const sessionId = await startSession();
     h.t3.write((s) => {
       s.threads["thread-1"]!.status = "completed";
-      s.threads["thread-1"]!.pendingQuestion = true; // not visible to `show` yet: the race window
+      s.threads["thread-1"]!.pendingQuestion = true; // raised by the running turn at the moment of the send
     });
-    await sendPrompt(h, { ...page("c-race-q001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    const r = await sendPrompt(h, { ...page("c-race-q001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
-    assert.equal(calls(h, "send").length, 1);
+    const sends = calls(h, "send");
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0]!.args.mode, "queue");
+    const t = h.t3.read().threads["thread-1"]!;
+    assert.equal(t.answers, undefined, "the question was not answered");
+    assert.equal(t.pendingRequestCount, 1, "it still waits for the user");
+    assert.equal(t.queued?.length, 1, "the wake-up waits behind the active turn");
+    assert.equal(calls(h, "pending_request").length, 0, "Manual never calls t3_pending_request");
     const d = lastDelivery(h);
-    assert.deepEqual([d.state, d.reason], ["sent", "answered_pending_question"]);
+    assert.deepEqual([d.state, d.reason], ["sent", null]);
+    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
     await h.app.dispatcher.runOnce();
-    assert.equal(calls(h, "send").length, 1);
+    assert.equal(calls(h, "send").length, 1, "never repeated");
+    assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 1);
   });
 
   it("needs input: never answers the question; holds and delivers once the thread is free", async () => {
@@ -156,26 +166,75 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
   });
 
-  it("crash after send: reconciliation finds the marker and does not resend", async () => {
-    await startSession();
+  /** The next write is applied by T3 but its reply never arrives (300 ms timeout). */
+  const loseNextReply = (tool = "t3_thread_send") => {
+    (h.app.config.agentHost as { timeoutMs: number }).timeoutMs = 300;
     h.t3.write((s) => {
-      s.threads["thread-1"]!.status = "completed";
-      s.failNext = "exit-after-send";
+      s.failNext = "apply-then-hang";
+      s.failTool = tool;
     });
+  };
+  const markerMessages = (h: Harness, deliveryId: string) =>
+    h.t3.read().threads["thread-1"]!.messages.filter((m) => m.text.includes(`manual-delivery: ${deliveryId}`)).length;
+  const lastDeliveryId = (h: Harness) => h.app.db.get<{ id: string }>("SELECT id FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1")!.id;
+
+  it("lost reply, then a restart: the same clientRequestId is replayed under the same sign-in, one message", async () => {
+    await startSession();
+    setStatus(h, "completed");
+    loseNextReply();
     await sendPrompt(h, { ...page("c-crash-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
     await h.app.dispatcher.runOnce();
     assert.equal(calls(h, "send").length, 1);
-    const d = lastDelivery(h);
-    assert.equal(d.state, "dispatching", "unknown outcome is kept, not retried blindly");
+    assert.equal(lastDelivery(h).state, "dispatching", "unknown outcome is kept, not retried blindly");
+    const id = lastDeliveryId(h);
 
     await h.restart(); // boot reconciles every dispatching row
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
-    assert.equal(calls(h, "send").length, 1, "no duplicate message");
-    const after = h.app.db.get<{ state: string; host_result: string }>(
-      "SELECT state, host_result FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    )!;
+    const sends = calls(h, "send");
+    assert.equal(sends.length, 2, "one replay");
+    assert.equal(sends[0]!.args.clientRequestId, `manual:${id}`);
+    assert.equal(sends[1]!.args.clientRequestId, `manual:${id}`, "the stored key, across the restart");
+    assert.equal(sends[0]!.namespace, sends[1]!.namespace);
+    assert.equal(markerMessages(h, id), 1, "T3's receipt answered the replay: no duplicate message");
+    assert.equal(lastDelivery(h).state, "sent");
+  });
+
+  it("lost reply, then a new sign-in: the marker in the thread proves delivery, nothing is resent", async () => {
+    await startSession();
+    setStatus(h, "completed");
+    loseNextReply();
+    await sendPrompt(h, { ...page("c-crash-0011"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    const id = lastDeliveryId(h);
+    await h.login(); // `manual t3-login` again: a new OAuth session, a new receipt namespace
+    await h.restart();
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(calls(h, "send").length, 1, "no send under a namespace where the key is unknown");
+    assert.equal(markerMessages(h, id), 1);
+    const after = h.app.db.get<{ state: string; host_result: string }>("SELECT state, host_result FROM deliveries WHERE id = ?", id)!;
     assert.equal(after.state, "sent");
     assert.match(after.host_result, /recovered/);
+  });
+
+  it("no reply and nothing applied, then a new sign-in: the unmoved thread proves non-delivery, one new send", async () => {
+    await startSession();
+    setStatus(h, "completed");
+    (h.app.config.agentHost as { timeoutMs: number }).timeoutMs = 300;
+    h.t3.write((s) => {
+      s.failNext = "hang";
+      s.failTool = "t3_thread_send";
+    });
+    await sendPrompt(h, { ...page("c-crash-0021"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    const id = lastDeliveryId(h);
+    assert.equal(markerMessages(h, id), 0);
+    await h.login();
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    const sends = calls(h, "send");
+    assert.equal(sends.length, 2);
+    assert.notEqual(sends[0]!.namespace, sends[1]!.namespace);
+    assert.equal(markerMessages(h, id), 1, "delivered exactly once");
+    assert.equal(lastDelivery(h).state, "sent");
   });
 
   it("crash before send: the thread did not move since the snapshot, so it resends exactly once", async () => {
@@ -209,30 +268,91 @@ describe("delivery: busy, needs input, idempotency and recovery", () => {
     assert.equal((await tool(h, "manual_annotations", { sessionId })).data.annotations.length, 2);
   });
 
-  it("crash during start: the thread is found by its session title instead of starting a second one", async () => {
-    h.t3.write((s) => {
-      s.failNext = "hang";
-    });
-    await h.restart();
-    // Use a very short timeout so the start call is cut off and stays ambiguous.
-    (h.app.config.agentHost as { timeoutMs: number }).timeoutMs = 300;
+  it("lost reply on launch: the replay returns the same thread; after a new sign-in it is found by its title", async () => {
+    loseNextReply("t3_thread_launch");
     const r = await sendPrompt(h, page("c-hang-0001", "pk_hang"), locusWireframePng());
     await h.app.dispatcher.runOnce();
-    // The hanging fake never created a thread; emulate T3 having created it anyway.
-    h.t3.write((s) => {
-      s.threads["thread-9"] = {
-        threadId: "thread-9",
-        title: `Nomad: Locus [${r.body.prompt.sessionId}]`,
-        project: "/srv/projects/locus",
-        status: "running",
-        pendingRequestCount: 0,
-        messages: [],
-      };
-    });
+    assert.equal(lastDelivery(h).state, "dispatching");
     await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
-    assert.equal(calls(h, "start").length, 1, "start attempted once");
-    const s = h.app.store.getSessionRow(r.body.prompt.sessionId)!;
-    assert.equal(s.thread_id, "thread-9");
+    assert.equal(calls(h, "start").length, 2, "one replay of the launch");
+    assert.equal(Object.keys(h.t3.read().threads).length, 1, "one thread");
+    assert.equal(h.app.store.getSessionRow(r.body.prompt.sessionId)!.thread_id, "thread-1");
+
+    loseNextReply("t3_thread_launch");
+    const r2 = await sendPrompt(h, page("c-hang-0002", "pk_hang2"), locusWireframePng());
+    await h.app.dispatcher.runOnce();
+    await h.login();
+    await h.app.dispatcher.runOnce({ staleDispatchMs: 0 });
+    assert.equal(calls(h, "start").length, 3, "no launch under the new sign-in");
+    assert.equal(Object.keys(h.t3.read().threads).length, 2);
+    assert.equal(h.app.store.getSessionRow(r2.body.prompt.sessionId)!.thread_id, "thread-2", "found by [sessionId] in the title");
+  });
+
+  it("sign-in missing, read-only or revoked: wake-ups are held (no attempt counted) and resume after `manual t3-login`", async () => {
+    await h.close();
+    h = await startHarness({ login: false });
+    const r = await sendPrompt(h, page("c-auth-0001", "pk_auth"), locusWireframePng());
+    await h.app.dispatcher.runOnce();
+    assert.equal(h.t3.read().calls.length, 0, "nothing reaches T3 without a sign-in");
+    let d = h.app.db.get<{ state: string; reason: string; attempts: number }>("SELECT state, reason, attempts FROM deliveries")!;
+    assert.deepEqual({ ...d }, { state: "held", reason: "host_auth_required", attempts: 0 });
+    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.reason, "host_auth_required");
+
+    // Approved as "Read only": the status can be read, the send is refused before it is made.
+    h.t3.options.approval = "read-only";
+    await h.login();
+    h.t3.options.approval = "full-access";
+    makeDue(h);
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "start").length, 0);
+    d = h.app.db.get<{ state: string; reason: string; attempts: number }>("SELECT state, reason, attempts FROM deliveries")!;
+    assert.deepEqual([d.state, d.reason], ["held", "host_permission_denied"]);
+
+    await h.login();
+    makeDue(h);
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "start").length, 1, "resumed after a full sign-in");
+    assert.equal((await deviceGet(h, `/v1/device/prompts/${r.body.prompt.id}`)).body.prompt.status, "delivered");
+
+    // Revoked in T3 → held again; a new login resumes.
+    const sessionId = r.body.prompt.sessionId;
+    await tool(h, "manual_annotations", { sessionId });
+    setStatus(h, "completed");
+    h.t3.revokeAll();
+    await sendPrompt(h, { ...page("c-auth-0002"), target: { pageKey: "pk_auth" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["held", "host_auth_required"]);
+    await h.login();
+    makeDue(h);
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "send").length, 1);
+    assert.equal(lastDelivery(h).state, "sent");
+  });
+
+  it("T3 without the needed tools or queue mode: held as host_unsupported, nothing sent", async () => {
+    await startSession();
+    setStatus(h, "completed");
+    h.t3.options.dropQueueMode = true;
+    await sendPrompt(h, { ...page("c-drift-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "send").length, 0);
+    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["held", "host_unsupported"]);
+    h.t3.options.dropQueueMode = false;
+    makeDue(h);
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "send").length, 1);
+  });
+
+  it("a read-only subagent or a thread moved out of the project is never sent to", async () => {
+    await startSession();
+    h.t3.write((s) => {
+      s.threads["thread-1"]!.status = "completed";
+      s.threads["thread-1"]!.readOnly = true;
+    });
+    await sendPrompt(h, { ...page("c-ro-0001"), target: { pageKey: "pk_page" } }, moveTotalUpArrowPng());
+    await h.app.dispatcher.runOnce();
+    assert.equal(calls(h, "send").length, 0);
+    assert.deepEqual([lastDelivery(h).state, lastDelivery(h).reason], ["failed", "thread_not_sendable"]);
   });
 
   it("idempotency survives restarts; reusing a clientId for different content is rejected", async () => {

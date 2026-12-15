@@ -1,6 +1,7 @@
 /**
  * Re-runs the synthetic Locus scenario (test/fixtures/locusScenario.ts) against
- * a throwaway server with a fake `t3`, and writes the inputs and the real
+ * a throwaway server and a local simulated T3 MCP server (synthetic data, no
+ * real T3 or account), and writes the inputs and the real
  * section renders of both revisions to <outDir>, plus measurements.
  *
  *   pnpm proof <outDir>

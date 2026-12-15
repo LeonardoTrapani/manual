@@ -128,7 +128,8 @@ Prompt = {
   "id": "ann_…", "clientId": "…", "kind": "page" | "lasso",
   "status": "queued" | "delivering" | "held" | "failed" | "delivered" | "seen" | "resolved",
   "reason": null | "needs_input" | "agent_busy" | "status_unknown" | "host_unavailable" | "host_timeout"
-          | "host_failed" | "host_invalid_output" | "delivery_unconfirmed" | "project_not_configured"
+          | "host_failed" | "host_invalid_output" | "host_auth_required" | "host_permission_denied"
+          | "host_unsupported" | "thread_not_sendable" | "delivery_unconfirmed" | "project_not_configured"
           | "thread_already_bound",   // fixed codes only: never host output or paths
   "sessionId": "ses_…", "documentId": "doc_…" | null, "revision": 2 | null, "sectionId": "total" | null,
   "resolvedRevision": 3 | null, "createdAt": "…"
@@ -141,6 +142,8 @@ Prompt = {
 | `delivering` | the wake-up is being sent (or being reconciled after a crash) |
 | `held` + `needs_input` | the agent thread is waiting for an answer/approval in T3. Manual never answers for you; it retries automatically after you answer there |
 | `held` + `status_unknown` / `host_*` | the agent host is unreachable or reported something unexpected; nothing is sent, automatic retry with backoff |
+| `held` + `host_auth_required` / `host_permission_denied` / `host_unsupported` | Manual is not signed in to T3 (or the sign-in expired or was revoked), was approved read-only, or T3 lacks the tools Manual needs; nothing is sent and no retry is used up until the operator runs `manual t3-login` / updates T3 |
+| `failed` + `thread_not_sendable` | the thread is read-only, archived, gone or no longer in the configured project; nothing was sent there |
 | `failed` | gave up (10 attempts, project removed, or `delivery_unconfirmed`: an interrupted wake-up that may or may not have arrived is not resent blindly). The note stays unread: the next note wakes the agent and it gets both |
 | `delivered` | the agent was woken up |
 | `seen` | the agent read the drawing |
@@ -161,9 +164,9 @@ GET /v1/device/sessions/{id}
 
 `agent.delivery.reason` uses the prompt reason codes plus `already_read` (the
 agent had read every note before the wake-up went out, so none was sent),
-`answered_pending_question` (the thread raised a question just before the
-send and took the wake-up as its answer) and `reconcile_pending` (an
-interrupted wake-up is being checked). Sessions created by an agent thread
+and `reconcile_pending` (an interrupted wake-up is being checked). A wake-up
+is never taken as the answer to a pending question: follow-ups are queued
+behind it in T3. Sessions created by an agent thread
 (see README, "Publishing from an existing T3 thread") have titles
 `Manual: <label> [ses_…]`.
 

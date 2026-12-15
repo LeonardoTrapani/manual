@@ -6,7 +6,7 @@ again.
 
 ```
 Nomad plugin ──HTTPS (Tailscale Serve :8443)──▶ manual (127.0.0.1:8787, SQLite)
-     ▲  GET section PNGs, statuses                     │  wake-up: `t3 thread start|send`
+     ▲  GET section PNGs, statuses                     │  wake-up: T3 MCP (OAuth) t3_thread_launch|send
      └───────────────────────────────────────────────── │
                                                        ▼
                          agent (any MCP client) ◀── MCP /mcp: annotations (images), publish, update, list
@@ -40,9 +40,11 @@ endpoint, the T3 host adapter, the portable `manual` agent skill
 - macOS or Linux, Node.js ≥ 24 (runs the TypeScript sources directly), pnpm.
 - A monospace font for section rendering: Menlo (macOS, built in) or
   DejaVu Sans Mono on Linux (`fonts-dejavu-core`), or set `render.fontFile`.
-- For the T3 adapter: T3 Code running on the same machine with the `t3` CLI on
-  `PATH` (`t3 thread start|send|show|list`, see
+- For the T3 adapter: T3 Code with its MCP endpoint reachable from this machine
+  (`http://localhost:3773/mcp` by default; plain HTTP only on loopback,
+  otherwise HTTPS), and a browser to approve Manual once (see
   [outside agents](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md)).
+  No `t3` CLI is needed.
 - Tailscale on the computer, and a way for the Nomad to reach your tailnet
   (Tailscale on the device or a subnet router), for HTTPS.
 
@@ -63,19 +65,39 @@ Edit the config:
   "publicBaseUrl": "https://<machine>.<tailnet>.ts.net:8443",
   "projects": [
     // key/label are shown to the device; t3Project never leaves this machine
-    { "key": "locus", "label": "Locus", "t3Project": "~/code/locus" }
+    { "key": "locus", "label": "Locus", "t3Project": "<T3 project id from `manual t3-check`>" }
   ],
-  "agentHost": { "kind": "t3", "command": ["t3"], "baseDir": null, "timeoutMs": 60000 },
+  "agentHost": { "kind": "t3", "url": "http://localhost:3773/mcp", "timeoutMs": 60000 },
   // or { "kind": "none" }: no wake-ups, agents poll manual_list / manual_annotations
   "dispatch": { "intervalMs": 15000 },  // retry cadence for held/failed wake-ups
   "render": { "fontFile": null, "fontFamily": "monospace" }
 }
 ```
 
-`t3Project` is a T3 project id or a path inside the project, exactly as
-`t3 thread start <project>` accepts it.
+`t3Project` is a T3 project id (`t3_project_list`); paths are not accepted.
+The old `agentHost.command`/`baseDir` keys (the `t3` CLI adapter) are refused
+with a pointer to this section.
 
-Check the T3 CLI (prints help only; starts nothing):
+Sign Manual in to T3 (once, in a terminal; the server never opens a browser):
+
+```sh
+pnpm cli t3-login              # --timeout <seconds>, default 300
+```
+
+It discovers T3's OAuth metadata, registers Manual as a public client, prints
+the sign-in URL and waits on a one-off `http://127.0.0.1:<random port>/callback/…`
+for the redirect (PKCE S256, `state` checked in constant time, `iss` checked,
+wrong path/state refused, timeout). Open the URL on this machine and approve
+**Supervised** or higher: **Read only** cannot launch or message threads, so
+wake-ups would stay held (the command exits 1 in that case). The credential is
+written atomically to `<dataDir>/t3-oauth.json` with mode 0600 (directory 0700),
+bound to that exact endpoint URL; a file readable by others, or one for another
+endpoint, is refused. T3 grants only the `authorization_code` grant, with no
+refresh token: a sign-in lasts 30 days and expires there (if a server does issue
+refresh tokens, Manual refreshes through the official MCP SDK).
+
+Check the sign-in, T3's tools and the configured project ids (read-only:
+starts and sends nothing; exits 1 and lists the problems otherwise):
 
 ```sh
 pnpm cli t3-check
@@ -139,41 +161,69 @@ explicitly asks for Manual, never on a mere mention of the Nomad.
 ## How the T3 adapter works
 
 Manual only needs to *wake* a thread; images and documents travel over Manual's
-own MCP server, so the agent side stays provider-agnostic.
+own MCP server, so the agent side stays provider-agnostic. Manual is a client
+of T3's MCP endpoint (Streamable HTTP, OAuth bearer from `manual t3-login`) and
+uses only `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`,
+`t3_thread_list` and (in `t3-check`) `t3_project_list`. It never calls
+`t3_pending_request` or any tool that answers questions or approvals.
 
-- New session: `t3 thread start --title "Nomad: <label> [<sessionId>]" --json <t3Project> -`
-- Follow-up: `t3 thread send --json <threadId> -`
-- Before every follow-up: `t3 thread show --messages 20 --json <threadId>`.
-  Manual sends **only to an idle thread**. `t3 thread send` answers a pending
-  question with the message, and a running turn can raise one at any moment,
-  so a busy thread (`agent_busy`), one waiting for input (`needs_input`:
-  `pendingRequestCount > 0`, pending questions or run status `waiting`), an
-  unrecognised state (`status_unknown`) and any `show` failure all **hold**
-  the note and re-check every `dispatch.intervalMs`. Manual never answers
-  questions or approvals. If a question still appears between the check and
-  the send, the CLI's `delivery: "answered"` is recorded
-  (`answered_pending_question`) and nothing is re-sent.
-- The message goes on stdin; argv contains only fixed flags, the configured
-  project and the thread id. No shell is used.
+- New session: `t3_thread_launch {projectId: <t3Project>, title: "Nomad: <label> [<sessionId>]", message, clientRequestId}`.
+- Follow-up: `t3_thread_send {threadId, message, mode: "queue", clientRequestId}`.
+  In T3, `queue` becomes a message queued after the active turn; it never
+  answers a pending question (T3 refuses `auto`/`steer` sends while a question
+  waits, and `queue` waits behind it). So a question raised between Manual's
+  status read and its send can no longer be answered by the note.
+- Before every follow-up Manual still reads the thread (`t3_thread_read`, newest
+  item) and sends only to an idle thread, so notes batch up instead of piling
+  into T3's queue: a busy thread (`agent_busy`), one waiting for input
+  (`needs_input`: `pendingRequestCount > 0`, pending questions or run status
+  `waiting`), an unrecognised state (`status_unknown`) and any read failure
+  **hold** the note and re-check every `dispatch.intervalMs`. A thread that is
+  read-only, archived or no longer in the configured project is never written
+  to (`thread_not_sendable`).
+- Missing sign-in, expired or revoked credential (`host_auth_required`), a
+  Read-only approval or a denied tool (`host_permission_denied`), and a T3
+  without the needed tools or arguments (`host_unsupported`, e.g. no `queue`
+  mode or no `clientRequestId`) hold every wake-up without using up retries.
+  Resume: run `pnpm cli t3-login` again (approve Supervised or higher) or update
+  T3, then `pnpm cli t3-check`; held wake-ups go out at the next dispatcher
+  pass, no restart needed.
+- Idempotency: each wake-up has a stable `clientRequestId` (`manual:<deliveryId>`)
+  stored in SQLite with the attempt, so retries and restarts reuse it and T3's
+  receipts return the first result instead of acting twice. T3 keys receipts by
+  the OAuth sign-in (`client:<session>`), so Manual records which sign-in
+  (a hash of endpoint and token, never the token) each attempt used, and only
+  replays the same key under that same sign-in; under a new sign-in the
+  adapter refuses to write with the old key (it would not deduplicate).
 - One wake-up per session at a time: notes sent while the agent has not read
   the previous wake-up go out together. A wake-up only stays "unread" while
   the agent really has unread notes: if the agent reads them while the
-  `start`/`send` call is still in flight, notes that arrive after that read
+  launch/send call is still in flight, notes that arrive after that read
   get a wake-up of their own, and a held wake-up whose notes were read
   meanwhile is closed without sending (`already_read`).
-- Crash safety: each wake-up carries a `manual-delivery: <id>` line and,
-  before a `send`, a snapshot of the thread's progress (latest run, counts,
-  `updatedAt`). A wake-up whose outcome is unknown (timeout, crash, non-zero
-  exit) is reconciled before any retry and resent **only with evidence it did
-  not arrive**: the marker is absent and the thread is exactly as in the
-  snapshot (`send`), or no thread of the project carries the session id in its
-  title (`start`, using the complete `t3 thread list`). Otherwise it stops as
-  `delivery_unconfirmed` (the notes stay unread; the next note wakes the
-  agent again), and several threads with the same session id are never
-  guessed between.
+- Uncertain outcomes (timeout, dropped connection or an error after the
+  request went out, or a crash mid-call) are never retried blindly. Before
+  anything else the wake-up is reconciled: under the same sign-in the same
+  call is replayed (T3's receipt makes it safe); after a new sign-in Manual
+  looks for evidence instead. Each message carries a `manual-delivery: <id>`
+  line and, before a send, a snapshot of the thread's progress (latest run,
+  counts, `updatedAt`). It is sent again **only with evidence it did not
+  arrive**: the marker is absent from the whole thread (`t3_thread_read`,
+  paged with `beforePosition`) and the thread is exactly as in the snapshot
+  (send), or no thread of the project carries the session id in its title
+  (launch, using every page of `t3_thread_list`). Found → recorded as sent;
+  otherwise it stops as `delivery_unconfirmed` (the notes stay unread; the next
+  note wakes the agent again), and several threads with the same session id
+  are never guessed between. A call still unconfirmed after
+  `3 × timeoutMs + 30 s` is treated as lost and reconciled the same way.
+- Manual polls T3 instead of subscribing to events: it only asks about
+  deliveries that are due, and T3's MCP events keep their milestones in memory
+  with leased subscriptions, so a restart on either side would need this same
+  polling path anyway. One path, no second driver.
 - The device only ever sees fixed reason codes (`needs_input`, `agent_busy`,
-  `status_unknown`, `host_failed`, `host_timeout`, `delivery_unconfirmed`, …);
-  CLI stderr, paths and other diagnostics stay in the server log.
+  `status_unknown`, `host_failed`, `host_timeout`, `host_auth_required`,
+  `delivery_unconfirmed`, …); T3 error messages and other diagnostics stay in
+  the server log.
 
 ### Publishing from an existing T3 thread
 
@@ -181,20 +231,22 @@ When the user explicitly asks for Manual in a normal thread, the agent calls
 T3's read-only `t3_thread_configure({})` to learn its own `threadId`, picks an
 allowlisted project from `manual_list` (keys and labels only), and calls
 `manual_publish {threadId, projectKey, title, sections}`. Before writing
-anything the server runs `t3 thread list --project <that project's configured
-t3Project> --json` and requires exactly one, non-archived thread with that id;
-otherwise it refuses (`thread_not_in_project`, `thread_archived`,
-`project_not_allowed`, `host_unavailable` when the CLI fails or prints anything
-unexpected). Only agent credentials can do this, the thread id must look like
-an id (it is never parsed as a flag), and one thread maps to one session, so
-every note on the plan wakes exactly that thread with `send` (never `start`).
-With `agentHost: none`, `projectKey` alone creates an unbound session.
+anything the server reads that thread over T3 MCP (`t3_thread_read`) and
+requires it to exist in that project's configured `t3Project`, not archived and
+not read-only; otherwise it refuses (`thread_not_in_project`, `thread_archived`,
+`thread_read_only`, `project_not_allowed`, `host_unavailable` when T3 cannot be
+reached or answers unexpectedly). Only agent credentials can do this, the
+thread id must look like an id, and one thread maps to one session, so every
+note on the plan wakes exactly that thread with `t3_thread_send` (never a new
+launch). With `agentHost: none`, `projectKey` alone creates an unbound session.
 
-The shapes were checked against the official sources at
-pingdotgg/t3code@`eb75b8a` (`apps/server/src/cli/thread.ts`,
-`packages/contracts/src/orchestratorMcp.ts`, `orchestrationV2.ts`) and the
-installed CLI's `--help`; tests drive the real adapter against a fake `t3`
-executable that prints those shapes.
+The tool names, arguments and results were checked against the official
+sources at pingdotgg/t3code@`eb75b8a` (`apps/server/src/mcp/OrchestratorMcpService.ts`,
+`ThreadManagementService.ts`, `apps/server/src/auth/McpOAuth.ts`,
+`packages/contracts`). `t3-check` and every wake-up verify the live tool list
+and input schemas before writing; tests run the real adapter against a local
+simulated T3 MCP server (`test/fixtures/fakeT3Mcp.ts`, official MCP SDK, real
+HTTP and OAuth) with synthetic data.
 
 ## MCP tools (agent side)
 
@@ -232,8 +284,9 @@ pnpm typecheck
 pnpm test
 ```
 
-All tests use synthetic data in temporary directories and a fake `t3`
-executable; no real T3 thread, network service or device is touched.
+All tests use synthetic data in temporary directories and a local simulated
+T3 MCP server on 127.0.0.1 (OAuth sign-in included); no real T3, account,
+network service or device is touched.
 
 - `test/flow.test.ts` — the end-to-end scenario: a hand-drawn "Locus"
   wireframe (real PNG) on a blank page starts a thread; the agent reads the
@@ -241,13 +294,15 @@ executable; no real T3 thread, network service or device is touched.
   lasso arrow on "Total" (real PNG) resumes the same thread; the agent moves
   Total to the top and resolves the note; late notes on the old revision are
   flagged stale; conflicting vs. disjoint concurrent edits.
-- `test/delivery.test.ts` — busy threads, coalescing, needs-input hold,
-  crash-before/after-send and crash-during-start reconciliation, idempotency
-  across restarts, host `none`.
+- `test/delivery.test.ts` — busy threads, coalescing, needs-input hold, a
+  question raised between the read and the send (queued, never answered),
+  lost replies replayed under the same sign-in vs. evidence after a new
+  sign-in, launch reconciliation, missing/read-only/revoked sign-in and an
+  unsupported T3 held then resumed, host `none`.
 - `test/security.test.ts` — loopback-only config, separate device/agent
   tokens, revocation, pairing expiry/single use/brute-force lock, project
   allowlist, path-free page keys, upload type/size limits, cross-session
-  resolves, argv hygiene.
+  resolves, exact T3 tool arguments.
 - `test/figure-flow.test.ts` — text-free Locus scenario with an editable
   figure: the wireframe and the lasso arrow carry no text; the test decodes
   the real section PNGs and checks that the solid Total box sits at the bottom
@@ -256,8 +311,8 @@ executable; no real T3 thread, network service or device is touched.
   figure edits merge/conflict per section.
 - `test/thread-binding.test.ts` — publishing from an existing T3 thread:
   allowlisted projects in `manual_list`, every refusal (wrong project, unknown,
-  prefix-only or archived thread, flag-like ids, CLI failure or garbage
-  output, device token), then a note on the plan waking exactly that thread
+  prefix-only, archived or read-only thread, flag-like ids, T3 errors or
+  garbage output, device token), then a note on the plan waking exactly that thread
   with no new `start`; host `none`.
 - `test/race.test.ts` — deterministic wake-up races with an in-process host
   whose `start`/`send` stop at a gate: agent reads during the call, notes
@@ -265,7 +320,9 @@ executable; no real T3 thread, network service or device is touched.
   status, evidence-based resend after ambiguous outcomes, ambiguous `start`
   matches.
 - `test/t3-adapter.test.ts`, `test/document.test.ts`, `test/cli.test.ts` —
-  adapter argv/JSON mapping and error classes; Markdown subset, ids, merge
+  OAuth sign-in (PKCE, state/CSRF, issuer, loopback callback, timeout, file
+  modes, endpoint binding, expiry, refresh), tool contract and scope checks,
+  paging, receipts per sign-in, error classes; Markdown subset, ids, merge
   rules, figure validation and render budgets; `install-skill` never
   overwriting an existing skill.
 
@@ -276,9 +333,12 @@ Export the synthetic scenario's inputs and the real renders of both revisions
 pnpm proof /tmp/manual-proof   # input-*.png, locus-rev1-screen.png, locus-rev2-screen.png, proof.json
 ```
 
-It runs against a throwaway server and fake `t3` in a temporary directory.
-Document ids are random, so the footer (and the PNG bytes) change per run; the
-drawing and the measured positions do not.
+It runs against a throwaway server and the local simulated T3 MCP server in a
+temporary directory. Document ids are random, so the footer (and the PNG bytes)
+change per run; the drawing and the measured positions do not.
+
+Plugin tests:
+
 - `plugin/` — Supernote plugin unit tests, DOC ink PNG pixel compositing tests,
   Java path/origin guard verification, end-to-end integration tests against the
   real local HTTP server, and `.snplg` packaging verification (see
@@ -291,16 +351,20 @@ typecheck/tests/packaging on Ubuntu and macOS.
 
 - Single user: every paired device can read every session and document.
 - The plugin polls; there is no push or event stream to the device. T3 MCP
-  events/webhooks are not used (they require the OAuth MCP route); thread
-  state is read with `t3 thread show` when a wake-up is due.
-- The T3 adapter needs T3 and Manual on the same machine (host scripts).
-- Crash reconciliation looks at the latest 20 messages, the thread's progress
-  snapshot and thread titles; renaming a thread during the crash window can
-  lead to a second thread. Without evidence either way a wake-up stops as
-  `delivery_unconfirmed` and the next note wakes the agent.
+  events are not used either (see above); thread state is read with
+  `t3_thread_read` when a wake-up is due.
+- T3 issues no refresh tokens: after 30 days (or a revocation in T3's
+  settings) wake-ups hold as `host_auth_required` until you run
+  `pnpm cli t3-login` again. The login needs a browser on this machine for the
+  loopback redirect.
+- Uncertain outcomes are replayed safely only under the same sign-in. After a
+  new sign-in, reconciliation relies on evidence (marker, progress snapshot,
+  thread titles, at most 50 pages each); renaming a thread during that window
+  can lead to a second thread, and without evidence either way a wake-up stops
+  as `delivery_unconfirmed` and the next note wakes the agent.
 - Notes wait while the thread runs or needs input; Manual cannot answer for
-  you. The idle check and the send are two CLI calls, so a question raised in
-  between is still answered by the send (recorded, never repeated).
+  you. A question raised between the check and the send no longer gets the
+  note as its answer: the note is queued behind it.
 - Uploads are PNG only (10 MB per image, 24 MB per request). Images live in
   SQLite and are never garbage-collected.
 - Rendering is monospace with a small Markdown subset (no tables or links).

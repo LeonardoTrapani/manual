@@ -8,12 +8,12 @@ const SECTIONS = [
   { id: "steps", title: "Steps", body: "1. Data model\n2. List view\n3. Total" },
 ];
 
-const calls = (h: Harness, sub: string) => h.t3.read().calls.filter((c) => c.argv[1] === sub);
+const calls = (h: Harness, verb: string) => h.t3.read().calls.filter((c) => c.argv[1] === verb);
 
 /**
  * A plan published from an ordinary, already running T3 thread (no Manual
  * session yet): the user explicitly asked the agent for Manual. The server
- * verifies the thread with `t3 thread list --project <configured> --json`,
+ * verifies the thread with `t3_thread_read` (project, archived, readOnly),
  * binds it, and the user's note on the plan wakes exactly that thread.
  */
 describe("publishing from an existing T3 thread", () => {
@@ -30,9 +30,10 @@ describe("publishing from an existing T3 thread", () => {
         messages: [{ role: "user", text: "Let's plan the expenses screen. Put the plan on manual." }],
         ...extra,
       });
-      s.threads["thread-77"] = thread("thread-77", "/srv/projects/locus");
-      s.threads["thread-88"] = thread("thread-88", "/srv/projects/atlas");
-      s.threads["thread-99"] = thread("thread-99", "/srv/projects/locus", { archived: true });
+      s.threads["thread-77"] = thread("thread-77", "proj-locus");
+      s.threads["thread-88"] = thread("thread-88", "proj-atlas");
+      s.threads["thread-99"] = thread("thread-99", "proj-locus", { archived: true });
+      s.threads["thread-sub"] = thread("thread-sub", "proj-locus", { readOnly: true });
     });
   });
   after(async () => {
@@ -48,7 +49,7 @@ describe("publishing from an existing T3 thread", () => {
       { key: "locus", label: "Locus" },
       { key: "atlas", label: "Atlas" },
     ]);
-    assert.ok(!JSON.stringify(data).includes("/srv/projects"));
+    assert.ok(!JSON.stringify(data).includes("proj-"), "T3 project ids stay on the server");
   });
 
   it("rejects every binding it cannot prove, before or without writing anything", async () => {
@@ -67,23 +68,23 @@ describe("publishing from an existing T3 thread", () => {
       { projectKey: "locus", threadId: "thread-77", sections: [{ title: "x", body: "", figure: { width: 10, height: 10, shapes: [] } }] },
       "invalid_figure",
     );
-    assert.equal(calls(h, "list").length, 0, "nothing above reached the host");
+    assert.equal(h.t3.read().calls.length, 0, "nothing above reached the host");
 
     await expectError({ projectKey: "locus", threadId: "thread-88" }, "thread_not_in_project"); // an Atlas thread
     await expectError({ projectKey: "atlas", threadId: "thread-77" }, "thread_not_in_project"); // a Locus thread
     await expectError({ projectKey: "locus", threadId: "thread-404" }, "thread_not_in_project");
     await expectError({ projectKey: "locus", threadId: "thread-7" }, "thread_not_in_project"); // prefix only
     await expectError({ projectKey: "locus", threadId: "thread-99" }, "thread_archived");
-    h.t3.write((s) => (s.failNext = "spawn-error-like"));
+    await expectError({ projectKey: "locus", threadId: "thread-sub" }, "thread_read_only");
+    h.t3.write((s) => (s.failNext = "error"));
     await expectError({ projectKey: "locus", threadId: "thread-77" }, "host_unavailable");
     h.t3.write((s) => (s.failNext = "garbage"));
     await expectError({ projectKey: "locus", threadId: "thread-77" }, "host_unavailable");
 
-    // Only fixed flags and the configured project path ever reach the CLI.
-    for (const c of calls(h, "list")) {
-      assert.deepEqual(c.argv.slice(0, 3), ["thread", "list", "--project"]);
-      assert.ok(["/srv/projects/locus", "/srv/projects/atlas"].includes(c.argv[3]!));
-      assert.deepEqual(c.argv.slice(4), ["--json"]);
+    // Only reads, with the agent's thread id as the only argument it controls.
+    for (const c of h.t3.read().calls) {
+      assert.equal(c.tool, "t3_thread_read");
+      assert.deepEqual(Object.keys(c.args).sort(), ["limit", "maxCharsPerItem", "threadId", "view"]);
     }
     assert.equal((await mcp(h, "tools/list", undefined, h.deviceToken)).status, 401, "device tokens cannot use MCP");
     const { data } = await tool(h, "manual_list", {});
@@ -137,7 +138,8 @@ describe("publishing from an existing T3 thread", () => {
     assert.equal(calls(h, "start").length, 0, "no new thread");
     const sends = calls(h, "send");
     assert.equal(sends.length, 1);
-    assert.deepEqual(sends[0]!.argv, ["thread", "send", "--json", "thread-77", "-"]);
+    assert.equal(sends[0]!.args.threadId, "thread-77");
+    assert.equal(sends[0]!.args.mode, "queue");
     assert.match(sends[0]!.stdin!, /^manual-wake: v1$/m);
     assert.match(sends[0]!.stdin!, new RegExp(`^manual-session: ${sessionId}$`, "m"));
     assert.match(sends[0]!.stdin!, /"includePageImages": true/);

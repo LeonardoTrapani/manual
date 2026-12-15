@@ -9,16 +9,14 @@ const ProjectEntry = Schema.Struct({
   /** Opaque key the device sends. Never a path. */
   key: ProjectKey,
   label: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)),
-  /** T3 project id or a path inside the project. Only ever read from this file. */
-  t3Project: Schema.String.check(Schema.isMinLength(1)),
+  /** T3 project id (`t3_project_list`). Only ever read from this file; the only project Manual launches threads in. */
+  t3Project: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
 });
 
 const T3Host = Schema.Struct({
   kind: Schema.Literal("t3"),
-  /** argv prefix used to run the T3 CLI, e.g. ["t3"]. No shell is involved. */
-  command: Schema.optional(Schema.Array(Schema.String)),
-  /** Passed as --base-dir when set (T3CODE_HOME equivalent). */
-  baseDir: Schema.optional(Schema.NullOr(Schema.String)),
+  /** T3 Code MCP endpoint (Settings → Sharing & access → MCP URL): https, or http on localhost. */
+  url: Schema.String,
   timeoutMs: Schema.optional(Schema.Number),
 });
 
@@ -47,7 +45,14 @@ export interface ProjectConfig {
 }
 
 export type AgentHostConfig =
-  | { readonly kind: "t3"; readonly command: readonly string[]; readonly baseDir: string | null; readonly timeoutMs: number }
+  | {
+      readonly kind: "t3";
+      /** Normalized MCP endpoint URL. */
+      readonly url: string;
+      readonly timeoutMs: number;
+      /** OAuth credentials of `manual t3-login` (mode 0600, bound to `url`). */
+      readonly credentialsFile: string;
+    }
   | { readonly kind: "none" };
 
 export interface AppConfig {
@@ -63,6 +68,27 @@ export interface AppConfig {
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+const LOOPBACK_URL_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
+/**
+ * The T3 MCP endpoint: https, or plain http only on a loopback host (T3's own
+ * OAuth rule; a LAN/Tailscale http address cannot complete OAuth). No
+ * credentials, query or fragment in the URL.
+ */
+export const normalizeT3Url = (raw: string): string => {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid config: agentHost.url is not a URL`);
+  }
+  const ok = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_URL_HOSTS.has(url.hostname));
+  if (!ok) throw new Error("Invalid config: agentHost.url must be https://…, or http:// on localhost, 127.0.0.1 or [::1]");
+  if (url.username || url.password || url.search || url.hash || raw.includes("#") || raw.includes("?")) {
+    throw new Error("Invalid config: agentHost.url must not contain credentials, a query or a fragment");
+  }
+  return url.href.replace(/\/+$/, "");
+};
 
 export const defaultConfigPath = (): string =>
   process.env.MANUAL_CONFIG ?? join(homedir(), ".config", "manual", "config.json");
@@ -70,6 +96,12 @@ export const defaultConfigPath = (): string =>
 export const expandHome = (p: string): string => (p === "~" || p.startsWith("~/") ? join(homedir(), p.slice(1)) : p);
 
 export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig => {
+  const rawHost = (raw as { agentHost?: Record<string, unknown> } | null)?.agentHost;
+  if (rawHost && typeof rawHost === "object" && ("command" in rawHost || "baseDir" in rawHost)) {
+    throw new Error(
+      "Invalid config: agentHost.command/baseDir (the `t3` CLI adapter) were removed. Set agentHost.url to the T3 MCP URL and run `manual t3-login` (see README).",
+    );
+  }
   let file: typeof ConfigFile.Type;
   try {
     file = Schema.decodeUnknownSync(ConfigFile)(raw);
@@ -87,14 +119,17 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
     if (keys.has(p.key)) throw new Error(`Invalid config: duplicate project key ${p.key}`);
     keys.add(p.key);
   }
-  const dataDir = expandHome(file.dataDir ?? join(homedir(), ".local", "share", "manual"));
+  const dataDirRaw = expandHome(file.dataDir ?? join(homedir(), ".local", "share", "manual"));
+  const dataDir = isAbsolute(dataDirRaw) ? dataDirRaw : resolve(baseDir, dataDirRaw);
+  const timeoutMs = file.agentHost?.kind === "t3" ? (file.agentHost.timeoutMs ?? 60_000) : 0;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error("Invalid config: agentHost.timeoutMs");
   const agentHost: AgentHostConfig =
     file.agentHost?.kind === "t3"
       ? {
           kind: "t3",
-          command: file.agentHost.command && file.agentHost.command.length > 0 ? file.agentHost.command : ["t3"],
-          baseDir: file.agentHost.baseDir ? expandHome(file.agentHost.baseDir) : null,
-          timeoutMs: file.agentHost.timeoutMs ?? 60_000,
+          url: normalizeT3Url(file.agentHost.url),
+          timeoutMs,
+          credentialsFile: join(dataDir, "t3-oauth.json"),
         }
       : { kind: "none" };
   const publicBaseUrl = file.publicBaseUrl ?? null;
@@ -104,7 +139,7 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
   return {
     port,
     host,
-    dataDir: isAbsolute(dataDir) ? dataDir : resolve(baseDir, dataDir),
+    dataDir,
     publicBaseUrl: publicBaseUrl?.replace(/\/$/, "") ?? null,
     projects: file.projects ?? [],
     agentHost,
@@ -126,8 +161,8 @@ export const exampleConfig = {
   host: "127.0.0.1",
   dataDir: "~/.local/share/manual",
   publicBaseUrl: null,
-  projects: [{ key: "example", label: "Example project", t3Project: "~/code/example" }],
-  agentHost: { kind: "t3", command: ["t3"], baseDir: null, timeoutMs: 60000 },
+  projects: [{ key: "example", label: "Example project", t3Project: "<T3 project id from `manual t3-check`>" }],
+  agentHost: { kind: "t3", url: "http://localhost:3773/mcp", timeoutMs: 60000 },
   dispatch: { intervalMs: 15000 },
   render: { fontFile: null, fontFamily: "monospace" },
 };

@@ -58,42 +58,65 @@ const HOLD_REASON: Record<Exclude<HostThreadState, "idle">, DeliveryReason> = {
   unknown: "status_unknown",
 };
 
+/** Failures only an operator can clear: held without counting attempts, rechecked every pass. */
+const OPERATOR_WAIT = new Set<HostError["code"]>(["host_auth_required", "host_permission_denied", "host_unsupported"]);
+
+/**
+ * Delivery is polled, not event driven: wake-ups are rare, the dispatcher only
+ * asks T3 about deliveries that are due, and T3's MCP events extension keeps
+ * its milestones in memory with leased subscriptions, so a restart on either
+ * side would still need this same polling path to catch up. One path, no
+ * second driver.
+ */
 export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOptions) => {
   const backoff = (attempts: number) => Math.min(MAX_BACKOFF_MS, Math.max(1_000, opts.intervalMs) * 2 ** attempts);
   const recheck = () => Date.now() + Math.max(5_000, opts.intervalMs);
   const log = (d: DeliveryRow, e: HostError) =>
     console.warn(`manual: delivery ${d.id}: ${e.message}${e.detail ? ` (${e.detail.split("\n")[0]!.slice(0, 200)})` : ""}`);
 
-  const hostFailure = (d: DeliveryRow, e: HostError) => {
+  /**
+   * `replay`: the failed call re-sent an earlier, unconfirmed write, which may
+   * still have been applied, so it stays unconfirmed whatever this call says.
+   */
+  const hostFailure = (d: DeliveryRow, e: HostError, replay = false) => {
     log(d, e);
     if (e.ambiguous) {
-      // Unknown outcome: keep `dispatching`; reconciliation looks for evidence before any retry.
-      store.setDelivery(d.id, "dispatching", { reason: e.code });
+      // Unknown outcome: keep `dispatching`; reconciliation looks for evidence (or replays) before anything else.
+      store.setDelivery(d.id, "dispatching", { reason: e.code, unconfirmed: true });
+    } else if (e.code === "thread_not_sendable") {
+      store.setDelivery(d.id, "failed", { reason: "thread_not_sendable", unconfirmed: replay });
+    } else if (OPERATOR_WAIT.has(e.code)) {
+      store.setDelivery(d.id, "held", { reason: e.code, nextAt: recheck(), unconfirmed: replay });
     } else if (d.attempts + 1 >= MAX_ATTEMPTS) {
-      store.setDelivery(d.id, "failed", { reason: e.code });
+      store.setDelivery(d.id, "failed", { reason: e.code, unconfirmed: replay });
     } else {
-      store.setDelivery(d.id, "held", { reason: e.code, nextAt: Date.now() + backoff(d.attempts) });
+      store.setDelivery(d.id, "held", { reason: e.code, nextAt: Date.now() + backoff(d.attempts), unconfirmed: replay });
     }
   };
 
-  type Reconciled = "sent" | "retry" | "stop";
+  /** "fresh": positive evidence that nothing was applied, so a new attempt may start. */
+  type Reconciled = "sent" | "stop" | "replay" | "fresh";
 
   /**
-   * After a crash or an ambiguous host result: was the wake-up delivered? Only
-   * positive evidence of non-delivery allows a retry; anything else stops.
+   * A write may have reached T3 without a confirmed result (lost reply, timeout,
+   * crash). Under the same credential the stored clientRequestId makes a replay
+   * exact: T3 answers from its receipt or applies the write once. Under another
+   * credential T3 does not know the key, so only evidence decides: the marker
+   * in the thread, an unmoved thread, or the complete project list for a start.
    */
   const reconcile = (d: DeliveryRow, project: string, sessionId: string, threadId: string | null) =>
     Effect.gen(function* () {
+      const current = yield* host.namespace();
+      if (d.request_namespace !== null && d.request_namespace === current) return "replay" as Reconciled;
       if (threadId) {
-        const status = yield* host.status(threadId);
-        if (status.recentUserTexts.some((t) => t.includes(deliveryMarker(d.id)))) {
+        if (yield* host.threadContains(threadId, deliveryMarker(d.id))) {
           store.markSent(d, null, { recovered: true });
           return "sent" as Reconciled;
         }
-        // The thread has not moved since right before the send: it never got the message.
-        if (d.fingerprint !== null && status.fingerprint !== null && status.fingerprint === d.fingerprint) return "retry";
-        // It moved but the marker is not among the latest messages (or there is no snapshot):
-        // the message may have been delivered or taken as an answer. Never resend blindly.
+        const status = yield* host.status(threadId);
+        // The thread has not moved since right before the first attempt: it never got the message.
+        if (d.fingerprint !== null && status.fingerprint !== null && status.fingerprint === d.fingerprint) return "fresh";
+        // It moved but the marker is nowhere in it (or there is no snapshot): never resend blindly.
         store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed" });
         return "stop";
       }
@@ -107,8 +130,33 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
         store.setDelivery(d.id, "failed", { reason: "delivery_unconfirmed" });
         return "stop";
       }
-      // The complete project list has no thread for this session: start was never applied.
-      return "retry";
+      // The complete project list has no thread for this session: the launch was never applied.
+      return "fresh";
+    });
+
+  /** Calls the host write for `d` under `namespace` and records the outcome. */
+  const write = (d: DeliveryRow, session: { id: string; title: string }, project: { t3Project: string; label: string }, threadId: string | null, namespace: string | null, replay: boolean) =>
+    Effect.gen(function* () {
+      if (threadId) {
+        const r = yield* Effect.result(host.send({ threadId, message: sendMessage(session.id, d.id), requestKey: d.request_key, namespace }));
+        if (Result.isFailure(r)) {
+          hostFailure(d, r.failure, replay);
+          return false;
+        }
+        const sent = store.markSent(d, null, r.success.raw);
+        store.recordAgentState(session.id, "busy");
+        return sent.rescheduled;
+      }
+      const r = yield* Effect.result(
+        host.start({ project: project.t3Project, title: session.title, message: startMessage(session.id, project.label, d.id), requestKey: d.request_key, namespace }),
+      );
+      if (Result.isFailure(r)) {
+        hostFailure(d, r.failure, replay);
+        return false;
+      }
+      const sent = store.markSent(d, r.success.threadId, r.success.raw);
+      store.recordAgentState(session.id, "busy");
+      return sent.rescheduled;
     });
 
   /** Returns true when a follow-up wake-up was scheduled for notes that arrived during this one. */
@@ -122,14 +170,26 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
       }
       if (host.kind === "none") return store.markSent(d, null, { host: "none" }).rescheduled;
       const threadId = session.thread_id;
-      if (d.state === "dispatching") {
+      if (d.state === "dispatching" || d.unconfirmed === 1) {
         const done = yield* Effect.result(reconcile(d, project.t3Project, session.id, threadId));
         if (Result.isFailure(done)) {
           log(d, done.failure);
-          store.setDelivery(d.id, "dispatching", { reason: "reconcile_pending" });
+          const reason: DeliveryReason = OPERATOR_WAIT.has(done.failure.code) ? (done.failure.code as DeliveryReason) : "reconcile_pending";
+          // Still unconfirmed: the next pass reconciles again.
+          store.setDelivery(d.id, d.state === "dispatching" ? "dispatching" : "held", { reason, nextAt: recheck(), unconfirmed: true });
           return false;
         }
-        if (done.success !== "retry") return false;
+        if (done.success === "sent" || done.success === "stop") return false;
+        if (done.success === "replay") {
+          if (store.unreadCount(session.id) === 0) {
+            store.setDelivery(d.id, "sent", { reason: "already_read", unconfirmed: false });
+            return false;
+          }
+          // Same key, same namespace: T3 replays its receipt or applies the write once.
+          store.setDelivery(d.id, "dispatching", { replayAttempt: true, unconfirmed: true });
+          return yield* write(d, session, project, threadId, d.request_namespace, true);
+        }
+        store.setDelivery(d.id, d.state, { reason: d.reason as DeliveryReason | null, unconfirmed: false });
       }
       if (store.unreadCount(session.id) === 0) {
         // The agent already read everything (e.g. while polling): nothing to wake it for.
@@ -142,38 +202,34 @@ export const makeDispatcher = (store: Store, host: AgentHost, opts: DispatcherOp
           hostFailure(d, status.failure);
           return false;
         }
-        const state = status.success.state;
-        store.recordAgentState(session.id, state);
-        if (state !== "idle") {
-          // Only an idle thread gets a message: `t3 thread send` answers a pending question with it,
-          // and a running turn may raise one at any moment. Unknown state fails closed.
-          store.setDelivery(d.id, "held", { reason: HOLD_REASON[state], nextAt: recheck() });
+        const s = status.success;
+        store.recordAgentState(session.id, s.state);
+        if (s.readOnly || s.archived || s.projectId !== project.t3Project) {
+          // T3 would refuse it, or the thread left the allowlisted project: never send there.
+          store.setDelivery(d.id, "failed", { reason: "thread_not_sendable" });
           return false;
         }
-        store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: status.success.fingerprint });
-        const r = yield* Effect.result(host.send({ threadId, message: sendMessage(session.id, d.id) }));
-        if (Result.isFailure(r)) {
-          hostFailure(d, r.failure);
+        if (s.state !== "idle") {
+          // Only an idle thread gets a wake-up, so all notes made meanwhile go out together.
+          // (`queue` mode would not answer a question anyway.) Unknown state fails closed.
+          store.setDelivery(d.id, "held", { reason: HOLD_REASON[s.state], nextAt: recheck() });
           return false;
         }
-        const raw = r.success.raw as { delivery?: unknown } | null;
-        const answered = raw !== null && typeof raw === "object" && raw.delivery === "answered";
-        if (answered) console.warn(`manual: delivery ${d.id} was taken as the answer to a question raised after the idle check`);
-        const sent = store.markSent(d, null, r.success.raw, answered ? "answered_pending_question" : null);
-        store.recordAgentState(session.id, answered ? "unknown" : "busy");
-        return sent.rescheduled;
+        const ns = yield* Effect.result(host.namespace());
+        if (Result.isFailure(ns)) {
+          hostFailure(d, ns.failure);
+          return false;
+        }
+        store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: s.fingerprint, namespace: ns.success ?? undefined, unconfirmed: true });
+        return yield* write(d, session, project, threadId, ns.success, false);
       }
-      store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: null });
-      const r = yield* Effect.result(
-        host.start({ project: project.t3Project, title: session.title, message: startMessage(session.id, project.label, d.id) }),
-      );
-      if (Result.isFailure(r)) {
-        hostFailure(d, r.failure);
+      const ns = yield* Effect.result(host.namespace());
+      if (Result.isFailure(ns)) {
+        hostFailure(d, ns.failure);
         return false;
       }
-      const sent = store.markSent(d, r.success.threadId, r.success.raw);
-      store.recordAgentState(session.id, "busy");
-      return sent.rescheduled;
+      store.setDelivery(d.id, "dispatching", { attempt: true, fingerprint: null, namespace: ns.success ?? undefined, unconfirmed: true });
+      return yield* write(d, session, project, null, ns.success, false);
     });
 
   let running: Promise<void> | null = null;

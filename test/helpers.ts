@@ -1,81 +1,56 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentHost } from "../src/agentHost.ts";
 import { makeApp, type App } from "../src/app.ts";
 import { resolveConfig } from "../src/config.ts";
+import { loginT3 } from "../src/t3Auth.ts";
+import { DEFAULT_PROJECTS, startFakeT3, type FakeT3, type FakeT3Options } from "./fixtures/fakeT3Mcp.ts";
 
-export const FAKE_T3 = fileURLToPath(new URL("./fixtures/fake-t3.mjs", import.meta.url));
-
-export interface FakeT3State {
-  nextId: number;
-  threads: Record<
-    string,
-    {
-      threadId: string;
-      title: string;
-      project: string;
-      status: string;
-      pendingRequestCount: number;
-      messages: { role: string; text: string }[];
-      archived?: boolean;
-      /** A question raised by the agent; `send` answers it (like the real CLI). */
-      pendingQuestion?: boolean;
-      answers?: string[];
-    }
-  >;
-  calls: { argv: string[]; stdin: string | null }[];
-  failNext: string | null;
-}
-
-export const makeFakeT3 = (dir: string) => {
-  const path = join(dir, "fake-t3-state.json");
-  const initial: FakeT3State = { nextId: 0, threads: {}, calls: [], failNext: null };
-  writeFileSync(path, JSON.stringify(initial));
-  return {
-    command: [process.execPath, FAKE_T3, path],
-    read: (): FakeT3State => JSON.parse(readFileSync(path, "utf8")),
-    write: (fn: (s: FakeT3State) => void) => {
-      const s = JSON.parse(readFileSync(path, "utf8")) as FakeT3State;
-      fn(s);
-      writeFileSync(path, JSON.stringify(s));
-    },
-  };
-};
+export type { FakeT3State } from "./fixtures/fakeT3Mcp.ts";
 
 export const PROJECTS = [
-  { key: "locus", label: "Locus", t3Project: "/srv/projects/locus" },
-  { key: "atlas", label: "Atlas", t3Project: "/srv/projects/atlas" },
+  { key: "locus", label: "Locus", t3Project: DEFAULT_PROJECTS[0]!.id },
+  { key: "atlas", label: "Atlas", t3Project: DEFAULT_PROJECTS[1]!.id },
 ];
 
 export interface Harness {
   app: App;
   url: string;
   dir: string;
-  t3: ReturnType<typeof makeFakeT3>;
+  /** The local T3 MCP test server (OAuth + tools), shared across restarts. */
+  t3: FakeT3;
   deviceToken: string;
   agentToken: string;
+  /** Runs `manual t3-login` against the test server, the test acting as the user's browser. */
+  login: () => Promise<Awaited<ReturnType<typeof loginT3>>>;
   restart: () => Promise<void>;
   close: () => Promise<void>;
 }
 
 export const startHarness = async (
-  opts: { host?: "t3" | "none"; timeoutMs?: number; hostImpl?: AgentHost } = {},
+  opts: { host?: "t3" | "none"; timeoutMs?: number; hostImpl?: AgentHost; t3?: Partial<FakeT3Options>; login?: boolean } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
-  const t3 = makeFakeT3(dir);
+  const t3 = await startFakeT3(opts.t3);
   const config = resolveConfig({
     port: 0,
     dataDir: join(dir, "data"),
     projects: PROJECTS,
-    agentHost:
-      (opts.host ?? "t3") === "t3"
-        ? { kind: "t3", command: t3.command, timeoutMs: opts.timeoutMs ?? 10_000 }
-        : { kind: "none" },
+    agentHost: (opts.host ?? "t3") === "t3" ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 } : { kind: "none" },
     dispatch: { intervalMs: 0 },
   });
   const h = { dir, t3 } as Harness;
+  h.login = () => {
+    if (config.agentHost.kind !== "t3") throw new Error("no T3 host configured");
+    return loginT3({
+      endpoint: config.agentHost.url,
+      file: config.agentHost.credentialsFile,
+      timeoutMs: 10_000,
+      onAuthorizationUrl: async (url) => void (await t3.browse(url)),
+    });
+  };
+  if (config.agentHost.kind === "t3" && opts.login !== false) await h.login();
   const boot = async () => {
     h.app = makeApp(config, opts.hostImpl ? { host: opts.hostImpl } : {});
     h.url = (await h.app.listen()).url;
@@ -95,6 +70,7 @@ export const startHarness = async (
   };
   h.close = async () => {
     await h.app.close();
+    await t3.close();
     rmSync(dir, { recursive: true, force: true });
   };
   return h;

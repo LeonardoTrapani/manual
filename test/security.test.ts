@@ -150,15 +150,19 @@ describe("security and validation", () => {
     assert.equal((await tool(h, "manual_list", { sessionId: a.body.prompt.sessionId })).data.documents.length, 0, "rolled back");
   });
 
-  it("T3 receives no device-controlled argv: only fixed flags, the allowlisted project and stdin", async () => {
+  it("T3 receives no device-controlled arguments: fixed tools, the allowlisted project id, Manual's own text", async () => {
     await h.app.dispatcher.runOnce();
-    for (const c of h.t3.read().calls) {
-      const [, sub] = c.argv;
-      if (sub === "start") {
-        assert.deepEqual(c.argv.slice(-2)[1], "-");
-        assert.ok(["/srv/projects/locus", "/srv/projects/atlas"].includes(c.argv.at(-2)!));
+    const calls = h.t3.read().calls;
+    assert.ok(calls.some((c) => c.tool === "t3_thread_launch"));
+    for (const c of calls) {
+      assert.ok(["t3_thread_launch", "t3_thread_send", "t3_thread_read", "t3_thread_list"].includes(c.tool), c.tool);
+      if (c.tool === "t3_thread_launch") {
+        assert.deepEqual(Object.keys(c.args).sort(), ["clientRequestId", "message", "projectId", "title"]);
+        assert.ok(["proj-locus", "proj-atlas"].includes(String(c.args.projectId)));
+        assert.match(String(c.args.title), /^Nomad: (Locus|Atlas) \[ses_[A-Za-z0-9_-]+\]$/);
       }
-      for (const a of c.argv) assert.ok(!a.includes("pk_"), "page keys never reach argv");
+      if (c.tool === "t3_thread_send") assert.equal(c.args.mode, "queue");
+      assert.ok(!JSON.stringify(c.args).includes("pk_"), "page keys never reach T3");
     }
   });
 });

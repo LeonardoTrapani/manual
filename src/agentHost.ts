@@ -1,241 +1,502 @@
-import { spawn } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { Context, Data, Effect } from "effect";
-import { expandHome, type AgentHostConfig } from "./config.ts";
+import type { AgentHostConfig } from "./config.ts";
+import { loadT3Credential, OPERATE_SCOPE, T3AuthRequired, type T3Credential } from "./t3Auth.ts";
 
 export type HostThreadState = "idle" | "busy" | "needs_input" | "unknown";
 
 export interface HostStatus {
   readonly state: HostThreadState;
-  /** Latest user-authored message texts, newest last. Used to detect a delivery marker after a crash. */
-  readonly recentUserTexts: readonly string[];
   /**
    * Opaque summary of the thread's progress (latest run, counts, updatedAt), or
    * null when the host reports none. Unchanged across a failed send = evidence
    * that the message never arrived.
    */
   readonly fingerprint: string | null;
+  readonly projectId: string | null;
+  /** A provider-run subagent: T3 refuses messages to it. */
+  readonly readOnly: boolean;
+  readonly archived: boolean;
 }
 
-/** Stable, device-safe failure codes. Raw CLI output never leaves the server log. */
-export type HostErrorCode = "host_unavailable" | "host_timeout" | "host_failed" | "host_invalid_output";
+/**
+ * Stable, device-safe failure codes. Raw host output never leaves the server log.
+ * `host_auth_required`, `host_permission_denied` and `host_unsupported` wait for
+ * an operator (`manual t3-login`, a wider approval, a T3 update) and are never
+ * counted as failed attempts.
+ */
+export type HostErrorCode =
+  | "host_unavailable"
+  | "host_timeout"
+  | "host_failed"
+  | "host_invalid_output"
+  | "host_auth_required"
+  | "host_permission_denied"
+  | "host_unsupported"
+  | "thread_not_sendable";
 
 export class HostError extends Data.TaggedError("HostError")<{
   readonly code: HostErrorCode;
-  /** Safe summary (no stderr, no paths). */
+  /** Safe summary (no host text, no paths). */
   readonly message: string;
   /** Local diagnostics for the server log only. */
   readonly detail?: string;
-  /** true when the message may have reached the host anyway (timeout, failure after spawn). */
+  /** true when a write may have been applied anyway (lost reply, timeout after sending). */
   readonly ambiguous: boolean;
 }> {}
 
-/** A thread as listed by the host for one project. */
+/** A thread as the host reports it. */
 export interface HostThread {
   readonly threadId: string;
   readonly title: string;
   readonly archived: boolean;
+  readonly readOnly: boolean;
 }
 
-/** Thread ids accepted from agents: opaque, no leading dash (never parsed as a CLI flag), no whitespace. */
-export const THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+/**
+ * Thread ids accepted from agents: opaque, no whitespace or control characters.
+ * T3's MCP-launched ids carry URI-encoded parts (`thread:mcp:client%3A…:0`).
+ */
+export const THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9_.:%~-]{0,255}$/;
 
 /**
  * The narrow contract Manual needs from an agent host. Everything else
  * (images, documents, history) flows through Manual's own MCP server, so any
  * MCP-capable agent works; only waking a thread is host specific.
+ *
+ * Writes carry a `requestKey` (T3 `clientRequestId`, stable per wake-up) and
+ * the `namespace` the caller recorded before the attempt. The host refuses to
+ * write under any other namespace, so a replay can never land where the key
+ * is unknown and would make a second message.
  */
 export interface AgentHost {
   readonly kind: "t3" | "none";
+  /** Receipt namespace the next write would use (the current credential), or null without a host. */
+  readonly namespace: () => Effect.Effect<string | null, HostError>;
   readonly start: (input: {
     readonly project: string;
     readonly title: string;
     readonly message: string;
+    readonly requestKey: string;
+    readonly namespace: string | null;
   }) => Effect.Effect<{ readonly threadId: string | null; readonly raw: unknown }, HostError>;
   readonly send: (input: {
     readonly threadId: string;
     readonly message: string;
+    readonly requestKey: string;
+    readonly namespace: string | null;
   }) => Effect.Effect<{ readonly raw: unknown }, HostError>;
   readonly status: (threadId: string) => Effect.Effect<HostStatus, HostError>;
-  /**
-   * Every thread of `project` (complete, all pages), as the host lists them.
-   * Fails instead of returning a partial or unparsable list.
-   */
-  readonly listThreads: (project: string) => Effect.Effect<readonly HostThread[], HostError>;
+  /** Whether any item of the thread contains `needle` (newest first, paged). */
+  readonly threadContains: (threadId: string, needle: string) => Effect.Effect<boolean, HostError>;
+  /** Every thread of `project` whose title contains `needle` (all pages), or a failure: never a partial list. */
+  readonly findThreads: (project: string, needle: string) => Effect.Effect<readonly HostThread[], HostError>;
+  /** The thread with exactly this id when it belongs to `project`, else null. */
+  readonly getThread: (project: string, threadId: string) => Effect.Effect<HostThread | null, HostError>;
 }
 
 /** Thread ids in `project` whose title contains `needle` (crash recovery for `start`). */
 export const findThreadsByTitle = (host: AgentHost, project: string, needle: string) =>
-  Effect.map(host.listThreads(project), (list) => list.filter((t) => t.title.includes(needle)).map((t) => t.threadId));
-
-/** The thread with exactly this id in `project`, or null. */
-export const findThreadInProject = (host: AgentHost, project: string, threadId: string) =>
-  Effect.map(host.listThreads(project), (list) => {
-    const hits = list.filter((t) => t.threadId === threadId);
-    return hits.length === 1 ? hits[0]! : null;
-  });
+  Effect.map(host.findThreads(project, needle), (list) => list.filter((t) => t.title.includes(needle)).map((t) => t.threadId));
 
 export class AgentHostService extends Context.Service<AgentHostService, AgentHost>()("manual/AgentHost") {}
 
 /** No host: prompts wait in Manual until an agent polls `manual_annotations`. */
 export const noneHost: AgentHost = {
   kind: "none",
+  namespace: () => Effect.succeed(null),
   start: () => Effect.succeed({ threadId: null, raw: null }),
   send: () => Effect.succeed({ raw: null }),
-  status: () => Effect.succeed({ state: "unknown", recentUserTexts: [], fingerprint: null }),
-  listThreads: () => Effect.succeed([]),
-};
-
-interface ExecResult {
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly timedOut: boolean;
-}
-
-const exec = (argv: readonly string[], stdin: string | null, timeoutMs: number) =>
-  Effect.callback<ExecResult, HostError>((resume) => {
-    const [cmd, ...args] = argv;
-    const child = spawn(cmd!, args, { stdio: ["pipe", "pipe", "pipe"], shell: false });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-    }, timeoutMs);
-    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
-    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resume(
-        Effect.fail(
-          new HostError({ code: "host_unavailable", message: "The host CLI could not be started", detail: err.message, ambiguous: false }),
-        ),
-      );
-    });
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resume(Effect.succeed({ code, stdout, stderr, timedOut }));
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(stdin ?? "");
-  });
-
-const parseJson = (text: string): unknown => {
-  const trimmed = text.trim();
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Tolerate log lines before the JSON document.
-    const start = trimmed.search(/[[{]/);
-    try {
-      return start >= 0 ? JSON.parse(trimmed.slice(start)) : null;
-    } catch {
-      return null;
-    }
-  }
+  status: () => Effect.succeed({ state: "unknown", fingerprint: null, projectId: null, readOnly: false, archived: false }),
+  threadContains: () => Effect.succeed(false),
+  findThreads: () => Effect.succeed([]),
+  getThread: () => Effect.succeed(null),
 };
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 
-/** Maps `t3 thread show --json` output (OrchestratorMcpThreadDetail + messages) to a host status. */
-export const statusFromT3Show = (raw: unknown): HostStatus => {
-  if (!isObject(raw) || !isObject(raw.thread)) return { state: "unknown", recentUserTexts: [], fingerprint: null };
-  const thread = raw.thread;
+/** Maps an OrchestratorMcpThreadDetail (`t3_thread_read` → `thread`) to a host status. */
+export const statusFromThreadDetail = (thread: unknown): HostStatus => {
+  const unknown: HostStatus = { state: "unknown", fingerprint: null, projectId: null, readOnly: false, archived: false };
+  if (!isObject(thread)) return unknown;
   const status = typeof thread.status === "string" ? thread.status : "";
-  const pending = typeof thread.pendingRequestCount === "number" ? thread.pendingRequestCount : 0;
+  // A missing pendingRequestCount means the contract changed: fail closed.
+  const pending = typeof thread.pendingRequestCount === "number" ? thread.pendingRequestCount : null;
   const questions = Array.isArray(thread.pendingQuestionRequestIds) ? thread.pendingQuestionRequestIds.length : 0;
   const state: HostThreadState =
-    pending > 0 || questions > 0 || status === "waiting"
-      ? "needs_input"
-      : ["preparing", "queued", "starting", "running"].includes(status)
-        ? "busy"
-        : ["idle", "completed", "interrupted", "failed", "cancelled", "rolled_back"].includes(status)
-          ? "idle"
-          : "unknown";
-  const messages = Array.isArray(raw.messages) ? raw.messages : [];
-  const recentUserTexts = messages
-    .filter((m): m is Record<string, unknown> => isObject(m) && m.role === "user" && typeof m.text === "string")
-    .map((m) => m.text as string);
+    pending === null
+      ? "unknown"
+      : pending > 0 || questions > 0 || status === "waiting"
+        ? "needs_input"
+        : ["preparing", "queued", "starting", "running"].includes(status)
+          ? "busy"
+          : ["idle", "completed", "interrupted", "failed", "cancelled", "rolled_back"].includes(status)
+            ? "idle"
+            : "unknown";
   const progress = Object.fromEntries(
     (["latestRunId", "runCount", "itemCount", "updatedAt"] as const)
       .filter((k) => typeof thread[k] === "string" || typeof thread[k] === "number")
       .map((k) => [k, thread[k]]),
   );
-  const fingerprint = Object.keys(progress).length > 0 ? JSON.stringify(progress) : null;
-  return { state, recentUserTexts, fingerprint };
-};
-
-/** Maps `t3 thread list --json` (OrchestratorMcpThreadListItem[]) to threads; null when it is not that shape. */
-export const threadsFromT3List = (raw: unknown): HostThread[] | null => {
-  if (!Array.isArray(raw)) return null;
-  const out: HostThread[] = [];
-  for (const t of raw) {
-    if (!isObject(t) || typeof t.threadId !== "string" || typeof t.title !== "string") return null;
-    out.push({ threadId: t.threadId, title: t.title, archived: t.archived === true });
-  }
-  return out;
-};
-
-/**
- * Adapter for the documented T3 Code host scripts (`t3 thread start|send|show|list`,
- * docs/user/outside-agents.md). Arguments are fixed; the message travels on stdin
- * (`-`), the project comes only from the server's allowlist.
- */
-export const makeT3Host = (config: Extract<AgentHostConfig, { kind: "t3" }>): AgentHost => {
-  const base = config.baseDir ? ["--base-dir", config.baseDir] : [];
-  // Usage is `t3 thread <sub> [flags] <positionals>`: flags always precede positionals.
-  const run = (sub: string, flags: readonly string[], positionals: readonly string[], stdin: string | null) =>
-    exec([...config.command, "thread", sub, ...flags, ...base, ...positionals], stdin, config.timeoutMs);
-  const failure = (what: string, r: ExecResult, ambiguous: boolean) =>
-    new HostError({
-      code: r.timedOut ? "host_timeout" : "host_failed",
-      message: `${what} ${r.timedOut ? "timed out" : `exited with ${r.code}`}`,
-      detail: r.stderr.trim().slice(0, 500),
-      ambiguous,
-    });
-  const invalid = (what: string, ambiguous: boolean) =>
-    new HostError({ code: "host_invalid_output", message: `${what} printed unexpected output`, ambiguous });
-
   return {
-    kind: "t3",
-    start: ({ project, title, message }) =>
-      Effect.gen(function* () {
-        const r = yield* run("start", ["--title", title, "--json"], [expandHome(project), "-"], message);
-        if (r.code !== 0) return yield* Effect.fail(failure("t3 thread start", r, true));
-        const raw = parseJson(r.stdout);
-        const threadId = isObject(raw) && typeof raw.threadId === "string" ? raw.threadId : null;
-        if (!threadId) return yield* Effect.fail(invalid("t3 thread start", true));
-        return { threadId, raw };
-      }),
-    send: ({ threadId, message }) =>
-      Effect.gen(function* () {
-        const r = yield* run("send", ["--json"], [threadId, "-"], message);
-        if (r.code !== 0) return yield* Effect.fail(failure("t3 thread send", r, true));
-        return { raw: parseJson(r.stdout) };
-      }),
-    status: (threadId) =>
-      Effect.gen(function* () {
-        const r = yield* run("show", ["--messages", "20", "--json"], [threadId], null);
-        if (r.code !== 0) return yield* Effect.fail(failure("t3 thread show", r, false));
-        return statusFromT3Show(parseJson(r.stdout));
-      }),
-    listThreads: (project) =>
-      Effect.gen(function* () {
-        // The CLI pages through every thread of the project (subagents excluded) before printing.
-        const r = yield* run("list", ["--project", expandHome(project), "--json"], [], null);
-        if (r.code !== 0) return yield* Effect.fail(failure("t3 thread list", r, false));
-        const list = threadsFromT3List(parseJson(r.stdout));
-        if (!list) return yield* Effect.fail(invalid("t3 thread list", false));
-        return list;
-      }),
+    state,
+    fingerprint: Object.keys(progress).length > 0 ? JSON.stringify(progress) : null,
+    projectId: typeof thread.projectId === "string" ? thread.projectId : null,
+    readOnly: thread.readOnly === true,
+    archived: thread.archived === true,
   };
 };
 
-export const makeAgentHost = (config: AgentHostConfig): AgentHost =>
-  config.kind === "t3" ? makeT3Host(config) : noneHost;
+// ---------------------------------------------------------------- T3 MCP driver
+
+/** The only T3 tools Manual ever calls. `t3_pending_request` is deliberately absent. */
+export const T3_TOOLS = ["t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch", "t3_project_list"] as const;
+type T3Tool = (typeof T3_TOOLS)[number];
+const WRITES = new Set<T3Tool>(["t3_thread_send", "t3_thread_launch"]);
+
+/** T3 failure codes raised before anything is dispatched (McpToolAccess / OrchestratorMcpService). */
+const DEFINITE_FAILURES = new Set(["capability_denied", "thread_not_found", "thread_not_sendable", "invalid_request", "project_not_found"]);
+
+const PAGE = 100;
+const MAX_PAGES = 50;
+
+const schemaProps = (tool: Tool | undefined): Record<string, unknown> =>
+  tool && isObject(tool.inputSchema) && isObject(tool.inputSchema.properties) ? tool.inputSchema.properties : {};
+
+const enumOf = (prop: unknown): unknown[] | null => {
+  if (!isObject(prop)) return null;
+  if (Array.isArray(prop.enum)) return prop.enum;
+  for (const key of ["anyOf", "oneOf"] as const) {
+    const alts = prop[key];
+    if (Array.isArray(alts)) return alts.flatMap((a) => (isObject(a) && "const" in a ? [a.const] : (enumOf(a) ?? [])));
+  }
+  return null;
+};
+
+/**
+ * What Manual relies on, checked against the live `tools/list` before every
+ * call: the tool is visible to this client, and the arguments that make the
+ * write safe exist (`mode: "queue"`, `clientRequestId`, `projectId`).
+ */
+export const contractProblems = (tools: readonly Tool[], needed: readonly T3Tool[]): string[] => {
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const problems: string[] = [];
+  for (const name of needed) {
+    const tool = byName.get(name);
+    if (!tool) {
+      problems.push(`${name} is not visible to this client`);
+      continue;
+    }
+    const props = schemaProps(tool);
+    const need = (field: string) => {
+      if (!(field in props)) problems.push(`${name} has no ${field} argument`);
+    };
+    if (name === "t3_thread_send") {
+      need("threadId");
+      need("message");
+      need("clientRequestId");
+      const modes = enumOf(props.mode);
+      if (!modes || !modes.includes("queue")) problems.push("t3_thread_send has no mode \"queue\"");
+    } else if (name === "t3_thread_launch") {
+      for (const f of ["projectId", "title", "message", "clientRequestId"]) need(f);
+    } else if (name === "t3_thread_read") {
+      for (const f of ["threadId", "limit", "beforePosition"]) need(f);
+    } else if (name === "t3_thread_list") {
+      for (const f of ["projectId", "titleContains", "cursor", "limit"]) need(f);
+    }
+  }
+  return problems;
+};
+
+interface CallOptions {
+  /** Write calls must run under exactly this namespace (null: any; reads only). */
+  readonly namespace?: string | null;
+}
+
+const errorText = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+
+const isConnectionRefused = (e: unknown): boolean => {
+  let cur: unknown = e;
+  for (let i = 0; i < 5 && cur; i++) {
+    if (isObject(cur) && (cur.code === "ECONNREFUSED" || cur.code === "ENOTFOUND" || cur.code === "EHOSTUNREACH")) return true;
+    cur = isObject(cur) || cur instanceof Error ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+};
+
+const isTimeout = (e: unknown) => isObject(e) && (e.code === -32001 || /timed? ?out/i.test(String((e as { message?: unknown }).message)));
+
+/** Structured result of a successful tool call (structuredContent, else the JSON text block). */
+const resultData = (result: Record<string, unknown>): unknown => {
+  if (isObject(result.structuredContent)) return result.structuredContent;
+  const text = Array.isArray(result.content) ? result.content.find((c) => isObject(c) && c.type === "text") : undefined;
+  if (!isObject(text) || typeof text.text !== "string") return null;
+  try {
+    return JSON.parse(text.text);
+  } catch {
+    return null;
+  }
+};
+
+/** `{code, message}` of a declared T3 failure (`isError: true`), in either encoding. */
+const failureOf = (result: Record<string, unknown>): { code: string | null; message: string } => {
+  const sc = result.structuredContent;
+  const fromObj = (o: unknown): string | null =>
+    isObject(o) ? (typeof o.code === "string" ? o.code : isObject(o.error) && typeof o.error.code === "string" ? o.error.code : null) : null;
+  const text = Array.isArray(result.content) ? result.content.find((c) => isObject(c) && c.type === "text") : undefined;
+  const message = isObject(text) && typeof text.text === "string" ? text.text : "";
+  let code = fromObj(sc);
+  if (!code) {
+    try {
+      code = fromObj(JSON.parse(message));
+    } catch {
+      code = /capability_denied|read-only access/.test(message) ? "capability_denied" : null;
+    }
+  }
+  return { code, message };
+};
+
+/** One MCP session: initialize, then every page of `tools/list`. Errors are thrown as they come. */
+const openT3Session = async (url: string, token: string, timeout: number, fetchFn?: typeof fetch) => {
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+    ...(fetchFn ? { fetch: fetchFn } : {}),
+  });
+  const client = new Client({ name: "manual", version: "0.1.0" }, { capabilities: {} });
+  const close = async () => {
+    await transport.terminateSession().catch(() => {});
+    await client.close().catch(() => {});
+  };
+  try {
+    await client.connect(transport, { timeout });
+    const tools: Tool[] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < MAX_PAGES; i++) {
+      const page = await client.listTools(cursor ? { cursor } : {}, { timeout });
+      tools.push(...page.tools);
+      cursor = page.nextCursor;
+      if (!cursor) break;
+    }
+    return { client, tools, close };
+  } catch (e) {
+    await close();
+    throw e;
+  }
+};
+
+export interface T3CheckReport {
+  readonly namespace: string;
+  readonly scopes: readonly string[] | null;
+  readonly canWrite: boolean;
+  readonly problems: readonly string[];
+  /** Configured project id → title, or null when T3 lists no such project. */
+  readonly projects: Readonly<Record<string, string | null>>;
+}
+
+/**
+ * `manual t3-check`: read-only. Signs in with the saved credential, checks the
+ * tool contract and the granted scopes, and looks up every configured project
+ * id with `t3_project_list` (all pages). Starts and sends nothing.
+ */
+export const checkT3 = async (
+  config: Extract<AgentHostConfig, { kind: "t3" }>,
+  projectIds: readonly string[],
+  options: { readonly fetch?: typeof fetch } = {},
+): Promise<T3CheckReport> => {
+  const cred = await loadT3Credential(config.url, config.credentialsFile, options.fetch);
+  const session = await openT3Session(config.url, cred.accessToken, config.timeoutMs, options.fetch);
+  try {
+    const problems = contractProblems(session.tools, ["t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_thread_launch"]);
+    const canWrite = cred.scopes === null || cred.scopes.includes(OPERATE_SCOPE);
+    if (!canWrite) problems.push(`approved for ${cred.scopes!.join(" ")} only: wake-ups are held until \`manual t3-login\` is approved as Supervised or higher`);
+    const titles = new Map<string, string>();
+    if (session.tools.some((t) => t.name === "t3_project_list")) {
+      let cursor: number | undefined;
+      for (let i = 0; i < MAX_PAGES; i++) {
+        const r = (await session.client.callTool(
+          { name: "t3_project_list", arguments: { limit: PAGE, ...(cursor === undefined ? {} : { cursor }) } },
+          undefined,
+          { timeout: config.timeoutMs },
+        )) as Record<string, unknown>;
+        const data = r.isError ? null : resultData(r);
+        if (!isObject(data) || !Array.isArray(data.projects)) {
+          problems.push("t3_project_list returned an unexpected result");
+          break;
+        }
+        for (const p of data.projects) if (isObject(p) && typeof p.id === "string") titles.set(p.id, typeof p.title === "string" ? p.title : p.id);
+        if (typeof data.nextCursor !== "number" || (cursor !== undefined && data.nextCursor <= cursor)) break;
+        cursor = data.nextCursor;
+      }
+    } else problems.push("t3_project_list is not visible to this client");
+    const projects = Object.fromEntries(projectIds.map((id) => [id, titles.get(id) ?? null]));
+    for (const [id, title] of Object.entries(projects)) if (title === null) problems.push(`project ${id} is not a T3 project id`);
+    return { namespace: cred.namespace, scopes: cred.scopes, canWrite, problems, projects };
+  } finally {
+    await session.close();
+  }
+};
+
+/**
+ * T3 Code over its MCP endpoint (streamable HTTP, OAuth bearer from
+ * `manual t3-login`). Every operation opens a short session: initialize,
+ * `tools/list` (contract check), one tool call, then the session is closed. A
+ * local endpoint makes that cheap, and nothing (sessions, tokens, tool lists)
+ * goes stale between the dispatcher's rare passes.
+ */
+export const makeT3Host = (
+  config: Extract<AgentHostConfig, { kind: "t3" }>,
+  options: { readonly fetch?: typeof fetch } = {},
+): AgentHost => {
+  const credential = Effect.tryPromise({
+    try: () => loadT3Credential(config.url, config.credentialsFile, options.fetch),
+    catch: (e) =>
+      new HostError({
+        code: "host_auth_required",
+        message: "Manual is not signed in to T3",
+        detail: e instanceof T3AuthRequired ? e.message : errorText(e),
+        ambiguous: false,
+      }),
+  });
+
+  const call = (tool: T3Tool, args: Record<string, unknown>, opts: CallOptions = {}) =>
+    Effect.flatMap(credential, (cred: T3Credential) =>
+      Effect.tryPromise({
+        try: () => callWith(cred, tool, args, opts),
+        catch: (e) => (e instanceof HostError ? e : new HostError({ code: "host_failed", message: `${tool} failed`, detail: errorText(e), ambiguous: WRITES.has(tool) })),
+      }),
+    );
+
+  const callWith = async (cred: T3Credential, tool: T3Tool, args: Record<string, unknown>, opts: CallOptions): Promise<unknown> => {
+    const write = WRITES.has(tool);
+    if (write && opts.namespace !== undefined && opts.namespace !== cred.namespace) {
+      // The credential changed since the attempt was recorded: this key is unknown under it.
+      throw new HostError({ code: "host_auth_required", message: "The T3 credential changed; the write was not sent", ambiguous: false });
+    }
+    if (write && cred.scopes !== null && !cred.scopes.includes(OPERATE_SCOPE)) {
+      throw new HostError({
+        code: "host_permission_denied",
+        message: "T3 approved Manual for read-only access",
+        detail: `granted scopes: ${cred.scopes.join(" ")}`,
+        ambiguous: false,
+      });
+    }
+    const timeout = config.timeoutMs;
+    // Everything before the tool call cannot have applied a write.
+    let sent = false;
+    const fail = (e: unknown): never => {
+      if (e instanceof HostError) throw e;
+      const auth = e instanceof UnauthorizedError || (e instanceof StreamableHTTPError && e.code === 401);
+      if (auth) throw new HostError({ code: "host_auth_required", message: "T3 rejected Manual's sign-in", detail: errorText(e), ambiguous: false });
+      if (e instanceof StreamableHTTPError && e.code === 403) {
+        throw new HostError({ code: "host_permission_denied", message: "T3 refused the request", detail: errorText(e), ambiguous: false });
+      }
+      const refused = isConnectionRefused(e);
+      throw new HostError({
+        code: refused ? "host_unavailable" : isTimeout(e) ? "host_timeout" : "host_failed",
+        message: `${tool} ${refused ? "could not reach T3" : isTimeout(e) ? "timed out" : "failed"}`,
+        detail: errorText(e),
+        ambiguous: write && sent && !refused,
+      });
+    };
+    const session = await openT3Session(config.url, cred.accessToken, timeout, options.fetch).catch(fail);
+    try {
+      const problems = contractProblems(session.tools, [tool]);
+      if (problems.length > 0) {
+        throw new HostError({ code: "host_unsupported", message: "T3 does not offer what Manual needs", detail: problems.join("; "), ambiguous: false });
+      }
+      sent = true;
+      const result = (await session.client.callTool({ name: tool, arguments: args }, undefined, { timeout }).catch(fail)) as Record<string, unknown>;
+      if (result.isError === true) {
+        const f = failureOf(result);
+        if (f.code === "capability_denied") {
+          throw new HostError({ code: "host_permission_denied", message: `T3 refused ${tool}`, detail: f.message.slice(0, 300), ambiguous: false });
+        }
+        if (f.code === "thread_not_sendable" || f.code === "thread_not_found") {
+          throw new HostError({ code: "thread_not_sendable", message: `T3 refused ${tool}: ${f.code}`, detail: f.message.slice(0, 300), ambiguous: false });
+        }
+        throw new HostError({
+          code: "host_failed",
+          message: `${tool} returned ${f.code ?? "an error"}`,
+          detail: f.message.slice(0, 300),
+          ambiguous: write && !(f.code !== null && DEFINITE_FAILURES.has(f.code)),
+        });
+      }
+      const data = resultData(result);
+      if (!isObject(data)) throw new HostError({ code: "host_invalid_output", message: `${tool} returned an unexpected result`, ambiguous: write });
+      return data;
+    } finally {
+      await session.close();
+    }
+  };
+
+  const invalid = (what: string, ambiguous = false) =>
+    new HostError({ code: "host_invalid_output", message: `${what} returned an unexpected result`, ambiguous });
+
+  const readThread = (threadId: string, extra: Record<string, unknown> = {}) =>
+    Effect.flatMap(call("t3_thread_read", { threadId, view: "messages", maxCharsPerItem: 20_000, ...extra }), (raw) =>
+      isObject(raw) && isObject(raw.thread) ? Effect.succeed(raw as Record<string, unknown> & { thread: Record<string, unknown> }) : Effect.fail(invalid("t3_thread_read")),
+    );
+
+  return {
+    kind: "t3",
+    namespace: () => Effect.map(credential, (c) => c.namespace),
+    start: ({ project, title, message, requestKey, namespace }) =>
+      Effect.flatMap(
+        call("t3_thread_launch", { projectId: project, title, message, clientRequestId: requestKey }, { namespace }),
+        (raw) => (isObject(raw) && typeof raw.threadId === "string" ? Effect.succeed({ threadId: raw.threadId, raw }) : Effect.fail(invalid("t3_thread_launch", true))),
+      ),
+    // `queue` dispatches `queue_after_active` with an explicit queue: it starts a new turn and
+    // never answers a pending question or approval (T3 ThreadManagementService.sendToThread).
+    send: ({ threadId, message, requestKey, namespace }) =>
+      Effect.map(call("t3_thread_send", { threadId, message, mode: "queue", clientRequestId: requestKey }, { namespace }), (raw) => ({ raw })),
+    status: (threadId) => Effect.map(readThread(threadId, { limit: 1 }), (r) => statusFromThreadDetail(r.thread)),
+    threadContains: (threadId, needle) =>
+      Effect.gen(function* () {
+        let before: number | undefined;
+        for (let i = 0; i < MAX_PAGES; i++) {
+          const r = yield* readThread(threadId, { limit: PAGE, ...(before === undefined ? {} : { beforePosition: before }) });
+          const items = Array.isArray(r.items) ? r.items : [];
+          if (items.some((it) => isObject(it) && typeof it.text === "string" && it.text.includes(needle))) return true;
+          const earlier = r.earlierPosition;
+          if (typeof earlier !== "number" || (before !== undefined && earlier >= before)) return false;
+          before = earlier;
+        }
+        return false;
+      }),
+    findThreads: (project, needle) =>
+      Effect.gen(function* () {
+        const out: HostThread[] = [];
+        let cursor: number | undefined;
+        for (let i = 0; i < MAX_PAGES; i++) {
+          const r = yield* call("t3_thread_list", { projectId: project, titleContains: needle, limit: PAGE, ...(cursor === undefined ? {} : { cursor }) });
+          if (!isObject(r) || !Array.isArray(r.threads)) return yield* Effect.fail(invalid("t3_thread_list"));
+          for (const t of r.threads) {
+            if (!isObject(t) || typeof t.threadId !== "string" || typeof t.title !== "string") return yield* Effect.fail(invalid("t3_thread_list"));
+            // The list is scoped by projectId; anything else is a contract break.
+            if (t.projectId !== project) return yield* Effect.fail(invalid("t3_thread_list"));
+            out.push({ threadId: t.threadId, title: t.title, archived: false, readOnly: t.readOnly === true });
+          }
+          const next = r.nextCursor;
+          if (next === null || next === undefined) return out;
+          if (typeof next !== "number" || (cursor !== undefined && next <= cursor)) return yield* Effect.fail(invalid("t3_thread_list"));
+          cursor = next;
+        }
+        // Never act on a partial list.
+        return yield* Effect.fail(invalid("t3_thread_list"));
+      }),
+    getThread: (project, threadId) =>
+      Effect.catch(
+        Effect.map(readThread(threadId, { limit: 1 }), (r): HostThread | null =>
+          r.thread.projectId === project && r.thread.threadId === threadId
+            ? { threadId, title: typeof r.thread.title === "string" ? r.thread.title : "", archived: r.thread.archived === true, readOnly: r.thread.readOnly === true }
+            : null,
+        ),
+        (e: HostError) => (e.code === "thread_not_sendable" && /thread_not_found/.test(e.message) ? Effect.succeed(null) : Effect.fail(e)),
+      ),
+  };
+};
+
+export const makeAgentHost = (config: AgentHostConfig): AgentHost => (config.kind === "t3" ? makeT3Host(config) : noneHost);
