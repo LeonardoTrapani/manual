@@ -1,6 +1,6 @@
 ---
 name: manual
-description: Publish documents to, and handle handwritten notes from, a Supernote Nomad through the Manual MCP server. Use ONLY when (a) a message contains the structured wake-up block with the lines "manual-wake: v1" and "manual-session:", or (b) the user explicitly asks to use Manual (for example "put this plan on manual", "publish it with manual"). Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings.
+description: "Publish documents to, and handle handwritten notes from, a Supernote Nomad through the Manual MCP server. Use ONLY when (a) a message contains the structured wake-up block with the lines \"manual-wake: v1\" and \"manual-session:\", or (b) the user explicitly asks to use Manual (for example \"put this plan on manual\", \"publish it with manual\"). Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings."
 ---
 
 # Manual: documents on the Nomad, handwritten notes back
