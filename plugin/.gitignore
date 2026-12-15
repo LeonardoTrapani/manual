@@ -1,0 +1,6 @@
+node_modules/
+build/
+.cache/
+*.snplg
+*.zip
+.DS_Store

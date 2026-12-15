@@ -1,0 +1,19 @@
+{
+  "name": "Manual",
+  "desc": "Handwritten visual prompts for coding agents on Supernote",
+  "iconPath": "assets/icon.png",
+  "versionName": "0.1.0",
+  "versionCode": "1",
+  "pluginID": "manualnomad00001",
+  "pluginKey": "Manual",
+  "jsMainPath": "index",
+  "uses-permissions": [
+    "plugin.permission.INTERNET",
+    "plugin.permission.FILE:READ",
+    "plugin.permission.FILE:WRITE"
+  ],
+  "nativeCodePackage": "/app.npk",
+  "reactPackages": [
+    "io.manual.plugin.ManualStoragePackage"
+  ]
+}

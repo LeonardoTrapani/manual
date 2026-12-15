@@ -1,0 +1,429 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import type {
+  DrawableStrokePayload,
+  NativeStorageBridge,
+  SdkApiResponse,
+  SdkDataAccessor,
+  SdkElement,
+  SdkLassoPreview,
+  SdkRect,
+  SupernoteHostBridge,
+} from '../src/core/types';
+import { createBlankRgba, decodePng, drawLineOnRgba, encodePng } from './pngCodec.ts';
+
+function ensureInside(rootDir: string, relPath: string): string {
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.split('/').includes('..')) {
+    throw new Error(`Path traversal rejected: ${relPath}`);
+  }
+  const canonRoot = resolve(rootDir);
+  const canonTarget = resolve(canonRoot, relPath);
+  if (!canonTarget.startsWith(`${canonRoot}/`)) {
+    throw new Error(`Path escapes root: ${canonTarget}`);
+  }
+  return canonTarget;
+}
+
+/**
+ * Node implementation of NativeStorageBridge matching Android ManualStorageModule semantics
+ * (confined paths, atomic writes, pinned origin downloads, real PNG compositing & tiling).
+ */
+export class NodeNativeStorage implements NativeStorageBridge {
+  readonly filesDir: string;
+  readonly externalStorageDir: string;
+  private readonly opts: { allowLoopbackHttp?: boolean };
+
+  constructor(
+    filesDir: string,
+    externalStorageDir: string,
+    opts: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+  ) {
+    this.filesDir = filesDir;
+    this.externalStorageDir = externalStorageDir;
+    this.opts = opts;
+    mkdirSync(filesDir, { recursive: true });
+    mkdirSync(externalStorageDir, { recursive: true });
+  }
+
+  async getStorageRoots() {
+    return { filesDir: this.filesDir, externalStorageDir: this.externalStorageDir };
+  }
+
+  async readPrivateText(rootDir: string, relPath: string): Promise<string | null> {
+    const target = ensureInside(rootDir, relPath);
+    if (!existsSync(target)) return null;
+    return readFileSync(target, 'utf8');
+  }
+
+  async writePrivateText(rootDir: string, relPath: string, content: string): Promise<boolean> {
+    const target = ensureInside(rootDir, relPath);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content, 'utf8');
+    return true;
+  }
+
+  async deletePrivateFile(rootDir: string, relPath: string): Promise<boolean> {
+    const target = ensureInside(rootDir, relPath);
+    if (existsSync(target)) {
+      rmSync(target, { force: true });
+    }
+    return true;
+  }
+
+  async copyFileToPrivate(srcAbsPath: string, rootDir: string, relPath: string) {
+    const target = ensureInside(rootDir, relPath);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(srcAbsPath, target);
+    return { path: target, byteLength: statSync(target).size };
+  }
+
+  async fileInfo(absPath: string) {
+    if (!absPath || !existsSync(absPath)) {
+      return { exists: false, byteLength: 0, isPng: false };
+    }
+    const buf = readFileSync(absPath);
+    const isPng =
+      buf.length >= 24 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf.subarray(12, 16).toString('ascii') === 'IHDR';
+    if (!isPng) {
+      return { exists: true, byteLength: buf.length, isPng: false };
+    }
+    return {
+      exists: true,
+      byteLength: buf.length,
+      isPng: true,
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+    };
+  }
+
+  async downloadPngToPrivate(
+    url: string,
+    bearerToken: string,
+    expectedOrigin: string,
+    rootDir: string,
+    relPath: string,
+  ) {
+    const parsedUrl = new URL(url);
+    const parsedExpected = new URL(expectedOrigin);
+    if (parsedUrl.origin !== parsedExpected.origin) {
+      throw new Error('Target origin does not match pinned origin');
+    }
+    if (parsedUrl.protocol !== 'https:' && !this.opts.allowLoopbackHttp) {
+      throw new Error('HTTPS required');
+    }
+
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: 'image/png',
+      },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error('Redirect blocked to protect device token');
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP_${res.status}`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const decoded = decodePng(bytes);
+    const target = ensureInside(rootDir, relPath);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes);
+    return {
+      path: target,
+      width: decoded.width,
+      height: decoded.height,
+      byteLength: bytes.byteLength,
+    };
+  }
+
+  async compositeDocInkPng(
+    basePngPath: string,
+    strokes: DrawableStrokePayload[],
+    pageWidth: number,
+    pageHeight: number,
+    outRootDir: string,
+    outRelPath: string,
+  ) {
+    const img = decodePng(readFileSync(basePngPath));
+    const sx = img.width / pageWidth;
+    const sy = img.height / pageHeight;
+    const avgScale = (sx + sy) / 2;
+
+    for (const stroke of strokes) {
+      for (const seg of stroke.segments) {
+        if (seg.length === 1) {
+          const [x, y] = seg[0]!;
+          drawLineOnRgba(img, x * sx, y * sy, x * sx, y * sy, stroke.color, stroke.alpha, stroke.width * avgScale);
+        } else {
+          for (let i = 1; i < seg.length; i++) {
+            const [x0, y0] = seg[i - 1]!;
+            const [x1, y1] = seg[i]!;
+            drawLineOnRgba(
+              img,
+              x0 * sx,
+              y0 * sy,
+              x1 * sx,
+              y1 * sy,
+              stroke.color,
+              stroke.alpha,
+              stroke.width * avgScale,
+            );
+          }
+        }
+      }
+    }
+
+    const outPath = ensureInside(outRootDir, outRelPath);
+    mkdirSync(dirname(outPath), { recursive: true });
+    const encoded = encodePng(img);
+    writeFileSync(outPath, encoded);
+    return {
+      path: outPath,
+      width: img.width,
+      height: img.height,
+      byteLength: encoded.byteLength,
+    };
+  }
+
+  async prepareTemplateTiles(
+    srcPngPath: string,
+    targetWidth: number,
+    targetHeight: number,
+    externalRoot: string,
+    baseRelPrefix: string,
+  ) {
+    const src = decodePng(readFileSync(srcPngPath));
+    const tw = Math.round(targetWidth);
+    const th = Math.round(targetHeight);
+    const overlap = 32;
+    const step = Math.max(1, th - overlap);
+
+    const tiles: string[] = [];
+    let y = 0;
+    let pageIdx = 0;
+    while (y < src.height || pageIdx === 0) {
+      const tile = createBlankRgba(tw, th, 255);
+      const copyH = Math.min(th, Math.max(0, src.height - y));
+      const copyW = Math.min(tw, src.width);
+      for (let row = 0; row < copyH; row++) {
+        for (let col = 0; col < copyW; col++) {
+          const sIdx = ((y + row) * src.width + col) * 4;
+          const dIdx = (row * tw + col) * 4;
+          tile.data[dIdx] = src.data[sIdx]!;
+          tile.data[dIdx + 1] = src.data[sIdx + 1]!;
+          tile.data[dIdx + 2] = src.data[sIdx + 2]!;
+          tile.data[dIdx + 3] = src.data[sIdx + 3]!;
+        }
+      }
+      const outPath = ensureInside(join(externalRoot, 'MyStyle', 'Manual'), `${baseRelPrefix}_p${pageIdx}.png`);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, encodePng(tile));
+      tiles.push(outPath);
+      if (y + th >= src.height) break;
+      y += step;
+      pageIdx++;
+    }
+
+    return {
+      tiles,
+      width: tw,
+      height: th,
+      sourceWidth: src.width,
+      sourceHeight: src.height,
+      pageCount: tiles.length,
+    };
+  }
+}
+
+/**
+ * Simulates sn-plugin-lib@0.2.5 ElementDataAccessor, including its real SDK quirk:
+ * `size()` returns -1 when the list is empty (0 elements).
+ */
+export function makeSdkAccessor<T>(items: T[]): SdkDataAccessor<T> {
+  return {
+    async size(): Promise<number> {
+      return items.length === 0 ? -1 : items.length;
+    },
+    async getRange(startIndex: number, count: number): Promise<T[]> {
+      return items.slice(startIndex, startIndex + count);
+    },
+  };
+}
+
+export class FakeSupernoteHost implements SupernoteHostBridge {
+  pluginDir: string;
+  deviceType = 4; // Nomad
+  permissions: Record<string, number> = {
+    'plugin.permission.INTERNET': 2,
+    'plugin.permission.FILE:READ': 2,
+    'plugin.permission.FILE:WRITE': 2,
+  };
+  currentFilePath = '';
+  currentPage = 0;
+  pageSize = { width: 1404, height: 1872 };
+
+  notePngFactory: (notePath: string, page: number) => Buffer = () => Buffer.alloc(0);
+  docPngFactory: (page: number) => Buffer = () => Buffer.alloc(0);
+  lassoPngFactory: () => { png: Buffer; rect: SdkRect } = () => ({
+    png: Buffer.alloc(0),
+    rect: { left: 100, top: 200, right: 500, bottom: 720 },
+  });
+
+  docElements: SdkElement[] = [];
+  docElementsResponseOverride: SdkApiResponse<SdkElement[]> | null = null;
+  markPages: number[] = [];
+
+  callLog: string[] = [];
+  createdNotes: Array<{ notePath: string; pages: string[] }> = [];
+  openedFiles: Array<{ filePath: string; page: number }> = [];
+  recycledUuids: string[] = [];
+
+  constructor(pluginDir: string) {
+    this.pluginDir = pluginDir;
+    mkdirSync(pluginDir, { recursive: true });
+  }
+
+  async getPluginDirPath() {
+    return this.pluginDir;
+  }
+
+  async getDeviceType() {
+    return this.deviceType;
+  }
+
+  async hasPermission(permission: string) {
+    return this.permissions[permission] ?? 0;
+  }
+
+  async requestPermission(permission: string) {
+    const val = this.permissions[permission] ?? 2;
+    this.permissions[permission] = val;
+    return val;
+  }
+
+  async showPluginView() {
+    this.callLog.push('showPluginView');
+    return true;
+  }
+
+  async closePluginView() {
+    this.callLog.push('closePluginView');
+    return true;
+  }
+
+  async getCurrentFilePath() {
+    if (!this.currentFilePath) return { success: false, error: { code: 404, message: 'No open file' } };
+    return { success: true, result: this.currentFilePath };
+  }
+
+  async getCurrentPageNum() {
+    return { success: true, result: this.currentPage };
+  }
+
+  async getPageSize() {
+    return { success: true, result: { ...this.pageSize } };
+  }
+
+  async saveCurrentNote() {
+    this.callLog.push('saveCurrentNote');
+    return { success: true, result: true };
+  }
+
+  async generateNotePng(params: { notePath: string; page: number; times: number; pngPath: string; type: number }) {
+    this.callLog.push(`generateNotePng:${params.page}`);
+    mkdirSync(dirname(params.pngPath), { recursive: true });
+    writeFileSync(params.pngPath, this.notePngFactory(params.notePath, params.page));
+    return { success: true, result: true };
+  }
+
+  async generateCurrentDocImage(page: number, pngPath: string) {
+    this.callLog.push(`generateCurrentDocImage:${page}`);
+    mkdirSync(dirname(pngPath), { recursive: true });
+    writeFileSync(pngPath, this.docPngFactory(page));
+    return { success: true, result: true };
+  }
+
+  async getElements(page: number, notePath: string) {
+    this.callLog.push(`getElements:${page}:${notePath}`);
+    if (this.docElementsResponseOverride) {
+      return this.docElementsResponseOverride;
+    }
+    return { success: true, result: this.docElements };
+  }
+
+  async getMarkPages() {
+    return { success: true, result: [...this.markPages] };
+  }
+
+  recycleElement(uuid: string) {
+    this.recycledUuids.push(uuid);
+  }
+
+  async generateLassoPreview(imagePath: string): Promise<SdkApiResponse<SdkLassoPreview>> {
+    this.callLog.push('generateLassoPreview');
+    const { png, rect } = this.lassoPngFactory();
+    mkdirSync(dirname(imagePath), { recursive: true });
+    writeFileSync(imagePath, png);
+    return { success: true, result: { imagePath, rect, rotateDegree: 0 } };
+  }
+
+  async getLassoRect(): Promise<SdkApiResponse<SdkRect>> {
+    this.callLog.push('getLassoRect');
+    return { success: true, result: this.lassoPngFactory().rect };
+  }
+
+  async createNote(params: { notePath: string; template: string; mode: number; isPortrait: boolean }) {
+    this.callLog.push(`createNote:${params.notePath}`);
+    if (!existsSync(params.template)) {
+      return { success: false, error: { code: 802, message: 'Background template file does not exist!' } };
+    }
+    mkdirSync(dirname(params.notePath), { recursive: true });
+    writeFileSync(params.notePath, JSON.stringify({ template: params.template, pages: [params.template] }));
+    this.createdNotes.push({ notePath: params.notePath, pages: [params.template] });
+    return { success: true, result: true };
+  }
+
+  async insertNotePage(params: { notePath: string; page: number; template: string }) {
+    this.callLog.push(`insertNotePage:${params.page}`);
+    if (!existsSync(params.template)) {
+      return { success: false, error: { code: 802, message: 'Background template file does not exist!' } };
+    }
+    const rec = this.createdNotes.find((n) => n.notePath === params.notePath);
+    if (rec) {
+      rec.pages.push(params.template);
+    }
+    return { success: true, result: true };
+  }
+
+  async openFile(filePath: string, page: number) {
+    this.callLog.push(`openFile:${filePath}:${page}`);
+    this.openedFiles.push({ filePath, page });
+    this.currentFilePath = filePath;
+    this.currentPage = Math.max(0, page);
+    return { success: true, result: true };
+  }
+
+  async exists(filePath: string) {
+    return existsSync(filePath);
+  }
+
+  async makeDir(dirPath: string) {
+    mkdirSync(dirPath, { recursive: true });
+    return true;
+  }
+}
+
+export function makeNodeMultipartBuilder() {
+  return (filePath: string, fileName: string) => {
+    const bytes = readFileSync(filePath);
+    return new File([bytes], fileName, { type: 'image/png' });
+  };
+}

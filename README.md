@@ -23,9 +23,9 @@ Nomad plugin ──HTTPS (Tailscale Serve :8443)──▶ manual (127.0.0.1:8787
 
 Components in this repo: the server (TypeScript, Effect, `node:sqlite`), the MCP
 endpoint, the T3 host adapter, the portable `manual` agent skill
-([skills/manual/SKILL.md](skills/manual/SKILL.md)) and the device protocol for
-the plugin author ([docs/PROTOCOL.md](docs/PROTOCOL.md)). The plugin itself is
-not part of this repo yet.
+([skills/manual/SKILL.md](skills/manual/SKILL.md)), the device protocol
+([docs/PROTOCOL.md](docs/PROTOCOL.md)), and the Supernote Nomad plugin
+([plugin/README.md](plugin/README.md)).
 
 ## Requirements
 
@@ -187,8 +187,13 @@ executable; no real T3 thread, network service or device is touched.
   resolves, argv hygiene.
 - `test/t3-adapter.test.ts`, `test/document.test.ts` — adapter argv/JSON
   mapping and error classes; Markdown subset, ids and merge rules.
+- `plugin/` — Supernote plugin unit tests, DOC ink PNG pixel compositing tests,
+  Java path/origin guard verification, end-to-end integration tests against the
+  real local HTTP server, and `.snplg` packaging verification (see
+  [plugin/README.md](plugin/README.md)).
 
-CI (`.github/workflows/ci.yml`) runs typecheck and tests on Ubuntu and macOS.
+CI (`.github/workflows/ci.yml`) runs server typecheck/tests and plugin
+typecheck/tests/packaging on Ubuntu and macOS.
 
 ## Limits (v1)
 
