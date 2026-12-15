@@ -384,6 +384,7 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   pageSize: { width: number; height: number } | null = { width: 1404, height: 1872 };
   pageSizeError: string | null = null;
   markPagesResponseOverride: SdkApiResponse<number[]> | null = null;
+  noteTotalPagesByPath: Record<string, number> = {};
   failInsertNotePageAt: number | null = null;
   onGenerateNotePng: (() => void) | null = null;
   onGenerateLassoPreview: (() => void) | null = null;
@@ -456,6 +457,9 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   }
 
   async getNoteTotalPageNum(notePath: string) {
+    if (Object.prototype.hasOwnProperty.call(this.noteTotalPagesByPath, notePath)) {
+      return { success: true, result: this.noteTotalPagesByPath[notePath]! };
+    }
     const rec = this.createdNotes.find((n) => n.notePath === notePath);
     if (rec) {
       return { success: true, result: rec.pages.length };

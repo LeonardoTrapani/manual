@@ -7,6 +7,7 @@ import { formatOriginHost } from './src/core/origin';
 import { hostActionQueue, type HostAction } from './src/bridge/eventBus';
 import {
   attachSupernoteListeners,
+  createNativeHttpBridge,
   createNativeStorageBridge,
   createSupernoteHostBridge,
 } from './src/runtime/supernoteBridge';
@@ -26,7 +27,8 @@ function App(): React.JSX.Element {
     attachSupernoteListeners();
     const host = createSupernoteHostBridge();
     const storage = createNativeStorageBridge();
-    const api = new ManualApiClient({ allowLoopbackHttp: false });
+    const nativeHttp = createNativeHttpBridge();
+    const api = new ManualApiClient({ allowLoopbackHttp: false, nativeHttp });
     controllerRef.current = new ManualController(host, storage, api);
   }
   const controller = controllerRef.current;
@@ -109,9 +111,13 @@ function App(): React.JSX.Element {
     };
   }, [controller]);
 
+  const authToken = snap.auth?.token ?? null;
+  const authRevoked = Boolean(snap.auth?.revoked);
+
   // Foreground-only polling: active strictly while plugin view is mounted and foreground.
+  // Depends on primitive authToken/authRevoked rather than snap.auth object identity.
   useEffect(() => {
-    if (!isForeground || !snap.auth || snap.auth.revoked) {
+    if (!isForeground || !authToken || authRevoked) {
       return;
     }
     const timer = setInterval(() => {
@@ -122,7 +128,7 @@ function App(): React.JSX.Element {
       });
     }, FOREGROUND_POLL_MS);
     return () => clearInterval(timer);
-  }, [controller, isForeground, snap.auth]);
+  }, [controller, isForeground, authToken, authRevoked]);
 
   const handleClose = () => {
     setIsForeground(false);
@@ -208,12 +214,26 @@ function App(): React.JSX.Element {
             }}
             onSelectProject={(projectKey) => {
               const kind = snap.pendingProjectPick?.kind ?? 'page';
-              const expectedPageKey = snap.pendingProjectPick?.context.pageKey;
-              controller.sendGesture(kind, { projectKey, expectedPageKey }).catch((err) => {
+              const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
+              controller.sendGesture(kind, { projectKey, expectedSlotKey }).catch((err) => {
                 controller.setErrorBanner(
                   err instanceof Error && err.message ? err.message : 'Invio con progetto non riuscito.',
                 );
               });
+            }}
+            onContinueBinding={() => {
+              const kind = snap.pendingProjectPick?.kind ?? 'page';
+              const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
+              const expectedPageKey = snap.pendingProjectPick?.existingBinding?.pageKey;
+              controller
+                .sendGesture(kind, { continueBinding: true, expectedSlotKey, expectedPageKey })
+                .catch((err) => {
+                  controller.setErrorBanner(
+                    err instanceof Error && err.message
+                      ? err.message
+                      : 'Invio sul thread esistente non riuscito.',
+                  );
+                });
             }}
             onCancelProjectPick={() => controller.cancelProjectPick()}
             onDismissDocNotice={() => controller.clearBlockedDocNotice()}

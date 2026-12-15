@@ -158,12 +158,16 @@ export interface SessionView {
 }
 
 export interface PageBinding {
+  /** Opaque random server-side pageKey bound to a session (never derived from path#index). */
   pageKey: string;
+  /** Local lookup slot key for (notePath, page). */
+  slotKey?: string;
   mode: 'page' | 'section';
   fileKind: FileKind;
   page: number;
   notePath: string;
   projectKey?: string;
+  projectLabel?: string;
   sessionId?: string;
   documentId?: string;
   revision?: number;
@@ -172,6 +176,8 @@ export interface PageBinding {
   sectionTitle?: string;
   pageIndex?: number;
   pageCount?: number;
+  /** Observed total page count of a .note file when this binding was created/confirmed. */
+  noteTotalPages?: number;
   updatedAt: string;
 }
 
@@ -267,6 +273,33 @@ export interface TemplateTilesResult {
   sourceWidth: number;
   sourceHeight: number;
   pageCount: number;
+}
+
+export interface NativeHttpResponse {
+  status: number;
+  body: string;
+}
+
+export interface NativeHttpBridge {
+  requestJson(
+    method: 'GET' | 'POST',
+    url: string,
+    expectedOrigin: string,
+    bearerToken: string | null,
+    jsonBody: string | null,
+    timeoutMs: number,
+  ): Promise<NativeHttpResponse>;
+  uploadPromptMultipart(
+    url: string,
+    expectedOrigin: string,
+    bearerToken: string | null,
+    metaJson: string,
+    imageAbsPath: string,
+    imageFileName: string,
+    pageAbsPath: string | null,
+    inkAbsPath: string | null,
+    timeoutMs: number,
+  ): Promise<NativeHttpResponse>;
 }
 
 export interface NativeStorageBridge {

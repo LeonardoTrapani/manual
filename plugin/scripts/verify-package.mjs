@@ -81,6 +81,9 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, 'build', 'outputs', 'M
   assert.ok(bundleStr.length > 50_000, 'Manual.bundle is unexpectedly small');
   assert.ok(bundleStr.includes('__DEV__=false'), 'Manual.bundle is not a production bundle (--dev false)');
   assert.ok(bundleStr.includes('ManualNativeStorage'), 'Manual.bundle missing ManualNativeStorage bridge');
+  assert.ok(bundleStr.includes('uploadPromptMultipart'), 'Manual.bundle missing native uploadPromptMultipart path');
+  assert.ok(bundleStr.includes('requestJson'), 'Manual.bundle missing native requestJson path');
+  assert.ok(bundleStr.includes('nativeHttp'), 'Manual.bundle missing nativeHttp wiring in App');
   assert.ok(bundleStr.includes('registerButton'), 'Manual.bundle missing registerButton calls');
   assert.ok(bundleStr.includes('generateLassoPreview'), 'Manual.bundle missing generateLassoPreview');
   assert.ok(bundleStr.includes('generateCurrentDocImage'), 'Manual.bundle missing generateCurrentDocImage');
@@ -114,6 +117,10 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, 'build', 'outputs', 'M
     assert.ok(
       dexBuf.includes(Buffer.from('Lio/manual/plugin/OriginGuard;', 'ascii')),
       'classes.dex missing OriginGuard descriptor',
+    );
+    assert.ok(
+      dexBuf.includes(Buffer.from('Lio/manual/plugin/ManualHttpClient;', 'ascii')),
+      'classes.dex missing ManualHttpClient descriptor',
     );
     assert.ok(
       dexBuf.includes(Buffer.from(cfg.pluginID, 'ascii')),

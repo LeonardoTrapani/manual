@@ -4,6 +4,7 @@ import {
   describePromptStatusIt,
   selectSectionInkPath,
   selectSectionPrompts,
+  selectSheetSection,
   type ControllerSnapshot,
 } from '../core/controller';
 import { EINK, sharedStyles } from './theme';
@@ -14,6 +15,7 @@ interface SheetViewProps {
   snap: ControllerSnapshot;
   onSendPage: () => void;
   onSelectProject: (projectKey: string) => void;
+  onContinueBinding: () => void;
   onCancelProjectPick: () => void;
   onDismissDocNotice: () => void;
   onOpenSectionNote: (params: {
@@ -30,6 +32,7 @@ export function SheetView({
   snap,
   onSendPage,
   onSelectProject,
+  onContinueBinding,
   onCancelProjectPick,
   onDismissDocNotice,
   onOpenSectionNote,
@@ -44,17 +47,11 @@ export function SheetView({
   const latestRevision = snap.activeRevisionView;
   const previousRevision = snap.previousRevisionView;
 
-  const currentSection = useMemo(() => {
-    if (!latestRevision) return null;
-    if (binding?.sectionId) {
-      return (
-        latestRevision.sections.find((s) => s.id === binding.sectionId) ??
-        latestRevision.sections[0] ??
-        null
-      );
-    }
-    return latestRevision.sections[0] ?? null;
-  }, [latestRevision, binding?.sectionId]);
+  const sectionSelection = useMemo(
+    () => selectSheetSection(latestRevision, binding),
+    [latestRevision, binding],
+  );
+  const currentSection = sectionSelection.section;
 
   const previousSection = useMemo(() => {
     if (!previousRevision || !currentSection) return null;
@@ -97,7 +94,7 @@ export function SheetView({
           <Text style={sharedStyles.sectionTitle}>Collega il Nomad a Manual</Text>
           <Text style={sharedStyles.bodyText}>
             {snap.auth?.revoked
-              ? 'Il token del dispositivo è stato revocato sul server. Riassocia il Nomad con un nuovo codice.'
+              ? 'Il token del dispositivo è stato revocato sul server. Riassocia il Nomad con un nuovo codice; gli invii della vecchia coda non vengono trasferiti e vanno reinviati dal foglio originale.'
               : 'Il disegno è il prompt. Associa questo dispositivo tramite HTTPS e codice monouso per inviare pagine o selezioni Lazo.'}
           </Text>
           <View style={styles.spacer} />
@@ -125,8 +122,12 @@ export function SheetView({
         {binding ? (
           <Text style={sharedStyles.mutedText}>
             {binding.mode === 'section'
-              ? `Sezione: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
-              : `Progetto: ${binding.projectKey || 'associato'} · stesso thread ad ogni nuovo invio`}
+              ? page?.structureChanged
+                ? `Sezione: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision} (struttura modificata: conferma richiesta)`
+                : `Sezione: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
+              : page?.fileKind === 'NOTE'
+                ? `Progetto precedente: ${binding.projectLabel || binding.projectKey || 'associato'} · conferma destinazione a ogni Invia`
+                : `Progetto: ${binding.projectLabel || binding.projectKey || 'associato'} · stesso thread ad ogni nuovo invio`}
           </Text>
         ) : page ? (
           <Text style={sharedStyles.mutedText}>
@@ -160,12 +161,40 @@ export function SheetView({
 
       {snap.pendingProjectPick ? (
         <View style={sharedStyles.card}>
-          <Text style={sharedStyles.eyebrow}>NUOVA PAGINA</Text>
-          <Text style={sharedStyles.sectionTitle}>Scegli il progetto</Text>
+          <Text style={sharedStyles.eyebrow}>
+            {snap.pendingProjectPick.reason === 'structure_changed'
+              ? 'STRUTTURA MODIFICATA'
+              : snap.pendingProjectPick.existingBinding
+                ? 'CONFERMA DESTINAZIONE'
+                : 'NUOVA PAGINA'}
+          </Text>
+          <Text style={sharedStyles.sectionTitle}>
+            {snap.pendingProjectPick.existingBinding
+              ? 'Dove vuoi inviare questa pagina?'
+              : 'Scegli il progetto'}
+          </Text>
           <Text style={sharedStyles.mutedText}>
-            Sono mostrati solo i progetti consentiti dal server (nessun percorso locale).
+            {snap.pendingProjectPick.reason === 'structure_changed'
+              ? 'Il numero di pagine del quaderno è cambiato (o non verificabile): conferma se continuare nella destinazione precedente o avviare un nuovo thread.'
+              : snap.pendingProjectPick.existingBinding
+                ? 'Su un quaderno libero l’identità della pagina può cambiare con inserimenti o riordini: conferma se continuare nello stesso progetto oppure scegli un progetto per un nuovo thread.'
+                : 'Sono mostrati solo i progetti consentiti dal server (nessun percorso locale).'}
           </Text>
           <View style={styles.spacer} />
+          {snap.pendingProjectPick.existingBinding ? (
+            <>
+              <Pressable style={sharedStyles.primaryBtn} onPress={onContinueBinding}>
+                <Text style={sharedStyles.primaryBtnText}>
+                  {snap.pendingProjectPick.existingBinding.mode === 'section'
+                    ? `Continua nella sezione ${snap.pendingProjectPick.existingBinding.sectionTitle || snap.pendingProjectPick.existingBinding.sectionId} (v${snap.pendingProjectPick.existingBinding.revision})`
+                    : `Continua nel progetto ${snap.pendingProjectPick.existingBinding.projectLabel || snap.pendingProjectPick.existingBinding.projectKey || 'precedente'}`}
+                </Text>
+              </Pressable>
+              <View style={styles.spacer} />
+              <Text style={sharedStyles.mutedText}>Oppure seleziona un progetto per un nuovo thread:</Text>
+              <View style={styles.spacer} />
+            </>
+          ) : null}
           {snap.projects.length === 0 ? (
             <Text style={sharedStyles.bodyText}>
               Nessun progetto configurato sul server Manual.
@@ -197,6 +226,20 @@ export function SheetView({
           <Pressable style={sharedStyles.secondaryBtn} onPress={onDismissDocNotice}>
             <Text style={sharedStyles.secondaryBtnText}>Ho capito</Text>
           </Pressable>
+        </View>
+      ) : null}
+
+      {latestRevision && sectionSelection.removedInRevision !== null ? (
+        <View style={sharedStyles.card}>
+          <Text style={sharedStyles.eyebrow}>SEZIONE RIMOSSA</Text>
+          <Text style={sharedStyles.sectionTitle}>
+            Sezione rimossa in v{sectionSelection.removedInRevision}
+          </Text>
+          <Text style={sharedStyles.bodyText}>
+            La sezione «{sectionSelection.removedSectionTitle || sectionSelection.removedSectionId}»
+            non è più presente nella revisione v{sectionSelection.removedInRevision} di{' '}
+            {latestRevision.title}. Apri la scheda Piani per scegliere un’altra sezione.
+          </Text>
         </View>
       ) : null}
 
