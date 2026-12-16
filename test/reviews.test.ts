@@ -948,4 +948,82 @@ describe("a whole-plan review", () => {
         assert.equal(docAfterRefusal.body.document.revisions.length, 2);
       }),
     ));
+
+  it("refuses resolving a review while updating or publishing another document in the same session", () =>
+    run(
+      Effect.gen(function* () {
+        const fileA = yield* launchPlan();
+
+        const docB = yield* called(
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Second document",
+            sections: [{ id: "intro", title: "Intro", body: "Body of B." }],
+          },
+          Published,
+        );
+
+        const { review: reviewA } = yield* reviewed(fileA, "review-cross-doc", [1, 5]);
+
+        yield* notes();
+
+        const wrongDocUpdate = yield* called(
+          "manual_update",
+          {
+            documentId: docB.documentId,
+            baseRevision: 1,
+            sections: [{ id: "intro", title: "Intro", body: "Updated B." }],
+            resolves: [reviewA.id],
+          },
+          ToolError,
+        );
+
+        assert.equal(wrongDocUpdate.error, "invalid_resolves");
+
+        const wrongDocPublish = yield* called(
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Third document",
+            sections: [{ id: "only", title: "Only", body: "Body of C." }],
+            resolves: [reviewA.id],
+          },
+          ToolError,
+        );
+
+        assert.equal(wrongDocPublish.error, "invalid_resolves");
+
+        const docBAfter = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${docB.documentId}`),
+        );
+
+        assert.equal(docBAfter.body.document.revisions.length, 1);
+
+        const reviewStillOpen = yield* Effect.flatMap(tablet().get(reviewA.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(reviewStillOpen.review.resolvedRevision, null);
+
+        const ownDocUpdate = yield* called(
+          "manual_update",
+          {
+            documentId: fileA.documentId,
+            baseRevision: 1,
+            sections: LONG_PLAN.sections,
+            resolves: [reviewA.id],
+          },
+          Updated,
+        );
+
+        assert.equal(ownDocUpdate.revision, 2);
+
+        const reviewResolved = yield* Effect.flatMap(tablet().get(reviewA.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(reviewResolved.review.resolvedRevision, 2);
+      }),
+    ));
 });

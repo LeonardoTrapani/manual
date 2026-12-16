@@ -659,13 +659,30 @@ export const reviewTables = <PromptView>(
     );
   };
 
-  const annotationsOf = (sessionId: string, reviewId: string) => {
-    const prompts = Arr.filter(promptsOf(reviewId), (prompt) => prompt.session_id === sessionId);
+  const annotationsOf = (
+    sessionId: string,
+    documentId: Option.Option<string>,
+    reviewId: string,
+  ) => {
+    const review = reviewRow(reviewId);
+
+    const prompts =
+      review !== undefined &&
+      review.session_id === sessionId &&
+      Option.isSome(documentId) &&
+      review.document_id === documentId.value
+        ? Arr.filter(
+            promptsOf(reviewId),
+            (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId.value,
+          )
+        : [];
 
     if (prompts.length === 0) {
       return unprocessable(
         "invalid_resolves",
-        `Review ${reviewId} does not belong to session ${sessionId}`,
+        Option.isSome(documentId)
+          ? `Review ${reviewId} does not belong to document ${documentId.value} in session ${sessionId}`
+          : `Review ${reviewId} can only be resolved by an update to its own document`,
       );
     }
 
@@ -701,14 +718,23 @@ export const reviewTables = <PromptView>(
   };
 
   /** `resolves` with every review id replaced by the annotations of that review. */
-  const expandResolves = (sessionId: string, ids: ReadonlyArray<string>) =>
+  const expandResolves = (
+    sessionId: string,
+    documentId: Option.Option<string>,
+    ids: ReadonlyArray<string>,
+  ) =>
     Arr.some(ids, isReviewId)
-      ? Arr.dedupe(Arr.flatMap(ids, (id) => (isReviewId(id) ? annotationsOf(sessionId, id) : [id])))
+      ? Arr.dedupe(
+          Arr.flatMap(ids, (id) =>
+            isReviewId(id) ? annotationsOf(sessionId, documentId, id) : [id],
+          ),
+        )
       : ids;
 
   /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
   const expandResolvesForReplay = (
     sessionId: string,
+    documentId: string,
     ids: ReadonlyArray<string>,
   ): Option.Option<ReadonlyArray<string>> => {
     if (!Arr.some(ids, isReviewId)) return Option.some(ids);
@@ -721,7 +747,20 @@ export const reviewTables = <PromptView>(
         continue;
       }
 
-      const prompts = Arr.filter(promptsOf(id), (prompt) => prompt.session_id === sessionId);
+      const review = reviewRow(id);
+
+      if (
+        review === undefined ||
+        review.session_id !== sessionId ||
+        review.document_id !== documentId
+      ) {
+        return Option.none();
+      }
+
+      const prompts = Arr.filter(
+        promptsOf(id),
+        (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId,
+      );
 
       if (prompts.length === 0 || Arr.some(prompts, isUnread)) return Option.none();
 

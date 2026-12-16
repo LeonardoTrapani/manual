@@ -1047,7 +1047,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
               "Pass sessionId, or threadId + projectKey to publish from an agent thread",
             );
 
-      const resolves = reviews.expandResolves(session.id, input.resolves);
+      const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
       const id = newId("doc");
       const t = now();
       db.run(
@@ -1176,7 +1176,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
         const replayResolves =
           candidates.length > 0
-            ? reviews.expandResolvesForReplay(doc.session_id, input.resolves)
+            ? reviews.expandResolvesForReplay(doc.session_id, doc.id, input.resolves)
             : Option.none();
 
         if (Option.isSome(replayResolves)) {
@@ -1248,7 +1248,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         merged = true;
       }
 
-      const resolves = reviews.expandResolves(doc.session_id, input.resolves);
+      const resolves = reviews.expandResolves(doc.session_id, Option.some(doc.id), input.resolves);
       const revision = doc.latest_revision + 1;
       const ts = now();
 
