@@ -156,7 +156,7 @@ function Confirmation({
 
 interface ResultCopy {
   title: string;
-  detail: string;
+  detail?: string;
   pages?: string;
   next?: "outbox" | "settings" | "plans";
 }
@@ -220,8 +220,6 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   },
   error: {
     title: "Couldn’t finish the review",
-    detail: "Your ink stays in the PDF. Check Outbox before trying again.",
-    next: "outbox",
   },
 };
 
@@ -229,17 +227,23 @@ const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Ope
 
 interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
   notice: ReviewNotice;
+  hasQueuedReview: boolean;
   openCopy?: () => void;
 }
 
-function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.Element {
+function Result({
+  notice,
+  hasQueuedReview,
+  onFinishReview,
+  openCopy,
+}: ResultProps): React.JSX.Element {
   const { title, detail, pages, next } = results[notice.outcome];
 
   return (
     <>
       <View>
         <Text style={styles.heading}>{title}</Text>
-        <Text style={sharedStyles.bodyText}>{detail}</Text>
+        <Text style={sharedStyles.bodyText}>{detail ?? notice.message}</Text>
       </View>
       {pages ? <Pages label={pages} pages={notice.pages} /> : null}
       {notice.skippedPages ? (
@@ -250,7 +254,7 @@ function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.El
           <Pressable style={sharedStyles.primaryBtn} onPress={openCopy}>
             <Text style={sharedStyles.primaryBtnText}>Open fresh copy</Text>
           </Pressable>
-        ) : next ? (
+        ) : next && (next !== "outbox" || hasQueuedReview) ? (
           <Pressable style={sharedStyles.primaryBtn} onPress={() => onFinishReview(next)}>
             <Text style={sharedStyles.primaryBtnText}>{nextLabel[next]}</Text>
           </Pressable>
@@ -294,6 +298,7 @@ export function ReviewView({
     content = (
       <Result
         notice={reviewNotice}
+        hasQueuedReview={snap.reviewOutbox.length > 0}
         onFinishReview={onFinishReview}
         openCopy={
           original

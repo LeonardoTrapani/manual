@@ -673,6 +673,7 @@ describe("whole-plan PDF review: crash/restart durability, lost answers, 401, re
     const refusedRes = await controller.sendReview();
     server.reviewBeginFault = null;
     assert.equal(refusedRes.outcome, "error");
+    assert.match(controller.getSnapshot().reviewNotice?.message ?? "", /Rejected for test/);
     assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
 
     // User can immediately send page 4 again cleanly
