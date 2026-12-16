@@ -12,16 +12,16 @@ step, or whenever you need a new code.
 
 | You want                                             | Follow                                                                    |
 | ---------------------------------------------------- | ------------------------------------------------------------------------- |
-| The hosted Manual, with an invite                    | [Hosted Manual](#hosted-manual-private-alpha)                             |
-| To self-host on a Mac, over your own private network | [Self-hosted on a Mac](#self-hosted-on-a-mac) ([short version](NOMAD.md)) |
+| The hosted Manual, with an invite                    | [Hosted Manual](#hosted-manual-private-alpha) ([short version](NOMAD.md)) |
+| To self-host on a Mac, over your own private network | [Self-hosted on a Mac](#self-hosted-on-a-mac)                             |
 | To self-host on your own Cloudflare account          | [Manual Cloud](CLOUD.md), then the hosted steps with your own address     |
 
 Already set up? [Everyday use](#everyday-use), [troubleshooting](#troubleshooting), [stopping](#stop-or-remove),
 [T3](#optional-wake-an-agent-with-t3).
 
 > **Hardware testing is still pending.** Start with a test notebook. The server and plugin have
-> automated tests, but installation, Tailscale connectivity and pen capture still need a
-> [check on a physical Nomad](../plugin/README.md#on-device-hardware-verification-checklist).
+> automated tests and run on a simulated Supernote, but installation, Tailscale connectivity and pen capture still
+> need a [check on a physical Nomad](../plugin/README.md#on-device-hardware-verification-checklist).
 
 ## Hosted Manual (private alpha)
 
@@ -30,13 +30,15 @@ no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` eve
 
 1. **Connect your agent.** Add the address as a Streamable HTTP MCP server, or add the
    [`agent-plugin`](../agent-plugin/README.md) folder, which also brings the skill.
-2. **Sign in** when the browser opens: create your workspace with the invite and a passkey, save the recovery key, and
-   approve the agent.
+2. **Sign in** when the browser opens: on **Create your workspace**, enter the **Invite code** and tap **Create
+   workspace with passkey**. Save the recovery key, then approve the agent on **Approve access**.
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
-   code that lasts 10 minutes.
+   code that lasts 10 minutes. On the hosted alpha the link is the
+   [v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
 4. **[Install the plugin](#install-the-supernote-plugin).**
-5. **Pair.** Open **Settings** in the plugin. A new tablet defaults to Manual Cloud. If you self-host, edit **Server
-   HTTPS URL** to match your server. Enter the **Device code** from your agent and tap **Pair**.
+5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted
+   address already in **Server HTTPS URL**. If you self-host, edit it to match your server. Enter the **Device code**
+   from your agent and tap **Pair**.
 6. **[Try your pen](#7-try-it-pen-test)** on the sample document.
 
 ## Install the Supernote plugin
@@ -44,10 +46,11 @@ no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` eve
 On the Supernote, check that **Settings > Apps > Plugins** is available. If it is missing, check for a firmware update
 ([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
 
-You need the file `Manual.snplg`. **There is no released download yet.** The link that `manual_setup` shows is the one its
-server was configured with, and it works only once that release is published. Until then, get the file from whoever runs
-your Manual, or [build it](#3-build-and-install-the-plugin). Plugins from outside Supernote's InkHub are not reviewed by
-Supernote, so do not install one from an unknown source.
+You need the file `Manual.snplg`: download it from the
+[v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
+The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
+runs your Manual, or [build it](#3-build-and-install-the-plugin). Plugins from outside Supernote's InkHub are not
+reviewed by Supernote, so do not install one from an unknown source.
 
 Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and-manage-plugins)):
 

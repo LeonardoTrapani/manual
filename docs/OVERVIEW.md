@@ -2,7 +2,7 @@
 
 Review an AI-generated plan on your Supernote Nomad. Circle what you'd change, write in the margin, and tap **Send**. Your agent returns a new version of the same page.
 
-**[Install Manual](NOMAD.md)** · [Step-by-step setup](SETUP.md) · [Troubleshooting](SETUP.md#troubleshooting)
+**[Set up Manual](NOMAD.md)** · [Self-host](SETUP.md#self-hosted-on-a-mac) · [Troubleshooting](SETUP.md#troubleshooting)
 
 ## Catch a risky rollout
 
@@ -24,13 +24,14 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 
 ## Try it
 
-1. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
-2. **On the Nomad**, open **Plans → Open & annotate**. Mark the page and tap **Send**.
-3. **Back in chat**, ask the agent to read your notes and update the same document. Open **v2** in **Plans**. Your original stays intact.
+1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers the invite, the plugin and pairing.
+2. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
+3. **On the Nomad**, open **Plans → Open & annotate**. Mark the page and tap **Send**.
+4. **Back in chat**, ask the agent to read your notes and update the same document. Open **v2** in **Plans**. Your original stays intact.
 
-[Connect T3](SETUP.md#optional-wake-an-agent-with-t3) to skip the chat message. Otherwise, use an MCP client that can read images. Once paired, sending a page requires no Drive sync.
+Any MCP client that can read images works. Once paired, sending a page needs no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them or, optionally, T3 ([on a Mac](SETUP.md#optional-wake-an-agent-with-t3), [with Manual Cloud](CONNECTOR.md)).
 
-[Nomad guide](NOMAD.md) · [Plugin](../plugin/README.md) · [Agent skill](../skills/manual/SKILL.md) · [Device protocol](PROTOCOL.md)
+[Setup guide](NOMAD.md) · [Plugin](../plugin/README.md) · [Agent skill](../skills/manual/SKILL.md) · [Device protocol](PROTOCOL.md)
 
 <details>
 <summary><strong>Technical reference</strong> · Server, MCP tools, T3, VPS hosting and development</summary>
@@ -74,6 +75,8 @@ endpoint, the optional T3 host adapter, a container with its
 
 ## Requirements
 
+To run Manual yourself. The hosted alpha needs only an MCP client and the plugin.
+
 - macOS or Linux, Node.js ≥ 24 (runs the TypeScript sources directly), pnpm.
 - A monospace font for section rendering: Menlo (macOS, built in) or
   DejaVu Sans Mono on Linux (`fonts-dejavu-core` on Debian and Ubuntu, found even without
@@ -92,6 +95,7 @@ endpoint, the optional T3 host adapter, a container with its
 
 | Setup                         | Where Manual runs                       | `agentHost`            | Who picks up a note                                       |
 | ----------------------------- | --------------------------------------- | ---------------------- | --------------------------------------------------------- |
+| [Hosted alpha](NOMAD.md)      | Manual Cloud, run for you (invite only) | `none`                 | Any MCP client, over public HTTPS                         |
 | [Mac, no T3](#setup)          | `pnpm start` on the Mac                 | `none`                 | Any MCP client, when you ask it to read Manual            |
 | [Mac with T3](#setup)         | `pnpm start` next to T3                 | `t3`                   | The T3 thread, woken by Manual                            |
 | [Mixed](#mixed-projects)      | `pnpm start` next to T3                 | `t3`                   | T3 for projects with a `t3Project`, MCP clients otherwise |
@@ -104,7 +108,8 @@ ask for [events](EVENTS.md) instead of polling.
 
 ## Setup
 
-For a first install, follow the [Nomad guide](NOMAD.md). These are the full configuration options.
+The hosted Manual needs none of this: follow the [setup guide](NOMAD.md). To run Manual yourself, start with
+[Self-hosted on a Mac](SETUP.md#self-hosted-on-a-mac). These are the full configuration options.
 
 ```sh
 pnpm install
