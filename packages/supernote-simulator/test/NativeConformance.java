@@ -72,6 +72,11 @@ public final class NativeConformance {
                 System.out.println("OK:" + out.getPath());
                 return;
             }
+            if ("hash".equals(cmd)) {
+                PathGuard.FileHashResult res = PathGuard.sha256File(new File(args[1]));
+                System.out.println("OK:" + res.sha256 + ":" + res.byteLength);
+                return;
+            }
             if ("requestJson".equals(cmd)) {
                 String loopback = args[1];
                 String method = args[2];

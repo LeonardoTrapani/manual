@@ -301,6 +301,8 @@ describe("NativeStorage JVM conformance against Android Java classes", () => {
         const publicCases: ReadonlyArray<readonly [string, string, string, boolean]> = [
           [storage.externalStorageDir, "Note/Manual", "plan_v1.note", true],
           [storage.externalStorageDir, "MyStyle/Manual", "tile_p0.png", true],
+          [storage.externalStorageDir, "Document/Manual", "Plan v1 ab12cd.pdf", true],
+          [storage.externalStorageDir, "Document/Manual", "../Other/plan.pdf", false],
           [storage.externalStorageDir, "Document/Other", "plan.pdf", false],
           [storage.externalStorageDir, "Note/Manual", "../escape.note", false],
           [path.join(root, "wrong-ext"), "Note/Manual", "plan.note", false],
@@ -361,6 +363,16 @@ describe("NativeStorage JVM conformance against Android Java classes", () => {
             }),
           { concurrency: 1 },
         );
+
+        // PathGuard.sha256File against the simulator's sha256File on a PDF in Document/Manual.
+        const pdfPath = path.join(storage.externalStorageDir, "Document", "Manual", "plan.pdf");
+        yield* fs.makeDirectory(path.dirname(pdfPath), { recursive: true });
+        yield* fs.writeFileString(pdfPath, "%PDF-1.7\n% conformance bytes\n%%EOF\n");
+        const javaHashLine = yield* harness.invoke(["hash", pdfPath]);
+        const javaHash = parseJavaOutcome(javaHashLine);
+        const tsHash = yield* Effect.promise(() => storage.sha256File(pdfPath));
+        assert.equal(javaHash.ok, true, javaHash.rest);
+        assert.equal(`${tsHash.sha256}:${tsHash.byteLength}`, javaHash.rest);
       }),
     ));
 
