@@ -1,10 +1,39 @@
 # Manual
 
-Manual turns handwriting on a Supernote Nomad into prompts for a coding agent,
-and shows the agent's answer back on the Nomad as a document you can write on
-again.
+Review an AI-generated plan on your Supernote Nomad. Circle what you'd change, write in the margin, and tap **Send**. Your agent returns a new version of the same page.
 
-**[Start with the Nomad guide](docs/NOMAD.md)** to install the plugin, pair your Mac and turn a handwritten edit into a second revision.
+**[Install Manual](docs/NOMAD.md)** · [Step-by-step setup](docs/SETUP.md) · [Troubleshooting](docs/SETUP.md#troubleshooting)
+
+## Catch a risky rollout
+
+The plan ships to everyone on day one. Circle **100%** and ask what would stop the rollout.
+
+| Your pen marks                                                                                                                | The revised plan                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| [![Rollout plan annotated with “5% first!” and “when do we stop?”](docs/images/rollout-ink.png)](docs/images/rollout-ink.png) | [![Revised schedule starting with 5% of users and pausing if sync errors exceed 1%](docs/images/rollout-v2.png)](docs/images/rollout-v2.png) |
+
+## Sketch a feature on a wireframe
+
+Bracket part of a recording and write **“loop this bit”**. The revised player shows the selected range and a loop control.
+
+| Your pen marks                                                                                                                     | The revised player                                                                                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| [![An audio player with handwritten brackets around part of the waveform](docs/images/player-ink.png)](docs/images/player-ink.png) | [![Revised wireframe with loop handles, a highlighted waveform and a Loop on button](docs/images/player-v2.png)](docs/images/player-v2.png) |
+
+_These are real Manual page renders with simulated handwriting and scripted revisions. Tap a page to see it full size. Physical Nomad testing is still pending._
+
+## Try it
+
+1. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
+2. **On the Nomad**, open **Plans → Open & annotate**. Mark the page and tap **Send**.
+3. **Back in chat**, ask the agent to read your notes and update the same document. Open **v2** in **Plans**. Your original stays intact.
+
+[Connect T3](docs/SETUP.md#optional-wake-an-agent-with-t3) to skip the chat message. Otherwise, use an MCP client that can read images. Once paired, sending a page requires no Drive sync.
+
+[Nomad guide](docs/NOMAD.md) · [Plugin](plugin/README.md) · [Agent skill](skills/manual/SKILL.md) · [Device protocol](docs/PROTOCOL.md)
+
+<details>
+<summary><strong>Technical reference</strong> · Server, MCP tools, T3, VPS hosting and development</summary>
 
 ```
 Nomad plugin ──HTTPS (Tailscale Serve :8443)──▶ manual (127.0.0.1:8787, SQLite)
@@ -71,8 +100,7 @@ All of them can serve several MCP clients at once, each with its own token.
 
 ## Setup
 
-For a first install with the tablet, follow the [Nomad quick start](docs/NOMAD.md). This section
-describes every option, on a Mac or any machine with a checkout:
+For a first install, follow the [Nomad guide](docs/NOMAD.md). These are the full configuration options.
 
 ```sh
 pnpm install
@@ -814,3 +842,5 @@ to the step summary, and `pnpm lint:strict` runs as a non-blocking report), the 
 - One server per database: two containers must not share the volume.
 - Run from a checkout (`pnpm start`) or in the container; it is not packaged for
   npm, and there is no service/daemon setup for the Mac on purpose.
+
+</details>
