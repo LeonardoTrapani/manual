@@ -5,7 +5,7 @@
  * that the PDF and its `.mark` ink file are byte for byte what they were (the user's draft stays).
  */
 
-import { Effect, FileSystem, Option, type Path, type Scope } from "effect";
+import { Clock, Effect, FileSystem, Option, type Path, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import type { HttpClient } from "effect/http";
 import * as Str from "effect/String";
@@ -109,6 +109,33 @@ interface Refusal {
 }
 
 /**
+ * `HostActionQueue` deduplicates repeated presses of the same toolbar button id within 350 ms
+ * (`Date.now()`). Wait explicitly past that window before pressing `Send review` (button 103)
+ * again on the same device so back-to-back cases like `emptyCase` -> `repeatCase` never flake.
+ */
+const HOST_ACTION_DEBOUNCE_CLEAR_MS = 400;
+
+const lastSendReviewPressByDevice = new WeakMap<SupernoteDevice, number>();
+
+const pressSendReview = (device: SupernoteDevice) =>
+  Effect.gen(function* () {
+    const previous = lastSendReviewPressByDevice.get(device);
+
+    if (previous !== undefined) {
+      const now = yield* Clock.currentTimeMillis;
+      const remainingMs = HOST_ACTION_DEBOUNCE_CLEAR_MS - (now - previous);
+
+      if (remainingMs > 0) {
+        yield* Effect.sleep(`${remainingMs} millis`);
+      }
+    }
+
+    const pressedAt = yield* Clock.currentTimeMillis;
+    lastSendReviewPressByDevice.set(device, pressedAt);
+    yield* device.pressToolbarButton(103);
+  });
+
+/**
  * Presses Send review on an open file and expects the plugin to stop with `title`: nothing begun,
  * uploaded or submitted, and the PDF and its ink unchanged.
  */
@@ -122,7 +149,7 @@ const expectRefused = (params: Refusal) =>
     const before = yield* draftOf(device, pdfPath);
     const logStart = network.getLog().length;
 
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText(params.title, 60_000);
     yield* ws.evidence.ui(
       device,
@@ -219,7 +246,7 @@ export const runReviewCases = (params: {
     const askStart = network.getLog().length;
 
     device.open(main.v1Path);
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.waitForText("v2 is available. Your notes apply to v1.");
     yield* evidence.ui(
@@ -247,7 +274,7 @@ export const runReviewCases = (params: {
 
     results.push({ name: "stale-cancel", title: "Send this review of v1?", lookups: 0 });
 
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.tap("Send review");
     yield* device.waitForText("Review sent", 60_000);
