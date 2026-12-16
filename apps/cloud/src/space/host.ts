@@ -24,13 +24,14 @@ import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
+import { FileLinkRouter } from "manual/src/files/links.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
 import type { RenderJob } from "../renderer/contract.ts";
 import type { SpaceSettings } from "../settings.ts";
-import type { SpaceId } from "../spaceId.ts";
+import { routedToken, type SpaceId } from "../spaceId.ts";
 import { SpaceMissing, type SpaceOperations } from "./contract.ts";
 import { remoteRasterizerLayer } from "./rasterizer.ts";
 import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
@@ -74,6 +75,7 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     Layer.succeed(DispatchSettings, PULL_ONLY),
     Layer.succeed(ThreadWaker, NoHost),
     Layer.succeed(ThreadBinder, NoHost),
+    FileLinkRouter.layer((secret) => routedToken(secret, id)),
     remoteRasterizerLayer(ports.render),
     blobs,
   );

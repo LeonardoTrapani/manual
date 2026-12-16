@@ -139,7 +139,9 @@ these reads them:
   says how many notes are left.
 - The wrong-code counter is in memory: it restarts when Cloudflare unloads an idle space. Codes have 40
   random bits and live ten minutes.
-- No command deletes a space, exports one, or moves a local Manual's data here. Nothing is backed up.
+- No command deletes a space. Documents can be exported (clean/annotated PDF or ZIP archive) and a
+  whole workspace can be backed up and restored into an empty one (including between a local Manual
+  and Manual Cloud); see [EXPORT.md](EXPORT.md). Backups are on demand, not scheduled automatically.
 - The operator can issue a token for any space, and so read it. Notes are not end-to-end encrypted.
 
 ## Develop

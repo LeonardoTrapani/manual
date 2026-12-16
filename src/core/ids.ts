@@ -6,8 +6,8 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const newId = (prefix: string): string =>
   `${prefix}_${randomBytes(9).toString("base64url")}`;
 
-/** A tablet's token, an agent's, or (Manual Cloud only) a connector's or the operator's. */
-export const newToken = (kind: "dev" | "agt" | "con" | "opr"): string =>
+/** A tablet's token, an agent's, a file link's, or (Manual Cloud only) a connector's or the operator's. */
+export const newToken = (kind: "dev" | "agt" | "con" | "opr" | "fil"): string =>
   `mnl_${kind}_${randomBytes(32).toString("base64url")}`;
 
 /** `length` random Crockford base32 characters, 5 bits each. */
@@ -29,6 +29,18 @@ export const normalizePairingCode = (code: string): string =>
 
 export const sha256 = (data: string | Uint8Array): string =>
   createHash("sha256").update(data).digest("hex");
+
+/** Incremental SHA-256 hasher for streaming archives without buffering full entries. */
+export const createSha256 = () => {
+  const hash = createHash("sha256");
+
+  return {
+    update: (chunk: string | Uint8Array): void => {
+      hash.update(chunk);
+    },
+    digest: (): string => hash.digest("hex"),
+  };
+};
 
 /** Stable JSON (sorted keys) so idempotency hashes do not depend on key order. */
 export const canonicalJson = (value: unknown): string => {

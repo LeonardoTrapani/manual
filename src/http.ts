@@ -53,6 +53,14 @@ const bodyOf = (req: IncomingMessage) => {
   );
 };
 
+const SAFE_HOST = /^[A-Za-z0-9._:[\]-]{1,255}$/u;
+
+const requestOrigin = (req: IncomingMessage): string => {
+  const host = req.headers.host;
+
+  return host !== undefined && SAFE_HOST.test(host) ? `http://${host}` : ORIGIN;
+};
+
 const toRequest = (req: IncomingMessage) => {
   const method = req.method ?? "GET";
   const headers = new Headers();
@@ -61,7 +69,7 @@ const toRequest = (req: IncomingMessage) => {
     headers.append(name, value);
   });
 
-  const url = new URL(req.url ?? "/", ORIGIN);
+  const url = new URL(req.url ?? "/", requestOrigin(req));
 
   return Arr.contains(methodsWithoutBody, method)
     ? new Request(url, { method, headers })
@@ -78,18 +86,25 @@ const write = (res: ServerResponse, response: Response, body: Uint8Array) => {
   res.end(body);
 };
 
-/** Sends an event stream as it is produced, until either side ends it. */
+/** Sends a streamed response (SSE or file download) as chunks arrive, respecting backpressure. */
 const pump = (res: ServerResponse, response: Response, body: ReadableStream<Uint8Array>) => {
   const closed = Effect.callback<void>((resume) => {
     res.once("close", () => resume(Effect.void));
   });
 
+  const writeChunk = (chunk: Uint8Array) =>
+    Effect.callback<void>((resume) => {
+      if (res.write(chunk)) {
+        resume(Effect.void);
+
+        return;
+      }
+
+      res.once("drain", () => resume(Effect.void));
+    });
+
   const sent = Stream.fromReadableStream({ evaluate: () => body, onError: toAppError }).pipe(
-    Stream.runForEach((chunk) =>
-      Effect.sync(() => {
-        res.write(chunk);
-      }),
-    ),
+    Stream.runForEach(writeChunk),
     Effect.andThen(Effect.sync(() => res.end())),
   );
 
@@ -102,14 +117,15 @@ const pump = (res: ServerResponse, response: Response, body: ReadableStream<Uint
   }).pipe(Effect.andThen(Effect.raceFirst(sent, closed)));
 };
 
-const isEventStream = (response: Response) =>
-  response.headers.get("content-type") === "text/event-stream";
+const isStreamed = (response: Response) =>
+  response.headers.get("content-type") === "text/event-stream" ||
+  (response.headers.get("content-length") === null && response.body !== null);
 
 const reply = (api: (typeof ManualApi)["Service"], req: IncomingMessage, res: ServerResponse) =>
   Effect.gen(function* () {
     const response = yield* api.handle(toRequest(req));
 
-    if (isEventStream(response) && response.body !== null) {
+    if (isStreamed(response) && response.body !== null) {
       return yield* pump(res, response, response.body);
     }
 

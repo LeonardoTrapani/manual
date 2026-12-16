@@ -44,6 +44,7 @@
     "eslint-plugin-ai-guard": "catalog:",
     "knip": "catalog:",
     "oxlint-plugin-effect": "catalog:",
+    "pdfjs-dist": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",

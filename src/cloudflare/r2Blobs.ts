@@ -12,7 +12,13 @@
 import { Clock, Context, Duration, Effect, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
 
-import { Blobs, stagedBlob, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
+import {
+  Blobs,
+  stagedBlob,
+  stagedBlobWithId,
+  type StoredBlob,
+  type UploadedImage,
+} from "../core/blobs.ts";
 import { Database } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { BlobStore } from "./blobStore.ts";
@@ -110,15 +116,17 @@ export class R2Blobs extends Context.Service<
         Effect.catch((error) => Effect.logWarning("manual: orphan left for the sweep", error)),
       );
 
-    const stage = Effect.fn("Blobs.stage")(function* (image: UploadedImage) {
-      const blob = stagedBlob(image, NO_BYTES);
+    const stageBlob = Effect.fn("Blobs.stageBlob")(function* (
+      blob: ReturnType<typeof stagedBlob>,
+      image: UploadedImage,
+    ) {
       const now = yield* Clock.currentTimeMillis;
 
       yield* armSweep;
       yield* Effect.acquireRelease(
         attempt(() =>
           db.run(
-            "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
             blob.id,
             image.bytes.byteLength,
             now,
@@ -135,6 +143,27 @@ export class R2Blobs extends Context.Service<
       return blob;
     });
 
+    const stage = Effect.fn("Blobs.stage")((image: UploadedImage) =>
+      stageBlob(stagedBlob(image, NO_BYTES), image),
+    );
+
+    const stageWithId = Effect.fn("Blobs.stageWithId")(function* (
+      id: string,
+      image: UploadedImage,
+    ) {
+      const already = yield* isStored(id);
+
+      if (already) {
+        return yield* new AppError({
+          status: 409,
+          code: "blob_exists",
+          message: `Blob ${id} is already stored`,
+        });
+      }
+
+      return yield* stageBlob(stagedBlobWithId(id, image, NO_BYTES), image);
+    });
+
     const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>
       Effect.map(
         objects.get(keyOf(blob.id)),
@@ -142,8 +171,12 @@ export class R2Blobs extends Context.Service<
       ),
     );
 
-    const sizeOf = (id: string) =>
-      db.get<{ size: number }>("SELECT size FROM r2_objects WHERE id = ?", id)?.size ?? 0;
+    const storedSize = (id: string) =>
+      Option.fromUndefinedOr(
+        db.get<{ size: number }>("SELECT size FROM r2_objects WHERE id = ?", id)?.size,
+      );
+
+    const sizeOf = (id: string) => Option.getOrElse(storedSize(id), () => 0);
 
     const fitting = (answers: ReadonlyArray<ReadonlyArray<string>>) =>
       fittingSizes(
@@ -174,7 +207,7 @@ export class R2Blobs extends Context.Service<
       if (left.length > 0) yield* armSweep;
     }).pipe(Effect.withSpan("R2Blobs.sweep"));
 
-    return { blobs: { stage, load, fitting }, sweep };
+    return { blobs: { stage, stageWithId, load, storedSize, fitting }, sweep };
   });
 
   static readonly layer = (options: R2BlobsOptions) => Layer.effect(this, this.make(options));

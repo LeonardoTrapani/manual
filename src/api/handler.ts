@@ -25,6 +25,7 @@ import { parseBody } from "../core/document.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { parseJson } from "../core/json.ts";
 import { Repository, type Store } from "../core/store.ts";
+import { FileLinks, FILES_PATH } from "../files/links.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
@@ -173,6 +174,7 @@ interface Services {
   readonly inbox: (typeof Inbox)["Service"];
   readonly rasterizer: (typeof Rasterizer)["Service"];
   readonly config: (typeof ManualConfig)["Service"];
+  readonly files: (typeof FileLinks)["Service"];
 }
 
 /** A note as it was uploaded. */
@@ -447,7 +449,8 @@ const eventfulMcp = (services: Services, request: Request) =>
       const body = yield* readJson(request, LIMITS.jsonBytes);
       const starting = Schema.is(Initialize)(body);
       const id = yield* starting ? inbox.start(agentId) : session;
-      const answer = yield* services.mcp.handle({ agentId, body, session: id });
+      const baseUrl = new URL(request.url).origin;
+      const answer = yield* services.mcp.handle({ agentId, body, baseUrl, session: id });
 
       const response = yield* Option.match(answer, {
         onNone: () => Effect.succeed(emptyResponse(202)),
@@ -502,7 +505,8 @@ const mcp = (services: Services, request: Request) =>
 
     const agentId = yield* admittedAgent(services, request);
     const body = yield* readJson(request, LIMITS.jsonBytes);
-    const response = yield* services.mcp.handle({ agentId, body });
+    const baseUrl = new URL(request.url).origin;
+    const response = yield* services.mcp.handle({ agentId, body, baseUrl });
 
     return yield* Option.match(response, {
       onNone: () => Effect.succeed(emptyResponse(202)),
@@ -635,6 +639,7 @@ export class ManualApi extends Context.Service<
       inbox: yield* Inbox,
       rasterizer: yield* Rasterizer,
       config: yield* ManualConfig,
+      files: yield* FileLinks,
     };
 
     const guard = yield* makePairingGuard;
@@ -653,6 +658,14 @@ export class ManualApi extends Context.Service<
       if (path === "/mcp") return mcp(services, request);
 
       if (Str.startsWith("/v1/device/")(path)) return device(services, request, url);
+
+      if (Str.startsWith(FILES_PATH)(path)) {
+        const token = Str.slice(FILES_PATH.length)(path);
+
+        return Str.includes("/")(token)
+          ? failWith(404, "not_found", "No such route")
+          : services.files.handle(request, token);
+      }
 
       return failWith(404, "not_found", "No such route");
     };

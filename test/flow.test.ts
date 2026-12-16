@@ -122,7 +122,15 @@ describe("Locus wireframe: two rounds", () => {
     const list = await mcp(h, "tools/list");
     assert.deepEqual(
       list.body.result.tools.map((t: { name: string }) => t.name),
-      ["manual_annotations", "manual_publish", "manual_update", "manual_list"],
+      [
+        "manual_annotations",
+        "manual_publish",
+        "manual_update",
+        "manual_list",
+        "manual_export",
+        "manual_backup",
+        "manual_restore",
+      ],
     );
 
     const { result, data } = await tool(h, "manual_annotations", {

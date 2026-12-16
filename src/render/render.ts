@@ -171,12 +171,22 @@ const onWhite = (figure: Figure) =>
       ...elements,
     ])(figure);
 
+export interface TextRun {
+  readonly x: number;
+  readonly y: number;
+  readonly size: number;
+  readonly text: string;
+  readonly anchor: "start" | "middle" | "end";
+}
+
 export interface SectionLayout {
   readonly svg: string;
   readonly width: number;
   readonly height: number;
   /** The part of the section from `top` down, for a platform that draws it a band at a time. */
   readonly band: (top: number, rows: number) => string;
+  /** Exact text positions placed on the section, in pixels, for searchable PDF export. */
+  readonly textRuns: ReadonlyArray<TextRun>;
   /** true when blocks were dropped to stay within RENDER_LIMITS. */
   readonly truncated: boolean;
   readonly embeddedImages: number;
@@ -196,6 +206,7 @@ export const layoutSection = (
   // Room kept free at the bottom for the truncation notice and the footer.
   const budget = L.maxHeight - 200;
   const parts: string[] = [];
+  const textRuns: TextRun[] = [];
   let y = MARGIN;
   let truncated = false;
   let images = 0;
@@ -216,6 +227,8 @@ export const layoutSection = (
       parts.push(
         `<text x="${x}" y="${y.toFixed(1)}" font-size="${size}" font-weight="${weight}" xml:space="preserve">${esc(l)}</text>`,
       );
+
+      if (l.length > 0) textRuns.push({ x, y, size, text: l, anchor: "start" });
     }
 
     return true;
@@ -240,6 +253,19 @@ export const layoutSection = (
       bottom: y + figure.height,
       svg: figureSvg(onWhite(figure), MARGIN, y, "fig"),
     };
+
+    for (const item of figure.shapes) {
+      if (item.type === "text" && item.text.length > 0) {
+        textRuns.push({
+          x: MARGIN + item.x,
+          y: drawing.top + item.y,
+          size: item.size ?? 28,
+          text: item.text,
+          anchor: item.anchor ?? "start",
+        });
+      }
+    }
+
     y += figure.height;
 
     if (figure.caption) text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
@@ -342,9 +368,12 @@ export const layoutSection = (
 
   if (truncated) {
     y += 24;
+    const notice = "… section truncated: too long for one render";
+    y += 32 * 1.4;
     parts.push(
-      `<text x="${MARGIN}" y="${(y += 32 * 1.4).toFixed(1)}" font-size="32" font-weight="bold" xml:space="preserve">${esc("… section truncated: too long for one render")}</text>`,
+      `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="32" font-weight="bold" xml:space="preserve">${esc(notice)}</text>`,
     );
+    textRuns.push({ x: MARGIN, y, size: 32, text: notice, anchor: "start" });
   }
 
   y += 40;
@@ -352,9 +381,11 @@ export const layoutSection = (
     `<line x1="${MARGIN}" x2="${PAGE_WIDTH - MARGIN}" y1="${y}" y2="${y}" stroke="#000" stroke-width="1"/>`,
   );
   y += 20 * 1.4;
+  const footer = `${input.documentId} · rev ${input.revision} · ${input.section.id}`;
   parts.push(
-    `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="20" font-weight="normal" xml:space="preserve">${esc(`${input.documentId} · rev ${input.revision} · ${input.section.id}`)}</text>`,
+    `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="20" font-weight="normal" xml:space="preserve">${esc(footer)}</text>`,
   );
+  textRuns.push({ x: MARGIN, y, size: 20, text: footer, anchor: "start" });
   const height = Math.min(L.maxHeight, Math.ceil(y + MARGIN / 2));
   const ground = `<rect width="${PAGE_WIDTH}" height="${height}" fill="#fff"/>`;
 
@@ -367,6 +398,7 @@ export const layoutSection = (
     width: PAGE_WIDTH,
     height,
     band,
+    textRuns,
     truncated,
     embeddedImages: images,
   };

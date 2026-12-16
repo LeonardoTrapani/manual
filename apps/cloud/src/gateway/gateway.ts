@@ -14,6 +14,7 @@ import {
 } from "manual/src/api/web.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { jsonText } from "manual/src/core/json.ts";
+import { FILES_PATH } from "manual/src/files/links.ts";
 import { SERVER_VERSION } from "manual/src/mcp/server.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 import { LIMITS, PairRequest } from "manual/src/protocol/device.ts";
@@ -110,6 +111,25 @@ export class Gateway extends Context.Service<
         },
       });
 
+    const forwardFile = (request: Request, pathname: string) => {
+      const raw = Str.slice(FILES_PATH.length)(pathname);
+
+      if (raw.length === 0 || Str.includes("/")(raw)) {
+        return failWith(404, "not_found", "No such route");
+      }
+
+      return Option.match(parseToken(raw), {
+        onNone: () => failWith(401, "unauthorized", "A valid file link is required"),
+        onSome: ({ secret, space }) => {
+          const target = new URL(request.url);
+
+          target.pathname = `${FILES_PATH}${secret}`;
+
+          return spaces.fetch(space, new Request(target, request));
+        },
+      });
+    };
+
     const route = (request: Request) => {
       const { hostname, pathname, protocol } = new URL(request.url);
 
@@ -120,6 +140,8 @@ export class Gateway extends Context.Service<
       }
 
       if (pathname === "/v1/pair" && request.method === "POST") return pair(request);
+
+      if (Str.startsWith(FILES_PATH)(pathname)) return forwardFile(request, pathname);
 
       if (
         pathname === "/mcp" ||

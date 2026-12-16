@@ -17,6 +17,7 @@ import { jsonText } from "../core/json.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { isThreadId, ThreadBinder } from "../core/host.ts";
 import { Repository, type AnnotationImages, type Store } from "../core/store.ts";
+import { FileTools } from "../files/mcp.ts";
 import { Inbox, INBOX_URI } from "./inbox.ts";
 import { TOOLS } from "./tools.ts";
 
@@ -172,6 +173,8 @@ interface McpRequest {
   /** The agent credential the request authenticated with. */
   readonly agentId: string;
   readonly body: Schema.Json;
+  /** The origin the client reached this endpoint on, for generating file download/upload links. */
+  readonly baseUrl?: string;
   /** The MCP session of a client that asked for events (src/mcp/inbox.ts); absent for the others. */
   readonly session?: string;
 }
@@ -183,6 +186,7 @@ const callTool = Effect.fnUntraced(function* (
   id: RpcId,
   params: Option.Option<unknown>,
   agentId: string,
+  baseUrl: string,
 ) {
   const call = Option.getOrElse(
     Option.flatMap(params, Schema.decodeUnknownOption(CallParams)),
@@ -196,7 +200,12 @@ const callTool = Effect.fnUntraced(function* (
 
   if (Option.isNone(name)) return rpcError(id, -32602, "Missing tool name");
 
-  const run = tools(name.value, { value: Option.fromUndefinedOr(call.arguments) }, agentId);
+  const run = tools(
+    name.value,
+    { value: Option.fromUndefinedOr(call.arguments) },
+    agentId,
+    baseUrl,
+  );
 
   if (Option.isNone(run)) return rpcError(id, -32602, `Unknown tool ${name.value}`);
 
@@ -342,7 +351,8 @@ export class McpEndpoint extends Context.Service<
     const blobs = yield* Blobs;
     const binder = yield* ThreadBinder;
     const inbox = yield* Inbox;
-    const tools = makeTools(store, blobs, binder);
+    const fileTools = yield* FileTools;
+    const tools = makeTools(store, blobs, binder, fileTools);
 
     const handle = Effect.fn("McpEndpoint.handle")(function* (request: McpRequest) {
       const envelope = envelopeOf(request.body);
@@ -378,7 +388,13 @@ export class McpEndpoint extends Context.Service<
             result: { tools: TOOLS },
           });
         case "tools/call": {
-          const response = yield* callTool(tools, call.id, params, request.agentId);
+          const response = yield* callTool(
+            tools,
+            call.id,
+            params,
+            request.agentId,
+            request.baseUrl ?? "",
+          );
 
           return Option.some<RpcResponse<unknown>>(response);
         }
@@ -494,8 +510,13 @@ const threadFor = Effect.fnUntraced(function* (
   return id;
 });
 
-/** The four tools over the store; `binder` only confirms threads for `manual_publish`. */
-const makeTools = (store: Store, blobs: BlobPort, binder: Binder) => {
+/** The tools over the store; `binder` confirms threads for `manual_publish`, `fileTools` handles exports/backups. */
+const makeTools = (
+  store: Store,
+  blobs: BlobPort,
+  binder: Binder,
+  fileTools: (typeof FileTools)["Service"],
+) => {
   const annotations = Effect.fnUntraced(function* (args: ToolArgs) {
     const input = yield* decodeArgs(AnnotationsArgs, args);
 
@@ -686,6 +707,7 @@ const makeTools = (store: Store, blobs: BlobPort, binder: Binder) => {
     name: string,
     args: ToolArgs,
     agentId: string,
+    baseUrl: string,
   ): Option.Option<Effect.Effect<ToolResult<unknown>, AppError>> => {
     switch (name) {
       case "manual_annotations":
@@ -697,7 +719,7 @@ const makeTools = (store: Store, blobs: BlobPort, binder: Binder) => {
       case "manual_list":
         return list(args).pipe(Option.some);
       default:
-        return Option.none();
+        return fileTools.dispatch(name, args.value, { agentId, baseUrl });
     }
   };
 };

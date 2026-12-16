@@ -10,6 +10,7 @@ import { DispatchSettings } from "../../src/core/dispatcher.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "../../src/core/host.ts";
 import { jsonText } from "../../src/core/json.ts";
 import { Repository } from "../../src/core/store.ts";
+import { FileLinkRouter } from "../../src/files/links.ts";
 import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
 import { durableObjectStorage, pngOfSize } from "./memory.ts";
@@ -55,6 +56,7 @@ const workerLayer = (host: WorkerHost) => {
     Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 30_000 }),
     Layer.succeed(ThreadWaker, NoHost),
     Layer.succeed(ThreadBinder, NoHost),
+    FileLinkRouter.localLayer,
   );
 
   const blobs = R2Blobs.blobsLayer({ prefix: "spaces/TEST/blobs/", alarm: host.alarm }).pipe(

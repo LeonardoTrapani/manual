@@ -9,6 +9,7 @@ import { ManualConfig } from "./core/config.ts";
 import { Database } from "./core/db.ts";
 import { DispatchSettings, Dispatcher } from "./core/dispatcher.ts";
 import { Repository } from "./core/store.ts";
+import { FileLinkRouter } from "./files/links.ts";
 import { nodeDatabaseLayer } from "./db.ts";
 import { nodeServer, NodeRequests } from "./http.ts";
 import { resvgRasterizerLayer } from "./render/resvg.ts";
@@ -40,6 +41,7 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     Layer.succeed(DispatchSettings, settingsOf(config)),
     nodeDatabaseLayer(config.dataDir),
     Blobs.inlineLayer,
+    FileLinkRouter.localLayer,
   );
 
   const layer = NodeRequests.layer.pipe(
