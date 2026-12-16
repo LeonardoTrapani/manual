@@ -24,6 +24,7 @@ import { ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse, releaseUnread } from "manual/src/api/web.ts";
 import { BlobStore, type R2BucketLike } from "manual/src/cloudflare/blobStore.ts";
+import { armAlarm } from "manual/src/cloudflare/alarm.ts";
 import {
   durableObjectDatabaseLayer,
   type DurableObjectStorageLike,
@@ -98,7 +99,8 @@ const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
  * Routes that hold an image, or several, in memory. One runs at a time: each may take tens of
  * megabytes of the isolate's 128. Everything else answers alongside.
  */
-const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page)$|\.png$/u;
+const HEAVY =
+  /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review|review\.pdf)$|\.png$/u;
 
 /** Past it the caller gives up too (the tablet after 30 s), and the next one must not wait. */
 const HEAVY_TIMEOUT = Duration.seconds(60);
@@ -536,9 +538,27 @@ export class SpaceHost extends Context.Service<
         onNone: () => Effect.void,
         onSome: ({ services }) =>
           Effect.gen(function* () {
-            // Both jobs share the Durable Object alarm; neither may starve or block the other.
+            const { reviews } = Context.get(services, Repository);
+
+            // These jobs share the Durable Object alarm; none may starve or block another. Expired
+            // reviews come first: the sweep then deletes their images.
+            const expired = yield* Effect.result(attempt(reviews.expireStale));
             const blobsResult = yield* Effect.result(Context.get(services, R2Blobs).sweep);
             const eventsResult = yield* Effect.result(Context.get(services, WebhookEvents).onAlarm);
+
+            const nextExpiry = yield* Effect.result(
+              Effect.flatMap(
+                attempt(reviews.nextExpiry),
+                Option.match({
+                  onNone: () => Effect.void,
+                  onSome: (at) => armAlarm(ports.alarm, at),
+                }),
+              ),
+            );
+
+            if (Result.isFailure(expired)) return yield* expired.failure;
+
+            if (Result.isFailure(nextExpiry)) return yield* nextExpiry.failure;
 
             if (Result.isFailure(blobsResult)) return yield* blobsResult.failure;
 

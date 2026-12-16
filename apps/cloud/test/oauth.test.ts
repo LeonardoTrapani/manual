@@ -389,6 +389,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
         load: () => Effect.succeedNone,
         storedSize: () => Option.none(),
         fitting: (items) => items.length,
+        scheduleSweep: Effect.void,
       }),
       Layer.succeed(Rasterizer, {
         sectionPng: () => Effect.die("unused"),
