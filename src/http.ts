@@ -123,7 +123,21 @@ const isStreamed = (response: Response) =>
 
 const reply = (api: (typeof ManualApi)["Service"], req: IncomingMessage, res: ServerResponse) =>
   Effect.gen(function* () {
-    const response = yield* api.handle(toRequest(req));
+    const clientGone = Effect.callback<undefined>((resume) => {
+      const onClose = () => {
+        if (!res.writableEnded) resume(Effect.undefined);
+      };
+
+      res.once("close", onClose);
+
+      return Effect.sync(() => {
+        res.off("close", onClose);
+      });
+    });
+
+    const response = yield* Effect.raceFirst(api.handle(toRequest(req)), clientGone);
+
+    if (response === undefined) return;
 
     if (isStreamed(response) && response.body !== null) {
       return yield* pump(res, response, response.body);
