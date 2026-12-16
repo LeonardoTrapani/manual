@@ -165,6 +165,7 @@ const RecoverOptionsPayload = Schema.Struct({
   activeGrants: Schema.Finite,
   options: Schema.Struct({
     challenge: Schema.String,
+    excludeCredentials: Schema.Struct({ id: Schema.String }).pipe(Schema.Array, Schema.optionalKey),
     rp: Schema.Struct({ id: Schema.optionalKey(Schema.String) }),
     user: Schema.Struct({ id: Schema.String }),
   }),
@@ -455,6 +456,56 @@ const signInInBrowser = (
     return yield* postForm(jar, baseUrl, "/signin/complete", form);
   });
 
+/** Recovers a workspace through `/recover` with a new passkey, as the page's form does. */
+const recoverInBrowser = (
+  baseUrl: string,
+  jar: BrowserJar,
+  authenticator: SoftwareAuthenticator,
+  recoveryKey: string,
+  removeOthers: boolean,
+) =>
+  Effect.gen(function* () {
+    const page = yield* jar.send(`${baseUrl}/recover`);
+    const csrf = extractInput(page.text, "csrf");
+
+    const optRes = yield* postJson(jar, baseUrl, "/auth/recover/options", csrf, {
+      recoveryKey,
+      removeOthers,
+    });
+
+    assert.equal(optRes.status, 200);
+    const optJson = yield* decodeAnswer(optRes, RecoverOptionsPayload);
+    const credential = yield* authenticator.create(optJson.options, { origin: baseUrl });
+
+    const answer = yield* postForm(
+      jar,
+      baseUrl,
+      "/recover/complete",
+      new URLSearchParams({
+        csrf,
+        recoveryKey,
+        challengeId: optJson.challengeId,
+        credential,
+        removeOthers: removeOthers ? "yes" : "",
+        returnTo: "/",
+      }),
+    );
+
+    return { answer, options: optJson.options };
+  });
+
+/** Whether `recoveryKey` opens recovery right now. Adds nothing and changes nothing. */
+const recoveryKeyStatus = (baseUrl: string, recoveryKey: string) =>
+  Effect.gen(function* () {
+    const jar = yield* makeBrowserJar;
+    const page = yield* jar.send(`${baseUrl}/recover`);
+    const csrf = extractInput(page.text, "csrf");
+
+    const answer = yield* postJson(jar, baseUrl, "/auth/recover/options", csrf, { recoveryKey });
+
+    return answer.status;
+  });
+
 /** Approves the consent screen at `authorizeUrl` with a signed-in `BrowserJar`. */
 const approveConsentInBrowser = (baseUrl: string, jar: BrowserJar, authorizeUrl: URL) =>
   Effect.gen(function* () {
@@ -669,7 +720,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
       }),
     ));
 
-  it("supports discoverable passkey sign-in, recovery key rotation without silent revocation, and rate limiting", () =>
+  it("supports discoverable passkey sign-in, recovery key rotation without silent revocation, and no recovery lock-out", () =>
     runManual(
       Effect.gen(function* () {
         const { url } = stack;
@@ -812,9 +863,9 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
 
         assert.equal(mcpCheck.status, 200);
 
-        // Rate limiting: 4 more failed attempts (5 total with reuseOldKey) lock recovery (429)
+        // Wrong keys never lock the owner out, however many there are
         const attempts = yield* Effect.forEach(
-          Arr.range(1, 4),
+          Arr.range(1, 12),
           (idx) =>
             postJson(recJar, url, "/auth/recover/options", recCsrf, {
               recoveryKey: `mnl_rec_bad_${idx}.${created.spaceId}`,
@@ -822,13 +873,16 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
           { concurrency: 1 },
         );
 
-        assert.ok(Arr.every(attempts, (res) => res.status === 401 || res.status === 429));
+        assert.deepEqual(
+          Arr.map(attempts, (res) => res.status),
+          Arr.replicate(401, 12),
+        );
 
-        const locked = yield* postJson(recJar, url, "/auth/recover/options", recCsrf, {
+        const unlocked = yield* postJson(recJar, url, "/auth/recover/options", recCsrf, {
           recoveryKey: rotatedKey,
         });
 
-        assert.equal(locked.status, 429);
+        assert.equal(unlocked.status, 200);
       }),
     ));
 
@@ -1337,6 +1391,420 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         assert.equal(spoofedLogin.status, 401);
       }),
     ));
+
+  it("never redirects to a client before a signed-in person decides", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const redirectUri = "https://client.example/cb";
+        const client = yield* registerClientDirect(url, [redirectUri], "Open Redirect");
+
+        const valid = {
+          response_type: "code",
+          client_id: client.client_id,
+          redirect_uri: redirectUri,
+          code_challenge: makePkce().challenge,
+          code_challenge_method: "S256",
+          resource: `${url}/mcp`,
+          state: "s",
+        };
+
+        const invalid = [
+          { ...valid, response_type: "token" },
+          { ...valid, code_challenge_method: "plain" },
+          { ...valid, code_challenge: "short" },
+          { ...valid, scope: "admin" },
+          { ...valid, resource: "https://other.example/mcp" },
+          { ...valid, state: Str.repeat(513)("s") },
+        ];
+
+        const stranger = yield* makeBrowserJar;
+
+        for (const params of invalid) {
+          const query = new URLSearchParams(params).toString();
+          const answer = yield* stranger.send(`${url}/authorize?${query}`);
+
+          assert.equal(answer.headers.get("location"), null, query);
+          assert.equal(answer.status, 400);
+          assert.match(answer.text, /id="error-title"/u);
+        }
+
+        // Nor from the form: a visitor with a CSRF token of their own is still a stranger.
+        const signInPage = yield* stranger.send(`${url}/signin`);
+        const csrf = extractInput(signInPage.text, "csrf");
+
+        const denied = yield* postForm(
+          stranger,
+          url,
+          "/authorize",
+          new URLSearchParams({ ...valid, csrf, decision: "deny" }),
+        );
+
+        assert.deepEqual([denied.status, denied.headers.get("location")], [401, null]);
+
+        // Signed in: an invalid request still gets the page, and "deny" reaches the client.
+        const invite = yield* issueInvite(url, "Redirect Owner");
+        const jar = yield* makeBrowserJar;
+
+        const created = yield* createWorkspaceInBrowser(
+          url,
+          jar,
+          createSoftwareAuthenticator(),
+          invite.code,
+        );
+
+        const decide = (params: Readonly<Record<string, string>>) =>
+          postForm(
+            jar,
+            url,
+            "/authorize",
+            new URLSearchParams({ ...params, csrf: created.csrf, decision: "deny" }),
+          );
+
+        const rejected = yield* decide({ ...valid, resource: "https://other.example/mcp" });
+        const declined = yield* decide(valid);
+        const location = new URL(declined.headers.get("location") ?? "");
+
+        assert.deepEqual([rejected.status, rejected.headers.get("location")], [400, null]);
+        assert.equal(declined.status, 302);
+        assert.equal(`${location.origin}${location.pathname}`, redirectUri);
+        assert.equal(location.searchParams.get("error"), "access_denied");
+      }),
+    ));
+
+  it("removes every other passkey and browser on request, and keeps connected agents", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const invite = yield* issueInvite(url, "Stolen Laptop");
+        const stolenJar = yield* makeBrowserJar;
+        const stolen = createSoftwareAuthenticator();
+
+        const created = yield* createWorkspaceInBrowser(
+          url,
+          stolenJar,
+          stolen,
+          invite.code,
+          "Stolen Studio",
+        );
+
+        const redirectUri = "http://127.0.0.1:44004/cb";
+        const client = yield* registerClientDirect(url, [redirectUri], "Kept Agent");
+        const grant = yield* authorizeGrant(url, stolenJar, client.client_id, redirectUri);
+
+        // Approved from the stolen browser, not redeemed yet: not a connected agent.
+        const pending = makePkce();
+        const pendingUrl = new URL(`${url}/authorize`);
+
+        pendingUrl.search = new URLSearchParams({
+          response_type: "code",
+          client_id: client.client_id,
+          redirect_uri: redirectUri,
+          code_challenge: pending.challenge,
+          code_challenge_method: "S256",
+          resource: `${url}/mcp`,
+        }).toString();
+
+        const pendingCallback = yield* approveConsentInBrowser(url, stolenJar, pendingUrl);
+
+        const safeJar = yield* makeBrowserJar;
+        const safe = createSoftwareAuthenticator();
+        const recoverPage = yield* safeJar.send(`${url}/recover`);
+        const checkbox = /<input[^>]*id="recover-remove-others"[^>]*>/u.exec(recoverPage.text);
+
+        assert.ok(checkbox !== null, "the option is on the page");
+        assert.doesNotMatch(checkbox[0], /checked/u);
+
+        const { answer, options } = yield* recoverInBrowser(
+          url,
+          safeJar,
+          safe,
+          created.recoveryKey,
+          true,
+        );
+
+        assert.equal(answer.status, 200);
+        // A device that keeps a removed passkey must be able to make its replacement.
+        assert.deepEqual(options.excludeCredentials ?? [], []);
+        assert.match(answer.text, /id="recovery-impact"/u);
+        assert.match(answer.text, /1<\/strong> connected agent\(s\) stay connected/u);
+        assert.match(answer.text, /href="\/#connected-clients"/u);
+
+        const oldHome = yield* stolenJar.send(`${url}/`);
+
+        const oldSignIn = yield* Effect.flatMap(makeBrowserJar, (jar) =>
+          signInInBrowser(url, jar, stolen),
+        );
+
+        const newSignIn = yield* Effect.flatMap(makeBrowserJar, (jar) =>
+          signInInBrowser(url, jar, safe),
+        );
+
+        const newHome = yield* safeJar.send(`${url}/`);
+
+        assert.deepEqual([oldHome.status, oldHome.headers.get("location")], [302, "/signin"]);
+        assert.equal(oldSignIn.status, 401);
+        assert.equal(newSignIn.status, 302);
+        assert.equal(newHome.status, 200);
+        assert.match(newHome.text, /id="workspace-passkeys">1</u);
+        assert.match(newHome.text, /id="connected-clients"/u);
+
+        assert.equal((yield* pingMcp(url, grant.access_token)).status, 200);
+
+        const late = yield* postTokenForm(
+          url,
+          new URLSearchParams({
+            grant_type: "authorization_code",
+            code: pendingCallback.searchParams.get("code") ?? "",
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            code_verifier: pending.verifier,
+            resource: `${url}/mcp`,
+          }),
+        );
+
+        const oldKeyStatus = yield* recoveryKeyStatus(url, created.recoveryKey);
+        const newKeyStatus = yield* recoveryKeyStatus(url, extractRecoveryKey(answer.text));
+
+        assert.equal(late.status, 400);
+        assert.equal(oldKeyStatus, 401);
+        assert.equal(newKeyStatus, 200);
+      }),
+    ));
+
+  it("replaces the recovery key only with a passkey confirmation made for it", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const invite = yield* issueInvite(url, "Lost Response");
+        const jar = yield* makeBrowserJar;
+        const authenticator = createSoftwareAuthenticator();
+
+        const created = yield* createWorkspaceInBrowser(
+          url,
+          jar,
+          authenticator,
+          invite.code,
+          "Key Studio",
+        );
+
+        const { csrf } = created;
+        const home = yield* jar.send(`${url}/`);
+
+        assert.match(home.text, /id="link-new-recovery-key"[^>]*href="\/recovery-key"/u);
+
+        const keyPage = yield* jar.send(`${url}/recovery-key`);
+
+        assert.equal(keyPage.status, 200);
+        assert.match(keyPage.text, /id="new-recovery-key-btn"/u);
+
+        const begin = (from: BrowserJar, token: string) =>
+          Effect.flatMap(postJson(from, url, "/auth/recovery-key/options", token, {}), (answer) =>
+            decodeAnswer(answer, LoginOptionsPayload),
+          );
+
+        const complete = (from: BrowserJar, token: string, challengeId: string, proof: string) =>
+          postForm(
+            from,
+            url,
+            "/recovery-key/complete",
+            new URLSearchParams({ csrf: token, challengeId, credential: proof }),
+          );
+
+        // Signed out: no page, no challenge, no key.
+        const stranger = yield* makeBrowserJar;
+        const strangerPage = yield* stranger.send(`${url}/signin`);
+        const strangerCsrf = extractInput(strangerPage.text, "csrf");
+        const closed = yield* stranger.send(`${url}/recovery-key`);
+
+        const refused = yield* postJson(
+          stranger,
+          url,
+          "/auth/recovery-key/options",
+          strangerCsrf,
+          {},
+        );
+
+        assert.deepEqual([closed.status, closed.headers.get("location")], [302, "/signin"]);
+        assert.equal(refused.status, 401);
+
+        // A stolen session alone: a sign-in's passkey answer does not confirm this action.
+        const signInOptions = yield* Effect.flatMap(
+          postJson(jar, url, "/auth/passkey/login/options", csrf, {}),
+          (answer) => decodeAnswer(answer, LoginOptionsPayload),
+        );
+
+        const forSignIn = yield* authenticator.get(signInOptions.options, { origin: url });
+        const first = yield* begin(jar, csrf);
+        const wrongPurpose = yield* complete(jar, csrf, first.challengeId, forSignIn);
+
+        assert.equal(wrongPurpose.status, 400);
+
+        // Nor does a confirmation made in another browser's session.
+        const otherJar = yield* makeBrowserJar;
+
+        yield* signInInBrowser(url, otherJar, authenticator);
+
+        const otherHome = yield* otherJar.send(`${url}/`);
+        const otherCsrf = extractInput(otherHome.text, "csrf");
+        const second = yield* begin(jar, csrf);
+        const forThisOne = yield* authenticator.get(second.options, { origin: url });
+        const moved = yield* complete(otherJar, otherCsrf, second.challengeId, forThisOne);
+
+        const keptKeyStatus = yield* recoveryKeyStatus(url, created.recoveryKey);
+
+        assert.equal(moved.status, 400);
+        assert.equal(keptKeyStatus, 200);
+
+        // The owner: a new key, shown once, and the old one is gone.
+        const third = yield* begin(jar, csrf);
+        const proof = yield* authenticator.get(third.options, { origin: url });
+        const replaced = yield* complete(jar, csrf, third.challengeId, proof);
+        const newKey = extractRecoveryKey(replaced.text);
+
+        const replacedKeyStatus = yield* recoveryKeyStatus(url, created.recoveryKey);
+        const newKeyStatus = yield* recoveryKeyStatus(url, newKey);
+
+        assert.equal(replaced.status, 200);
+        assert.ok(Str.startsWith("mnl_rec_")(newKey));
+        assert.equal(replacedKeyStatus, 401);
+        assert.equal(newKeyStatus, 200);
+
+        // Sending the form again neither shows the key nor makes another.
+        const replayed = yield* complete(jar, csrf, third.challengeId, proof);
+
+        const stillNewKeyStatus = yield* recoveryKeyStatus(url, newKey);
+
+        assert.equal(replayed.status, 400);
+        assert.equal(extractRecoveryKey(replayed.text), "");
+        assert.equal(stillNewKeyStatus, 200);
+      }),
+    ));
+
+  it("answers the same for a workspace that exists and one that does not", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const invite = yield* issueInvite(url, "Probed");
+        const owner = createSoftwareAuthenticator();
+
+        const ownerJar = yield* makeBrowserJar;
+        const created = yield* createWorkspaceInBrowser(url, ownerJar, owner, invite.code);
+        const jar = yield* makeBrowserJar;
+        const signInPage = yield* jar.send(`${url}/signin`);
+        const csrf = extractInput(signInPage.text, "csrf");
+        const client = yield* registerClientDirect(url, ["http://127.0.0.1:44005/cb"]);
+
+        const signIn = (space: string) =>
+          Effect.gen(function* () {
+            const stranger = createSoftwareAuthenticator();
+            const user = { id: Buffer.from(space, "utf8").toString("base64url") };
+
+            yield* stranger.create(
+              { challenge: randomBase64Url(32), rp: {}, user },
+              { origin: url },
+            );
+
+            return yield* signInInBrowser(url, jar, stranger);
+          });
+
+        const recoverComplete = (space: string) =>
+          postForm(
+            jar,
+            url,
+            "/recover/complete",
+            new URLSearchParams({
+              csrf,
+              recoveryKey: `mnl_rec_wrong.${space}`,
+              challengeId: "chg_x",
+              credential: "{}",
+            }),
+          );
+
+        const token = (fields: Readonly<Record<string, string>>) =>
+          postTokenForm(url, new URLSearchParams({ client_id: client.client_id, ...fields }));
+
+        const sent = (
+          method: HttpMethod.HttpMethod,
+          path: string,
+          credential: string,
+          headers: Readonly<Record<string, string>> = {},
+        ) =>
+          manualHttp(`${url}${path}`, {
+            method,
+            headers: { Authorization: `Bearer ${credential}`, ...headers },
+          });
+
+        const probes = [
+          signIn,
+          recoverComplete,
+          (space: string) =>
+            postJson(jar, url, "/auth/recover/options", csrf, {
+              recoveryKey: `mnl_rec_wrong.${space}`,
+            }),
+          (space: string) =>
+            token({
+              grant_type: "authorization_code",
+              code: `mnl_cod_wrong.${space}`,
+              redirect_uri: "http://127.0.0.1:44005/cb",
+              code_verifier: makePkce().verifier,
+            }),
+          (space: string) =>
+            token({ grant_type: "refresh_token", refresh_token: `mnl_ort_wrong.${space}` }),
+          (space: string) =>
+            manualHttp(`${url}/revoke`, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({ token: `mnl_oat_wrong.${space}` }).toString(),
+            }),
+          (space: string) =>
+            manualHttp(`${url}/`, { headers: { Cookie: `manual_session=mnl_ses_wrong.${space}` } }),
+          (space: string) => pingMcp(url, `mnl_oat_wrong.${space}`),
+          (space: string) => sent("GET", "/mcp", `mnl_oat_wrong.${space}`),
+          (space: string) =>
+            sent("GET", "/mcp", `mnl_oat_wrong.${space}`, { "Manual-Events": "inbox" }),
+          (space: string) =>
+            sent("PUT", "/mcp", `mnl_oat_wrong.${space}`, { "Manual-Events": "inbox" }),
+          (space: string) =>
+            sent("POST", "/mcp", `mnl_oat_wrong.${space}`, { Origin: "https://evil.example" }),
+          (space: string) => sent("GET", "/v1/device/projects", `mnl_dev_wrong.${space}`),
+          (space: string) => sent("POST", "/v1/device/nothing", `mnl_dev_wrong.${space}`),
+          (space: string) => sent("GET", "/v1/connector/deliveries", `mnl_con_wrong.${space}`),
+          (space: string) => manualHttp(`${url}/v1/files/mnl_fil_wrong.${space}`),
+          (space: string) =>
+            Effect.flatMap(jsonText({ code: `${space}-AAAA-AAAA`, deviceName: "x" }), (body) =>
+              manualHttp(`${url}/v1/pair`, { method: "POST", body }),
+            ),
+        ];
+
+        /** What a caller sees, without what is random in every answer. */
+        const seen = ({ headers, status, text }: HttpAnswer) => ({
+          status,
+          text: Str.replace(/nonce="[^"]*"/gu, "")(text),
+          headers: Arr.filter(
+            [...headers],
+            ([name]) => !Arr.contains(["date", "content-security-policy", "set-cookie"], name),
+          ),
+        });
+
+        const differences = yield* Effect.forEach(
+          probes,
+          (probe, index) =>
+            Effect.gen(function* () {
+              const known = yield* probe(created.spaceId);
+              const unknown = yield* probe("ZZZZZZ");
+
+              return { index, known: seen(known), unknown: seen(unknown) };
+            }),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          Arr.map(differences, ({ index, known }) => ({ index, ...known })),
+          Arr.map(differences, ({ index, unknown }) => ({ index, ...unknown })),
+        );
+      }),
+    ));
 });
 
 const EVENTS_ORIGIN = "https://oauth-hooks.receiver.example";
@@ -1708,6 +2176,64 @@ describe("OAuth grants and MCP webhook events on workerd", () => {
           image: pngOfSize(64),
         });
         yield* receiver.expectQuiet("1500 millis");
+      }),
+    ));
+});
+
+describe("Creating a workspace on failing storage", () => {
+  it("leaves nothing behind, and the same invitation finishes the job after a restart", () =>
+    runManual(
+      Effect.gen(function* () {
+        const dir = yield* stateDirectory;
+        const config = "test/fixtures/events.stack.ts";
+        const receiver = { TEST_RECEIVER_URL: "http://127.0.0.1:9" };
+        const authenticator = createSoftwareAuthenticator();
+
+        // The passkey's row can not be written: where a crash would leave a workspace without one.
+        const code = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const url = yield* runningStack(dir, {
+              config,
+              env: { ...receiver, TEST_STORAGE_FAULT: "INSERT INTO passkeys" },
+            });
+
+            const invite = yield* issueInvite(url, "Interrupted");
+            const jar = yield* makeBrowserJar;
+            const page = yield* jar.send(`${url}/create`);
+            const csrf = extractInput(page.text, "csrf");
+
+            const started = yield* Effect.flatMap(
+              postJson(jar, url, "/auth/passkey/register/options", csrf, { invite: invite.code }),
+              (answer) => decodeAnswer(answer, RegisterOptionsPayload),
+            );
+
+            const credential = yield* authenticator.create(started.options, { origin: url });
+
+            const failed = yield* postForm(
+              jar,
+              url,
+              "/create/complete",
+              new URLSearchParams({
+                csrf,
+                invite: invite.code,
+                challengeId: started.challengeId,
+                credential,
+              }),
+            );
+
+            assert.equal(failed.status, 500);
+
+            return invite.code;
+          }),
+        );
+
+        const url = yield* runningStack(dir, { config, env: receiver });
+        const jar = yield* makeBrowserJar;
+        const created = yield* createWorkspaceInBrowser(url, jar, authenticator, code);
+        const home = yield* jar.send(`${url}/`);
+
+        assert.equal(home.status, 200);
+        assert.equal(extractWorkspaceId(home.text), created.spaceId);
       }),
     ));
 });

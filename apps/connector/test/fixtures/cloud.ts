@@ -142,6 +142,9 @@ const localSpaces = (clock: Clock.Clock) =>
       verifyPasskeyLogin: (id, input) => inside(id, (host) => host.verifyPasskeyLogin(input)),
       beginRecovery: (id, input) => inside(id, (host) => host.beginRecovery(input)),
       completeRecovery: (id, input) => inside(id, (host) => host.completeRecovery(input)),
+      beginNewRecoveryKey: (id, input) => inside(id, (host) => host.beginNewRecoveryKey(input)),
+      completeNewRecoveryKey: (id, input) =>
+        inside(id, (host) => host.completeNewRecoveryKey(input)),
       inspectSession: (id, secret) =>
         Effect.map(
           inside(id, (host) => host.inspectSession(secret)),

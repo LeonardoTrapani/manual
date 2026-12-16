@@ -343,86 +343,55 @@ export interface ValidatedAuthorizeRequest {
   readonly state: Option.Option<string>;
 }
 
-export type AuthorizeError =
-  | { readonly kind: "page"; readonly error: string; readonly description: string }
-  | {
-      readonly kind: "redirect";
-      readonly redirectUri: string;
-      readonly state: Option.Option<string>;
-      readonly error: string;
-      readonly description: string;
-    };
-
 /**
  * Validates `/authorize` parameters per OAuth 2.1 + RFC 8707.
  *
- * Invalid `client_id` or `redirect_uri` ALWAYS returns `{ kind: "page" }` so the server never
- * redirects to an unverified URI.
+ * A failure is shown to the person and never redirected: anyone can register a client with an
+ * address of their own, so a redirect here would let them send people anywhere from this domain.
  */
 export const validateAuthorizeParams = (
   params: URLSearchParams,
   expectedResource: string,
-): Result.Result<ValidatedAuthorizeRequest, AuthorizeError> => {
+): Result.Result<ValidatedAuthorizeRequest, OAuthFailure> => {
   const clientId = params.get("client_id") ?? "";
   const redirectUri = params.get("redirect_uri") ?? "";
   const client = decodeClientId(clientId);
 
-  if (Option.isNone(client)) {
-    return Result.fail({
-      kind: "page",
-      error: "invalid_client",
-      description: "Unknown or malformed client_id",
-    });
-  }
+  if (Option.isNone(client)) return fail("invalid_client", "Unknown or malformed client_id");
 
   if (!redirectUriMatches(client.value.redirectUris, redirectUri)) {
-    return Result.fail({
-      kind: "page",
-      error: "invalid_redirect_uri",
-      description: "redirect_uri does not match the registered client",
-    });
+    return fail("invalid_redirect_uri", "redirect_uri does not match the registered client");
   }
 
   const rawState = Option.fromNullOr(params.get("state"));
   const state = Option.filter(rawState, (value) => value.length > 0);
 
   if (Option.exists(state, (value) => value.length > MAX_STATE_LENGTH)) {
-    return Result.fail({
-      kind: "redirect",
-      redirectUri,
-      state: Option.none(),
-      error: "invalid_request",
-      description: "state parameter is too long",
-    });
+    return fail("invalid_request", "state parameter is too long");
   }
 
-  const redirectFail = (error: string, description: string): Result.Result<never, AuthorizeError> =>
-    Result.fail({ kind: "redirect", redirectUri, state, error, description });
-
   if (params.get("response_type") !== "code") {
-    return redirectFail("unsupported_response_type", 'response_type must be "code"');
+    return fail("unsupported_response_type", 'response_type must be "code"');
   }
 
   if (params.get("code_challenge_method") !== "S256") {
-    return redirectFail("invalid_request", "PKCE S256 code_challenge_method is required");
+    return fail("invalid_request", "PKCE S256 code_challenge_method is required");
   }
 
   const codeChallenge = params.get("code_challenge") ?? "";
 
   if (!PKCE_CHALLENGE_S256.test(codeChallenge)) {
-    return redirectFail("invalid_request", "A valid S256 code_challenge is required");
+    return fail("invalid_request", "A valid S256 code_challenge is required");
   }
 
   const scopeResult = validateScope(Option.fromNullOr(params.get("scope")));
 
-  if (Result.isFailure(scopeResult)) {
-    return redirectFail(scopeResult.failure.error, scopeResult.failure.description);
-  }
+  if (Result.isFailure(scopeResult)) return Result.fail(scopeResult.failure);
 
   const rawResource = Option.fromNullOr(params.get("resource"));
 
   if (Option.exists(rawResource, (value) => value !== expectedResource)) {
-    return redirectFail("invalid_target", "resource does not match this MCP server");
+    return fail("invalid_target", "resource does not match this MCP server");
   }
 
   return Result.succeed({

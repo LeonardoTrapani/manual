@@ -380,12 +380,20 @@ export const renderRecoveryPage = (input: {
     </header>
     <div id="recover-notice" class="manual-alert">
       Signing in with a recovery key rotates the recovery key and adds a new passkey. Existing passkeys and connected MCP clients are not revoked automatically.
+      If a device was lost or stolen, use the option below.
     </div>
     ${errorBanner("recover-status", input.error)}
     <form id="recover-form" class="manual-form" novalidate>
       <div class="manual-field">
         <label for="recovery-key-input">Recovery key</label>
         <input id="recovery-key-input" name="recoveryKey" type="password" autocomplete="off" spellcheck="false" required placeholder="mnl_rec_....SPACE">
+      </div>
+      <div class="manual-field">
+        <div class="manual-check">
+          <input id="recover-remove-others" type="checkbox" aria-describedby="recover-remove-others-hint">
+          <label for="recover-remove-others">A device was lost or stolen: remove all my other passkeys and sign out every browser</label>
+        </div>
+        <p id="recover-remove-others-hint" class="manual-lead">Afterwards you can sign in only with the passkey you create now. Connected agents and paired tablets stay connected.</p>
       </div>
       <div class="manual-actions">
         <button id="passkey-recover-btn" type="submit" class="manual-btn manual-btn-primary">Verify key and add passkey</button>
@@ -395,6 +403,7 @@ export const renderRecoveryPage = (input: {
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
       <input type="hidden" name="returnTo" value="${escapeHtml(ret)}">
       <input type="hidden" name="recoveryKey" id="recover-hidden-key" value="">
+      <input type="hidden" name="removeOthers" id="recover-hidden-remove-others" value="">
       <input type="hidden" name="challengeId" id="recover-challenge-id" value="">
       <input type="hidden" name="credential" id="recover-credential" value="">
     </form>
@@ -414,6 +423,7 @@ ${WEBAUTHN_CLIENT_JS}
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const recoveryKey = document.getElementById("recovery-key-input").value.trim();
+    const removeOthers = document.getElementById("recover-remove-others").checked;
     if (!recoveryKey) {
       setStatus(status, "Enter your recovery key.", true);
       return;
@@ -428,13 +438,14 @@ ${WEBAUTHN_CLIENT_JS}
       const res = await fetch("/auth/recover/options", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-        body: JSON.stringify({ recoveryKey }),
+        body: JSON.stringify({ recoveryKey, removeOthers }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || "Recovery key could not be verified.");
       const cred = await navigator.credentials.create({ publicKey: prepareCreation(data.options) });
       if (!cred) throw new Error("Passkey creation was cancelled.");
       document.getElementById("recover-hidden-key").value = recoveryKey;
+      document.getElementById("recover-hidden-remove-others").value = removeOthers ? "yes" : "";
       document.getElementById("recover-challenge-id").value = data.challengeId;
       document.getElementById("recover-credential").value = serializeRegistration(cred);
       complete.submit();
@@ -453,27 +464,120 @@ ${WEBAUTHN_CLIENT_JS}
   });
 };
 
+export const renderNewRecoveryKeyPage = (input: {
+  readonly csrf: string;
+  readonly error: Option.Option<string>;
+  readonly cookies?: ReadonlyArray<string>;
+  readonly status?: number;
+}): Response => {
+  const body = `
+    <header class="manual-header">
+      <h1 id="new-recovery-key-title" class="manual-title">Create a new recovery key</h1>
+      <p class="manual-lead">Use this if you lost your recovery key, never saw it, or think someone else has it.</p>
+    </header>
+    <div id="new-recovery-key-notice" class="manual-alert">
+      Your current recovery key stops working. The new one is shown once. Confirm with your passkey to continue.
+    </div>
+    ${errorBanner("new-recovery-key-status", input.error)}
+    <div class="manual-actions">
+      <button id="new-recovery-key-btn" type="button" class="manual-btn manual-btn-primary">Confirm with passkey</button>
+    </div>
+    <form id="new-recovery-key-form" class="manual-hidden" method="POST" action="/recovery-key/complete">
+      <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
+      <input type="hidden" name="challengeId" id="new-recovery-key-challenge-id" value="">
+      <input type="hidden" name="credential" id="new-recovery-key-credential" value="">
+    </form>
+    <nav class="manual-nav" aria-label="Workspace">
+      <a id="link-workspace" href="/">Back to your workspace</a>
+    </nav>
+  `;
+
+  const script = Str.trim(`
+${WEBAUTHN_CLIENT_JS}
+(() => {
+  const btn = document.getElementById("new-recovery-key-btn");
+  const status = document.getElementById("new-recovery-key-status");
+  const form = document.getElementById("new-recovery-key-form");
+  const csrf = form.elements.csrf.value;
+  btn.addEventListener("click", async () => {
+    if (!navigator.credentials || typeof navigator.credentials.get !== "function") {
+      setStatus(status, "Passkeys are not supported in this browser.", true);
+      return;
+    }
+    btn.disabled = true;
+    setStatus(status, "Waiting for your passkey...", false);
+    try {
+      const res = await fetch("/auth/recovery-key/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: "{}",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || "Could not start the confirmation.");
+      const cred = await navigator.credentials.get({ publicKey: prepareRequest(data.options) });
+      if (!cred) throw new Error("Passkey confirmation was cancelled.");
+      document.getElementById("new-recovery-key-challenge-id").value = data.challengeId;
+      document.getElementById("new-recovery-key-credential").value = serializeAssertion(cred);
+      form.submit();
+    } catch (err) {
+      btn.disabled = false;
+      setStatus(status, err instanceof Error ? err.message : "Passkey confirmation failed.", true);
+    }
+  });
+})();
+  `);
+
+  return renderDocument("New recovery key", body, script, {
+    status: input.status ?? 200,
+    cookies: input.cookies ?? [],
+    connectSelf: true,
+  });
+};
+
+/** What happened to the recovery key this one replaces, and to everything else. */
+type Replaced =
+  | { readonly kind: "key_only" }
+  | {
+      readonly kind: "recovered" | "others_removed";
+      readonly existingPasskeys: number;
+      readonly activeGrants: number;
+    };
+
+const replacedText = (replaced: Replaced): string => {
+  switch (replaced.kind) {
+    case "key_only":
+      return `Your previous recovery key is now invalid. Your passkeys, signed-in browsers and
+          connected agents have not changed.`;
+    case "others_removed":
+      // A new tab: leaving this page would lose the key.
+      return `Your previous recovery key is now invalid.
+          <strong>${replaced.existingPasskeys}</strong> other passkey(s) were removed and every other browser was signed out.
+          <strong>${replaced.activeGrants}</strong> connected agent(s) stay connected. You can disconnect them on
+          <a id="recovery-agents-link" href="/#connected-clients" target="_blank" rel="noopener">your workspace page (opens in a new tab)</a>.
+          Paired tablets stay connected too: ask whoever runs this Manual to remove a lost one.`;
+    case "recovered":
+      return `Your previous recovery key is now invalid. Nothing else was revoked automatically:
+          <strong>${replaced.existingPasskeys}</strong> previous passkey(s) and
+          <strong>${replaced.activeGrants}</strong> active client grant(s) remain active.
+          You can revoke client grants from your workspace page if a device was lost.`;
+  }
+};
+
 export const renderShowRecoveryKeyPage = (input: {
   readonly spaceId: SpaceId;
   readonly recoveryKey: string;
   readonly returnTo: Option.Option<string>;
-  readonly recovered?: {
-    readonly existingPasskeys: number;
-    readonly activeGrants: number;
-  };
+  readonly replaced?: Replaced;
   readonly cookies?: ReadonlyArray<string>;
 }): Response => {
   const nextHref = returnValue(input.returnTo);
   const nextLabel = Option.isSome(input.returnTo) ? "Continue to approve client" : "Open workspace";
 
   const impact =
-    input.recovered === undefined
+    input.replaced === undefined
       ? ""
       : `<div id="recovery-impact" class="manual-alert">
-          Your previous recovery key is now invalid. Nothing else was revoked automatically:
-          <strong>${input.recovered.existingPasskeys}</strong> previous passkey(s) and
-          <strong>${input.recovered.activeGrants}</strong> active client grant(s) remain active.
-          You can revoke client grants from your workspace page if a device was lost.
+          ${replacedText(input.replaced)}
         </div>`;
 
   const body = `
@@ -665,9 +769,16 @@ export const renderWorkspacePage = (input: {
       <dd id="workspace-passkeys">${input.passkeyCount}</dd>
       ${pluginRow}
     </dl>
-    <section aria-label="Connected clients">
+    <section id="connected-clients" aria-label="Connected clients">
       <h2>Connected clients</h2>
       ${grantsHtml}
+    </section>
+    <section id="workspace-recovery" aria-label="Recovery key">
+      <h2>Recovery key</h2>
+      <p class="manual-lead">Lost it, or never saw it? Create a new one; the old one stops working.</p>
+      <div class="manual-actions">
+        <a id="link-new-recovery-key" class="manual-btn" href="/recovery-key">Create a new recovery key</a>
+      </div>
     </section>
     <form id="signout-form" class="manual-nav" method="POST" action="/signout">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
