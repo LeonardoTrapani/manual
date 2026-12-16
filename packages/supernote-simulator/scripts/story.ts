@@ -21,8 +21,10 @@ import {
   deviceGet,
   mcpClient,
   operator,
+  pair,
   pairingCode,
   PROJECT,
+  request,
 } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
@@ -37,7 +39,8 @@ import {
 } from "../src/fixtures.ts";
 import type { NativeModuleError } from "../src/nativeStorage.ts";
 import { NetworkController } from "../src/network.ts";
-import { decodePng } from "../src/png.ts";
+import { compareInk } from "../src/inkProof.ts";
+import { cropRgba, decodePng } from "../src/png.ts";
 import { ProofRecorder, type ProofError, type ProofTimeline } from "../src/proof.ts";
 import type { UiError } from "../src/reactHost.ts";
 import type { RuntimeError } from "../src/runtime.ts";
@@ -137,6 +140,8 @@ export interface ConnectedWorkspace {
   readonly pinnedOrigin: string;
   readonly initialPairingCode: string;
   readonly agent: Client;
+  /** The first agent's bearer token, as the operator issued it. */
+  readonly agentToken: string;
   readonly createPairingCode: Effect.Effect<string, StoryError, HttpClient.HttpClient>;
   readonly createAgent: (
     name: string,
@@ -182,6 +187,7 @@ export const connect = (params: {
       pinnedOrigin,
       initialPairingCode,
       agent,
+      agentToken: firstToken.token,
       createPairingCode: pairingCode(params.stackUrl, spaceId).pipe(
         Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
       ),
@@ -323,6 +329,44 @@ function callMcp<S extends Schema.Top & Schema.Decoder<unknown>>(
     ),
   );
 }
+
+/** An HTTP call of the story, its failure reported as the story's. */
+const http = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.mapError(effect, (cause) => StoryError.make({ message: String(cause) }));
+
+const ToolReply = Schema.Struct({
+  isError: Schema.optional(Schema.Boolean),
+  content: Schema.Array(
+    Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) }),
+  ),
+});
+
+/** A tool call the server must refuse: whether it did, and how many images it gave anyway. */
+const refusedMcp = (client: Client, name: string, args: JsonRecord) =>
+  Effect.tryPromise({
+    try: () => client.callTool({ name, arguments: args }),
+    catch: (cause) => StoryError.make({ message: `MCP ${name} failed: ${String(cause)}` }),
+  }).pipe(
+    Effect.flatMap((raw) => http(Schema.decodeUnknownEffect(ToolReply)(raw))),
+    Effect.map((reply) => ({
+      refused: reply.isError === true,
+      images: Arr.filter(reply.content, (item) => item.type === "image").length,
+      text: Arr.join(
+        Arr.map(reply.content, (item) => item.text ?? `[${item.type}]`),
+        " ",
+      ),
+    })),
+  );
+
+/** The same credential with another space after its last separator: routed there instead. */
+const reroute = (credential: string, from: string, to: string, separator: "." | "-") =>
+  separator === "."
+    ? Str.endsWith(`.${from}`)(credential)
+      ? `${Str.slice(0, -from.length)(credential)}${to}`
+      : ""
+    : Str.startsWith(`${from}-`)(credential)
+      ? `${to}${Str.slice(from.length)(credential)}`
+      : "";
 
 export interface SimulationOptions {
   readonly outputDir?: string;
@@ -511,6 +555,19 @@ export const runSimulationStory = (
     const receivedRolloutImg = rolloutAnns.images[0];
     yield* assertStory(receivedRolloutImg !== undefined, "Agent did not receive rollout PNG image");
 
+    // The page the agent got must be the inked one: a page sent before its strokes were saved is a
+    // valid PNG of the blank template.
+    const rolloutInkCheck = compareInk(
+      receivedRolloutImg ?? step01Png,
+      decodePng(step01Png),
+      decodePng(step02Png),
+    );
+
+    yield* assertStory(
+      rolloutInkCheck.reached,
+      `Agent's rollout page lacks the handwriting: ${rolloutInkCheck.detail}`,
+    );
+
     const rolloutV2 = buildRolloutFixture(2);
 
     const updRollout = yield* callMcp(
@@ -541,7 +598,7 @@ export const runSimulationStory = (
       pngBytes: receivedRolloutImg ?? step02Png,
       assertions: [
         "Note arrived exactly once (annotations.length === 1)",
-        "Agent received non-empty PNG containing handwritten ink",
+        `Agent's page matches the inked page, not the blank one: ${rolloutInkCheck.detail}`,
         "manual_update advanced document to revision v2",
       ],
     });
@@ -688,6 +745,27 @@ export const runSimulationStory = (
       "Agent did not receive full-page context PNG",
     );
 
+    const playerBlank = decodePng(step06Png);
+    const playerInked = decodePng(step07Png);
+
+    const lassoInkCheck = compareInk(
+      lassoCropImg ?? step06Png,
+      cropRgba(playerBlank, PLAYER_LASSO_RECT),
+      cropRgba(playerInked, PLAYER_LASSO_RECT),
+    );
+
+    yield* assertStory(
+      lassoInkCheck.reached,
+      `Agent's lasso crop lacks the handwriting: ${lassoInkCheck.detail}`,
+    );
+
+    const contextInkCheck = compareInk(playerAnns.images[1] ?? step06Png, playerBlank, playerInked);
+
+    yield* assertStory(
+      contextInkCheck.reached,
+      `Agent's lasso page context lacks the handwriting: ${contextInkCheck.detail}`,
+    );
+
     recorder.record({
       id: "agent-receives-lasso-crop",
       title: "Agent receives lasso crop + full-page context",
@@ -699,6 +777,8 @@ export const runSimulationStory = (
       assertions: [
         'Annotation kind === "lasso"',
         `Received ${playerAnns.images.length} images (lasso crop + full page context)`,
+        `Lasso crop matches the inked crop, not the blank one: ${lassoInkCheck.detail}`,
+        `Page context matches the inked page, not the blank one: ${contextInkCheck.detail}`,
       ],
     });
 
@@ -848,7 +928,7 @@ export const runSimulationStory = (
     const tabletB = yield* SupernoteDevice.make({ name: "Nomad B", deviceType: 4, network: netB });
     yield* tabletB.start();
 
-    yield* pairDeviceViaUi({
+    const authB = yield* pairDeviceViaUi({
       device: tabletB,
       origin: wsB.pinnedOrigin,
       code: wsB.initialPairingCode,
@@ -866,15 +946,110 @@ export const runSimulationStory = (
       `Expected Workspace B to see 0 sessions, got ${wsBSessions.data.sessions.length}`,
     );
 
+    // Workspace A's ids, tried with Workspace B's own credentials.
+    const foreignNotes = yield* refusedMcp(wsB.agent, "manual_annotations", {
+      sessionId: pubRollout.data.sessionId,
+      includePageImages: true,
+    });
+
+    yield* assertStory(
+      foreignNotes.refused && foreignNotes.images === 0,
+      `Workspace B's agent read Workspace A's session: ${foreignNotes.text}`,
+    );
+
+    const foreignUpdate = yield* refusedMcp(wsB.agent, "manual_update", {
+      documentId: pubRollout.data.documentId,
+      baseRevision: 2,
+      sections: [{ id: "rollout", title: "Ship offline drafts", body: "Written from B." }],
+      note: "Workspace B writing to Workspace A's document",
+    });
+
+    yield* assertStory(
+      foreignUpdate.refused,
+      `Workspace B's agent updated Workspace A's document: ${foreignUpdate.text}`,
+    );
+
+    const rolloutSectionPath = `/documents/${pubRollout.data.documentId}/revisions/1/sections/rollout.png`;
+    const foreignSection = yield* http(deviceGet(stackUrl, authB.token, rolloutSectionPath));
+
+    yield* assertStory(
+      foreignSection.status === 404,
+      `Workspace B's tablet asked for Workspace A's section: HTTP ${foreignSection.status}`,
+    );
+
+    const foreignRevoke = yield* http(
+      operator(
+        stackUrl,
+        "DELETE",
+        `/spaces/${wsB.spaceId}/credentials/${encodeURIComponent(auth1.deviceId)}`,
+      ),
+    );
+
+    yield* assertStory(
+      foreignRevoke.status === 404,
+      `Revoking Workspace A's tablet in Workspace B answered HTTP ${foreignRevoke.status}`,
+    );
+
+    // Workspace A's tokens and pairing code, routed to Workspace B: each is unknown there, and
+    // still works in Workspace A.
+    const tabletTokenInB = reroute(auth1.token, wsA.spaceId, wsB.spaceId, ".");
+    const agentTokenInB = reroute(wsA.agentToken, wsA.spaceId, wsB.spaceId, ".");
+    const codeInA = yield* wsA.createPairingCode;
+    const codeInB = reroute(codeInA, wsA.spaceId, wsB.spaceId, "-");
+
+    yield* assertStory(
+      tabletTokenInB !== "" && agentTokenInB !== "" && codeInB !== "",
+      "Workspace A's credentials do not name their space as expected",
+    );
+
+    const tabletInB = yield* http(deviceGet(stackUrl, tabletTokenInB, rolloutSectionPath));
+    const tabletInA = yield* http(deviceGet(stackUrl, auth1.token, rolloutSectionPath));
+
+    yield* assertStory(
+      tabletInB.status === 401 && tabletInA.status === 200,
+      `Workspace A's tablet token in B: HTTP ${tabletInB.status}; in A: HTTP ${tabletInA.status}`,
+    );
+
+    const mcpInB = yield* http(
+      request(`${stackUrl}/mcp`, {
+        method: "POST",
+        token: agentTokenInB,
+        body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+      }),
+    );
+
+    yield* assertStory(
+      mcpInB.status === 401,
+      `Workspace A's agent token in B: HTTP ${mcpInB.status}`,
+    );
+
+    const pairedInB = yield* http(pair(stackUrl, codeInB));
+
+    yield* assertStory(
+      pairedInB.status >= 400 && pairedInB.status < 500,
+      `Workspace A's pairing code in B: HTTP ${pairedInB.status}`,
+    );
+
+    const pairedInA = yield* http(pair(stackUrl, codeInA));
+
+    yield* assertStory(
+      pairedInA.status >= 200 && pairedInA.status < 300,
+      `Workspace A's pairing code in A: HTTP ${pairedInA.status}`,
+    );
+
     recorder.record({
       id: "second-workspace-isolation",
       title: "Second workspace sees nothing from Workspace A",
       actor: "workspace-b",
       summary:
-        "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions.",
+        "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions, and none of Workspace A's ids or credentials worked from Workspace B.",
       assertions: [
         'Workspace B tablet shows "No published plans yet"',
         "Workspace B MCP agent sees 0 sessions",
+        "Workspace B's agent is refused Workspace A's session and document, with no images",
+        "Workspace B's tablet gets 404 for Workspace A's section",
+        "Revoking Workspace A's tablet from Workspace B answers 404; the tablet keeps working",
+        "Workspace A's tablet token, agent token and pairing code are refused when routed to Workspace B",
       ],
     });
 
