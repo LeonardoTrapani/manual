@@ -184,7 +184,7 @@ export function SettingsView({
             key: PERM_FILE_READ,
             title: "Read files (FILE:READ)",
             status: permissions.fileRead,
-            rationale: "Needed to capture the current page or DOC strokes when you tap Send.",
+            rationale: "Needed to capture the page or handwriting you choose to send.",
           },
           {
             key: PERM_FILE_WRITE,

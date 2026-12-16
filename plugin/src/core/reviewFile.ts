@@ -733,7 +733,7 @@ export async function identifyOpenReviewPdf(params: {
       return {
         status: "not_a_plan",
         message:
-          "This PDF is not a Manual plan for this workspace. Use Send page or Lasso to send notes from other documents.",
+          "This PDF is not a Manual plan for this workspace. Use Send page for the whole page or Lasso › Send for a selection.",
       };
     }
 

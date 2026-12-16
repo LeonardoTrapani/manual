@@ -1696,7 +1696,7 @@ export class ManualController {
     const ctx = await this.refreshActivePageUnlocked();
 
     if (!ctx) {
-      const msg = "Open a note or document before tapping Send.";
+      const msg = "Open a note or document before sending.";
       this.setBanner("warn", msg);
 
       return { outcome: "error", message: msg };
@@ -1717,7 +1717,7 @@ export class ManualController {
       this.pendingProjectPick = null;
 
       const msg =
-        "The active page changed while choosing a destination. Tap Send again on the page you want.";
+        "The active page changed while choosing a destination. Return to the page you want and try again.";
 
       this.setBanner("warn", msg);
 
@@ -2183,7 +2183,7 @@ export class ManualController {
 
         const msg = delivered.replayed
           ? "Already received by the server."
-          : "Drawing sent. Waiting for agent…";
+          : "Drawing sent. Ask your agent to review it.";
 
         this.setBanner("ok", msg);
 

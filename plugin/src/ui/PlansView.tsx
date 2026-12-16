@@ -72,7 +72,7 @@ export function reviewStatus(snap: ControllerSnapshot, documentId: string): stri
   if (!review) return null;
 
   return review.resolvedRevision === null
-    ? `Review of v${review.revision} saved. Your agent can read it.`
+    ? `Review of v${review.revision} sent. Ask your agent, “Read my notes and revise the plan.”`
     : `Your agent answered your review of v${review.revision} in v${review.resolvedRevision}.`;
 }
 

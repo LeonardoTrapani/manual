@@ -247,7 +247,7 @@ export function SheetView({
                   : `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
                 : page?.fileKind === "NOTE"
                   ? `Previous project: ${binding.projectLabel || binding.projectKey || "linked"} · confirm destination on each Send`
-                  : `Project: ${binding.projectLabel || binding.projectKey || "linked"} · same session on each Send`}
+                  : `Project: ${binding.projectLabel || binding.projectKey || "linked"} · same session each time you send this page`}
             </Text>
           ) : page ? (
             <Text style={sharedStyles.mutedText}>
