@@ -26,6 +26,7 @@ import {
 } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
+import { pressOpenSectionNote } from "./planNavigation.ts";
 import { SupernoteDevice, type DeviceError } from "../src/device.ts";
 import {
   buildPlayerFixture,
@@ -283,14 +284,12 @@ const openPlanSection = (params: {
   Effect.gen(function* () {
     const { device } = params;
     const prevFile = device.currentFile().filePath;
-    yield* device.tap("Refresh");
-    yield* device.tap(/^Plans/u);
-    yield* device.waitForText(params.planTitleMatch);
-    yield* device.waitForText(params.versionLabel);
-    yield* device.tap(params.planTitleMatch);
-    yield* device.waitForText(`SECTIONS · REVISION ${params.versionLabel}`);
-    yield* device.waitForText(params.sectionTitle);
-    yield* device.tap("Open & annotate");
+    yield* pressOpenSectionNote({
+      device,
+      planTitleMatch: params.planTitleMatch,
+      versionLabel: params.versionLabel,
+      sectionTitleMatch: params.sectionTitle,
+    });
 
     yield* device.waitFor(
       () =>
@@ -857,7 +856,7 @@ export const runSimulationStory = (
 
     yield* tabletB.tap("Refresh");
     yield* tabletB.tap(/^Plans/u);
-    yield* tabletB.waitForText("No published plans yet");
+    yield* tabletB.waitForText("No plans yet");
 
     const wsBSessions = yield* callMcp(wsB.agent, "manual_list", {}, SessionsList);
 
@@ -873,7 +872,7 @@ export const runSimulationStory = (
       summary:
         "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions.",
       assertions: [
-        'Workspace B tablet shows "No published plans yet"',
+        'Workspace B tablet shows "No plans yet"',
         "Workspace B MCP agent sees 0 sessions",
       ],
     });

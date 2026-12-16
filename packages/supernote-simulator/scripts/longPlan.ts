@@ -25,6 +25,7 @@ import type { NetworkController } from "../src/network.ts";
 import { decodePng } from "../src/png.ts";
 import { PROOF_HEADING, type ProofRecorder } from "../src/proof.ts";
 import type { UiError } from "../src/reactHost.ts";
+import { pressOpenSectionNote } from "./planNavigation.ts";
 
 export class LongPlanError extends Schema.TaggedError<
   LongPlanError,
@@ -183,14 +184,7 @@ const openSpecificPlanSection = (params: {
   Effect.gen(function* () {
     const { device } = params;
     const prevFile = device.currentFile().filePath;
-    yield* device.tap("Refresh");
-    yield* device.tap(/^Plans/u);
-    yield* device.waitForText(params.planTitleMatch);
-    yield* device.waitForText(params.versionLabel);
-    yield* device.tap(params.planTitleMatch);
-    yield* device.waitForText(`SECTIONS · REVISION ${params.versionLabel}`);
-    yield* device.waitForText(params.sectionTitleMatch);
-    yield* device.tapWithin(params.sectionTitleMatch, "Open & annotate");
+    yield* pressOpenSectionNote(params);
 
     yield* device.waitFor(
       () =>
