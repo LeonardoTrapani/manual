@@ -433,6 +433,11 @@ export interface CreatedReviewPathRecord {
   updatedAt: string;
 }
 
+export interface LocalWrittenPdfRecord {
+  sha256: string;
+  updatedAt: string;
+}
+
 export interface OpenPlanForReviewParams {
   documentId: string;
   revision?: number | "latest";
@@ -475,6 +480,8 @@ export interface PersistedState {
   cachedPromptImages: Record<string, string>;
   reviewFiles?: Record<string, ReviewFileBinding>;
   reviewCreatedPaths?: Record<string, CreatedReviewPathRecord>;
+  /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
+  localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;
   reviewOutbox?: ReviewOutboxItem[];
 }
 

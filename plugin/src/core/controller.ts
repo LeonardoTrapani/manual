@@ -198,6 +198,7 @@ function emptyState(): PersistedState {
     cachedPromptImages: {},
     reviewFiles: {},
     reviewCreatedPaths: {},
+    localWrittenPdfs: {},
     reviewOutbox: [],
   };
 }
@@ -1125,6 +1126,42 @@ export class ManualController {
         }
       }
     }
+
+    const writtenPdfsMap = this.state.localWrittenPdfs ?? {};
+    const writtenPdfEntries = Object.entries(writtenPdfsMap);
+
+    if (writtenPdfEntries.length > MAX_PERSISTED_REVIEW_PATHS) {
+      const protectedHashes = new Set<string>();
+      const protectedFilePaths = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+
+        if (item.sourcePath) {
+          protectedFilePaths.add(normalizeDevicePath(item.sourcePath));
+        }
+      }
+
+      const evictable = writtenPdfEntries
+        .filter(
+          ([path, rec]) =>
+            !protectedHashes.has(rec.sha256) &&
+            !protectedFilePaths.has(path) &&
+            path !== this.reviewFile?.path &&
+            path !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = writtenPdfEntries.length - MAX_PERSISTED_REVIEW_PATHS;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (entry) {
+          delete writtenPdfsMap[entry[0]];
+        }
+      }
+    }
   }
 
   private async persist(): Promise<void> {
@@ -1263,8 +1300,20 @@ export class ManualController {
             : {},
         reviewFiles: asRecordOrEmpty(parsed.reviewFiles),
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
+        localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
       };
+
+      // Seed the account-free written-PDF safety record from older persisted state if absent.
+      const seededWritten = this.state.localWrittenPdfs ?? {};
+
+      for (const [path, rec] of Object.entries(this.state.reviewCreatedPaths ?? {})) {
+        if (!seededWritten[path] && rec?.sha256) {
+          seededWritten[path] = { sha256: rec.sha256, updatedAt: rec.updatedAt };
+        }
+      }
+
+      this.state.localWrittenPdfs = seededWritten;
     }
 
     this.initialized = true;

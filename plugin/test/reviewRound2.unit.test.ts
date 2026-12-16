@@ -391,3 +391,62 @@ describe("review round 2: P2 several held reviews", () => {
     });
   });
 });
+
+describe("review round 2: P3 replaced-file safety across re-pairing", () => {
+  it("R2-04: refuses replaced plan A after unpair and re-pair using an account-free bounded path record", async () => {
+    await withPlan(async (plan) => {
+      const pdfB = makeFakePdfBytes("Plan B v1");
+
+      plan.server.registerRevision({
+        documentId: "doc_b",
+        sessionId: "ses_b",
+        title: "Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfB,
+      });
+
+      await plan.controller.openPlanForReview({ documentId: "doc_b", revision: 1 });
+
+      // Replace plan A with plan B while keeping A's ink sidecar.
+      writeFileSync(`${plan.path}.mark`, "plan A ink");
+      writeFileSync(plan.path, pdfB);
+
+      // Unpair and pair again to the same server.
+      await plan.controller.unpairDevice();
+      plan.server.pairCode("REPAIR-P3");
+      await plan.controller.pairDevice(plan.server.origin, "REPAIR-P3");
+
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 220);
+
+      const res = await plan.controller.sendReview();
+      assert.equal(res.outcome, "file_changed");
+      assert.deepEqual(plan.server.submittedReviews, []);
+
+      // Record holds no account data and is bounded in size.
+      const disk = readState(plan);
+      const record = disk.localWrittenPdfs?.[plan.path];
+      assert.ok(record);
+      assert.deepEqual(Object.keys(record).sort(), ["sha256", "updatedAt"]);
+
+      for (let i = 0; i < 230; i++) {
+        disk.localWrittenPdfs = {
+          ...disk.localWrittenPdfs,
+          [`/Document/Manual/old-${i}.pdf`]: {
+            sha256: i.toString(16).padStart(64, "0"),
+            updatedAt: `2020-01-01T00:00:${String(i % 60).padStart(2, "0")}Z`,
+          },
+        };
+      }
+
+      writeFileSync(statePath(plan), JSON.stringify(disk));
+      const restarted = await plan.restart();
+      await restarted.refreshActivePage();
+      const afterPrune = readState(plan);
+      assert.ok(Object.keys(afterPrune.localWrittenPdfs ?? {}).length <= 200);
+      assert.ok(afterPrune.localWrittenPdfs?.[plan.path]);
+    });
+  });
+});

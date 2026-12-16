@@ -547,6 +547,10 @@ export async function openPlanForReviewFile(params: {
     params.state.reviewCreatedPaths = {};
   }
 
+  if (!params.state.localWrittenPdfs) {
+    params.state.localWrittenPdfs = {};
+  }
+
   params.state.reviewFiles[binding.sha256] = binding;
   params.state.reviewCreatedPaths[binding.localPath] = {
     sha256: binding.sha256,
@@ -554,6 +558,10 @@ export async function openPlanForReviewFile(params: {
     deviceId: params.auth.deviceId,
     documentId: binding.documentId,
     revision: binding.revision,
+    updatedAt: nowIso,
+  };
+  params.state.localWrittenPdfs[binding.localPath] = {
+    sha256: binding.sha256,
     updatedAt: nowIso,
   };
 
@@ -657,6 +665,16 @@ export async function identifyOpenReviewPdf(params: {
       message:
         "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
       previousRecord: createdRec,
+    };
+  }
+
+  const writtenRec = params.state.localWrittenPdfs?.[normalizedPath];
+
+  if (writtenRec && writtenRec.sha256 !== sha256) {
+    return {
+      status: "file_changed",
+      message:
+        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
     };
   }
 
