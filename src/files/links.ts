@@ -100,10 +100,21 @@ const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option
   const row = db.get<FileLinkRow>(
     `SELECT f.kind, f.payload_json, f.expires_at, f.used_at
        FROM file_links f
-       JOIN credentials c ON c.id = f.credential_id
       WHERE f.token_hash = ?
-        AND c.revoked_at IS NULL
-        AND f.expires_at > ?`,
+        AND f.expires_at > ?
+        AND (
+          EXISTS (
+            SELECT 1 FROM credentials c
+             WHERE c.id = f.credential_id
+               AND c.kind = 'agent'
+               AND c.revoked_at IS NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM oauth_grants g
+             WHERE g.id = f.credential_id
+               AND g.revoked_at IS NULL
+          )
+        )`,
     tokenHash,
     now,
   );

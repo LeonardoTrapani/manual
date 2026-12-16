@@ -26,9 +26,10 @@ import { jsonText, parseJson } from "../core/json.ts";
 import { Repository } from "../core/store.ts";
 import { pngInfo, type PngInfo } from "../render/png.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
-import { layoutSection, type TextRun } from "../render/render.ts";
+import { layoutSection } from "../render/render.ts";
 import { utf8Bytes } from "./bytes.ts";
 import { streamPdf, type PdfOverlay, type PdfPageSpec } from "./pdf.ts";
+import { pngContainsBaseContent } from "./pngCodec.ts";
 import { streamZip, type ZipWriteEntry, type ZipWrittenEntry } from "./zip.ts";
 
 interface ExportPromptRow {
@@ -430,14 +431,9 @@ export class DocumentExporter extends Context.Service<
 
         const pages: Array<PdfPageSpec> = [];
 
-        if (overlays.length > 0) {
-          pages.push({
-            kind: "image",
-            png: base.png,
-            textRuns: base.textRuns,
-            overlays,
-          });
-        }
+        const inlineFullPages: Array<PdfPageSpec> = [];
+
+        const supplementalFullPages: Array<PdfPageSpec> = [];
 
         for (const note of fullPageNotes) {
           const blobId =
@@ -447,22 +443,51 @@ export class DocumentExporter extends Context.Service<
           const fullInfo = pngInfo(fullPng);
           const parsedMeta = decodePromptMeta(note.meta_json);
 
-          const alignedRuns: ReadonlyArray<TextRun> =
+          const aligned =
             Option.isSome(fullInfo) &&
-            isFullPageAlignedToSection(parsedMeta, fullInfo.value, sectionInfo)
-              ? base.textRuns
-              : [];
+            isFullPageAlignedToSection(parsedMeta, fullInfo.value, sectionInfo);
 
+          const containsBase = aligned
+            ? yield* Effect.tryPromise({
+                try: () => pngContainsBaseContent(base.png, fullPng),
+                catch: (cause) =>
+                  new AppError({
+                    status: 500,
+                    code: "internal",
+                    message: "Unable to verify captured page content",
+                    cause,
+                  }),
+              }).pipe(Effect.orElseSucceed(() => false))
+            : false;
+
+          if (containsBase) {
+            inlineFullPages.push({
+              kind: "image",
+              png: fullPng,
+              textRuns: base.textRuns,
+            });
+          } else {
+            supplementalFullPages.push({
+              kind: "captioned",
+              png: fullPng,
+              heading: `Page note on ${section.title || section.id}`,
+              lines: captionLinesForNote(note, parsedMeta, revision, `section ${section.id}`),
+            });
+          }
+        }
+
+        if (overlays.length > 0 || inlineFullPages.length === 0) {
           pages.push({
             kind: "image",
-            png: fullPng,
-            textRuns: alignedRuns,
+            png: base.png,
+            textRuns: base.textRuns,
+            overlays,
           });
         }
 
-        if (overlays.length === 0 && fullPageNotes.length === 0) {
-          pages.push({ kind: "image", png: base.png, textRuns: base.textRuns });
-        }
+        for (const page of inlineFullPages) pages.push(page);
+
+        for (const page of supplementalFullPages) pages.push(page);
 
         for (const appended of appendedLassos) {
           pages.push({

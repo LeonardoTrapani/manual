@@ -43,11 +43,17 @@ const PAGE_SIZE = 200;
 
 const MIB = 1024 * 1024;
 
+/**
+ * Cloudflare Free and Pro plans cap incoming HTTP request bodies at 100 MB (HTTP 413 at the edge
+ * before reaching the Worker). Using 100,000,000 bytes stays under both decimal 100 MB and 100 MiB.
+ */
+export const HOSTED_RESTORE_UPLOAD_BYTES = 100_000_000;
+
 const MAX_METADATA_BYTES = 10 * MIB;
 
 export const DEFAULT_RESTORE_LIMITS: ZipReadLimits = {
-  maxCompressedBytes: 512 * MIB,
-  maxUncompressedBytes: 512 * MIB,
+  maxCompressedBytes: HOSTED_RESTORE_UPLOAD_BYTES,
+  maxUncompressedBytes: 200 * MIB,
   maxEntries: 50_000,
   maxEntryBytes: (path) => {
     if (Str.startsWith("blobs/")(path)) return LIMITS.imageBytes;
