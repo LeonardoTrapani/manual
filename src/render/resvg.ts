@@ -37,12 +37,20 @@ const fontSources = (fontFile: Option.Option<string>) =>
     onSome: (file) => ({ loadSystemFonts: false, fontFiles: [file] }),
   });
 
-export const renderSectionPng = (input: SectionRenderInput, config: RenderConfig): Uint8Array => {
-  if (input.typeface === "serif") {
-    return new Resvg(layoutSection(input, SERIF_FAMILY).svg, SERIF_OPTIONS).render().asPng();
-  }
+const fontFamilyOf = (input: SectionRenderInput, config: RenderConfig): string =>
+  input.typeface === "serif"
+    ? SERIF_FAMILY
+    : config.fontFamily === "monospace"
+      ? systemMonospace()
+      : config.fontFamily;
 
-  const family = config.fontFamily === "monospace" ? systemMonospace() : config.fontFamily;
+export const renderSectionPng = (input: SectionRenderInput, config: RenderConfig): Uint8Array => {
+  const family = fontFamilyOf(input, config);
+  const svg = layoutSection(input, family).svg;
+
+  if (input.typeface === "serif") {
+    return new Resvg(svg, SERIF_OPTIONS).render().asPng();
+  }
 
   const options = {
     font: {
@@ -53,7 +61,7 @@ export const renderSectionPng = (input: SectionRenderInput, config: RenderConfig
     background: "#ffffff",
   } satisfies ResvgRenderOptions;
 
-  return new Resvg(layoutSection(input, family).svg, options).render().asPng();
+  return new Resvg(svg, options).render().asPng();
 };
 
 /** Sections drawn by resvg with the configured font. */
@@ -62,4 +70,5 @@ export const resvgRasterizerLayer = (config: RenderConfig) =>
     sectionPng: Effect.fn("Rasterizer.sectionPng")((input: SectionRenderInput) =>
       attempt(() => renderSectionPng(input, config)),
     ),
+    sectionLayout: (input: SectionRenderInput) => layoutSection(input, fontFamilyOf(input, config)),
   });

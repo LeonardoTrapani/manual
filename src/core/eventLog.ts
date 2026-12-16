@@ -441,10 +441,17 @@ const pendingCount = (db: Db, subscriptionId: Option.Option<string>): number =>
  * Failures that sending again would repeat. Every other failed delivery (retries spent, a queue
  * cap) is one a replay can mend, so no cursor moves past it.
  */
-const LASTING_FAILURES = ["payload_too_large", "invalid_event_data", "event_pruned"];
+const LASTING_FAILURES: ReadonlyArray<string> = [
+  "payload_too_large",
+  "invalid_event_data",
+  "event_pruned",
+];
+
+const isTerminalFailure = (status: number | SqlNull, error: string | SqlNull): boolean =>
+  status === 410 || status === 413 || (error !== null && Arr.contains(LASTING_FAILURES, error));
 
 /** The SQL condition of a delivery its subscriber has not received and still can. */
-export const UNDELIVERED = `(state IN ('pending', 'delivering') OR (state = 'failed' AND coalesce(last_error, '') NOT IN (${Arr.join(
+export const UNDELIVERED = `(state IN ('pending', 'delivering') OR (state = 'failed' AND coalesce(last_status, 0) NOT IN (410, 413) AND coalesce(last_error, '') NOT IN (${Arr.join(
   Arr.map(LASTING_FAILURES, (failure) => `'${failure}'`),
   ", ",
 )})))`;
@@ -506,21 +513,31 @@ const enqueueDeliveryIfRoom = (
 };
 
 /**
- * Queues one event again for a replay: a new or failed delivery is sent (again), one delivered or
- * still queued is left alone. "full" when a cap refused it: it stays failed for a later replay.
+ * Queues one event again for a replay: a new or retryable failed delivery is sent (again), while
+ * one delivered, still queued, or terminally failed (410, 413, lasting failures) is left alone.
+ * "full" when a cap refused it: it stays failed for a later replay.
  */
 export const requeueDelivery = (
   db: Db,
   entry: DeliveryEntry,
   limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
 ): "queued" | "kept" | "full" => {
-  const existing = db.get<{ readonly state: string }>(
-    "SELECT state FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
+  const existing = db.get<{
+    readonly state: string;
+    readonly last_status: number | SqlNull;
+    readonly last_error: string | SqlNull;
+  }>(
+    "SELECT state, last_status, last_error FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
     entry.subscriptionId,
     entry.eventSeq,
   );
 
-  if (existing !== undefined && existing.state !== "failed") return "kept";
+  if (
+    existing !== undefined &&
+    (existing.state !== "failed" || isTerminalFailure(existing.last_status, existing.last_error))
+  ) {
+    return "kept";
+  }
 
   if (existing === undefined) {
     return enqueueDeliveryIfRoom(db, entry, limits) ? "queued" : "full";

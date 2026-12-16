@@ -123,9 +123,8 @@ const startHttpsCallback = (
         "req",
         "-x509",
         "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
+        "rsa:2048",
+        "-sha256",
         "-keyout",
         keyPath,
         "-out",
@@ -1372,6 +1371,98 @@ describe("Real Chromium walkthrough against workerd", () => {
       const recoverMcpStatus = yield* pingMcp(url, recoverTokens.access_token);
 
       assert.equal(recoverMcpStatus, 200);
+
+      // 4. Two-tab workspace switch: tab 1 shows consent for Beta, tab 2 switches to Alpha,
+      // approving in tab 1 must NOT issue an Alpha code and instead re-renders consent for Alpha.
+      const pkceTwoTab = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: client.client_id,
+            redirectUri: loopbackCb.url,
+            challenge: pkceTwoTab.challenge,
+            state: "chromium-two-tab",
+          }),
+        ),
+      );
+
+      const consentBetaBeforeSwitch = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      assert.equal(consentBetaBeforeSwitch, `Beta Workspace (${spaceB})`);
+
+      const tab2 = yield* Effect.promise(() => context.newPage());
+
+      yield* Effect.promise(() => tab2.goto(`${url}/`));
+      yield* Effect.promise(() =>
+        Promise.all([tab2.waitForNavigation({ timeout: 10_000 }), tab2.click("#signout-btn")]),
+      );
+
+      // Reorder credentials so Workspace A's passkey is chosen in tab 2.
+      const rawCreds2Value = yield* Effect.promise(() =>
+        tab2.evaluate('window.localStorage.getItem("__manual_sw_authenticator_creds__")'),
+      );
+
+      const rawCreds2 = yield* Schema.decodeUnknownEffect(Schema.NullOr(Schema.String))(
+        rawCreds2Value,
+      );
+
+      const decodedCreds2 = yield* Schema.decodeEffect(Schema.fromJsonString(StoredCreds))(
+        rawCreds2 ?? "[]",
+      );
+
+      const reordered2 = [
+        ...Arr.filter(decodedCreds2, (item) => item.userHandle !== spaceAB64u),
+        ...Arr.filter(decodedCreds2, (item) => item.userHandle === spaceAB64u),
+      ];
+
+      const encodedCreds2 = yield* jsonText(reordered2);
+      const encodedLiteral2 = yield* jsonText(encodedCreds2);
+
+      yield* Effect.promise(() =>
+        tab2.evaluate(
+          `window.localStorage.setItem("__manual_sw_authenticator_creds__", ${encodedLiteral2})`,
+        ),
+      );
+      yield* Effect.promise(() =>
+        Promise.all([
+          tab2.waitForNavigation({ timeout: 10_000 }),
+          tab2.click("#passkey-signin-btn"),
+        ]),
+      );
+      yield* Effect.promise(() => tab2.close());
+
+      // Now submit stale Beta consent in tab 1: must stay on /authorize and show Alpha instead of redirecting.
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      assert.equal(new URL(page.url()).origin, new URL(url).origin);
+      assert.equal(new URL(page.url()).pathname, "/authorize");
+
+      const consentAlphaRefreshed = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      assert.equal(consentAlphaRefreshed, `Alpha Workspace (${spaceA})`);
+
+      // Approving the refreshed Alpha consent page succeeds with an Alpha code.
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const twoTabHit = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.equal(twoTabHit.url.searchParams.get("state"), "chromium-two-tab");
+      assert.ok(Str.endsWith(`.${spaceA}`)(twoTabHit.url.searchParams.get("code") ?? ""));
 
       assert.deepEqual(
         consoleErrors,

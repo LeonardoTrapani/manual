@@ -41,6 +41,7 @@ const BlankRasterizer = Layer.succeed(Rasterizer, {
 
       return bytes;
     }),
+  sectionLayout: (input) => layoutSection(input, "monospace"),
 });
 
 /**

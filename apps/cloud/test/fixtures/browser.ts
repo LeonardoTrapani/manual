@@ -355,6 +355,7 @@ export const approveConsentInBrowser = (baseUrl: string, jar: BrowserJar, author
 
     const form = new URLSearchParams({
       csrf: extractInput(res.text, "csrf"),
+      space_id: extractInput(res.text, "space_id"),
       response_type: "code",
       client_id: extractInput(res.text, "client_id"),
       redirect_uri: extractInput(res.text, "redirect_uri"),

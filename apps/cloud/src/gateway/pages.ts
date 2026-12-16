@@ -791,6 +791,7 @@ export const renderConsentPage = (input: {
     </section>
     <form id="consent-form" class="manual-form" method="POST" action="/authorize">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
+      <input type="hidden" name="space_id" value="${escapeHtml(input.spaceId)}">
       <input type="hidden" name="response_type" value="code">
       <input type="hidden" name="client_id" value="${escapeHtml(input.clientId)}">
       <input type="hidden" name="redirect_uri" value="${escapeHtml(input.redirectUri)}">

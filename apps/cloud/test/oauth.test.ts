@@ -16,6 +16,7 @@ import { FileLinkRouter } from "manual/src/files/links.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { SetupEnvironment } from "manual/src/onboarding/mcp.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
+import { layoutSection } from "manual/src/render/render.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
 import { sanitizeReturnTo } from "../src/gateway/httpUtils.ts";
@@ -426,6 +427,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
       }),
       Layer.succeed(Rasterizer, {
         sectionPng: () => Effect.die("unused"),
+        sectionLayout: (input) => layoutSection(input, "monospace"),
       }),
     );
 

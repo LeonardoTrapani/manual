@@ -152,6 +152,105 @@ describe("manual_setup", () => {
       }),
     ));
 
+  it("counts and fetches unresolved notes for the sample document only", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const start = yield* setup(agent);
+        const tablet = yield* pairedToken(start.pairingCode.code);
+        const sample = Option.getOrThrow(Option.fromNullOr(start.sampleDocument));
+
+        const publishedRes = yield* rpc(agent, "manual_publish", {
+          sessionId: sample.sessionId,
+          title: "My real plan",
+          sections: [{ id: "one", title: "One", body: "Keep me" }],
+        });
+
+        const published = yield* bodyOf(
+          publishedRes,
+          Schema.Struct({
+            result: Schema.Struct({
+              structuredContent: Schema.Struct({ documentId: Schema.String }),
+            }),
+          }),
+        );
+
+        const otherDocId = published.result.structuredContent.documentId;
+
+        const sendNoteFor = (clientId: string, documentId: string, sectionId: string) =>
+          Effect.gen(function* () {
+            const form = new FormData();
+
+            const meta = yield* jsonText({
+              clientId,
+              kind: "page",
+              target: { pageKey: `pk_${clientId}`, documentId, revision: 1, sectionId },
+              page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
+            });
+
+            form.set("meta", meta);
+            form.set("image", new Blob([pngOfSize(64)], { type: "image/png" }), "page.png");
+
+            const sent = yield* send("/v1/device/prompts", {
+              method: "POST",
+              headers: bearer(tablet),
+              body: form,
+            });
+
+            assert.equal(sent.status, 202);
+          });
+
+        // A note on another document in the sample's session must not trigger sample_note_waiting.
+        yield* sendNoteFor("other-doc-note", otherDocId, "one");
+
+        const afterOther = yield* setup(agent);
+        const sampleAfterOther = Option.getOrThrow(Option.fromNullOr(afterOther.sampleDocument));
+
+        assert.equal(sampleAfterOther.unresolvedNotes, 0);
+        assert.equal(afterOther.status, "ready");
+        assert.ok(!Str.includes(sample.title)(afterOther.nextStep));
+
+        // A note on the sample itself triggers sample_note_waiting and filters manual_annotations by documentId.
+        yield* sendNoteFor("sample-doc-note", sample.documentId, "try-it");
+
+        const waiting = yield* setup(agent);
+        const sampleWaiting = Option.getOrThrow(Option.fromNullOr(waiting.sampleDocument));
+
+        assert.equal(sampleWaiting.unresolvedNotes, 1);
+        assert.equal(waiting.status, "sample_note_waiting");
+        assert.ok(Str.includes(`"documentId": "${sample.documentId}"`)(waiting.nextStep));
+
+        const readSample = yield* rpc(agent, "manual_annotations", {
+          sessionId: sample.sessionId,
+          documentId: sample.documentId,
+          status: "unresolved",
+          includePageImages: true,
+        });
+
+        const found = yield* bodyOf(
+          readSample,
+          Schema.Struct({
+            result: Schema.Struct({
+              structuredContent: Schema.Struct({
+                annotations: Schema.Array(
+                  Schema.Struct({
+                    id: Schema.String,
+                    target: Schema.Struct({ documentId: Schema.NullOr(Schema.String) }),
+                  }),
+                ),
+              }),
+            }),
+          }),
+        );
+
+        assert.equal(found.result.structuredContent.annotations.length, 1);
+        assert.equal(
+          found.result.structuredContent.annotations[0]?.target.documentId,
+          sample.documentId,
+        );
+      }),
+    ));
+
   it("is safe to repeat: an earlier code still pairs once, and no code is stored readably", () =>
     inWorker(
       Effect.gen(function* () {
@@ -271,7 +370,21 @@ describe("manual_setup", () => {
         "https://127.0.0.1:8443",
         "https://127.0.0.2:8443",
         "https://0.0.0.0:8443",
+        "https://0.0.0.1:8443",
+        "https://169.254.1.1:8443",
+        "https://169.254.169.254",
+        "https://10.0.0.1:8443",
+        "https://172.16.0.1:8443",
+        "https://172.31.255.254:8443",
+        "https://192.168.1.1:8443",
         "https://[::1]:8443",
+        "https://[fe80::1]:8443",
+        "https://[febf::1]:8443",
+        "https://[fc00::1]:8443",
+        "https://[fd12:3456::1]:8443",
+        "https://[::ffff:169.254.1.1]:8443",
+        "https://[::ffff:10.0.0.1]:8443",
+        "https://[::ffff:192.168.1.1]:8443",
         "https://my-mac.local:8443",
         "https://macbook:8443",
         "https://manual.internal:8443",
@@ -331,6 +444,11 @@ describe("manual_setup", () => {
       for (const badPluginUrl of [
         "https://localhost:8443/Manual.snplg",
         "https://127.0.0.1/Manual.snplg",
+        "https://169.254.1.1/Manual.snplg",
+        "https://[fe80::1]/Manual.snplg",
+        "https://[fc00::1]/Manual.snplg",
+        "https://10.0.0.1/Manual.snplg",
+        "https://192.168.1.1/Manual.snplg",
         "https://my-mac.local/Manual.snplg",
       ]) {
         assert.throws(

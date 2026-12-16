@@ -267,11 +267,22 @@ export const consumeChallenge = (db: Db, now: number, challengeId: string): stri
   return row.challenge;
 };
 
-const activeCounts = (db: Db) => {
+const USABLE_GRANT_SQL = `g.revoked_at IS NULL
+  AND (
+    EXISTS (SELECT 1 FROM oauth_access_tokens t WHERE t.grant_id = g.id AND t.expires_at > ?)
+    OR EXISTS (
+      SELECT 1 FROM oauth_refresh_tokens r
+       WHERE r.grant_id = g.id AND r.rotated_at IS NULL AND r.expires_at > ?
+    )
+  )`;
+
+const activeCounts = (db: Db, now: number) => {
   const passkeys = db.get<{ count: number }>("SELECT count(*) AS count FROM passkeys");
 
   const grants = db.get<{ count: number }>(
-    "SELECT count(*) AS count FROM oauth_grants WHERE revoked_at IS NULL",
+    `SELECT count(*) AS count FROM oauth_grants g WHERE ${USABLE_GRANT_SQL}`,
+    now,
+    now,
   );
 
   return {
@@ -297,7 +308,7 @@ export const startRecoveryChallenge = (
 
     const issued = issueChallenge(db, now);
     const existing = db.all<{ credential_id: string }>("SELECT credential_id FROM passkeys");
-    const counts = activeCounts(db);
+    const counts = activeCounts(db, now);
 
     return {
       ...issued,
@@ -365,7 +376,7 @@ export const finalizeRecoveryPasskey = (
       });
     }
 
-    const before = activeCounts(db);
+    const before = activeCounts(db, now);
 
     if (input.removeOthers) removeAccess(db);
 
@@ -416,10 +427,12 @@ export const readSessionInfo = (
     created_at: number;
     last_used_at: number | SqlNull;
   }>(
-    `SELECT id, client_name, scope, created_at, last_used_at
-       FROM oauth_grants
-      WHERE revoked_at IS NULL
-      ORDER BY created_at DESC`,
+    `SELECT g.id, g.client_name, g.scope, g.created_at, g.last_used_at
+       FROM oauth_grants g
+      WHERE ${USABLE_GRANT_SQL}
+      ORDER BY g.created_at DESC`,
+    now,
+    now,
   );
 
   return Option.some({

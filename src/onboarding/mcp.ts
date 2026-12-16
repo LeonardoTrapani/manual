@@ -13,9 +13,13 @@ import { findSample, publishSampleOnce } from "./sample.ts";
 
 const CONTROL_OR_SPACE = /[\u0000-\u001f\u007f\s]/u;
 
-const IPV4_LOOPBACK = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u;
+const IPV4_DOTTED = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u;
 
-const IPV6_MAPPED_LOOPBACK = /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/u;
+const IPV6_MAPPED_HEX = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u;
+
+const IPV6_MAPPED_DOTTED = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u;
+
+const IPV6_HEX_GROUP = /^[0-9a-f]{1,4}$/u;
 
 const LOCAL_SUFFIXES: ReadonlyArray<string> = [
   ".localhost",
@@ -30,25 +34,61 @@ const LOCAL_SUFFIXES: ReadonlyArray<string> = [
   ".private",
 ];
 
-/** True for loopback, unspecified, single-label, or special-use local hostnames. */
+/** True for unspecified, loopback, link-local, or RFC 1918 private IPv4 octets. */
+const isNonPublicIpv4 = (a: number, b: number): boolean =>
+  a === 0 ||
+  a === 10 ||
+  a === 127 ||
+  (a === 169 && b === 254) ||
+  (a === 172 && b >= 16 && b <= 31) ||
+  (a === 192 && b === 168);
+
+/** True for unspecified, loopback, IPv4-mapped non-public, link-local (fe80::/10) or ULA (fc00::/7) IPv6. */
+const isNonPublicIpv6 = (inner: string): boolean => {
+  if (inner === "::1" || inner === "::") return true;
+
+  const mappedHex = IPV6_MAPPED_HEX.exec(inner);
+
+  if (mappedHex !== null) {
+    const hi = Number.parseInt(mappedHex[1] ?? "0", 16);
+
+    return isNonPublicIpv4((hi >> 8) & 0xff, hi & 0xff);
+  }
+
+  const mappedDotted = IPV6_MAPPED_DOTTED.exec(inner);
+
+  if (mappedDotted !== null) {
+    return isNonPublicIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]));
+  }
+
+  const firstGroup = Str.split(":")(inner)[0] ?? "";
+
+  if (!IPV6_HEX_GROUP.test(firstGroup)) return false;
+
+  const first = Number.parseInt(firstGroup, 16);
+
+  return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00;
+};
+
+/** True for loopback, unspecified, link-local, private/ULA, single-label, or special-use local hostnames. */
 export const isLocalOrLoopbackHost = (hostname: string): boolean => {
   const lower = Str.toLowerCase(hostname);
 
   if (lower.length === 0 || Str.endsWith(".")(lower)) return true;
 
-  if (
-    lower === "localhost" ||
-    lower === "0.0.0.0" ||
-    lower === "[::1]" ||
-    lower === "[::]" ||
-    lower === "[::ffff:0:0]" ||
-    IPV4_LOOPBACK.test(lower) ||
-    IPV6_MAPPED_LOOPBACK.test(lower)
-  ) {
-    return true;
+  if (lower === "localhost") return true;
+
+  if (Str.startsWith("[")(lower) && Str.endsWith("]")(lower)) {
+    return isNonPublicIpv6(Str.slice(1, -1)(lower));
   }
 
-  if (!Str.startsWith("[")(lower) && !Str.includes(".")(lower)) return true;
+  const ipv4 = IPV4_DOTTED.exec(lower);
+
+  if (ipv4 !== null) {
+    return isNonPublicIpv4(Number(ipv4[1]), Number(ipv4[2]));
+  }
+
+  if (!Str.includes(".")(lower)) return true;
 
   return Arr.some(LOCAL_SUFFIXES, (suffix) => Str.endsWith(suffix)(lower));
 };
@@ -187,7 +227,7 @@ const numbered = (steps: ReadonlyArray<string>) =>
 type Sample = Option.Option.Value<ReturnType<typeof findSample>>;
 
 const answerNote = (sample: Sample) =>
-  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "status": "unresolved", "includePageImages": true}, apply what they wrote, and publish it with manual_update on documentId "${sample.documentId}" (manual_list with that documentId returns the current source). Then ask them to tap Refresh under Plugins > Manual > Plans and open version ${sample.latestRevision + 1}.`;
+  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "documentId": "${sample.documentId}", "status": "unresolved", "includePageImages": true}, apply what they wrote, and publish it with manual_update on documentId "${sample.documentId}" (manual_list with that documentId returns the current source). Then ask them to tap Refresh under Plugins > Manual > Plans and open version ${sample.latestRevision + 1}.`;
 
 const tryPen = (sample: Sample) =>
   `A Supernote is paired. Ask the user to open Plugins > Manual > Plans, tap Refresh, open "${sample.title}", tap Open & annotate, change the card by hand and tap Plugins > Send. When they say it is sent, call manual_setup again.`;

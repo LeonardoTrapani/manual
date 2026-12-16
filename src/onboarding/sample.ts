@@ -122,7 +122,7 @@ export const findSample = (db: Db): Option.Option<SampleRow> =>
       `SELECT d.id AS documentId, d.session_id AS sessionId, d.title AS title,
               d.latest_revision AS latestRevision,
               (SELECT count(*) FROM prompts p
-                WHERE p.session_id = d.session_id AND p.status != 'resolved') AS unresolvedNotes
+                WHERE p.document_id = d.id AND p.status != 'resolved') AS unresolvedNotes
          FROM documents d JOIN sessions s ON s.id = d.session_id
         WHERE s.created_by = ? ORDER BY d.created_at, d.rowid LIMIT 1`,
       SAMPLE_AUTHOR,
