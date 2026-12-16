@@ -57,11 +57,16 @@ export function SettingsView({
   const hosted = origin.trim() === MANUAL_CLOUD_ORIGIN;
   const [pairing, setPairing] = useState(false);
   const [code, setCode] = useState("");
-  const [deviceName, setDeviceName] = useState(snap.auth?.deviceName ?? "Nomad");
+  const [customName, setDeviceName] = useState<string>();
+  const deviceName = customName ?? snap.auth?.deviceName ?? "Nomad";
   const [localError, setLocalError] = useState<string | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
 
-  const busy = pairing || snap.busy || !snap.initialized || healthStatus === "Checking…";
+  if (!snap.initialized) {
+    return <Text style={sharedStyles.bodyText}>Loading saved settings…</Text>;
+  }
+
+  const busy = pairing || snap.busy || healthStatus === "Checking…";
   const canPair = !busy && code.trim() !== "" && origin.trim() !== "";
 
   const handleHealth = async () => {
