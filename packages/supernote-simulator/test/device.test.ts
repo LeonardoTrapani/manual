@@ -273,7 +273,9 @@ describe("SupernoteDevice simulator core", () => {
 
         yield* device.tap("Settings");
         yield* device.waitForText("Connect Manual server");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "7K2M9Q-ABCD-EFGH");
         yield* device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
         yield* device.tap("Check HTTPS");
         yield* device.waitForText("Manual server reachable over HTTPS.");
 

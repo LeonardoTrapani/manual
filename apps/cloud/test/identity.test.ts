@@ -1184,7 +1184,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         // A device that keeps a removed passkey must be able to make its replacement.
         assert.deepEqual(options.excludeCredentials ?? [], []);
         assert.match(answer.text, /id="recovery-impact"/u);
-        assert.match(answer.text, /1<\/strong> connected agent\(s\) stay connected/u);
+        assert.match(answer.text, /1<\/strong> agent remains connected/u);
         assert.match(answer.text, /href="\/#connected-clients"/u);
 
         const oldHome = yield* stolenJar.send(`${url}/`);

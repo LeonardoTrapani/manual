@@ -171,7 +171,7 @@ export function SettingsView({
             setCode(value);
             setLocalError(null);
           }}
-          placeholder="HA6S-JSAY"
+          placeholder={hosted ? "7K2M9Q-ABCD-EFGH" : "HA6S-JSAY"}
           placeholderTextColor={EINK.muted}
           autoCapitalize="characters"
           autoCorrect={false}

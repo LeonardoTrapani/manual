@@ -516,6 +516,22 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       assert.equal(consentClientText, "Long ReturnTo Agent");
 
+      const permissions = yield* Effect.promise(() =>
+        page.locator("#consent-permissions li").allTextContents(),
+      );
+
+      assert.deepEqual(permissions, [
+        "View projects, sessions, documents and revision history",
+        "Read handwritten notes and view ink and full-page images",
+        "Publish and update documents and mark notes as seen or resolved",
+        "Export documents as PDFs or full archives",
+        "Download a backup of the entire workspace",
+        "Use a one-time upload link to restore a backup only if this workspace is empty",
+        "Check workspace status, see paired tablets and create one-time codes to pair new tablets",
+        "Subscribe to inbox updates for unread notes",
+        "Subscribe to activity notifications at approved sites if webhooks are enabled",
+      ]);
+
       // --- 2. Approve loopback callback on random port ---
       yield* Effect.promise(() =>
         Promise.all([
@@ -812,9 +828,10 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       assert.equal(grantItemsBefore, 4);
 
-      const longGrantRevokeBtn = page
-        .locator(".manual-grant-item", { hasText: "Long ReturnTo Agent" })
-        .locator("button[type='submit']");
+      const longGrantRevokeBtn = page.getByRole("button", {
+        name: "Revoke Long ReturnTo Agent",
+        exact: true,
+      });
 
       yield* Effect.promise(() =>
         Promise.all([page.waitForNavigation({ timeout: 10_000 }), longGrantRevokeBtn.click()]),
@@ -956,7 +973,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       const removedText =
         (yield* Effect.promise(() => page.locator("#recovery-impact").textContent())) ?? "";
 
-      assert.match(removedText, /2 other passkey\(s\) were removed/u);
+      assert.match(removedText, /2 other passkeys were removed/u);
 
       // Where agents are disconnected opens beside the page, which still shows the key.
       const [workspaceTab] = yield* Effect.promise(() =>
