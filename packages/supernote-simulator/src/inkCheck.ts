@@ -147,6 +147,13 @@ function inkMask(
   return img.data.map((value, i) => ((value - at(blank.data, i)) * sign >= contrast ? 1 : 0));
 }
 
+/** Marks with 1 the pixels too dark (or, for white ink, too light) on the blank page to show ink. */
+function hiddenMask(blank: GrayImage, ink: "dark" | "white"): Uint8Array {
+  return blank.data.map((value) =>
+    (ink === "dark" ? value < RECEIVED_CONTRAST : value > 255 - RECEIVED_CONTRAST) ? 1 : 0,
+  );
+}
+
 class PixelTally {
   count = 0;
   private area: Rect = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
@@ -190,7 +197,14 @@ function compareInk(
 
     if (!expected.includes(1)) continue;
 
-    const receivedInk = inkMask(received, blank, RECEIVED_CONTRAST, ink);
+    // Where the page is already as dark as ink (or, for white ink, as light), a stroke cannot show.
+    // A thinner received stroke may run there unseen while the marked page's wider one shows beside it.
+    const hidden = hiddenMask(blank, ink);
+
+    const receivedInk = inkMask(received, blank, RECEIVED_CONTRAST, ink).map((value, i) =>
+      Math.max(value, at(hidden, i)),
+    );
+
     const found = localRange(receivedInk, received, tolerancePx).high;
 
     for (let i = 0; i < expected.length; i += 1) {

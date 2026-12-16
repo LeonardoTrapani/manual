@@ -240,4 +240,27 @@ describe("checkInkReceived", () => {
         yield* assertRejected("unreadable_image", marked.subarray(0, 2000), references);
       }),
     ));
+
+  it("accepts a thinner stroke that runs hidden under black text, and still rejects missing ink", () =>
+    runTest(
+      Effect.gen(function* () {
+        // A black bar stands for a bold heading. The tablet draws the stroke 11 px wide, so it shows
+        // just above the bar; the plugin draws it 5 px wide, inside the bar, where no ink can show.
+        const page = () =>
+          fillRectRgba(
+            createBlankRgba(1404, 400),
+            { left: 400, top: 140, right: 1000, bottom: 180 },
+            0,
+          );
+
+        const stroke = (top: number, bottom: number) =>
+          encodePng(fillRectRgba(page(), { left: 100, top, right: 1300, bottom }, 0));
+
+        const references = { blank: encodePng(page()), marked: stroke(138, 149) };
+
+        yield* checkInkReceived(stroke(141, 146), references);
+        yield* assertRejected("ink_missing", references.blank, references, "no stroke:");
+        yield* assertRejected("ink_missing", stroke(151, 156), references, "10 px off:");
+      }),
+    ));
 });
