@@ -352,12 +352,14 @@ export interface ReviewNotice {
   outcome: ReviewOutcome;
   message: string;
   pages: number[];
+  skippedPages?: number[];
 }
 
 export interface LocalPlanEntry {
   documentId: string;
   revision: number;
   path: string;
+  title?: string;
 }
 
 export interface ReviewOutboxPageItem {
@@ -424,6 +426,10 @@ export interface CreatedReviewPathRecord {
 export interface OpenPlanForReviewParams {
   documentId: string;
   revision?: number | "latest";
+  /**
+   * Asked for after `file_changed`. It needs no special path: a changed file is never reused, and an
+   * intact copy is always reopened, because it holds the user's ink.
+   */
   forceFreshCopy?: boolean;
 }
 
@@ -481,6 +487,17 @@ export interface DownloadedPngResult {
   byteLength: number;
 }
 
+export interface FileHashResult {
+  sha256: string;
+  byteLength: number;
+}
+
+export interface DownloadedPdfResult {
+  path: string;
+  sha256: string;
+  byteLength: number;
+}
+
 export interface DrawableStrokePayload {
   color: number;
   width: number;
@@ -535,6 +552,7 @@ export interface NativeStorageBridge {
     relPath: string,
   ): Promise<{ path: string; byteLength: number }>;
   fileInfo(absPath: string): Promise<FileInfoResult>;
+  sha256File(absPath: string): Promise<FileHashResult>;
   downloadPngToPrivate(
     url: string,
     bearerToken: string,
@@ -542,6 +560,16 @@ export interface NativeStorageBridge {
     rootDir: string,
     relPath: string,
   ): Promise<DownloadedPngResult>;
+  downloadPdfToPublic(params: {
+    url: string;
+    bearerToken: string;
+    expectedOrigin: string;
+    expectedSha256: string;
+    expectedByteLength: number;
+    externalRoot: string;
+    relPath: string;
+    timeoutMs?: number;
+  }): Promise<DownloadedPdfResult>;
   compositeDocInkPng(
     basePngPath: string,
     strokes: DrawableStrokePayload[],
@@ -615,6 +643,7 @@ export interface SupernoteHostBridge {
   closePluginView(): Promise<boolean>;
   getCurrentFilePath(): Promise<SdkApiResponse<string>>;
   getCurrentPageNum(): Promise<SdkApiResponse<number>>;
+  getCurrentTotalPages(): Promise<SdkApiResponse<number>>;
   getNoteTotalPageNum(notePath: string): Promise<SdkApiResponse<number>>;
   getPageSize(
     notePath: string,
@@ -634,6 +663,7 @@ export interface SupernoteHostBridge {
     size: { width: number; height: number },
     type: number,
   ): Promise<SdkApiResponse<boolean>>;
+  getElementCounts?(notePath: string, page: number): Promise<SdkApiResponse<number>>;
   getElements(page: number, notePath: string): Promise<SdkApiResponse<SdkElement[]>>;
   getMarkPages(filePath: string): Promise<SdkApiResponse<number[]>>;
   recycleElement(uuid: string): void;

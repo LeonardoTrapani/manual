@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  createReadStream,
+  createWriteStream,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -23,6 +28,25 @@ import type {
 import { createBlankRgba, decodePng, drawLineOnRgba, encodePng } from "./pngCodec.ts";
 
 const MAX_PRIVATE_TEXT_BYTES = 4 * 1024 * 1024;
+
+const MAX_PDF_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+
+function makeCodedError(code: string, message: string): Error {
+  const err = new Error(message);
+  Object.defineProperty(err, "code", { value: code, enumerable: true });
+
+  return err;
+}
+
+function pathExistsNoFollow(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -103,12 +127,19 @@ export class NodeNativeStorage implements NativeStorageBridge {
   readonly pluginDir: string;
   readonly privateRoot: string;
   readonly externalStorageDir: string;
-  private readonly opts: { allowLoopbackHttp?: boolean };
+  private readonly opts: {
+    allowLoopbackHttp?: boolean;
+    fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+  };
 
   constructor(
     filesDir: string,
     externalStorageDir: string,
-    opts: { allowLoopbackHttp?: boolean; pluginId?: string } = { allowLoopbackHttp: true },
+    opts: {
+      allowLoopbackHttp?: boolean;
+      pluginId?: string;
+      fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+    } = { allowLoopbackHttp: true },
   ) {
     mkdirSync(filesDir, { recursive: true });
     mkdirSync(externalStorageDir, { recursive: true });
@@ -157,6 +188,219 @@ export class NodeNativeStorage implements NativeStorageBridge {
     }
 
     return canon;
+  }
+
+  private resolveTrustedReadFile(srcAbsPath: string): string {
+    if (!srcAbsPath || !srcAbsPath.trim() || srcAbsPath.includes("\0")) {
+      throw makeCodedError("HASH_SECURITY_ERROR", "Source path is required");
+    }
+
+    const canon = canonicalizePath(srcAbsPath);
+
+    if (
+      !canon.startsWith(`${this.privateRoot}/`) &&
+      !canon.startsWith(`${this.externalStorageDir}/`)
+    ) {
+      throw makeCodedError("HASH_SECURITY_ERROR", `Untrusted source file path: ${srcAbsPath}`);
+    }
+
+    return canon;
+  }
+
+  async sha256File(absPath: string): Promise<{ sha256: string; byteLength: number }> {
+    const canon = this.resolveTrustedReadFile(absPath);
+
+    if (!existsSync(canon) || !statSync(canon).isFile()) {
+      throw makeCodedError("FILE_NOT_FOUND", "File does not exist");
+    }
+
+    return new Promise((resolvePromise, rejectPromise) => {
+      const hash = createHash("sha256");
+      let byteLength = 0;
+      const stream = createReadStream(canon, { highWaterMark: 8192 });
+
+      stream.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        byteLength += buf.byteLength;
+        hash.update(buf);
+      });
+
+      stream.on("error", (err) => rejectPromise(err));
+      stream.on("end", () => {
+        resolvePromise({ sha256: hash.digest("hex"), byteLength });
+      });
+    });
+  }
+
+  async downloadPdfToPublic(params: {
+    url: string;
+    bearerToken: string;
+    expectedOrigin: string;
+    expectedSha256: string;
+    expectedByteLength: number;
+    externalRoot: string;
+    relPath: string;
+    timeoutMs?: number;
+  }): Promise<{ path: string; sha256: string; byteLength: number }> {
+    const parsedUrl = new URL(params.url);
+    const parsedExpected = new URL(params.expectedOrigin);
+
+    if (parsedUrl.origin !== parsedExpected.origin) {
+      throw makeCodedError("HTTP_SECURITY_ERROR", "Target origin does not match pinned origin");
+    }
+
+    if (parsedUrl.protocol !== "https:" && !this.opts.allowLoopbackHttp) {
+      throw makeCodedError("HTTP_SECURITY_ERROR", "HTTPS required");
+    }
+
+    if (!/^[a-fA-F0-9]{64}$/.test(params.expectedSha256)) {
+      throw makeCodedError("HTTP_SECURITY_ERROR", "Expected SHA-256 hex digest is required");
+    }
+
+    const expectedSha = params.expectedSha256.toLowerCase();
+
+    if (params.expectedByteLength < 5 || params.expectedByteLength > MAX_PDF_DOWNLOAD_BYTES) {
+      throw makeCodedError("PAYLOAD_TOO_LARGE", "Expected PDF length out of bounds");
+    }
+
+    if (canonicalizePath(params.externalRoot) !== this.externalStorageDir) {
+      throw makeCodedError(
+        "HTTP_SECURITY_ERROR",
+        `Untrusted external storage root: ${params.externalRoot}`,
+      );
+    }
+
+    const publicDir = canonicalizePath(join(this.externalStorageDir, "Document", "Manual"));
+
+    if (!publicDir.startsWith(`${this.externalStorageDir}/`)) {
+      throw makeCodedError("HTTP_SECURITY_ERROR", "Document/Manual escapes external storage root");
+    }
+
+    const target = ensureInside(publicDir, params.relPath);
+    mkdirSync(dirname(target), { recursive: true });
+
+    if (pathExistsNoFollow(target)) {
+      throw makeCodedError("FILE_ALREADY_EXISTS", `Destination already exists: ${target}`);
+    }
+
+    const doFetch = this.opts.fetchImpl ?? fetch;
+
+    const res = await doFetch(params.url, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Authorization: `Bearer ${params.bearerToken}`,
+        Accept: "application/pdf",
+      },
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      throw makeCodedError("HTTP_REDIRECT_BLOCKED", "Redirect blocked to protect device token");
+    }
+
+    if (res.status !== 200) {
+      throw makeCodedError(`HTTP_${res.status}`, `PDF download failed with HTTP ${res.status}`);
+    }
+
+    const tmpPath = join(
+      dirname(target),
+      `.manual_dl_${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`,
+    );
+
+    const hash = createHash("sha256");
+    const header = Buffer.alloc(5);
+    let headerFilled = 0;
+    let totalBytes = 0;
+
+    try {
+      const ws = createWriteStream(tmpPath, { flags: "wx" });
+
+      try {
+        if (res.body) {
+          const reader = res.body.getReader();
+
+          for (;;) {
+            const { done, value } = await reader.read();
+
+            if (done) {
+              break;
+            }
+
+            const chunk = Buffer.from(value);
+            totalBytes += chunk.byteLength;
+
+            if (totalBytes > MAX_PDF_DOWNLOAD_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw makeCodedError("PAYLOAD_TOO_LARGE", "PDF exceeds 64 MiB download limit");
+            }
+
+            if (headerFilled < 5) {
+              const toCopy = Math.min(5 - headerFilled, chunk.byteLength);
+              chunk.copy(header, headerFilled, 0, toCopy);
+              headerFilled += toCopy;
+            }
+
+            hash.update(chunk);
+
+            await new Promise<void>((resWrite, rejWrite) => {
+              ws.write(chunk, (err) => (err ? rejWrite(err) : resWrite()));
+            });
+          }
+        } else {
+          const chunk = Buffer.from(await res.arrayBuffer());
+          totalBytes = chunk.byteLength;
+
+          if (totalBytes > MAX_PDF_DOWNLOAD_BYTES) {
+            throw makeCodedError("PAYLOAD_TOO_LARGE", "PDF exceeds 64 MiB download limit");
+          }
+
+          headerFilled = Math.min(5, chunk.byteLength);
+          chunk.copy(header, 0, 0, headerFilled);
+          hash.update(chunk);
+
+          await new Promise<void>((resWrite, rejWrite) => {
+            ws.write(chunk, (err) => (err ? rejWrite(err) : resWrite()));
+          });
+        }
+      } finally {
+        await new Promise<void>((resEnd) => ws.end(() => resEnd()));
+      }
+
+      if (headerFilled < 5 || header.toString("ascii") !== "%PDF-") {
+        throw makeCodedError("INVALID_PDF", "Downloaded file does not start with %PDF-");
+      }
+
+      if (totalBytes !== params.expectedByteLength) {
+        throw makeCodedError(
+          "PDF_LENGTH_MISMATCH",
+          `Downloaded PDF length (${totalBytes}) != expected (${params.expectedByteLength})`,
+        );
+      }
+
+      const actualSha = hash.digest("hex");
+
+      if (actualSha !== expectedSha) {
+        throw makeCodedError("PDF_HASH_MISMATCH", "Downloaded PDF SHA-256 mismatch");
+      }
+
+      if (pathExistsNoFollow(target)) {
+        throw makeCodedError("FILE_ALREADY_EXISTS", `Destination already exists: ${target}`);
+      }
+
+      try {
+        linkSync(tmpPath, target);
+      } catch {
+        throw makeCodedError("FILE_ALREADY_EXISTS", `Destination already exists: ${target}`);
+      }
+
+      rmSync(tmpPath, { force: true });
+
+      return { path: target, sha256: actualSha, byteLength: totalBytes };
+    } finally {
+      if (pathExistsNoFollow(tmpPath)) {
+        rmSync(tmpPath, { force: true });
+      }
+    }
   }
 
   async getStorageRoots() {
@@ -445,11 +689,16 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   currentFilePath = "";
   currentPage = 0;
   pageSize: { width: number; height: number } | null = { width: 1404, height: 1872 };
+  pageSizeByPage: Record<number, { width: number; height: number } | null> = {};
   pageSizeError: string | null = null;
+  docTotalPages: number | null = null;
+  docTotalPagesResponseOverride: SdkApiResponse<number> | null = null;
   markPagesResponseOverride: SdkApiResponse<number[]> | null = null;
   noteTotalPagesByPath: Record<string, number> = {};
   failInsertNotePageAt: number | null = null;
   onGenerateNotePng: (() => void) | null = null;
+  onGenerateDocImage: ((page: number) => void) | null = null;
+  onGetElements: ((page: number) => void) | null = null;
   onGenerateLassoPreview: (() => void) | null = null;
 
   notePngFactory: (notePath: string, page: number) => Buffer = () => Buffer.alloc(0);
@@ -460,7 +709,11 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
   });
 
   docElements: SdkElement[] = [];
+  docElementsByPage: Record<number, SdkElement[]> = {};
   docElementsResponseOverride: SdkApiResponse<SdkElement[]> | null = null;
+  elementCountsResponseOverride:
+    | ((notePath: string, page: number) => SdkApiResponse<number>)
+    | null = null;
   markPages: number[] = [];
 
   callLog: string[] = [];
@@ -527,6 +780,18 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
     return { success: true, result: this.currentPage };
   }
 
+  async getCurrentTotalPages() {
+    if (this.docTotalPagesResponseOverride) {
+      return this.docTotalPagesResponseOverride;
+    }
+
+    if (this.docTotalPages === null) {
+      return { success: false, error: { code: 404, message: "No DOC total pages configured" } };
+    }
+
+    return { success: true, result: this.docTotalPages };
+  }
+
   async getNoteTotalPageNum(notePath: string) {
     if (Object.prototype.hasOwnProperty.call(this.noteTotalPagesByPath, notePath)) {
       return { success: true, result: this.noteTotalPagesByPath[notePath]! };
@@ -555,7 +820,17 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
     return { success: false, error: { code: 404, message: "Note not found" } };
   }
 
-  async getPageSize() {
+  async getPageSize(_notePath: string, page: number) {
+    if (Object.prototype.hasOwnProperty.call(this.pageSizeByPage, page)) {
+      const sz = this.pageSizeByPage[page];
+
+      if (!sz) {
+        return { success: false, error: { code: 500, message: "getPageSize failed" } };
+      }
+
+      return { success: true, result: { ...sz } };
+    }
+
     if (this.pageSizeError || !this.pageSize) {
       return {
         success: false,
@@ -600,17 +875,44 @@ export class FakeSupernoteHost implements SupernoteHostBridge {
 
   async generateCurrentDocImage(page: number, pngPath: string) {
     this.callLog.push(`generateCurrentDocImage:${page}`);
+
+    if (this.onGenerateDocImage) {
+      this.onGenerateDocImage(page);
+    }
+
     mkdirSync(dirname(pngPath), { recursive: true });
     writeFileSync(pngPath, this.docPngFactory(page));
 
     return { success: true, result: true };
   }
 
+  async getElementCounts(notePath: string, page: number) {
+    this.callLog.push(`getElementCounts:${page}:${notePath}`);
+
+    if (this.elementCountsResponseOverride) {
+      return this.elementCountsResponseOverride(notePath, page);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(this.docElementsByPage, page)) {
+      return { success: true, result: (this.docElementsByPage[page] ?? []).length };
+    }
+
+    return { success: true, result: this.docElements.length };
+  }
+
   async getElements(page: number, notePath: string) {
     this.callLog.push(`getElements:${page}:${notePath}`);
 
+    if (this.onGetElements) {
+      this.onGetElements(page);
+    }
+
     if (this.docElementsResponseOverride) {
       return this.docElementsResponseOverride;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(this.docElementsByPage, page)) {
+      return { success: true, result: this.docElementsByPage[page] ?? [] };
     }
 
     return { success: true, result: this.docElements };

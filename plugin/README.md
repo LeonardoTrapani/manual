@@ -158,3 +158,13 @@ following Supernote firmware behaviors must be verified directly on physical Nom
 6. **Tailscale Serve HTTPS**: pair against `https://<machine>.<tailnet>.ts.net:8443` with a code
    from `pnpm cli pair`, confirm TLS certificate verification succeeds on Nomad Android, and test
    offline send -> reconnect retry -> revocation (`pnpm cli revoke <id>`).
+7. **Whole-plan PDF review (firmware behaviors requiring physical device verification)**:
+   - Real PDF ink coordinates when zoomed, cropped, or in landscape (plugin fails closed if the page
+     shape deviates from 3:4 by more than 1 % or coordinates fall outside the page).
+   - Erased stroke representation on PDF pages (`eraseLineTrailNums` / `flagDraw`), the `.mark`
+     sidecar's naming, and whether annotating a PDF ever rewrites the PDF file itself (plugin checks
+     the PDF's SHA-256 and fails closed with `file_changed` if its bytes change).
+   - Whether `getElementCounts` counts erased strokes or elements that `getElements` leaves out. The
+     plugin asks for confirmation (`incomplete_elements`) when the list is shorter than the count.
+   - Whether `plugin.permission.FILE:WRITE` covers subfolders of `Document/` (`Document/Manual/`)
+     when creating downloaded plan PDFs without overwriting existing files.
