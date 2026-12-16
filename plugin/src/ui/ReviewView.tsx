@@ -1,10 +1,17 @@
 import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
-import type { ReviewNotice, ReviewOutcome, ReviewProgress, ReviewPrompt } from "../core/types";
+import type {
+  OpenPlanForReviewParams,
+  ReviewNotice,
+  ReviewOutcome,
+  ReviewProgress,
+  ReviewPrompt,
+} from "../core/types";
 import { EINK, sharedStyles } from "./theme";
 
 export interface ReviewActions {
+  onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onConfirmReview: () => void;
   onCancelReview: () => void;
   onFinishReview: (destination: "sheet" | "plans" | "settings" | "outbox") => void;
@@ -121,7 +128,7 @@ function Confirmation({
       <Pages label="Ready to send" pages={prompt.readyPages} />
       <Text style={sharedStyles.bodyText}>
         {canSend && unreadable.length > 0
-          ? "Manual will leave out the pages it couldn’t read. "
+          ? "Manual will leave out the pages it couldn’t read.\n"
           : ""}
         If you cancel, nothing changes. Your ink stays in the PDF.
       </Text>
@@ -180,7 +187,7 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   file_changed: {
     title: "The file changed",
     detail:
-      "Nothing was sent. Open a fresh copy from Plans or use Send page. Your ink stays in the original PDF.",
+      "Nothing was sent. Open a fresh copy or use Send page. Your ink stays in the original PDF.",
     next: "plans",
   },
   not_a_plan: {
@@ -214,9 +221,10 @@ const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Ope
 
 interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
   notice: ReviewNotice;
+  openCopy?: () => void;
 }
 
-function Result({ notice, onFinishReview }: ResultProps): React.JSX.Element {
+function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.Element {
   const { title, detail, pages, next } = results[notice.outcome];
 
   return (
@@ -230,7 +238,11 @@ function Result({ notice, onFinishReview }: ResultProps): React.JSX.Element {
         <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
       ) : null}
       <View style={sharedStyles.row}>
-        {next ? (
+        {openCopy ? (
+          <Pressable style={sharedStyles.primaryBtn} onPress={openCopy}>
+            <Text style={sharedStyles.primaryBtnText}>Open fresh copy</Text>
+          </Pressable>
+        ) : next ? (
           <Pressable style={sharedStyles.primaryBtn} onPress={() => onFinishReview(next)}>
             <Text style={sharedStyles.primaryBtnText}>{nextLabel[next]}</Text>
           </Pressable>
@@ -245,6 +257,7 @@ function Result({ notice, onFinishReview }: ResultProps): React.JSX.Element {
 
 export function ReviewView({
   snap,
+  onOpenPlan,
   onConfirmReview,
   onCancelReview,
   onFinishReview,
@@ -265,7 +278,29 @@ export function ReviewView({
       />
     );
   } else if (reviewNotice) {
-    content = <Result notice={reviewNotice} onFinishReview={onFinishReview} />;
+    const original =
+      reviewNotice.outcome === "file_changed"
+        ? snap.localPlans.find((plan) => plan.path === snap.activePage?.filePath)
+        : undefined;
+
+    content = (
+      <Result
+        notice={reviewNotice}
+        onFinishReview={onFinishReview}
+        openCopy={
+          original
+            ? () => {
+                onFinishReview("sheet");
+                onOpenPlan({
+                  documentId: original.documentId,
+                  revision: original.revision,
+                  forceFreshCopy: true,
+                });
+              }
+            : undefined
+        }
+      />
+    );
   }
 
   return (

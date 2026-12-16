@@ -7,7 +7,6 @@ import {
   selectSheetSection,
   type ControllerSnapshot,
 } from "../core/controller";
-import type { OpenPlanForReviewParams } from "../core/types";
 import { ReviewView, type ReviewActions } from "./ReviewView";
 import { reviewStatus } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
@@ -16,7 +15,6 @@ type PreviewTab = "latest" | "previous" | "ink" | "history";
 
 interface SheetViewProps extends ReviewActions {
   snap: ControllerSnapshot;
-  onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onSendReview: () => void;
   onSendPage: () => void;
   onSelectProject: (projectKey: string) => void;
@@ -173,6 +171,7 @@ export function SheetView({
     return (
       <ReviewView
         snap={snap}
+        onOpenPlan={onOpenPlan}
         onConfirmReview={onConfirmReview}
         onCancelReview={onCancelReview}
         onFinishReview={onFinishReview}

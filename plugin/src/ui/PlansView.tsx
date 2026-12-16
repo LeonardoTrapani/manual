@@ -151,7 +151,8 @@ export function PlansView({
       )}
 
       {plans.map(({ documentId, revision, title, saved }) => {
-        const visible = expanded === documentId && rev?.documentId === documentId;
+        const current = rev?.documentId === documentId && rev.revision === revision;
+        const visible = expanded === documentId && current;
         const earlier = [...saved].filter((v) => v < revision).sort((a, b) => b - a);
         const status = reviewStatus(snap, documentId);
 
@@ -182,7 +183,7 @@ export function PlansView({
                 onPress={() => {
                   setExpanded(visible ? null : documentId);
 
-                  if (rev?.documentId !== documentId) onSelectDocument(documentId);
+                  if (!current) onSelectDocument(documentId);
                 }}
               >
                 <Text style={sharedStyles.secondaryBtnText}>
