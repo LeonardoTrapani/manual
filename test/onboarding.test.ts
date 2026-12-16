@@ -445,54 +445,65 @@ describe("The sample document", () => {
   it("is published once when several processes start on a new workspace at the same moment", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-first-start-" });
       const script = fileURLToPath(new URL("./fixtures/firstStart.ts", import.meta.url));
 
-      // The schema is there, the sample is not: no project yet.
-      const empty = makeApp(resolveConfig({ port: 0, dataDir, projects: [] }));
+      const startTogether = (dataDir: string) =>
+        Effect.gen(function* () {
+          const startAt = (yield* Clock.currentTimeMillis) + 1500;
+
+          const results = yield* Effect.forEach(
+            Arr.range(1, 4),
+            (index) =>
+              Effect.gen(function* () {
+                const child = yield* ChildProcess.make(
+                  process.execPath,
+                  [script, dataDir, String(startAt)],
+                  { forceKillAfter: "5 seconds" },
+                );
+
+                const { code, stderr } = yield* Effect.all(
+                  {
+                    stderr: child.stderr.pipe(Stream.decodeText, Stream.mkString),
+                    code: child.exitCode,
+                  },
+                  { concurrency: 2 },
+                );
+
+                return { index, code: Number(code), stderr: Str.trim(stderr) };
+              }),
+            { concurrency: "unbounded" },
+          );
+
+          const failures = Arr.filterMap(results, ({ code, index, stderr }) =>
+            code === 0
+              ? Result.failVoid
+              : Result.succeed(`child ${index} exited ${code}:\n${stderr}`),
+          );
+
+          assert.deepEqual(
+            Arr.map(results, ({ code }) => code),
+            [0, 0, 0, 0],
+            Arr.join(failures, "\n\n"),
+          );
+
+          const after = yield* Effect.acquireRelease(
+            Effect.sync(() => makeApp(resolveConfig({ port: 0, dataDir, projects: [] }))),
+            (app) => Effect.promise(() => app.close()),
+          );
+
+          assert.equal(after.store.listDocuments().length, 1);
+        });
+
+      // 1) A brand-new data directory with no database file yet.
+      const freshDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-first-start-fresh-" });
+
+      yield* startTogether(freshDir);
+
+      // 2) An existing database that has the schema, but no sample yet (no project earlier).
+      const existingDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-first-start-" });
+      const empty = makeApp(resolveConfig({ port: 0, dataDir: existingDir, projects: [] }));
 
       yield* Effect.promise(() => empty.close());
-
-      const startAt = (yield* Clock.currentTimeMillis) + 3000;
-
-      const results = yield* Effect.forEach(
-        Arr.range(1, 4),
-        (index) =>
-          Effect.gen(function* () {
-            const child = yield* ChildProcess.make(
-              process.execPath,
-              [script, dataDir, String(startAt)],
-              { forceKillAfter: "5 seconds" },
-            );
-
-            const { code, stderr } = yield* Effect.all(
-              {
-                stderr: child.stderr.pipe(Stream.decodeText, Stream.mkString),
-                code: child.exitCode,
-              },
-              { concurrency: 2 },
-            );
-
-            return { index, code: Number(code), stderr: Str.trim(stderr) };
-          }),
-        { concurrency: "unbounded" },
-      );
-
-      const failures = Arr.filterMap(results, ({ code, index, stderr }) =>
-        code === 0 ? Result.failVoid : Result.succeed(`child ${index} exited ${code}:\n${stderr}`),
-      );
-
-      assert.deepEqual(
-        Arr.map(results, ({ code }) => code),
-        [0, 0, 0, 0],
-        Arr.join(failures, "\n\n"),
-      );
-
-      const after = yield* Effect.acquireRelease(
-        Effect.sync(() => makeApp(resolveConfig({ port: 0, dataDir, projects: [] }))),
-        (app) => Effect.promise(() => app.close()),
-      );
-
-      assert.equal(after.store.listDocuments().length, 1);
+      yield* startTogether(existingDir);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
 });

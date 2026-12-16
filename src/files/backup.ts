@@ -10,6 +10,7 @@ import {
   Duration,
   Effect,
   Layer,
+  MutableHashSet,
   Option,
   Predicate,
   Ref,
@@ -26,6 +27,7 @@ import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
+import { SAMPLE_DOCUMENT } from "../onboarding/sample.ts";
 import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
@@ -44,6 +46,9 @@ export const BACKUP_VERSION = 1;
 const PAGE_SIZE = 200;
 
 const MIB = 1024 * 1024;
+
+/** Byte budget for one SQLite metadata query so large revisions never pile up in memory. */
+const QUERY_BYTES = 512 * 1024;
 
 /**
  * Cloudflare Free and Pro plans cap incoming HTTP request bodies at 100 MB (HTTP 413 at the edge
@@ -237,76 +242,138 @@ interface CountRow {
 const countOf = (db: Db, sql: string, ...params: ReadonlyArray<string | number>): number =>
   Number(db.get<CountRow>(sql, ...params)?.n ?? 0);
 
+const SAMPLE_AUTHOR = "sample";
+
+const SAMPLE_SOURCE_CANONICAL = canonicalJson(
+  normalizeSource(SAMPLE_DOCUMENT.title, SAMPLE_DOCUMENT.sections),
+);
+
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const canonicalizeJson = (text: string): Option.Option<string> =>
+  Option.map(decodeUnknownJson(text), canonicalJson);
+
+type WorkspaceRestoreState =
+  | { readonly kind: "empty" }
+  | {
+      readonly kind: "untouched_sample";
+      readonly sessionId: string;
+      readonly documentId: string;
+    }
+  | { readonly kind: "non_empty" };
+
 /**
- * Returns ids of an untouched seeded sample document/session (if present) that do not disqualify
- * an empty workspace from restore. Any edit (revision > 1) or annotation marks it touched.
+ * Classifies whether a workspace may accept a restore. Only a completely empty workspace or the
+ * exact untouched seed (the sample document, at its seed revision, with no notes, as the only
+ * document in its session and nothing else in the workspace) is eligible.
  */
-const EMPTY_IDS: ReadonlyArray<string> = [];
+const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
+  if (countOf(db, "SELECT count(*) AS n FROM prompts") > 0) return { kind: "non_empty" };
 
-const untouchedSampleIds = (db: Db) => {
-  const sampleSessions = db.all<{ id: string }>(
-    `SELECT id FROM sessions
-      WHERE (created_by = 'sample' OR id = 'ses_sample')
-        AND NOT EXISTS (SELECT 1 FROM prompts p WHERE p.session_id = sessions.id)
-        AND NOT EXISTS (SELECT 1 FROM page_bindings pb WHERE pb.session_id = sessions.id)
-        AND NOT EXISTS (
-          SELECT 1 FROM documents d
-           WHERE d.session_id = sessions.id
-             AND (d.latest_revision > 1 OR (SELECT count(*) FROM revisions r WHERE r.document_id = d.id) > 1)
-        )`,
-  );
+  if (countOf(db, "SELECT count(*) AS n FROM page_bindings") > 0) return { kind: "non_empty" };
 
-  const sessionIds = Arr.map(sampleSessions, (row) => row.id);
+  const totalSessions = countOf(db, "SELECT count(*) AS n FROM sessions");
+  const totalDocs = countOf(db, "SELECT count(*) AS n FROM documents");
+  const totalRevisions = countOf(db, "SELECT count(*) AS n FROM revisions");
+  const totalRenders = countOf(db, "SELECT count(*) AS n FROM renders");
 
-  if (sessionIds.length === 0) {
-    return { sessionIds: EMPTY_IDS, documentIds: EMPTY_IDS };
+  if (totalSessions === 0 && totalDocs === 0 && totalRevisions === 0 && totalRenders === 0) {
+    return { kind: "empty" };
   }
 
-  const sampleDocs = db.all<{ id: string }>(
-    `SELECT id FROM documents
-      WHERE session_id IN (SELECT id FROM sessions WHERE created_by = 'sample' OR id = 'ses_sample')
-        AND latest_revision = 1
-        AND (SELECT count(*) FROM revisions r WHERE r.document_id = documents.id) <= 1
-        AND NOT EXISTS (SELECT 1 FROM prompts p WHERE p.document_id = documents.id)`,
+  if (totalSessions !== 1 || totalDocs !== 1 || totalRevisions !== 1) {
+    return { kind: "non_empty" };
+  }
+
+  const session = db.get<{
+    readonly id: string;
+    readonly created_by: string;
+    readonly thread_id: string | SqlNull;
+  }>("SELECT id, created_by, thread_id FROM sessions LIMIT 1");
+
+  if (session === undefined || session.created_by !== SAMPLE_AUTHOR || session.thread_id !== null) {
+    return { kind: "non_empty" };
+  }
+
+  const doc = db.get<{
+    readonly id: string;
+    readonly session_id: string;
+    readonly title: string;
+    readonly latest_revision: number;
+  }>("SELECT id, session_id, title, latest_revision FROM documents LIMIT 1");
+
+  if (
+    doc === undefined ||
+    doc.session_id !== session.id ||
+    doc.title !== SAMPLE_DOCUMENT.title ||
+    doc.latest_revision !== 1
+  ) {
+    return { kind: "non_empty" };
+  }
+
+  const rev = db.get<{
+    readonly document_id: string;
+    readonly revision: number;
+    readonly base_revision: number | SqlNull;
+    readonly source_json: string;
+    readonly note: string | SqlNull;
+    readonly resolves_json: string;
+    readonly merged: number;
+  }>(
+    `SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged
+       FROM revisions LIMIT 1`,
   );
 
-  return { sessionIds, documentIds: Arr.map(sampleDocs, (row) => row.id) };
+  if (
+    rev === undefined ||
+    rev.document_id !== doc.id ||
+    rev.revision !== 1 ||
+    rev.base_revision !== null ||
+    rev.note !== null ||
+    rev.resolves_json !== "[]" ||
+    rev.merged !== 0
+  ) {
+    return { kind: "non_empty" };
+  }
+
+  const revCanonical = canonicalizeJson(rev.source_json);
+
+  if (Option.isNone(revCanonical) || revCanonical.value !== SAMPLE_SOURCE_CANONICAL) {
+    return { kind: "non_empty" };
+  }
+
+  const foreignRenders = countOf(
+    db,
+    "SELECT count(*) AS n FROM renders WHERE document_id != ? OR revision != 1",
+    doc.id,
+  );
+
+  if (foreignRenders > 0) return { kind: "non_empty" };
+
+  return { kind: "untouched_sample", sessionId: session.id, documentId: doc.id };
 };
 
 /** True when the workspace holds no user data (an untouched sample document does not count). */
-export const isWorkspaceEmpty = (db: Db): boolean => {
-  if (countOf(db, "SELECT count(*) AS n FROM prompts") > 0) return false;
+export const isWorkspaceEmpty = (db: Db): boolean => workspaceRestoreState(db).kind !== "non_empty";
 
-  if (countOf(db, "SELECT count(*) AS n FROM page_bindings") > 0) return false;
+const clearUntouchedSample = (
+  db: Db,
+  sample: Extract<WorkspaceRestoreState, { readonly kind: "untouched_sample" }>,
+): void => {
+  const renderBlobs = db.all<{ blob_id: string }>(
+    "SELECT blob_id FROM renders WHERE document_id = ?",
+    sample.documentId,
+  );
 
-  const sample = untouchedSampleIds(db);
-  const totalDocs = countOf(db, "SELECT count(*) AS n FROM documents");
-  const totalSessions = countOf(db, "SELECT count(*) AS n FROM sessions");
+  db.run("DELETE FROM renders WHERE document_id = ?", sample.documentId);
+  db.run("DELETE FROM revisions WHERE document_id = ?", sample.documentId);
+  db.run("DELETE FROM documents WHERE id = ?", sample.documentId);
 
-  return totalDocs <= sample.documentIds.length && totalSessions <= sample.sessionIds.length;
-};
-
-const clearUntouchedSample = (db: Db): void => {
-  const sample = untouchedSampleIds(db);
-
-  for (const docId of sample.documentIds) {
-    const renderBlobs = db.all<{ blob_id: string }>(
-      "SELECT blob_id FROM renders WHERE document_id = ?",
-      docId,
-    );
-
-    db.run("DELETE FROM renders WHERE document_id = ?", docId);
-    db.run("DELETE FROM revisions WHERE document_id = ?", docId);
-    db.run("DELETE FROM documents WHERE id = ?", docId);
-
-    for (const row of renderBlobs) {
-      db.run("DELETE FROM blobs WHERE id = ?", row.blob_id);
-    }
+  for (const row of renderBlobs) {
+    db.run("DELETE FROM blobs WHERE id = ?", row.blob_id);
   }
 
-  for (const sessionId of sample.sessionIds) {
-    db.run("DELETE FROM sessions WHERE id = ?", sessionId);
-  }
+  db.run("DELETE FROM sessions WHERE id = ?", sample.sessionId);
 };
 
 // ------------------------------------------------------------------ backup queries
@@ -353,50 +420,126 @@ interface RawPromptExportRow {
   readonly resolved_at: number | SqlNull;
 }
 
-const querySessionPage = (db: Db, offset: number): ReadonlyArray<SessionRecord> =>
+const rowCap = (limit: number, maxBytes: number, approxRowBytes = 512): number =>
+  Math.max(1, Math.min(limit, Math.floor(maxBytes / approxRowBytes)));
+
+const querySessionPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<SessionRecord> =>
   db.all<SessionRecord>(
     "SELECT id, project_key, title, created_by, created_at, updated_at FROM sessions ORDER BY created_at, id LIMIT ? OFFSET ?",
-    PAGE_SIZE,
+    rowCap(limit, maxBytes),
     offset,
   );
 
-const queryPageBindingPage = (db: Db, offset: number): ReadonlyArray<PageBindingRecord> =>
+const queryPageBindingPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<PageBindingRecord> =>
   db.all<PageBindingRecord>(
     "SELECT device_id, page_key, session_id, created_at FROM page_bindings ORDER BY device_id, page_key LIMIT ? OFFSET ?",
-    PAGE_SIZE,
+    rowCap(limit, maxBytes),
     offset,
   );
 
-const queryDocumentPage = (db: Db, offset: number): ReadonlyArray<DocumentRecord> =>
+const queryDocumentPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<DocumentRecord> =>
   db.all<DocumentRecord>(
     "SELECT id, session_id, title, latest_revision, created_at, updated_at FROM documents ORDER BY created_at, id LIMIT ? OFFSET ?",
-    PAGE_SIZE,
+    rowCap(limit, maxBytes),
     offset,
   );
 
-const queryRevisionPage = (db: Db, offset: number): ReadonlyArray<RevisionRecord> =>
+const queryRevisionPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<RevisionRecord> =>
   db.all<RevisionRecord>(
-    "SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at FROM revisions ORDER BY document_id, revision LIMIT ? OFFSET ?",
-    PAGE_SIZE,
+    `WITH page AS (
+       SELECT rowid, document_id, revision,
+              length(CAST(source_json AS BLOB))
+                + coalesce(length(CAST(note AS BLOB)), 0)
+                + length(CAST(resolves_json AS BLOB)) + 256 AS approx_bytes
+         FROM revisions
+        ORDER BY document_id, revision
+        LIMIT ? OFFSET ?
+     ),
+     sized AS (
+       SELECT rowid,
+              row_number() OVER (ORDER BY document_id, revision) AS rn,
+              sum(approx_bytes) OVER (
+                ORDER BY document_id, revision
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+              ) AS running_bytes
+         FROM page
+     )
+     SELECT r.document_id, r.revision, r.base_revision, r.source_json, r.note, r.resolves_json, r.merged, r.created_at
+       FROM revisions r
+       JOIN sized s ON s.rowid = r.rowid
+      WHERE s.rn = 1 OR s.running_bytes <= ?
+      ORDER BY s.rn`,
+    limit,
     offset,
+    maxBytes,
   );
 
-const queryRenderPage = (db: Db, offset: number): ReadonlyArray<RenderRecord> =>
+const queryRenderPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<RenderRecord> =>
   db.all<RenderRecord>(
     "SELECT document_id, revision, section_id, blob_id FROM renders ORDER BY document_id, revision, section_id LIMIT ? OFFSET ?",
-    PAGE_SIZE,
+    rowCap(limit, maxBytes),
     offset,
   );
 
-const queryPromptPage = (db: Db, offset: number): ReadonlyArray<PromptRecord> =>
+const queryPromptPage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<PromptRecord> =>
   Arr.map(
     db.all<RawPromptExportRow>(
-      `SELECT id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
-              meta_json, CASE WHEN ink_json IS NOT NULL THEN 1 ELSE 0 END AS has_ink,
-              image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at
-         FROM prompts ORDER BY created_at, id LIMIT ? OFFSET ?`,
-      PAGE_SIZE,
+      `WITH page AS (
+         SELECT rowid, created_at, id,
+                length(CAST(meta_json AS BLOB)) + 512 AS approx_bytes
+           FROM prompts
+          ORDER BY created_at, id
+          LIMIT ? OFFSET ?
+       ),
+       sized AS (
+         SELECT rowid,
+                row_number() OVER (ORDER BY created_at, id) AS rn,
+                sum(approx_bytes) OVER (
+                  ORDER BY created_at, id
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS running_bytes
+           FROM page
+       )
+       SELECT p.id, p.device_id, p.client_id, p.request_hash, p.session_id, p.kind, p.document_id, p.revision, p.section_id,
+              p.meta_json, CASE WHEN p.ink_json IS NOT NULL THEN 1 ELSE 0 END AS has_ink,
+              p.image_blob_id, p.page_blob_id, p.status, p.resolved_revision, p.device_created_at, p.created_at, p.seen_at, p.resolved_at
+         FROM prompts p
+         JOIN sized s ON s.rowid = p.rowid
+        WHERE s.rn = 1 OR s.running_bytes <= ?
+        ORDER BY s.rn`,
+      limit,
       offset,
+      maxBytes,
     ),
     (row): PromptRecord => ({ ...row, has_ink: row.has_ink === 1 }),
   );
@@ -424,9 +567,15 @@ interface MeasuredPart extends MeasuredNdjson {
 const partPath = (table: string, index: number) =>
   index === 0 ? `data/${table}.ndjson` : `data/${table}.${index + 1}.ndjson`;
 
+type FetchTablePage<A extends Schema.Json> = (
+  offset: number,
+  limit: number,
+  maxBytes: number,
+) => ReadonlyArray<A>;
+
 const measureParts = <A extends Schema.Json>(
   table: string,
-  fetchPage: (offset: number) => ReadonlyArray<A>,
+  fetchPage: FetchTablePage<A>,
 ): ReadonlyArray<MeasuredPart> => {
   const parts: Array<MeasuredPart> = [];
   let hash = createSha256();
@@ -453,7 +602,7 @@ const measureParts = <A extends Schema.Json>(
   };
 
   for (;;) {
-    const page = fetchPage(offset);
+    const page = fetchPage(offset, PAGE_SIZE, QUERY_BYTES);
 
     if (page.length === 0) break;
 
@@ -469,8 +618,6 @@ const measureParts = <A extends Schema.Json>(
     }
 
     offset += page.length;
-
-    if (page.length < PAGE_SIZE) break;
   }
 
   close();
@@ -478,34 +625,49 @@ const measureParts = <A extends Schema.Json>(
   return parts;
 };
 
-/** The rows of one part, read a page at a time. */
+/** The rows of one part, pulled strictly on demand and capped by remaining rows and bytes. */
 const ndjsonStream = <A extends Schema.Json>(
-  fetchPage: (offset: number) => ReadonlyArray<A>,
+  fetchPage: FetchTablePage<A>,
   part: MeasuredPart,
 ): ReadableStream<Uint8Array<ArrayBuffer>> => {
   let offset = part.firstRow;
-  let remaining = part.rows;
+  let remainingRows = part.rows;
+  let remainingBytes = part.bytes;
 
-  return new ReadableStream<Uint8Array<ArrayBuffer>>({
-    pull(controller) {
-      const page = remaining === 0 ? [] : Arr.take(fetchPage(offset), remaining);
+  return new ReadableStream<Uint8Array<ArrayBuffer>>(
+    {
+      pull(controller) {
+        if (remainingRows === 0) {
+          controller.close();
 
-      if (page.length === 0) {
-        controller.close();
+          return;
+        }
 
-        return;
-      }
+        const limit = Math.min(PAGE_SIZE, remainingRows);
+        const budget = Math.min(QUERY_BYTES, Math.max(1, remainingBytes));
+        const page = fetchPage(offset, limit, budget);
 
-      const lines = Arr.join(
-        Arr.map(page, (row) => `${encodeJsonSync(row)}\n`),
-        "",
-      );
+        if (page.length === 0) {
+          controller.close();
 
-      controller.enqueue(utf8Bytes(lines));
-      offset += page.length;
-      remaining -= page.length;
+          return;
+        }
+
+        const lines = Arr.join(
+          Arr.map(page, (row) => `${encodeJsonSync(row)}\n`),
+          "",
+        );
+
+        const chunk = utf8Bytes(lines);
+
+        controller.enqueue(chunk);
+        offset += page.length;
+        remainingRows -= page.length;
+        remainingBytes = Math.max(0, remainingBytes - chunk.byteLength);
+      },
     },
-  });
+    { highWaterMark: 0 },
+  );
 };
 
 // ------------------------------------------------------------------ restore helpers
@@ -568,16 +730,43 @@ const ndjsonLines = (bytes: Uint8Array) => {
   return lines;
 };
 
+/** Shared restore lock and active restore ids kept across service rebuilds (reconfiguration). */
+export interface RestoreLeaseState {
+  readonly restoring: Semaphore.Semaphore;
+  readonly activeIds: MutableHashSet.MutableHashSet<string>;
+}
+
+export const makeRestoreLease = (): RestoreLeaseState => ({
+  restoring: Semaphore.makeUnsafe(1),
+  activeIds: MutableHashSet.empty<string>(),
+});
+
+export class RestoreLease extends Context.Service<RestoreLease, RestoreLeaseState>()(
+  "manual/files/backup/RestoreLease",
+) {}
+
 /**
- * Rows a restore staged before the object died with it: no restore runs before the service starts,
- * so every staged row is left over. Their images are orphans that the blob sweep removes.
+ * Rows a restore staged before the object died with it. Active restore ids (carried across
+ * service rebuilds via RestoreLease) are preserved; everything else is left over and removed.
  */
-const dropAbandonedStaging = (db: Db): void => {
+const dropAbandonedStaging = (db: Db, activeIds: MutableHashSet.MutableHashSet<string>): void => {
   const tables = db.all<{ name: string }>(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('restore_staged_blobs', 'restore_staged_ink', 'restore_staged_rows')",
   );
 
-  Arr.forEach(tables, ({ name }) => db.run(`DELETE FROM ${name}`));
+  const active = Arr.fromIterable(activeIds);
+
+  if (active.length === 0) {
+    Arr.forEach(tables, ({ name }) => db.run(`DELETE FROM ${name}`));
+
+    return;
+  }
+
+  const kept = canonicalJson(active);
+
+  Arr.forEach(tables, ({ name }) =>
+    db.run(`DELETE FROM ${name} WHERE restore_id NOT IN (SELECT value FROM json_each(?))`, kept),
+  );
 };
 
 const restoreInProgress = () =>
@@ -715,21 +904,26 @@ export class WorkspaceBackup extends Context.Service<
     const db = yield* Database;
     const blobs = yield* Blobs;
 
-    yield* attempt(() => dropAbandonedStaging(db));
+    // One restore at a time: two would stage the same blob ids. When provided via RestoreLease
+    // (such as across SpaceHost reconfiguration), the lock and active restore ids survive rebuilds.
+    const maybeLease = yield* Effect.serviceOption(RestoreLease);
+    const { activeIds, restoring } = Option.getOrElse(maybeLease, makeRestoreLease);
 
-    // One restore at a time: two would stage the same blob ids. A restore that ends however it
-    // ends, its client gone included, releases it; one that dies with the object takes it along.
-    const restoring = yield* Semaphore.make(1);
+    yield* attempt(() => dropAbandonedStaging(db, activeIds));
 
     const blobByteSize = (row: RawBlobMeta): number =>
       Option.getOrElse(blobs.storedSize(row.id), () => row.inline_size);
 
-    const queryBlobMetaPage = (offset: number): ReadonlyArray<BlobRecord> =>
+    const queryBlobMetaPage = (
+      offset: number,
+      limit: number,
+      maxBytes: number,
+    ): ReadonlyArray<BlobRecord> =>
       Arr.map(
         db.all<RawBlobMeta>(
           `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
              FROM blobs WHERE ${REFERENCED_BLOBS_WHERE} ORDER BY id LIMIT ? OFFSET ?`,
-          PAGE_SIZE,
+          rowCap(limit, maxBytes),
           offset,
         ),
         (row): BlobRecord => ({
@@ -743,17 +937,35 @@ export class WorkspaceBackup extends Context.Service<
         }),
       );
 
-    /** Every metadata table, in archive order, with the pages it is read in. */
+    /** Every metadata table, in archive order, with the bounded pages it is read in. */
     const tableSources: ReadonlyArray<{
       readonly table: TableName;
-      readonly fetch: (offset: number) => ReadonlyArray<Schema.Json>;
+      readonly fetch: FetchTablePage<Schema.Json>;
     }> = [
-      { table: "sessions", fetch: (offset) => querySessionPage(db, offset) },
-      { table: "page_bindings", fetch: (offset) => queryPageBindingPage(db, offset) },
-      { table: "documents", fetch: (offset) => queryDocumentPage(db, offset) },
-      { table: "revisions", fetch: (offset) => queryRevisionPage(db, offset) },
-      { table: "renders", fetch: (offset) => queryRenderPage(db, offset) },
-      { table: "prompts", fetch: (offset) => queryPromptPage(db, offset) },
+      {
+        table: "sessions",
+        fetch: (offset, limit, maxBytes) => querySessionPage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "page_bindings",
+        fetch: (offset, limit, maxBytes) => queryPageBindingPage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "documents",
+        fetch: (offset, limit, maxBytes) => queryDocumentPage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "revisions",
+        fetch: (offset, limit, maxBytes) => queryRevisionPage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "renders",
+        fetch: (offset, limit, maxBytes) => queryRenderPage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "prompts",
+        fetch: (offset, limit, maxBytes) => queryPromptPage(db, offset, limit, maxBytes),
+      },
       { table: "blobs", fetch: queryBlobMetaPage },
     ];
 
@@ -883,13 +1095,21 @@ export class WorkspaceBackup extends Context.Service<
         compress: true,
       });
 
-      const tableStreams = Arr.map(metadata.tables, (part): ZipWriteEntry => ({
-        path: part.path,
-        stream: ndjsonStream(part.fetch, part),
-        known: { size: part.bytes, crc32: part.crc32 },
-      }));
+      const tableStreams = Stream.fromIterable(metadata.tables).pipe(
+        Stream.rechunk(1),
+        Stream.mapEffect(
+          (part) =>
+            Effect.sync((): ZipWriteEntry => ({
+              path: part.path,
+              stream: ndjsonStream(part.fetch, part),
+              known: { size: part.bytes, crc32: part.crc32 },
+            })),
+          { concurrency: 1 },
+        ),
+      );
 
       const inkStream = Stream.fromIterable(metadata.inkEntries).pipe(
+        Stream.rechunk(1),
         Stream.mapEffect(
           (entry) =>
             attempt(() => {
@@ -917,6 +1137,7 @@ export class WorkspaceBackup extends Context.Service<
       );
 
       const blobStream = Stream.fromIterable(metadata.blobEntries).pipe(
+        Stream.rechunk(1),
         Stream.mapEffect(
           (entry) =>
             Effect.gen(function* () {
@@ -964,9 +1185,10 @@ export class WorkspaceBackup extends Context.Service<
 
       const entryReadable = yield* Stream.toReadableStreamEffect(
         Stream.concat(
-          Stream.concat(manifestEntry, Stream.fromIterable(tableStreams)),
+          Stream.concat(manifestEntry, tableStreams),
           Stream.concat(inkStream, blobStream),
         ),
+        { strategy: { highWaterMark: 0 } },
       );
 
       return streamZip(entryReadable);
@@ -989,6 +1211,11 @@ export class WorkspaceBackup extends Context.Service<
 
         const restoreId = newId("rst");
 
+        // Marked active before registering cleanupStagingTables so cleanup runs while active.
+        yield* Effect.acquireRelease(
+          Effect.sync(() => MutableHashSet.add(activeIds, restoreId)),
+          () => Effect.sync(() => MutableHashSet.remove(activeIds, restoreId)),
+        );
         yield* attempt(() => ensureRestoreStagingTables(db));
         yield* Effect.addFinalizer(() =>
           attempt(() => cleanupStagingTables(db, restoreId)).pipe(Effect.ignore),
@@ -1584,11 +1811,29 @@ export class WorkspaceBackup extends Context.Service<
           );
         }
 
-        const stagedRowCount = stagedBlobs.size - elsewhere.length + stagedInkIds.size;
+        const expectedInlineBlobs = stagedBlobs.size - elsewhere.length;
+
+        const expectedTableCounts: ReadonlyArray<readonly [TableName, number]> = [
+          ["sessions", counts.sessions],
+          ["page_bindings", counts.pageBindings],
+          ["documents", counts.documents],
+          ["revisions", counts.revisions],
+          ["renders", counts.renders],
+          ["prompts", counts.prompts],
+          ["blobs", counts.blobs],
+        ];
+
+        const expectedTotalMetadata = Arr.reduce(
+          expectedTableCounts,
+          0,
+          (sum, [, expected]) => sum + expected,
+        );
 
         yield* attempt(() =>
           db.tx(() => {
-            if (!isWorkspaceEmpty(db)) {
+            const restoreState = workspaceRestoreState(db);
+
+            if (restoreState.kind === "non_empty") {
               throw new AppError({
                 status: 409,
                 code: "workspace_not_empty",
@@ -1596,19 +1841,60 @@ export class WorkspaceBackup extends Context.Service<
               });
             }
 
-            const stagedCount = countOf(
+            for (const [table, expected] of expectedTableCounts) {
+              const actual = countOf(
+                db,
+                "SELECT count(*) AS n FROM restore_staged_rows WHERE restore_id = ? AND tbl = ?",
+                restoreId,
+                table,
+              );
+
+              if (actual !== expected) {
+                throw restoreInterrupted(
+                  `Staged ${table} count mismatch (expected ${expected}, found ${actual}); upload the backup again`,
+                );
+              }
+            }
+
+            const actualTotalMetadata = countOf(
               db,
-              `SELECT (SELECT count(*) FROM restore_staged_blobs WHERE restore_id = ?)
-                    + (SELECT count(*) FROM restore_staged_ink WHERE restore_id = ?) AS n`,
-              restoreId,
+              "SELECT count(*) AS n FROM restore_staged_rows WHERE restore_id = ?",
               restoreId,
             );
 
-            if (stagedCount !== stagedRowCount) {
-              throw restoreInterrupted("The staged upload was cleared; upload the backup again");
+            if (actualTotalMetadata !== expectedTotalMetadata) {
+              throw restoreInterrupted(
+                `Staged metadata count mismatch (expected ${expectedTotalMetadata}, found ${actualTotalMetadata}); upload the backup again`,
+              );
             }
 
-            clearUntouchedSample(db);
+            const actualInlineBlobs = countOf(
+              db,
+              "SELECT count(*) AS n FROM restore_staged_blobs WHERE restore_id = ?",
+              restoreId,
+            );
+
+            if (actualInlineBlobs !== expectedInlineBlobs) {
+              throw restoreInterrupted(
+                `Staged image count mismatch (expected ${expectedInlineBlobs}, found ${actualInlineBlobs}); upload the backup again`,
+              );
+            }
+
+            const actualInk = countOf(
+              db,
+              "SELECT count(*) AS n FROM restore_staged_ink WHERE restore_id = ?",
+              restoreId,
+            );
+
+            if (actualInk !== counts.ink) {
+              throw restoreInterrupted(
+                `Staged ink count mismatch (expected ${counts.ink}, found ${actualInk}); upload the backup again`,
+              );
+            }
+
+            if (restoreState.kind === "untouched_sample") {
+              clearUntouchedSample(db, restoreState);
+            }
 
             const field = (name: string) => `json_extract(r.json, '$.${name}')`;
 

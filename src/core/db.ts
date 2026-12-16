@@ -382,7 +382,9 @@ interface VersionRow {
 
 /** Applies every migration the database has not seen, each in its own transaction. */
 const migrate = (db: Db): void => {
-  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
+  db.tx(() => {
+    db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
+  });
 
   const applied = new Set(
     Arr.map(db.all<VersionRow>("SELECT version FROM schema_version"), (row) => Number(row.version)),

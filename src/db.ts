@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { Effect } from "effect";
+import { Duration, Effect, Predicate, Schedule, Schema } from "effect";
 
 import { Database, type SqlPort, type SqlValue } from "./core/db.ts";
 
@@ -42,10 +42,45 @@ const nodeSql = (raw: DatabaseSync): SqlPort => {
 
 const BUSY_TIMEOUT_MS = 5000;
 
+/** Primary SQLite result code for SQLITE_BUSY (including extended codes like BUSY_RECOVERY). */
+const SQLITE_BUSY = 5;
+
+const isSqliteBusy = (cause: unknown): boolean =>
+  Predicate.isObject(cause) &&
+  "errcode" in cause &&
+  Predicate.isNumber(cause.errcode) &&
+  (cause.errcode & 0xff) === SQLITE_BUSY;
+
+const WAL_RETRY = Schedule.min([
+  Schedule.exponential(Duration.millis(10), 2),
+  Schedule.spaced(Duration.millis(100)),
+]).pipe(Schedule.jittered, Schedule.upTo({ duration: Duration.millis(BUSY_TIMEOUT_MS) }));
+
+class SqliteSetupError extends Schema.TaggedError<
+  SqliteSetupError,
+  { readonly brand: unique symbol }
+>()("SqliteSetupError", {
+  busy: Schema.Boolean,
+  message: Schema.String,
+}) {}
+
+const errorMessage = (cause: unknown): string =>
+  Predicate.isError(cause) ? cause.message : String(cause);
+
 // Set busy_timeout before journal_mode = WAL: opening a WAL file concurrently across processes
-// triggers WAL recovery on the first statement, which fails immediately with SQLITE_BUSY_RECOVERY
-// if busy_timeout is still 0.
-const SETUP = `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;`;
+// triggers WAL recovery on the first statement, and switching a brand-new 0-byte file into WAL
+// mode across concurrent processes can return SQLITE_BUSY immediately (SHARED->EXCLUSIVE deadlock
+// detection ignores busy_timeout), so retry the WAL switch on SQLITE_BUSY for a bounded window.
+const configureConnection = (raw: DatabaseSync) =>
+  Effect.gen(function* () {
+    yield* Effect.sync(() => raw.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`));
+    yield* Effect.try({
+      try: () => raw.exec("PRAGMA journal_mode = WAL;"),
+      catch: (cause) =>
+        SqliteSetupError.make({ busy: isSqliteBusy(cause), message: errorMessage(cause) }),
+    }).pipe(Effect.retry({ schedule: WAL_RETRY, while: (error) => error.busy }), Effect.orDie);
+    yield* Effect.sync(() => raw.exec("PRAGMA foreign_keys = ON;"));
+  }).pipe(Effect.onError(() => Effect.sync(() => raw.close())));
 
 /**
  * The SQL port over the database file in `dataDir` (created 0700 if needed), not yet migrated. A
@@ -56,12 +91,7 @@ const nodeSqlPort = (dataDir: string, file: string) =>
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
     return new DatabaseSync(join(dataDir, file), { timeout: BUSY_TIMEOUT_MS });
-  }).pipe(
-    Effect.tap((raw) =>
-      Effect.sync(() => raw.exec(SETUP)).pipe(Effect.onError(() => Effect.sync(() => raw.close()))),
-    ),
-    Effect.map(nodeSql),
-  );
+  }).pipe(Effect.tap(configureConnection), Effect.map(nodeSql));
 
 /** The service's database: opened and migrated when the layer builds, closed when it is released. */
 export const nodeDatabaseLayer = (dataDir: string, file = "manual.sqlite") =>
