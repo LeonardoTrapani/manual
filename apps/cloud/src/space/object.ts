@@ -2,13 +2,29 @@
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Context, Effect, FiberSet, Layer, Scope } from "effect";
+import { Config, Context, Effect, FiberSet, Layer, Result, Scope } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import { AppError } from "manual/src/core/errors.ts";
+import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
 
 import { Images } from "../images.ts";
 import { Renderer, type RenderJob } from "../renderer/contract.ts";
 import { Space } from "./contract.ts";
 import { SpaceHost } from "./host.ts";
+
+const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
+  Config.withDefault(""),
+  Effect.flatMap((raw) => {
+    const parsed = parseAllowedOrigins(raw);
+
+    return Result.isSuccess(parsed)
+      ? Effect.succeed(parsed.success)
+      : Effect.fail(
+          new AppError({ status: 500, code: "invalid_event_origins", message: parsed.failure }),
+        );
+  }),
+  Effect.orDie,
+);
 
 const bindings = Effect.all(
   {
@@ -17,12 +33,13 @@ const bindings = Effect.all(
     ),
     renderer: Cloudflare.Workers.bindWorker(Renderer),
     state: Cloudflare.DurableObjectState,
+    origins: eventOrigins,
   },
   { concurrency: 1 },
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ images, renderer, state }) =>
+  Effect.map(bindings, ({ images, origins, renderer, state }) =>
     Effect.gen(function* () {
       const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
       const bucket = yield* images.raw;
@@ -34,6 +51,7 @@ export default Space.make(
         alarm: storage,
         bucket,
         render: (job: RenderJob) => runPromise(renderer.render(job)),
+        eventOrigins: origins,
       }).pipe(Layer.buildWithScope(scope), Effect.orDie);
 
       const host = Context.get(services, SpaceHost);
