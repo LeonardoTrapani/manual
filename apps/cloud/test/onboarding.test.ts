@@ -46,9 +46,14 @@ describe("Setting up a hosted workspace", () => {
         assert.deepEqual(first.workspace, {
           ready: true,
           name: "Studio",
-          serverUrl: url,
+          serverUrl: null,
           projects: [{ key: "notes", label: "Notes" }],
         });
+        assert.ok(!Str.includes("localhost")(first.nextStep));
+        assert.ok(!Str.includes("127.0.0.1")(first.nextStep));
+        assert.ok(!Str.includes(url)(first.nextStep));
+        assert.match(first.nextStep, /not reachable from a tablet/u);
+        assert.match(first.nextStep, /docs\/SETUP\.md/u);
         assert.equal(first.plugin.downloadUrl, PLUGIN_URL);
         assert.ok(Str.startsWith(`${space}-`)(first.pairingCode.code));
         assert.ok(Str.includes(first.pairingCode.code)(first.nextStep));
@@ -128,6 +133,66 @@ describe("Setting up a hosted workspace", () => {
         assert.equal(data.plugin.downloadUrl, null);
         assert.match(data.nextStep, /No download link is configured on this server/u);
         assert.equal(data.sampleDocument?.title, "Welcome to Manual");
+      }),
+    ));
+
+  it("gives the server URL only when MANUAL_PUBLIC_URL is a tablet-reachable https origin", () =>
+    run(
+      Effect.gen(function* () {
+        const publicDir = yield* stateDirectory;
+        const publicOrigin = "https://manual.example.com";
+
+        const publicUrl = yield* runningStack(publicDir, {
+          env: { MANUAL_PUBLIC_URL: publicOrigin, MANUAL_PLUGIN_URL: PLUGIN_URL },
+        });
+
+        const publicSpace = yield* createSpace(publicUrl, "Hosted");
+
+        const publicIssued = yield* operator(
+          publicUrl,
+          "POST",
+          `/spaces/${publicSpace}/agent-tokens`,
+          { name: "agent" },
+        );
+
+        const publicToken = (yield* decoded(publicIssued, Schema.Struct({ token: Schema.String })))
+          .token;
+
+        const publicClient = yield* mcpClient(publicUrl, publicToken);
+        const publicSetup = yield* call(publicClient, "manual_setup", {}, SetupResult);
+
+        assert.equal(publicSetup.data.workspace.serverUrl, publicOrigin);
+        assert.ok(Str.includes(publicOrigin)(publicSetup.data.nextStep));
+        assert.ok(Str.startsWith(`${publicSpace}-`)(publicSetup.data.pairingCode.code));
+
+        const loopbackDir = yield* stateDirectory;
+
+        const loopbackUrl = yield* runningStack(loopbackDir, {
+          env: { MANUAL_PUBLIC_URL: "http://localhost:1338" },
+        });
+
+        const loopbackSpace = yield* createSpace(loopbackUrl, "LocalDev");
+
+        const loopbackIssued = yield* operator(
+          loopbackUrl,
+          "POST",
+          `/spaces/${loopbackSpace}/agent-tokens`,
+          { name: "agent" },
+        );
+
+        const loopbackToken = (yield* decoded(
+          loopbackIssued,
+          Schema.Struct({ token: Schema.String }),
+        )).token;
+
+        const loopbackClient = yield* mcpClient(loopbackUrl, loopbackToken);
+        const loopbackSetup = yield* call(loopbackClient, "manual_setup", {}, SetupResult);
+
+        assert.equal(loopbackSetup.data.workspace.serverUrl, null);
+        assert.ok(!Str.includes("localhost")(loopbackSetup.data.nextStep));
+        assert.match(loopbackSetup.data.nextStep, /not reachable from a tablet/u);
+        assert.match(loopbackSetup.data.nextStep, /docs\/SETUP\.md/u);
+        assert.ok(Str.startsWith(`${loopbackSpace}-`)(loopbackSetup.data.pairingCode.code));
       }),
     ));
 });

@@ -11,6 +11,104 @@ import { Repository, type Store } from "../core/store.ts";
 import { jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
 import { findSample, publishSampleOnce } from "./sample.ts";
 
+const CONTROL_OR_SPACE = /[\u0000-\u001f\u007f\s]/u;
+
+const IPV4_LOOPBACK = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u;
+
+const IPV6_MAPPED_LOOPBACK = /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/u;
+
+const LOCAL_SUFFIXES: ReadonlyArray<string> = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".home.arpa",
+  ".lan",
+  ".home",
+  ".corp",
+  ".intranet",
+  ".private",
+];
+
+/** True for loopback, unspecified, single-label, or special-use local hostnames. */
+export const isLocalOrLoopbackHost = (hostname: string): boolean => {
+  const lower = Str.toLowerCase(hostname);
+
+  if (lower.length === 0 || Str.endsWith(".")(lower)) return true;
+
+  if (
+    lower === "localhost" ||
+    lower === "0.0.0.0" ||
+    lower === "[::1]" ||
+    lower === "[::]" ||
+    lower === "[::ffff:0:0]" ||
+    IPV4_LOOPBACK.test(lower) ||
+    IPV6_MAPPED_LOOPBACK.test(lower)
+  ) {
+    return true;
+  }
+
+  if (!Str.startsWith("[")(lower) && !Str.includes(".")(lower)) return true;
+
+  return Arr.some(LOCAL_SUFFIXES, (suffix) => Str.endsWith(suffix)(lower));
+};
+
+/** Returns a canonical https:// origin only when a tablet can reach it (never http, loopback, or local names). */
+export const tabletReachableOrigin = (raw: string): Option.Option<string> => {
+  const trimmed = Str.trim(raw);
+
+  if (trimmed.length === 0 || CONTROL_OR_SPACE.test(trimmed) || !URL.canParse(trimmed)) {
+    return Option.none();
+  }
+
+  const url = new URL(trimmed);
+
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    Str.includes("#")(trimmed) ||
+    Str.includes("?")(trimmed) ||
+    isLocalOrLoopbackHost(url.hostname)
+  ) {
+    return Option.none();
+  }
+
+  return Option.some(url.origin);
+};
+
+/** Returns an https:// URL only when it is non-local and has no credentials or fragment. */
+export const tabletReachableUrl = (raw: string): Option.Option<string> => {
+  const trimmed = Str.trim(raw);
+
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 2048 ||
+    CONTROL_OR_SPACE.test(trimmed) ||
+    Str.includes("#")(trimmed) ||
+    !URL.canParse(trimmed)
+  ) {
+    return Option.none();
+  }
+
+  const url = new URL(trimmed);
+
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.hash !== "" ||
+    isLocalOrLoopbackHost(url.hostname)
+  ) {
+    return Option.none();
+  }
+
+  return Option.some(trimmed);
+};
+
 export const SETUP_TOOLS = [
   {
     name: "manual_setup",
@@ -48,8 +146,8 @@ export class SetupEnvironment extends Context.Service<SetupEnvironment, SetupPla
   }) =>
     this.layer({
       workspaceName: Option.none(),
-      pluginUrl: config.pluginUrl,
-      tabletOrigin: () => Option.filter(config.publicBaseUrl, Str.startsWith("https://")),
+      pluginUrl: Option.flatMap(config.pluginUrl, tabletReachableUrl),
+      tabletOrigin: () => Option.flatMap(config.publicBaseUrl, tabletReachableOrigin),
       formatPairingCode: (code) => code,
     });
 }
@@ -73,7 +171,7 @@ type Pairing = ReturnType<Store["createPairingCode"]>;
 const pairStep = ({ code, expiresAt }: Pairing, origin: Option.Option<string>) => {
   const server = Option.match(origin, {
     onNone: () =>
-      "enter the https:// address where this Manual is reachable as the server URL (this server does not know it: see docs/SETUP.md; http:// is refused)",
+      "enter the https:// address where this Manual is reachable as the server URL (this server is not reachable from a tablet or this server does not know it: see docs/SETUP.md; http:// and local addresses are refused)",
     onSome: (url) => `check that the server URL is ${url}`,
   });
 
@@ -165,7 +263,13 @@ export class SetupTools extends Context.Service<
 
     const setup = Effect.fn("SetupTools.setup")(function* (requestOrigin: string) {
       const now = yield* Clock.currentTimeMillis;
-      const tabletOrigin = environment.tabletOrigin(requestOrigin);
+
+      const tabletOrigin = Option.flatMap(
+        environment.tabletOrigin(requestOrigin),
+        tabletReachableOrigin,
+      );
+
+      const pluginUrl = Option.flatMap(environment.pluginUrl, tabletReachableUrl);
 
       const found = yield* attempt(() => ({
         projects: store.listProjects(),
@@ -176,7 +280,7 @@ export class SetupTools extends Context.Service<
       }));
 
       const pairing = { ...found.issued, code: environment.formatPairingCode(found.issued.code) };
-      const steps = installSteps(environment.pluginUrl);
+      const steps = installSteps(pluginUrl);
       const project = Arr.head(found.projects);
 
       const progress = Option.match(project, {
@@ -200,7 +304,7 @@ export class SetupTools extends Context.Service<
         },
         plugin: {
           installed: "unknown (Manual sees paired tablets only)",
-          downloadUrl: Option.getOrNull(environment.pluginUrl),
+          downloadUrl: Option.getOrNull(pluginUrl),
           installSteps: steps,
         },
         pairedTablets: found.tablets,

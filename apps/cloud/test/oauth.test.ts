@@ -339,6 +339,12 @@ describe("Stateless OAuth client metadata and config validation", () => {
     assert.equal(isDecoded(PublicUrl, "https://manual.ciao-d0a.workers.dev/"), false);
     assert.equal(isDecoded(PublicUrl, "https://manual.ciao-d0a.workers.dev/mcp"), false);
     assert.equal(isDecoded(PublicUrl, "http://localhost:1338"), false);
+    assert.equal(isDecoded(PublicUrl, "https://127.0.0.2"), false);
+    assert.equal(isDecoded(PublicUrl, "https://0.0.0.0"), false);
+    assert.equal(isDecoded(PublicUrl, "https://[::1]"), false);
+    assert.equal(isDecoded(PublicUrl, "https://my-mac.local"), false);
+    assert.equal(isDecoded(PublicUrl, "https://macbook"), false);
+    assert.equal(isDecoded(PublicUrl, "https://manual.internal"), false);
     assert.equal(isDecoded(DevPublicUrl, "http://localhost:1338"), true);
     assert.equal(isDecoded(DevPublicUrl, "http://127.0.0.1:1338"), true);
     assert.equal(isDecoded(WorkerName, "manual"), true);
@@ -351,6 +357,9 @@ describe("Stateless OAuth client metadata and config validation", () => {
       true,
     );
     assert.equal(isDecoded(PluginUrl, "http://example.com/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://localhost:8443/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://127.0.0.1/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://my-mac.local/Manual.snplg"), false);
 
     return Effect.gen(function* () {
       const cfg = yield* GatewayConfig;
@@ -373,6 +382,24 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Effect.runPromise,
     );
   });
+
+  it("refuses missing MANUAL_PUBLIC_URL outside alchemy dev", () =>
+    Effect.gen(function* () {
+      const cfg = yield* GatewayConfig;
+
+      const missingInProd = yield* cfg
+        .resolve(Option.some("https://manual.ciao-d0a.workers.dev"))
+        .pipe(Effect.result);
+
+      assert.ok(Result.isFailure(missingInProd));
+    }).pipe(
+      Effect.provide(
+        GatewayConfig.layer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+        ),
+      ),
+      Effect.runPromise,
+    ));
 
   it("migrates a v5 database to v7 while keeping existing mnl_agt_ tokens working", () => {
     const { legacyToken, raw } = createV5Database();

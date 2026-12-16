@@ -156,9 +156,15 @@ const recoverInBrowser = (
   authenticator: SoftwareAuthenticator,
   recoveryKey: string,
   removeOthers: boolean,
+  returnTo: Option.Option<string> = Option.none(),
 ) =>
   Effect.gen(function* () {
-    const page = yield* jar.send(`${baseUrl}/recover`);
+    const recoverPath = Option.match(returnTo, {
+      onNone: () => "/recover",
+      onSome: (target) => `/recover?returnTo=${encodeURIComponent(target)}`,
+    });
+
+    const page = yield* jar.send(`${baseUrl}${recoverPath}`);
     const csrf = extractInput(page.text, "csrf");
 
     const optRes = yield* postJson(jar, baseUrl, "/auth/recover/options", csrf, {
@@ -180,7 +186,7 @@ const recoverInBrowser = (
         challengeId: optJson.challengeId,
         credential,
         removeOthers: removeOthers ? "yes" : "",
-        returnTo: "/",
+        returnTo: Option.getOrElse(returnTo, () => "/"),
       }),
     );
 
@@ -1460,6 +1466,376 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
           Arr.map(differences, ({ index, known }) => ({ index, ...known })),
           Arr.map(differences, ({ index, unknown }) => ({ index, ...unknown })),
         );
+      }),
+    ));
+
+  it("preserves OAuth continuation when switching workspace from consent via sign-in, invite creation, or recovery, and drops it on plain sign-out", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+
+        const extractSignoutForm = (html: string) =>
+          /<form[^>]*id="signout-form"[^>]*>([\s\S]*?)<\/form>/u.exec(html)?.[1] ?? "";
+
+        const extractHref = (html: string, id: string) => {
+          const raw =
+            new RegExp(`id="${id}"[^>]*href="([^"]*)"|href="([^"]*)"[^>]*id="${id}"`, "u").exec(
+              html,
+            )?.[1] ??
+            new RegExp(`href="([^"]*)"[^>]*id="${id}"`, "u").exec(html)?.[1] ??
+            "";
+
+          return Str.replaceAll("&amp;", "&")(raw);
+        };
+
+        const inviteA = yield* issueInvite(url, "Switch A");
+        const inviteB = yield* issueInvite(url, "Switch B");
+        const inviteC = yield* issueInvite(url, "Switch C");
+
+        const authA = createSoftwareAuthenticator();
+        const authB = createSoftwareAuthenticator();
+        const authC = createSoftwareAuthenticator();
+
+        const jar = yield* openBrowserJar;
+        const wsA = yield* createWorkspaceInBrowser(url, jar, authA, inviteA.code, "Alpha Space");
+
+        const setupJarB = yield* openBrowserJar;
+
+        const wsB = yield* createWorkspaceInBrowser(
+          url,
+          setupJarB,
+          authB,
+          inviteB.code,
+          "Beta Space",
+        );
+
+        const redirectUri = "http://127.0.0.1:44010/cb";
+        const client = yield* registerClientDirect(url, [redirectUri], "Switch Client");
+
+        const makeAuthorizeUrl = (state: string) => {
+          const pkce = makePkce();
+          const target = new URL(`${url}/authorize`);
+
+          target.searchParams.set("response_type", "code");
+          target.searchParams.set("client_id", client.client_id);
+          target.searchParams.set("redirect_uri", redirectUri);
+          target.searchParams.set("code_challenge", pkce.challenge);
+          target.searchParams.set("code_challenge_method", "S256");
+          target.searchParams.set("scope", "manual");
+          target.searchParams.set("resource", `${url}/mcp`);
+          target.searchParams.set("state", state);
+
+          return { authUrl: target, verifier: pkce.verifier };
+        };
+
+        // 1. Switch from consent -> sign in to Workspace B -> fresh consent -> approve -> code for B
+        const flow1 = makeAuthorizeUrl("switch-signin-state");
+        const consentA = yield* jar.send(flow1.authUrl.toString());
+
+        assert.equal(consentA.status, 200);
+        assert.match(
+          consentA.text,
+          new RegExp(`id="consent-workspace"[^>]*>Alpha Space \\(${wsA.spaceId}\\)`, "u"),
+        );
+
+        const signoutForm1 = extractSignoutForm(consentA.text);
+        const switchReturnTo1 = extractInput(signoutForm1, "returnTo");
+
+        assert.ok(
+          Str.startsWith("/authorize?")(switchReturnTo1),
+          "consent signout carries returnTo",
+        );
+
+        const switchRes1 = yield* postForm(
+          jar,
+          url,
+          "/signout",
+          new URLSearchParams({
+            csrf: extractInput(signoutForm1, "csrf"),
+            returnTo: switchReturnTo1,
+          }),
+        );
+
+        assert.equal(switchRes1.status, 302);
+        const signInLoc1 = switchRes1.headers.get("location") ?? "";
+
+        assert.ok(Str.startsWith("/signin?returnTo=")(signInLoc1), `got ${signInLoc1}`);
+        const carried1 = Option.fromNullOr(new URL(signInLoc1, url).searchParams.get("returnTo"));
+
+        assert.ok(Option.isSome(carried1));
+
+        const signInRes1 = yield* signInInBrowser(url, jar, authB, carried1);
+
+        assert.equal(signInRes1.status, 302);
+        const resumedLoc1 = signInRes1.headers.get("location") ?? "";
+
+        assert.ok(Str.startsWith("/authorize?")(resumedLoc1), `got ${resumedLoc1}`);
+
+        // Resuming requires fresh consent in Workspace B (never auto-approved)
+        const consentB = yield* jar.send(`${url}${resumedLoc1}`);
+
+        assert.equal(consentB.status, 200);
+        assert.match(
+          consentB.text,
+          new RegExp(`id="consent-workspace"[^>]*>Beta Space \\(${wsB.spaceId}\\)`, "u"),
+        );
+        assert.match(consentB.text, /id="consent-client-name"[^>]*>Switch Client</u);
+
+        const cb1 = yield* approveConsentInBrowser(url, jar, new URL(resumedLoc1, url));
+
+        assert.equal(cb1.searchParams.get("iss"), url);
+        assert.equal(cb1.searchParams.get("state"), "switch-signin-state");
+        const code1 = cb1.searchParams.get("code") ?? "";
+
+        assert.ok(Str.endsWith(`.${wsB.spaceId}`)(code1));
+
+        const tok1Res = yield* postTokenForm(
+          url,
+          new URLSearchParams({
+            grant_type: "authorization_code",
+            code: code1,
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            code_verifier: flow1.verifier,
+            resource: `${url}/mcp`,
+          }),
+        );
+
+        assert.equal(tok1Res.status, 200);
+        const tok1 = yield* decodeAnswer(tok1Res, TokenPayload);
+
+        assert.ok(Str.endsWith(`.${wsB.spaceId}`)(tok1.access_token));
+        assert.equal((yield* pingMcp(url, tok1.access_token)).status, 200);
+
+        // 2. Switch from consent -> create Workspace C with invite -> fresh consent -> approve -> code for C
+        const flow2 = makeAuthorizeUrl("switch-create-state");
+        const consentB2 = yield* jar.send(flow2.authUrl.toString());
+        const signoutForm2 = extractSignoutForm(consentB2.text);
+
+        const switchRes2 = yield* postForm(
+          jar,
+          url,
+          "/signout",
+          new URLSearchParams({
+            csrf: extractInput(signoutForm2, "csrf"),
+            returnTo: extractInput(signoutForm2, "returnTo"),
+          }),
+        );
+
+        assert.equal(switchRes2.status, 302);
+        const signInPage2 = yield* jar.send(`${url}${switchRes2.headers.get("location") ?? ""}`);
+        const createHref = extractHref(signInPage2.text, "link-create");
+
+        assert.ok(Str.startsWith("/create?returnTo=")(createHref), `got ${createHref}`);
+        const carried2 = Option.fromNullOr(new URL(createHref, url).searchParams.get("returnTo"));
+
+        const wsC = yield* createWorkspaceInBrowser(
+          url,
+          jar,
+          authC,
+          inviteC.code,
+          "Gamma Space",
+          carried2,
+        );
+
+        const continueCreateHref = extractHref(wsC.recoveryHtml, "continue-btn");
+
+        assert.ok(Str.startsWith("/authorize?")(continueCreateHref), `got ${continueCreateHref}`);
+
+        const consentC = yield* jar.send(`${url}${continueCreateHref}`);
+
+        assert.equal(consentC.status, 200);
+        assert.match(
+          consentC.text,
+          new RegExp(`id="consent-workspace"[^>]*>Gamma Space \\(${wsC.spaceId}\\)`, "u"),
+        );
+        assert.match(consentC.text, /id="consent-client-name"[^>]*>Switch Client</u);
+
+        const cb2 = yield* approveConsentInBrowser(url, jar, new URL(continueCreateHref, url));
+
+        assert.equal(cb2.searchParams.get("iss"), url);
+        assert.equal(cb2.searchParams.get("state"), "switch-create-state");
+        assert.ok(Str.endsWith(`.${wsC.spaceId}`)(cb2.searchParams.get("code") ?? ""));
+
+        // 3. Switch from consent -> recover Workspace A -> fresh consent -> approve -> code for A
+        const flow3 = makeAuthorizeUrl("switch-recover-state");
+        const consentC2 = yield* jar.send(flow3.authUrl.toString());
+        const signoutForm3 = extractSignoutForm(consentC2.text);
+
+        const switchRes3 = yield* postForm(
+          jar,
+          url,
+          "/signout",
+          new URLSearchParams({
+            csrf: extractInput(signoutForm3, "csrf"),
+            returnTo: extractInput(signoutForm3, "returnTo"),
+          }),
+        );
+
+        assert.equal(switchRes3.status, 302);
+        const signInPage3 = yield* jar.send(`${url}${switchRes3.headers.get("location") ?? ""}`);
+        const recoverHref = extractHref(signInPage3.text, "link-recover");
+
+        assert.ok(Str.startsWith("/recover?returnTo=")(recoverHref), `got ${recoverHref}`);
+        const carried3 = Option.fromNullOr(new URL(recoverHref, url).searchParams.get("returnTo"));
+
+        const authA2 = createSoftwareAuthenticator();
+
+        const recovered = yield* recoverInBrowser(
+          url,
+          jar,
+          authA2,
+          wsA.recoveryKey,
+          false,
+          carried3,
+        );
+
+        assert.equal(recovered.answer.status, 200);
+        const continueRecoverHref = extractHref(recovered.answer.text, "continue-btn");
+
+        assert.ok(Str.startsWith("/authorize?")(continueRecoverHref), `got ${continueRecoverHref}`);
+
+        const consentA2 = yield* jar.send(`${url}${continueRecoverHref}`);
+
+        assert.equal(consentA2.status, 200);
+        assert.match(
+          consentA2.text,
+          new RegExp(`id="consent-workspace"[^>]*>Alpha Space \\(${wsA.spaceId}\\)`, "u"),
+        );
+        assert.match(consentA2.text, /id="consent-client-name"[^>]*>Switch Client</u);
+
+        const cb3 = yield* approveConsentInBrowser(url, jar, new URL(continueRecoverHref, url));
+
+        assert.equal(cb3.searchParams.get("iss"), url);
+        assert.equal(cb3.searchParams.get("state"), "switch-recover-state");
+        assert.ok(Str.endsWith(`.${wsA.spaceId}`)(cb3.searchParams.get("code") ?? ""));
+
+        // 4. Plain sign-out from workspace home drops continuation
+        const home = yield* jar.send(`${url}/`);
+
+        assert.equal(home.status, 200);
+        assert.equal(extractInput(extractSignoutForm(home.text), "returnTo"), "");
+
+        const plainSignout = yield* postForm(
+          jar,
+          url,
+          "/signout",
+          new URLSearchParams({ csrf: extractInput(extractSignoutForm(home.text), "csrf") }),
+        );
+
+        assert.deepEqual(
+          [plainSignout.status, plainSignout.headers.get("location")],
+          [302, "/signin"],
+        );
+
+        const afterPlainSignIn = yield* signInInBrowser(url, jar, authA2);
+
+        assert.deepEqual(
+          [afterPlainSignIn.status, afterPlainSignIn.headers.get("location")],
+          [302, "/"],
+        );
+      }),
+    ));
+
+  it("refuses tampered or external returnTo on sign-out, sign-in, invite creation, and recovery", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const invite = yield* issueInvite(url, "Tamper Owner");
+        const invite2 = yield* issueInvite(url, "Tamper Create");
+        const auth = createSoftwareAuthenticator();
+        const jar = yield* openBrowserJar;
+        const ws = yield* createWorkspaceInBrowser(url, jar, auth, invite.code, "Tamper Space");
+
+        const redirectUri = "http://127.0.0.1:44011/cb";
+        const client = yield* registerClientDirect(url, [redirectUri], "Legit Client");
+        const pkce = makePkce();
+
+        const tamperedAuthorize = (overrides: Readonly<Record<string, string>>) =>
+          `/authorize?${new URLSearchParams({
+            response_type: "code",
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            code_challenge: pkce.challenge,
+            code_challenge_method: "S256",
+            scope: "manual",
+            resource: `${url}/mcp`,
+            ...overrides,
+          }).toString()}`;
+
+        const badReturnTos = [
+          "https://evil.example/authorize?a=1",
+          "//evil.example/authorize?a=1",
+          "/mcp",
+          `${tamperedAuthorize({})}#frag`,
+          tamperedAuthorize({ client_id: "mc1_invalid" }),
+          tamperedAuthorize({ redirect_uri: "https://evil.example/cb" }),
+          tamperedAuthorize({ code_challenge_method: "plain" }),
+          tamperedAuthorize({ code_challenge: "short" }),
+          tamperedAuthorize({ resource: "https://other.example/mcp" }),
+          tamperedAuthorize({ scope: "admin" }),
+        ];
+
+        for (const bad of badReturnTos) {
+          // 1. POST /signout drops tampered/external returnTo
+          const home = yield* jar.send(`${url}/`);
+          const csrf = extractInput(home.text, "csrf");
+
+          const out = yield* postForm(
+            jar,
+            url,
+            "/signout",
+            new URLSearchParams({ csrf, returnTo: bad }),
+          );
+
+          assert.deepEqual([out.status, out.headers.get("location")], [302, "/signin"], bad);
+
+          // 2. GET /signin?returnTo=<bad> drops it from hidden input and nav links
+          const signInPage = yield* jar.send(`${url}/signin?returnTo=${encodeURIComponent(bad)}`);
+
+          assert.equal(extractInput(signInPage.text, "returnTo"), "/", bad);
+          assert.match(signInPage.text, /id="link-create" href="\/create"/u);
+          assert.match(signInPage.text, /id="link-recover" href="\/recover"/u);
+
+          // 3. POST /signin/complete ignores tampered/external returnTo and redirects to "/"
+          const signedIn = yield* signInInBrowser(url, jar, auth, Option.some(bad));
+
+          assert.deepEqual([signedIn.status, signedIn.headers.get("location")], [302, "/"], bad);
+        }
+
+        // 4. POST /create/complete and POST /recover/complete refuse tampered/external returnTo
+        const externalBad = Option.some("https://evil.example/steal");
+
+        const tamperedBad = Option.some(
+          tamperedAuthorize({ redirect_uri: "https://evil.example/cb" }),
+        );
+
+        const createJar = yield* openBrowserJar;
+
+        const createdBad = yield* createWorkspaceInBrowser(
+          url,
+          createJar,
+          createSoftwareAuthenticator(),
+          invite2.code,
+          "Safe Created",
+          tamperedBad,
+        );
+
+        assert.match(createdBad.recoveryHtml, /id="continue-btn"[^>]*href="\/"/u);
+
+        const recoverJar = yield* openBrowserJar;
+
+        const recoveredBad = yield* recoverInBrowser(
+          url,
+          recoverJar,
+          createSoftwareAuthenticator(),
+          ws.recoveryKey,
+          false,
+          externalBad,
+        );
+
+        assert.equal(recoveredBad.answer.status, 200);
+        assert.match(recoveredBad.answer.text, /id="continue-btn"[^>]*href="\/"/u);
       }),
     ));
 });

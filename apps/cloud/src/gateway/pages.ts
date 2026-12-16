@@ -9,6 +9,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { randomBase64 } from "manual/src/core/ids.ts";
 
+import { canonicalAuthorizeReturnTo } from "../oauth/client.ts";
 import type { WorkspaceGrantSummary } from "../space/identity.ts";
 import type { SpaceId } from "../spaceId.ts";
 
@@ -750,6 +751,8 @@ export const renderConsentPage = (input: {
     onSome: (value) => `<input type="hidden" name="state" value="${escapeHtml(value)}">`,
   });
 
+  const switchReturnTo = canonicalAuthorizeReturnTo(input);
+
   const body = `
     <header class="manual-header">
       <h1 id="consent-title" class="manual-title">Approve access</h1>
@@ -792,6 +795,7 @@ export const renderConsentPage = (input: {
     </form>
     <form id="signout-form" class="manual-nav" method="POST" action="/signout">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
+      <input type="hidden" name="returnTo" value="${escapeHtml(switchReturnTo)}">
       <button id="signout-btn" type="submit" class="manual-btn">Sign out or switch workspace</button>
     </form>
   `;

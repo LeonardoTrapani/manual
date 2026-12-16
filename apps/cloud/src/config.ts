@@ -4,12 +4,10 @@
 import { Config, Context, Effect, Layer, Option, Schema } from "effect";
 import * as Str from "effect/String";
 import { AppError } from "manual/src/core/errors.ts";
+import { isLocalOrLoopbackHost, tabletReachableUrl } from "manual/src/onboarding/mcp.ts";
 
 /** Where `alchemy dev` serves the Worker. Cloudflare never routes a request for these names. */
 export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost"]);
-
-const isLoopbackHostname = (hostname: string) =>
-  LOOPBACK_HOSTS.has(hostname) || hostname === "[::1]" || Str.endsWith(".localhost")(hostname);
 
 const isCanonicalOrigin = (raw: string, url: URL) =>
   url.username === "" &&
@@ -27,13 +25,13 @@ const parseOrigin = (raw: string): Option.Option<URL> => {
   return isCanonicalOrigin(raw, url) ? Option.some(url) : Option.none();
 };
 
-/** Production public origin: canonical https:// origin, never loopback, no trailing slash or path. */
+/** Production public origin: canonical https:// origin, never loopback or local, no trailing slash or path. */
 export const PublicUrl = Schema.Trim.check(
   Schema.makeFilter(
     (raw: string) =>
       Option.exists(
         parseOrigin(raw),
-        (url) => url.protocol === "https:" && !isLoopbackHostname(url.hostname),
+        (url) => url.protocol === "https:" && !isLocalOrLoopbackHost(url.hostname),
       ),
     {
       message:
@@ -49,7 +47,7 @@ export const DevPublicUrl = Schema.Trim.check(
       Option.exists(
         parseOrigin(raw),
         (url) =>
-          (url.protocol === "https:" && !isLoopbackHostname(url.hostname)) ||
+          (url.protocol === "https:" && !isLocalOrLoopbackHost(url.hostname)) ||
           (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)),
       ),
     {
@@ -67,18 +65,9 @@ export const WorkerName = Schema.Trim.check(
 /** Optional https:// link to Manual.snplg for onboarding and workspace pages. */
 export const PluginUrl = Schema.Trim.check(
   Schema.isMaxLength(2048),
-  Schema.makeFilter(
-    (raw: string) => {
-      if (!URL.canParse(raw)) return false;
-
-      const url = new URL(raw);
-
-      return (
-        url.protocol === "https:" && url.username === "" && url.password === "" && url.hash === ""
-      );
-    },
-    { message: "MANUAL_PLUGIN_URL must be an https:// URL without credentials or fragment" },
-  ),
+  Schema.makeFilter((raw: string) => Option.isSome(tabletReachableUrl(raw)), {
+    message: "MANUAL_PLUGIN_URL must be a non-local https:// URL without credentials or fragment",
+  }),
 );
 
 /** Reads an optional environment variable, treating an empty string as absent. */

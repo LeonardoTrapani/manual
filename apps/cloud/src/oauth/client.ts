@@ -343,6 +343,30 @@ export interface ValidatedAuthorizeRequest {
   readonly state: Option.Option<string>;
 }
 
+/** Builds a canonical same-origin `/authorize?...` relative URL from validated parameters. */
+export const canonicalAuthorizeReturnTo = (input: {
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly codeChallenge: string;
+  readonly scope: string;
+  readonly resource: string;
+  readonly state: Option.Option<string>;
+}): string => {
+  const canonical = new URLSearchParams({
+    response_type: "code",
+    client_id: input.clientId,
+    redirect_uri: input.redirectUri,
+    code_challenge: input.codeChallenge,
+    code_challenge_method: "S256",
+    scope: input.scope,
+    resource: input.resource,
+  });
+
+  if (Option.isSome(input.state)) canonical.set("state", input.state.value);
+
+  return `/authorize?${canonical.toString()}`;
+};
+
 /**
  * Validates `/authorize` parameters per OAuth 2.1 + RFC 8707.
  *

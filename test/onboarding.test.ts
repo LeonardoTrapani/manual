@@ -256,6 +256,89 @@ describe("manual_setup", () => {
       assert.equal(result.workspace.serverUrl, null);
       assert.ok(!Str.includes("127.0.0.1")(result.nextStep));
       assert.match(result.nextStep, /this server does not know it/u);
+      assert.match(result.nextStep, /not reachable from a tablet/u);
+      assert.match(result.pairingCode.code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
+
+  it("refuses loopback, local-name and http addresses as tablet URLs and plugin links on local Manual", () =>
+    Effect.gen(function* () {
+      const unreachableOrigins = [
+        "http://manual.example",
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
+        "https://localhost:8443",
+        "https://sub.localhost:8443",
+        "https://127.0.0.1:8443",
+        "https://127.0.0.2:8443",
+        "https://0.0.0.0:8443",
+        "https://[::1]:8443",
+        "https://my-mac.local:8443",
+        "https://macbook:8443",
+        "https://manual.internal:8443",
+        "https://manual.lan:8443",
+      ];
+
+      const callSetup = Effect.gen(function* () {
+        const agent = yield* agentToken;
+
+        const body = yield* jsonText({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "manual_setup", arguments: {} },
+        });
+
+        const response = yield* send("/mcp", {
+          method: "POST",
+          headers: { ...bearer(agent), "content-type": "application/json" },
+          body,
+        });
+
+        return (yield* bodyOf(response, ToolAnswer)).result.structuredContent;
+      });
+
+      for (const badOrigin of unreachableOrigins) {
+        const result = yield* Effect.promise(() =>
+          inWorker(callSetup, workerHost(undefined, { publicBaseUrl: Option.some(badOrigin) })),
+        );
+
+        assert.equal(result.workspace.serverUrl, null, `expected null serverUrl for ${badOrigin}`);
+        assert.ok(
+          !Str.includes(badOrigin)(result.nextStep),
+          `expected nextStep not to include ${badOrigin}`,
+        );
+        assert.match(result.nextStep, /not reachable from a tablet/u);
+        assert.match(result.nextStep, /docs\/SETUP\.md/u);
+        assert.match(result.pairingCode.code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
+      }
+
+      const reachable = yield* Effect.promise(() =>
+        inWorker(
+          callSetup,
+          workerHost(undefined, {
+            publicBaseUrl: Option.some("https://mac.tailnet.ts.net:8443"),
+          }),
+        ),
+      );
+
+      assert.equal(reachable.workspace.serverUrl, "https://mac.tailnet.ts.net:8443");
+      assert.ok(Str.includes("https://mac.tailnet.ts.net:8443")(reachable.nextStep));
+
+      const fs = yield* FileSystem.FileSystem;
+      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-plugin-url-" });
+      const base = { port: 0, dataDir, projects: [{ key: "demo", label: "Demo" }] };
+
+      for (const badPluginUrl of [
+        "https://localhost:8443/Manual.snplg",
+        "https://127.0.0.1/Manual.snplg",
+        "https://my-mac.local/Manual.snplg",
+      ]) {
+        assert.throws(
+          () => resolveConfig({ ...base, pluginUrl: badPluginUrl }),
+          /pluginUrl must be an https:\/\/ URL/u,
+          `expected ${badPluginUrl} to be rejected`,
+        );
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
 });
 
