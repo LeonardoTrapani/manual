@@ -226,6 +226,7 @@ const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Ope
 
 interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
   notice: ReviewNotice;
+  revoked: boolean;
   hasQueuedReview: boolean;
   retry?: () => void;
   openCopy?: () => void;
@@ -233,6 +234,7 @@ interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
 
 function Result({
   notice,
+  revoked,
   hasQueuedReview,
   onFinishReview,
   retry,
@@ -243,7 +245,9 @@ function Result({
   return (
     <>
       <View>
-        <Text style={styles.heading}>{title}</Text>
+        <Text style={styles.heading}>
+          {notice.outcome === "auth_required" && !revoked ? "Pair this device in Settings" : title}
+        </Text>
         <Text style={sharedStyles.bodyText}>{detail ?? notice.message}</Text>
       </View>
       {pages ? <Pages label={pages} pages={notice.pages} /> : null}
@@ -312,6 +316,7 @@ export function ReviewView({
     content = (
       <Result
         notice={reviewNotice}
+        revoked={Boolean(snap.auth?.revoked)}
         hasQueuedReview={snap.reviewOutbox.length > 0}
         onFinishReview={onFinishReview}
         retry={changed && reviewFile ? onSendReview : undefined}
