@@ -21,11 +21,19 @@ export const ProjectKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9
 
 const Id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/u));
 
+const ClientId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{8,64}$/u));
+
+const NonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
 const Finite = Schema.Number.check(Schema.isFinite());
+
+const PosFinite = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0));
+
+const UnreadableReason = Schema.String.check(Schema.isPattern(/^[a-z_]{1,40}$/u));
 
 /** `meta` of `POST /v1/device/prompts`. */
 export const PromptMeta = Schema.Struct({
-  clientId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{8,64}$/u)),
+  clientId: ClientId,
   kind: Schema.Literals(["page", "lasso"]),
   createdAt: Schema.optional(Schema.String.check(Schema.isMaxLength(40))),
   target: Schema.Struct({
@@ -55,18 +63,75 @@ export const PromptMeta = Schema.Struct({
 
 export type PromptMeta = typeof PromptMeta.Type;
 
+/** One 1404x1872 page in a review PDF, mapped back to its section image rows. */
+export const ReviewPageSchema = Schema.Struct({
+  page: NonNegInt,
+  sectionId: Schema.String,
+  sectionTitle: Schema.String,
+  sectionPage: NonNegInt,
+  sectionPages: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  sourceTop: NonNegInt,
+  sourceHeight: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  pageTop: NonNegInt,
+});
+
+export type ReviewPage = typeof ReviewPageSchema.Type;
+
+/** Body of `POST /v1/device/reviews`. */
+export const ReviewCreateRequest = Schema.Struct({
+  clientId: ClientId,
+  createdAt: Schema.optional(Schema.String.check(Schema.isMaxLength(40))),
+  documentId: Id,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  fileSha256: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+  pages: Schema.Array(
+    Schema.Struct({
+      page: NonNegInt,
+      clientId: ClientId,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  unreadable: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        page: NonNegInt,
+        reason: UnreadableReason,
+      }),
+    ).check(Schema.isMaxLength(200)),
+  ),
+});
+
+export type ReviewCreateRequest = typeof ReviewCreateRequest.Type;
+
+/** `meta` of `POST /v1/device/reviews/{id}/pages/{page}`. */
+export const ReviewPageMeta = Schema.Struct({
+  clientId: ClientId,
+  page: Schema.Struct({
+    width: PosFinite,
+    height: PosFinite,
+  }),
+});
+
+export type ReviewPageMeta = typeof ReviewPageMeta.Type;
+
 /** Body of `POST /v1/pair`. */
 export const PairRequest = Schema.Struct({
   code: Schema.String,
   deviceName: Schema.String.check(Schema.isMaxLength(80)),
 });
 
-/** Paths the device reads, with their parameters. */
+/** Paths the device reads and writes, with their parameters. */
 export const DeviceRoute = {
   prompt: /^\/v1\/device\/prompts\/([\w-]+)$/u,
   promptImage: /^\/v1\/device\/prompts\/([\w-]+)\/(image|page)$/u,
   session: /^\/v1\/device\/sessions\/([\w-]+)$/u,
   document: /^\/v1\/device\/documents\/([\w-]+)$/u,
   revision: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)$/u,
+  reviewFile: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)\/review$/u,
+  reviewPdf: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/review\.pdf$/u,
+  reviewFileByHash: /^\/v1\/device\/review-files\/([\w-]+)$/u,
+  reviews: /^\/v1\/device\/reviews$/u,
+  review: /^\/v1\/device\/reviews\/([\w-]+)$/u,
+  reviewPage: /^\/v1\/device\/reviews\/([\w-]+)\/pages\/(\d+)$/u,
+  reviewSubmit: /^\/v1\/device\/reviews\/([\w-]+)\/submit$/u,
   sectionPng: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/sections\/([\w-]+)\.png$/u,
 } as const;

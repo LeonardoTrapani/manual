@@ -30,7 +30,7 @@ export interface PdfImageData {
   readonly direct: boolean;
 }
 
-interface ParsedPng {
+export interface ParsedPng {
   readonly width: number;
   readonly height: number;
   readonly bitDepth: number;
@@ -51,7 +51,7 @@ const chunkType = (bytes: Uint8Array, offset: number): string =>
     bytes[offset + 3] ?? 0,
   );
 
-const parsePngChunks = (bytes: Uint8Array): ParsedPng => {
+export const parsePngChunks = (bytes: Uint8Array): ParsedPng => {
   if (bytes.byteLength < 33) throw new Error("PNG is too short");
 
   const validSig = Arr.every(PNG_SIGNATURE, (expected, index) => bytes[index] === expected);
@@ -128,7 +128,7 @@ const parsePngChunks = (bytes: Uint8Array): ParsedPng => {
   };
 };
 
-const channelsOf = (colorType: number): number => {
+export const channelsOf = (colorType: number): number => {
   switch (colorType) {
     case 0:
     case 3:
@@ -144,7 +144,7 @@ const channelsOf = (colorType: number): number => {
   }
 };
 
-const paeth = (a: number, b: number, c: number): number => {
+export const paeth = (a: number, b: number, c: number): number => {
   const p = a + b - c;
   const pa = Math.abs(p - a);
   const pb = Math.abs(p - b);
@@ -239,7 +239,7 @@ interface DecodedRgba {
   readonly hasTransparency: boolean;
 }
 
-const decodePixelRow = (
+export const decodePixelRow = (
   parsed: ParsedPng,
   src: Uint8Array,
   srcRowOffset: number,

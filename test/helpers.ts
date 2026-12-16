@@ -44,6 +44,8 @@ export const startHarness = async (
     projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
     /** Optional rasterizer font override (e.g. DejaVu Sans Mono for deterministic proofs). */
     render?: { fontFamily?: string; fontFile?: string };
+    /** Fills the data directory, which does not exist yet, before Manual first opens it. */
+    seed?: (dataDir: string) => Promise<void>;
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
@@ -83,6 +85,7 @@ export const startHarness = async (
     h.url = (await h.app.listen()).url;
   };
 
+  await opts.seed?.(config.dataDir);
   await boot();
   const { code } = h.app.store.createPairingCode();
 

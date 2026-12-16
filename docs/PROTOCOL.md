@@ -236,18 +236,85 @@ three-way merged per section, or rejected and retried by the agent. The device
 only ever reads revisions, so it never sees a conflict; it just shows
 `latestRevision` (and may keep showing an older one the user is annotating).
 
-## 7. Errors
+## 7. Whole-plan review
 
-| HTTP | code                                                                                                        | when                                                                                     |
-| ---- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                                          | malformed body / ink is not JSON                                                         |
-| 401  | `unauthorized`, `invalid_pairing_code`                                                                      | missing/revoked token, bad code                                                          |
-| 403  | `project_not_allowed`, `https_required`                                                                     | project key not in allowlist; plain HTTP (Manual Cloud)                                  |
-| 404  | `not_found`                                                                                                 | unknown prompt/session/document/revision/section/route                                   |
-| 409  | `idempotency_conflict`, `page_project_conflict`                                                             | clientId reused for different content; bound page, different `projectKey`                |
-| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                                     | body > 24 MB, image > 10 MB, ink > 512 KB                                                |
-| 415  | `multipart_required`, `unsupported_image`                                                                   | not multipart / not a PNG                                                                |
-| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request`              | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object) |
-| 429  | `pairing_locked`                                                                                            | pairing brute-force lock                                                                 |
-| 500  | `internal`                                                                                                  | bug; retry later                                                                         |
-| 503  | `blob_store_unavailable`, `alarm_unavailable`, `render_unavailable`, `request_timeout`, `space_unavailable` | Manual Cloud only: a short outage; retry with the same `clientId`                        |
+A revision can also be read as one ordinary PDF in Supernote's own viewer. The
+user writes on any pages and sends them all at once; the agent gets them as one
+set and answers with one new revision.
+
+```
+GET  /v1/device/documents/{id}/revisions/{n | latest}/review[?refresh=1]
+     200 {"reviewFile": ReviewFile}
+GET  /v1/device/documents/{id}/revisions/{n}/review.pdf
+     200 application/pdf, ETag "<sha256>", X-Manual-SHA256: <sha256>
+GET  /v1/device/review-files/{sha256}
+     200 {"reviewFile": ReviewFile} | 404 not_found
+POST /v1/device/reviews                       JSON body        201 | 200 replay  {"review": Review}
+POST /v1/device/reviews/{id}/pages/{page}     multipart        202 | 200 replay  {"review": Review}
+POST /v1/device/reviews/{id}/submit           no body          200 {"review": Review, "replayed": bool}
+GET  /v1/device/reviews/{id}                                   200 {"review": Review}
+GET  /v1/device/reviews?documentId=doc_…                       200 {"reviews": [Review]}  newest first, at most 20
+
+ReviewFile = {"documentId", "sessionId", "title", "revision", "latestRevision", "createdAt",
+  "sha256", "byteLength", "pageCount", "pageWidth": 1404, "pageHeight": 1872,
+  "pages": [ReviewPage], "pdf": "/v1/device/documents/…/revisions/…/review.pdf"}
+
+ReviewPage = {"page", "sectionId", "sectionTitle", "sectionPage", "sectionPages",
+  "sourceTop", "sourceHeight", "pageTop"}   // 0-based; rows of the section PNG shown on this page
+
+POST /v1/device/reviews
+{"clientId",                         // [A-Za-z0-9_-]{8,64}, once per Send review gesture
+ "createdAt"?, "documentId", "revision", "fileSha256",
+ "pages": [{"page", "clientId"}],    // 1..200, unique pages and clientIds, inside pageCount
+ "unreadable"?: [{"page", "reason"}]} // marked pages left out; reason [a-z_]{1,40}
+
+Page upload: meta {"clientId", "page": {"width", "height"}}, image (PNG), ink? (JSON in the
+image's pixel space). The image and ink limits of section 3 apply.
+
+Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "expired",
+  "documentId", "sessionId", "revision", "fileSha256", "pageCount",
+  "expected", "received", "missing", "unreadable",
+  "prompts": [Prompt],               // [] until submitted, then one per page, in page order
+  "resolvedRevision": null | n,      // set when every prompt is resolved
+  "createdAt", "submittedAt": null | "…"}
+```
+
+- Every page of the PDF is 1404 x 1872 px (336.96 x 449.28 pt) and belongs to
+  exactly one section. Tall sections are cut at a white row found in the
+  rendered pixels; where there is none, the page is cut full and its last 48
+  rows are repeated on the next one. Continuation pages start with 40 px of
+  white. The PDF keeps an invisible text layer.
+- The server's page map decides the section of each page: the tablet never
+  names one. The file is identified by the SHA-256 of its bytes, never by name.
+- The same revision gives the same bytes. If the downloaded bytes do not match
+  `sha256` (renders lost and drawn again by a newer renderer), ask the `review`
+  route with `?refresh=1`: it records another file. Older files stay valid.
+- Every request may be repeated with the same ids: after a lost answer, a kill
+  or a server restart. A page already stored answers `200` from its row.
+- Until `submit` the review is invisible: no notes, no wake-up, no event. `submit`
+  needs every expected page and creates one `page` prompt per page
+  (`fileKind: "DOC"`), one wake-up and one `annotation.created` event for the
+  whole review. Repeating it changes nothing.
+- A review of an older revision is accepted, and its notes are stale.
+- An uploading review untouched for 7 days expires and its pages are deleted.
+  Beginning again with the same `clientId` and content reopens it with every
+  page missing. A submitted review never expires.
+- A review belongs to the device that began it: any other device gets `404`, a
+  revoked one `401`.
+
+## 8. Errors
+
+| HTTP | code                                                                                                             | when                                                                                                                               |
+| ---- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                                               | malformed body / ink is not JSON                                                                                                   |
+| 401  | `unauthorized`, `invalid_pairing_code`                                                                           | missing/revoked token, bad code                                                                                                    |
+| 403  | `project_not_allowed`, `https_required`                                                                          | project key not in allowlist; plain HTTP (Manual Cloud)                                                                            |
+| 404  | `not_found`                                                                                                      | unknown prompt/session/document/revision/section/route, review or review file of another device or workspace                       |
+| 409  | `idempotency_conflict`, `page_project_conflict`                                                                  | clientId reused for different content; bound page, different `projectKey`                                                          |
+| 409  | `review_file_unknown`, `review_incomplete`, `review_submitted`                                                   | hash is not a review PDF of that revision; submit before every page (`details.missing`); a page the submitted review does not have |
+| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                                          | body > 24 MB, image > 10 MB, ink > 512 KB                                                                                          |
+| 415  | `multipart_required`, `unsupported_image`                                                                        | not multipart / not a PNG                                                                                                          |
+| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request`, `invalid_review` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object)                                           |
+| 429  | `pairing_locked`                                                                                                 | pairing brute-force lock                                                                                                           |
+| 500  | `internal`                                                                                                       | bug; retry later                                                                                                                   |
+| 503  | `blob_store_unavailable`, `alarm_unavailable`, `render_unavailable`, `request_timeout`, `space_unavailable`      | Manual Cloud only: a short outage; retry with the same `clientId`                                                                  |

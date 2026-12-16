@@ -3,35 +3,25 @@
 // device routes (docs/PROTOCOL.md) and the MCP endpoint share one authentication model: a device
 // token for the tablet, an agent token for MCP clients. Agent-host credentials never reach here.
 
-import {
-  Clock,
-  Context,
-  Effect,
-  Layer,
-  Option,
-  Predicate,
-  Ref,
-  Result,
-  Schema,
-  Stream,
-} from "effect";
+import { Clock, Context, Effect, Layer, Option, Ref, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Blobs, uploadedImage, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
+import { Blobs, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
 import { Dispatcher } from "../core/dispatcher.ts";
-import { parseBody } from "../core/document.ts";
 import { AppError, attempt } from "../core/errors.ts";
-import { parseJson } from "../core/json.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { FileLinks, FILES_PATH } from "../files/links.ts";
+import { ReviewPdf } from "../files/reviewPdf.ts";
 import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
-import { pngInfo } from "../render/png.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
+import { sectionPng } from "../render/sectionImages.ts";
+import { expireReviews, reviewRoute } from "./reviews.ts";
+import { imagePart, inkPart, metaPart, requiredImage, uploadForm } from "./uploads.ts";
 import {
   bearerToken,
   emptyResponse,
@@ -39,10 +29,8 @@ import {
   failWith,
   jsonResponse,
   NOSNIFF,
-  readBody,
   readJson,
   releaseUnread,
-  unreadable,
 } from "./web.ts";
 
 const IMMUTABLE = "private, max-age=31536000, immutable";
@@ -79,94 +67,6 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
     return id.value;
   });
 
-const imagePart = (form: FormData, name: string) =>
-  Effect.gen(function* () {
-    const part = Option.fromNullOr(form.get(name));
-
-    if (Option.isNone(part)) return Option.none<UploadedImage>();
-
-    if (Predicate.isString(part.value)) {
-      return yield* failWith(422, "invalid_image", `"${name}" must be a file part`);
-    }
-
-    const file = part.value;
-
-    if (file.size > LIMITS.imageBytes) {
-      return yield* failWith(
-        413,
-        "image_too_large",
-        `"${name}" exceeds ${LIMITS.imageBytes} bytes`,
-      );
-    }
-
-    const buffer = yield* Effect.tryPromise({ try: () => file.arrayBuffer(), catch: unreadable });
-    const bytes = new Uint8Array(buffer);
-    const info = pngInfo(bytes);
-
-    if (Option.isNone(info)) {
-      return yield* failWith(415, "unsupported_image", `"${name}" must be a PNG image`);
-    }
-
-    return Option.some(uploadedImage({ bytes, ...info.value }));
-  });
-
-const inkPart = (form: FormData) =>
-  Effect.gen(function* () {
-    const part = Option.fromNullOr(form.get("ink"));
-
-    if (Option.isNone(part)) return Option.none<string>();
-
-    const value = part.value;
-
-    const text = Predicate.isString(value)
-      ? value
-      : yield* Effect.tryPromise({ try: () => value.text(), catch: unreadable });
-
-    if (new TextEncoder().encode(text).byteLength > LIMITS.inkBytes) {
-      return yield* failWith(413, "ink_too_large", `ink exceeds ${LIMITS.inkBytes} bytes`);
-    }
-
-    yield* parseJson(text);
-
-    return Option.some(text);
-  });
-
-const formOf = (request: Request, contentType: string) =>
-  Effect.gen(function* () {
-    const body = yield* readBody(request, LIMITS.uploadBytes);
-
-    return yield* Effect.tryPromise({
-      try: () => new Response(body, { headers: { "content-type": contentType } }).formData(),
-      catch: () =>
-        new AppError({
-          status: 400,
-          code: "invalid_multipart",
-          message: "Malformed multipart body",
-        }),
-    });
-  });
-
-const metaOf = (form: FormData) =>
-  Effect.gen(function* () {
-    const raw = Option.filter(Option.fromNullOr(form.get("meta")), Predicate.isString);
-
-    if (Option.isNone(raw)) {
-      return yield* failWith(
-        422,
-        "missing_meta",
-        'Multipart field "meta" (JSON string) is required',
-      );
-    }
-
-    const value = yield* parseJson(raw.value);
-
-    return yield* Schema.decodeUnknownEffect(PromptMeta)(value).pipe(
-      Effect.mapError(
-        (error) => new AppError({ status: 422, code: "invalid_meta", message: error.message }),
-      ),
-    );
-  });
-
 interface Services {
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
@@ -177,6 +77,7 @@ interface Services {
   readonly rasterizer: (typeof Rasterizer)["Service"];
   readonly config: (typeof ManualConfig)["Service"];
   readonly files: (typeof FileLinks)["Service"];
+  readonly reviewPdf: (typeof ReviewPdf)["Service"];
 }
 
 /** A note as it was uploaded. */
@@ -203,36 +104,17 @@ const storePrompt = ({ blobs, store }: Services, upload: PromptUpload) =>
 
 const createPrompt = (services: Services, request: Request, deviceId: string) =>
   Effect.gen(function* () {
-    const contentType = request.headers.get("content-type") ?? "";
-
-    if (!Str.startsWith("multipart/form-data")(Str.toLowerCase(contentType))) {
-      return yield* failWith(
-        415,
-        "multipart_required",
-        "Send multipart/form-data with fields meta, image[, page, ink]",
-      );
-    }
-
-    const form = yield* formOf(request, contentType);
-    const meta = yield* metaOf(form);
+    const form = yield* uploadForm(request, "meta, image[, page, ink]");
+    const meta = yield* metaPart(form, PromptMeta, "invalid_meta");
     const ink = yield* inkPart(form);
-    const image = yield* imagePart(form, "image");
-
-    if (Option.isNone(image)) {
-      return yield* failWith(
-        422,
-        "missing_image",
-        'Multipart field "image" (PNG file) is required',
-      );
-    }
-
+    const image = yield* requiredImage(form);
     const page = yield* imagePart(form, "page");
 
     const result = yield* storePrompt(services, {
       deviceId,
       meta,
       ink,
-      image: image.value,
+      image,
       page,
     });
 
@@ -258,79 +140,6 @@ const storedImage = ({ blobs }: Services, blob: StoredBlob) =>
       onSome: (bytes) => Effect.succeed(bytesResponse(bytes, blob.mime)),
     }),
   );
-
-/** The bytes of every stored image a section embeds, by annotation. */
-const embeddedImages = ({ blobs, store }: Services, body: string, sessionId: string) =>
-  Effect.gen(function* () {
-    const ids = Arr.filterMap(parseBody(body), (block) =>
-      block.type === "image" ? Result.succeed(block.annotationId) : Result.failVoid,
-    );
-
-    const images = yield* Effect.forEach(
-      Arr.dedupe(ids),
-      (id) =>
-        Effect.gen(function* () {
-          const row = yield* attempt(() =>
-            Option.fromUndefinedOr(store.annotationImage(id, sessionId)),
-          );
-
-          const bytes = yield* Effect.transposeOption(Option.map(row, blobs.load));
-
-          return [id, Option.flatten(bytes)] as const;
-        }),
-      { concurrency: 1 },
-    );
-
-    return new Map(images);
-  });
-
-const cacheRender = ({ blobs, store }: Services, target: SectionTarget, png: Uint8Array) =>
-  Option.match(pngInfo(png), {
-    onNone: () => Effect.void,
-    onSome: (info) =>
-      blobs.stage(uploadedImage({ bytes: png, ...info })).pipe(
-        Effect.flatMap((blob) => attempt(() => store.putRender(...target, blob))),
-        Effect.scoped,
-        // The render is already made: without its cache the next request draws it again.
-        Effect.catch((error) => Effect.logWarning("manual: render not cached", error)),
-      ),
-  });
-
-type SectionTarget = readonly [documentId: string, revision: number, sectionId: string];
-
-const sectionPng = (services: Services, target: SectionTarget) =>
-  Effect.gen(function* () {
-    const [documentId, revision, sectionId] = target;
-    const { blobs, store } = services;
-
-    const row = yield* attempt(() => Option.fromUndefinedOr(store.getRender(...target)));
-
-    const cached = yield* Effect.transposeOption(Option.map(row, blobs.load)).pipe(
-      Effect.map(Option.flatten),
-    );
-
-    if (Option.isSome(cached)) return bytesResponse(cached.value, "image/png");
-
-    const { doc, source } = yield* attempt(() => store.requireRevision(documentId, revision));
-    const section = Arr.findFirst(source.sections, (candidate) => candidate.id === sectionId);
-
-    if (Option.isNone(section)) return yield* failWith(404, "not_found", "Section not found");
-
-    const images = yield* embeddedImages(services, section.value.body, doc.session_id);
-
-    const png = yield* services.rasterizer.sectionPng({
-      docTitle: source.title,
-      documentId: doc.id,
-      revision,
-      section: section.value,
-      annotationImage: (id) =>
-        Option.fromUndefinedOr(images.get(id)).pipe(Option.flatten, Option.getOrNull),
-    });
-
-    yield* cacheRender(services, target, png);
-
-    return bytesResponse(png, "image/png");
-  });
 
 /** Brute-force guard for pairing: too many failures in a window revoke every outstanding code. */
 const makePairingGuard = Effect.gen(function* () {
@@ -579,7 +388,9 @@ const deviceReads = (services: Services, url: URL) => {
     [
       DeviceRoute.sectionPng,
       ([id = "", revision = "", section = ""]: ReadonlyArray<string>) =>
-        sectionPng(services, [id, Number(revision), section]),
+        Effect.map(sectionPng(services, [id, Number(revision), section]), (png) =>
+          bytesResponse(png, "image/png"),
+        ),
     ],
     [
       /^\/v1\/device\/documents$/u,
@@ -613,6 +424,10 @@ const device = (services: Services, request: Request, url: URL) =>
     if (url.pathname === "/v1/device/prompts" && request.method === "POST") {
       return yield* createPrompt(services, request, deviceId);
     }
+
+    const review = reviewRoute(services, request, url, deviceId);
+
+    if (Option.isSome(review)) return yield* review.value;
 
     if (request.method !== "GET") return yield* failWith(404, "not_found", "No such route");
 
@@ -650,9 +465,15 @@ export class ManualApi extends Context.Service<
       rasterizer: yield* Rasterizer,
       config: yield* ManualConfig,
       files: yield* FileLinks,
+      reviewPdf: yield* ReviewPdf,
     };
 
     const guard = yield* makePairingGuard;
+
+    // Reviews given up while nobody asked: without this, only a tablet's next request ends them.
+    yield* expireReviews(services).pipe(
+      Effect.catch((error) => Effect.logWarning("manual: reviews not expired", error)),
+    );
 
     const route = (request: Request) => {
       const url = new URL(request.url);

@@ -20,6 +20,7 @@ import {
   normalizePairingCode,
   sha256,
 } from "./ids.ts";
+import { reviewTables } from "./reviews.ts";
 
 const PAIRING_TTL_MS = 10 * 60_000;
 
@@ -85,7 +86,7 @@ interface SessionRow {
   updated_at: number;
 }
 
-interface PromptRow {
+export interface PromptRow {
   id: string;
   device_id: string;
   client_id: string;
@@ -103,6 +104,9 @@ interface PromptRow {
   resolved_revision: number | null;
   device_created_at: string | null;
   created_at: number;
+  /** The whole-plan review this is a page of, and the page's index in the PDF. */
+  review_id: string | SqlNull;
+  review_page: number | SqlNull;
 }
 
 /** The images of an annotation, by blob id. */
@@ -755,6 +759,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId,
     );
 
+  const reviews = reviewTables(db, now, {
+    requireRevision,
+    putBlob,
+    promptView,
+    scheduleWake,
+    unreadCount: (sessionId) => unreadCount(sessionId),
+  });
+
   // ---------------------------------------------------------------- agent side
 
   const annotationView = (p: PromptRow) => {
@@ -793,7 +805,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           ? JSON.parse(p.ink_json)
           : { omitted: true, bytes: p.ink_json.length };
 
-    return {
+    const view = {
       id: p.id,
       kind: p.kind,
       status: p.status,
@@ -808,6 +820,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       hasPageImage: p.page_blob_id !== null,
       resolvedRevision: p.resolved_revision,
     };
+
+    return Option.match(reviews.pageOf(p), {
+      onNone: () => view,
+      onSome: (review) => ({ ...view, review }),
+    });
   };
 
   /**
@@ -845,7 +862,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
       const found = db.all<PromptRow>(
-        `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
+        // The pages of a review have one time: they stay together, in page order.
+        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), review_page, rowid LIMIT ?`,
         ...params,
         q.limit,
       );
@@ -1017,6 +1035,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
               "Pass sessionId, or threadId + projectKey to publish from an agent thread",
             );
 
+      const resolves = reviews.expandResolves(session.id, input.resolves);
       const id = newId("doc");
       const t = now();
       db.run(
@@ -1030,10 +1049,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       insertRevision(id, 1, source, {
         base: null,
         note: input.note,
-        resolves: input.resolves,
+        resolves,
         merged: false,
       });
-      applyResolves(session.id, input.resolves, id, 1);
+      applyResolves(session.id, resolves, id, 1);
 
       recordEvent(db, t, {
         name: "document.updated",
@@ -1044,7 +1063,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           sessionId: session.id,
           revision: 1,
           sectionCount: source.sections.length,
-          resolvedCount: input.resolves.length,
+          resolvedCount: resolves.length,
           merged: false,
           updatedByCredentialId: input.actorId ?? input.binding?.agentId ?? null,
         },
@@ -1113,13 +1132,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         merged = true;
       }
 
+      const resolves = reviews.expandResolves(doc.session_id, input.resolves);
       const revision = doc.latest_revision + 1;
       const ts = now();
 
       insertRevision(doc.id, revision, next, {
         base: input.baseRevision,
         note: input.note,
-        resolves: input.resolves,
+        resolves,
         merged,
       });
       db.run(
@@ -1129,7 +1149,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ts,
         doc.id,
       );
-      applyResolves(doc.session_id, input.resolves, doc.id, revision);
+      applyResolves(doc.session_id, resolves, doc.id, revision);
 
       recordEvent(db, ts, {
         name: "document.updated",
@@ -1140,7 +1160,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           sessionId: doc.session_id,
           revision,
           sectionCount: next.sections.length,
-          resolvedCount: input.resolves.length,
+          resolvedCount: resolves.length,
           merged,
           updatedByCredentialId: input.actorId ?? null,
         },
@@ -1542,6 +1562,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     getRender,
     putRender,
     annotationImage,
+    reviews,
     agentAnnotations,
     markSeen,
     getBlob,

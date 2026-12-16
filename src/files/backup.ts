@@ -28,6 +28,14 @@ import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
 import {
+  checkReviews,
+  insertReview,
+  ReviewOfPrompt,
+  ReviewRecord,
+  reviewRecords,
+  REVIEWS_PATH,
+} from "./reviewBackup.ts";
+import {
   streamZip,
   zipEntriesStream,
   type ZipReadEntry,
@@ -86,6 +94,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 const isAllowedBackupPath = (path: string): boolean =>
   path === "manifest.json" ||
+  path === REVIEWS_PATH ||
   Arr.contains(DATA_PATHS, path) ||
   INK_PATH.test(path) ||
   BLOB_PATH.test(path);
@@ -117,6 +126,7 @@ const BackupCountsSchema = Schema.Struct({
   prompts: NonNegInt,
   blobs: NonNegInt,
   ink: NonNegInt,
+  reviews: Schema.optionalKey(NonNegInt),
 });
 
 const BackupManifestSchema = Schema.Struct({
@@ -194,6 +204,7 @@ const PromptRecordSchema = Schema.Struct({
   created_at: Schema.Finite,
   seen_at: Schema.NullOr(Schema.Finite),
   resolved_at: Schema.NullOr(Schema.Finite),
+  ...ReviewOfPrompt.fields,
 });
 
 const BlobRecordSchema = Schema.Struct({
@@ -271,6 +282,8 @@ export const isWorkspaceEmpty = (db: Db): boolean => {
 
   if (countOf(db, "SELECT count(*) AS n FROM page_bindings") > 0) return false;
 
+  if (countOf(db, "SELECT count(*) AS n FROM reviews") > 0) return false;
+
   const sample = untouchedSampleIds(db);
   const totalDocs = countOf(db, "SELECT count(*) AS n FROM documents");
   const totalSessions = countOf(db, "SELECT count(*) AS n FROM sessions");
@@ -287,6 +300,7 @@ const clearUntouchedSample = (db: Db): void => {
       docId,
     );
 
+    db.run("DELETE FROM review_files WHERE document_id = ?", docId);
     db.run("DELETE FROM renders WHERE document_id = ?", docId);
     db.run("DELETE FROM revisions WHERE document_id = ?", docId);
     db.run("DELETE FROM documents WHERE id = ?", docId);
@@ -343,6 +357,8 @@ interface RawPromptExportRow {
   readonly created_at: number;
   readonly seen_at: number | SqlNull;
   readonly resolved_at: number | SqlNull;
+  readonly review_id: string | SqlNull;
+  readonly review_page: number | SqlNull;
 }
 
 const querySessionPage = (db: Db, offset: number): ReadonlyArray<SessionRecord> =>
@@ -385,8 +401,9 @@ const queryPromptPage = (db: Db, offset: number): ReadonlyArray<PromptRecord> =>
     db.all<RawPromptExportRow>(
       `SELECT id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
               meta_json, CASE WHEN ink_json IS NOT NULL THEN 1 ELSE 0 END AS has_ink,
-              image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at
-         FROM prompts ORDER BY created_at, id LIMIT ? OFFSET ?`,
+              image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at,
+              review_id, review_page
+         FROM prompts ORDER BY created_at, rowid LIMIT ? OFFSET ?`,
       PAGE_SIZE,
       offset,
     ),
@@ -695,6 +712,7 @@ export class WorkspaceBackup extends Context.Service<
         prompts: countOf(db, "SELECT count(*) AS n FROM prompts"),
         blobs: blobRows.length,
         ink: countOf(db, "SELECT count(*) AS n FROM prompts WHERE ink_json IS NOT NULL"),
+        reviews: countOf(db, "SELECT count(*) AS n FROM reviews WHERE state = 'submitted'"),
       };
 
       return {
@@ -719,6 +737,7 @@ export class WorkspaceBackup extends Context.Service<
           measureNdjson("data/renders.ndjson", (offset) => queryRenderPage(db, offset)),
           measureNdjson("data/prompts.ndjson", (offset) => queryPromptPage(db, offset)),
           measureNdjson("data/blobs.ndjson", (offset) => queryBlobMetaPage(offset)),
+          measureNdjson(REVIEWS_PATH, (offset) => reviewRecords(db, offset, PAGE_SIZE)),
         ] as const;
 
         const inkIds = db.all<{ id: string }>(
@@ -765,6 +784,7 @@ export class WorkspaceBackup extends Context.Service<
           prompts: tables[5].rows,
           blobs: tables[6].rows,
           ink: inkEntries.length,
+          reviews: tables[7].rows,
         };
 
         const manifestEntries = [
@@ -825,6 +845,11 @@ export class WorkspaceBackup extends Context.Service<
           path: "data/blobs.ndjson",
           stream: ndjsonStream((offset) => queryBlobMetaPage(offset)),
           known: { size: metadata.tables[6].bytes, crc32: metadata.tables[6].crc32 },
+        },
+        {
+          path: REVIEWS_PATH,
+          stream: ndjsonStream((offset) => reviewRecords(db, offset, PAGE_SIZE)),
+          known: { size: metadata.tables[7].bytes, crc32: metadata.tables[7].crc32 },
         },
       ];
 
@@ -945,6 +970,7 @@ export class WorkspaceBackup extends Context.Service<
           readonly revisions: ReadonlyArray<RevisionRecord>;
           readonly renders: ReadonlyArray<RenderRecord>;
           readonly prompts: ReadonlyArray<PromptRecord>;
+          readonly reviews: ReadonlyArray<ReviewRecord>;
           readonly blobRecords: ReadonlyArray<BlobRecord>;
         }>({
           manifest: Option.none(),
@@ -955,6 +981,7 @@ export class WorkspaceBackup extends Context.Service<
           revisions: [],
           renders: [],
           prompts: [],
+          reviews: [],
           blobRecords: [],
         });
 
@@ -1190,6 +1217,14 @@ export class WorkspaceBackup extends Context.Service<
                 return;
               }
 
+              case REVIEWS_PATH: {
+                const parsed = yield* parseNdjson(entry.bytes, entry.path, ReviewRecord);
+
+                yield* Ref.update(stateRef, (current) => ({ ...current, reviews: parsed }));
+
+                return;
+              }
+
               default:
                 return yield* restoreError(
                   "unexpected_archive_entry",
@@ -1212,6 +1247,7 @@ export class WorkspaceBackup extends Context.Service<
           revisions,
           renders,
           prompts,
+          reviews,
           blobRecords,
         } = yield* Ref.get(stateRef);
 
@@ -1262,7 +1298,8 @@ export class WorkspaceBackup extends Context.Service<
           counts.renders !== renders.length ||
           counts.prompts !== prompts.length ||
           counts.blobs !== blobRecords.length ||
-          counts.ink !== stagedInkIds.size
+          counts.ink !== stagedInkIds.size ||
+          (counts.reviews ?? 0) !== reviews.length
         ) {
           return yield* restoreError(
             "count_mismatch",
@@ -1379,6 +1416,8 @@ export class WorkspaceBackup extends Context.Service<
             );
           }
         }
+
+        yield* checkReviews(reviews, prompts, revisionKeys);
 
         const promptIds = new Set<string>();
         const expectedInkIds = new Set<string>();
@@ -1543,6 +1582,8 @@ export class WorkspaceBackup extends Context.Service<
               );
             }
 
+            for (const row of reviews) insertReview(db, row);
+
             for (const row of prompts) {
               const inkRow = row.has_ink
                 ? db.get<{ ink_json: string }>(
@@ -1554,8 +1595,9 @@ export class WorkspaceBackup extends Context.Service<
 
               db.run(
                 `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
-                   meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                   meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at,
+                   review_id, review_page)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 row.id,
                 row.device_id,
                 row.client_id,
@@ -1575,6 +1617,8 @@ export class WorkspaceBackup extends Context.Service<
                 row.created_at,
                 row.seen_at,
                 row.resolved_at,
+                row.review_id ?? null,
+                row.review_page ?? null,
               );
             }
 
