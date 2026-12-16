@@ -6,6 +6,8 @@ import { Effect, FileSystem, Order, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { canonicalJson, sha256 } from "../src/core/ids.ts";
+import { streamZip, type ZipWriteEntry } from "../src/files/zip.ts";
 import {
   announcement,
   FileAnswer,
@@ -187,6 +189,66 @@ const restore = (h: Harness, zip: Uint8Array) =>
     return response.status;
   });
 
+const Manifest = Schema.Struct({
+  format: Schema.String,
+  version: Schema.Int,
+  createdAt: Schema.String,
+  counts: Schema.Record(Schema.String, Schema.Unknown),
+  entries: Schema.Array(
+    Schema.Struct({ path: Schema.String, sha256: Schema.String, bytes: Schema.Int }),
+  ),
+});
+
+/** Rebuilds a backup ZIP with `replace` entries swapped and `manifest.json` updated to match. */
+const rewriteBackup = (
+  zip: Uint8Array,
+  replace: Readonly<Record<string, Uint8Array>>,
+  countPatch: Readonly<Record<string, number>> = {},
+) =>
+  Effect.gen(function* () {
+    const decoded = readZipIndependent(zip);
+    const manifestBytes = decoded.get("manifest.json")?.bytes ?? new Uint8Array();
+    const manifestText = new TextDecoder().decode(manifestBytes);
+
+    const manifest = yield* Schema.decodeEffect(Schema.fromJsonString(Manifest))(manifestText);
+
+    const nextEntries: Array<ZipWriteEntry> = [];
+    const manifestEntries: Array<{ path: string; sha256: string; bytes: number }> = [];
+
+    for (const [path, entry] of decoded) {
+      if (path === "manifest.json") continue;
+
+      const bytes = replace[path] ?? entry.bytes;
+
+      nextEntries.push({ path, bytes });
+      manifestEntries.push({ path, sha256: sha256(bytes), bytes: bytes.byteLength });
+    }
+
+    const updatedManifest = new TextEncoder().encode(
+      canonicalJson({
+        ...manifest,
+        counts: { ...manifest.counts, ...countPatch },
+        entries: manifestEntries,
+      }),
+    );
+
+    const allEntries: ReadonlyArray<ZipWriteEntry> = [
+      { path: "manifest.json", bytes: updatedManifest },
+      ...nextEntries,
+    ];
+
+    const stream = streamZip(
+      new ReadableStream<ZipWriteEntry>({
+        start: (controller) => {
+          for (const item of allEntries) controller.enqueue(item);
+          controller.close();
+        },
+      }),
+    );
+
+    return yield* Effect.promise(() => new Response(stream).bytes());
+  });
+
 describe("reviews across versions of Manual", () => {
   it("opens a version 7 database, keeps its notes, and reviews its plan", () =>
     run(
@@ -312,6 +374,148 @@ describe("reviews across versions of Manual", () => {
           V7_OPEN,
         );
         assert.deepEqual(notes.reviews, []);
+      }),
+    ));
+
+  it("rejects tampered review backups with duplicate expected pages, mismatched page maps, or foreign prompt ownership", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started();
+        const tablet = reviewRoutes(overHttp(source.url, source.deviceToken));
+
+        const docA = yield* called(
+          source,
+          "manual_publish",
+          {
+            projectKey: "locus",
+            title: "Plan A",
+            sections: [
+              { id: "s0", title: "Zero", body: "Page zero." },
+              { id: "s1", title: "One", body: "Page one." },
+            ],
+          },
+          Published,
+        );
+
+        const fileA = yield* Effect.flatMap(tablet.file(docA.documentId, "latest"), (answer) =>
+          parsed(answer, FileAnswer),
+        ).pipe(Effect.map(({ reviewFile }) => reviewFile));
+
+        const docB = yield* called(
+          source,
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Plan B",
+            sections: [{ id: "b0", title: "B Zero", body: "Body B." }],
+          },
+          Published,
+        );
+
+        const { review } = yield* Effect.flatMap(
+          tablet.begin(announcement(fileA, "tamper-rvw", [0, 1])),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* Effect.forEach(
+          [0, 1],
+          (page) =>
+            tablet.upload(review.id, page, {
+              clientId: `tamper-rvw-p${page}`,
+              image: marked(page),
+            }),
+          ONE,
+        );
+
+        yield* Effect.flatMap(tablet.submit(review.id), (answer) => parsed(answer, SubmitAnswer));
+
+        const zip = yield* backupOf(source);
+        const entries = readZipIndependent(zip);
+
+        const JsonRow = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
+
+        const parseNdjson = (path: string) =>
+          Effect.forEach(
+            Arr.filter(
+              Str.split("\n")(new TextDecoder().decode(entries.get(path)?.bytes)),
+              Str.isNonEmpty,
+            ),
+            (line) => Schema.decodeEffect(JsonRow)(line),
+            ONE,
+          );
+
+        const toNdjson = (rows: ReadonlyArray<Readonly<Record<string, Schema.Json>>>) =>
+          new TextEncoder().encode(
+            `${Arr.join(
+              Arr.map(rows, (row) => canonicalJson(row)),
+              "\n",
+            )}\n`,
+          );
+
+        const reviewRows = yield* parseNdjson("data/reviews.ndjson");
+        const promptRows = yield* parseNdjson("data/prompts.ndjson");
+        const [reviewRow] = reviewRows;
+
+        assert.ok(reviewRow !== undefined);
+        assert.equal(promptRows.length, 2);
+
+        // Case 1: duplicate expected pages [0, 0] with mapped pages [0, 1] and only page-0 prompt.
+        const dupExpectedZip = yield* rewriteBackup(
+          zip,
+          {
+            "data/reviews.ndjson": toNdjson([
+              {
+                ...reviewRow,
+                expected_json: canonicalJson([
+                  { page: 0, clientId: "tamper-rvw-p0" },
+                  { page: 0, clientId: "tamper-rvw-p1" },
+                ]),
+              },
+            ]),
+            "data/prompts.ndjson": toNdjson(
+              Arr.filter(promptRows, (row) => row["review_page"] === 0),
+            ),
+          },
+          { prompts: 1 },
+        );
+
+        const target1 = yield* started();
+        const status1 = yield* restore(target1, dupExpectedZip);
+
+        assert.equal(status1, 422);
+
+        // Case 2: prompt belonging to document B inside a review of document A (same session).
+        const wrongDocPromptZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, document_id: docB.documentId } : row,
+            ),
+          ),
+        });
+
+        const target2 = yield* started();
+        const status2 = yield* restore(target2, wrongDocPromptZip);
+
+        assert.equal(status2, 422);
+
+        // Case 3: mapped pages [0, 0] do not match expected pages [0, 1].
+        const firstMapped = fileA.pages[0];
+
+        assert.ok(firstMapped !== undefined);
+
+        const dupMappedZip = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson([
+            {
+              ...reviewRow,
+              pages_map_json: canonicalJson([firstMapped, firstMapped]),
+            },
+          ]),
+        });
+
+        const target3 = yield* started();
+        const status3 = yield* restore(target3, dupMappedZip);
+
+        assert.equal(status3, 422);
       }),
     ));
 });

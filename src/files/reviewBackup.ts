@@ -5,7 +5,7 @@
 import { Effect, Schema } from "effect";
 import * as Arr from "effect/Array";
 
-import type { Db } from "../core/db.ts";
+import type { Db, SqlNull } from "../core/db.ts";
 import { AppError } from "../core/errors.ts";
 import { ReviewPageSchema } from "../protocol/device.ts";
 
@@ -46,6 +46,7 @@ export type ReviewRecord = typeof ReviewRecord.Type;
 interface ReviewedPrompt extends Schema.Schema.Type<typeof ReviewOfPrompt> {
   readonly id: string;
   readonly session_id: string;
+  readonly document_id: string | SqlNull;
 }
 
 /** One batch of the records to back up, always in the same order. */
@@ -83,11 +84,25 @@ const pagesOf = (row: ReviewRecord) =>
 
     const expected = Arr.map(json.expected_json, ({ page }) => page);
     const mapped = Arr.map(json.pages_map_json, ({ page }) => page);
+    const expectedSet = new Set(expected);
+    const mappedSet = new Set(mapped);
 
     if (expected.length === 0) return yield* invalid(`Review ${row.id} has no pages`);
 
-    if (expected.length !== mapped.length || Arr.difference(expected, mapped).length > 0) {
+    if (expectedSet.size !== expected.length) {
+      return yield* invalid(`Review ${row.id} lists duplicate expected pages`);
+    }
+
+    if (
+      mappedSet.size !== mapped.length ||
+      mappedSet.size !== expectedSet.size ||
+      Arr.some(expected, (page) => !mappedSet.has(page))
+    ) {
       return yield* invalid(`Review ${row.id} maps other pages than it expects`);
+    }
+
+    if (Arr.some(expected, (page) => page >= row.page_count)) {
+      return yield* invalid(`Review ${row.id} names a page outside page_count`);
     }
 
     return expected;
@@ -95,11 +110,14 @@ const pagesOf = (row: ReviewRecord) =>
 
 /**
  * Validates restored reviews one row at a time: each is of a revision in the backup, and has
- * exactly one annotation for each of its pages, in its own session.
+ * exactly one annotation for each of its pages, in its own document and session.
  */
 export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
   /** The pages no annotation was seen for yet, by review. */
-  const waiting = new Map<string, { readonly session: string; readonly pages: Set<number> }>();
+  const waiting = new Map<
+    string,
+    { readonly session: string; readonly document: string; readonly pages: Set<number> }
+  >();
 
   const addReview = (row: ReviewRecord) =>
     Effect.gen(function* () {
@@ -111,7 +129,11 @@ export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
 
       const expected = yield* pagesOf(row);
 
-      waiting.set(row.id, { session: row.session_id, pages: new Set(expected) });
+      waiting.set(row.id, {
+        session: row.session_id,
+        document: row.document_id,
+        pages: new Set(expected),
+      });
     });
 
   const checkPrompt = (row: ReviewedPrompt) => {
@@ -122,7 +144,12 @@ export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
 
     const review = waiting.get(reviewId ?? "");
 
-    if (review?.session !== row.session_id || !review.pages.delete(page ?? -1)) {
+    if (
+      review === undefined ||
+      review.session !== row.session_id ||
+      review.document !== row.document_id ||
+      !review.pages.delete(page ?? -1)
+    ) {
       return Effect.fail(invalid(`Prompt ${row.id} is not a page its review still needs`));
     }
 
