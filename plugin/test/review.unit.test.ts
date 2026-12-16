@@ -1189,6 +1189,40 @@ public class ReviewNativeCheck {
         if (f.getName().contains(".tmp")) throw new AssertionError("Leftover temp file: " + f.getName());
       }
 
+      // 8d. Stale .manual_dl_*.tmp files (>1h) are cleaned when a new download starts,
+      // while fresh temp files, unrelated files, and symlinks are never touched
+      long twoHoursAgo = System.currentTimeMillis() - (2L * 60L * 60L * 1000L);
+      File staleTmp = new File(docDir, ".manual_dl_111_1.tmp");
+      Files.write(staleTmp.toPath(), "stale".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(staleTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+
+      File freshTmp = new File(docDir, ".manual_dl_222_2.tmp");
+      Files.write(freshTmp.toPath(), "in-progress".getBytes(StandardCharsets.UTF_8));
+
+      File unrelatedTmp = new File(docDir, ".other_app.tmp");
+      Files.write(unrelatedTmp.toPath(), "keep-me".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(unrelatedTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+
+      Files.setLastModifiedTime(outsideFile.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+      File symlinkTmp = new File(docDir, ".manual_dl_333_3.tmp");
+      Files.createSymbolicLink(symlinkTmp.toPath(), outsideFile.toPath());
+
+      File afterCleanup = new File(docDir, "after-cleanup.pdf");
+      ManualHttpClient.downloadPdfToPublic(
+        pinnedOrigin + "/pdf/ok", pinnedOrigin, "tok_123", hr.sha256, validPdf.length, afterCleanup, 5000, loopbackFactory
+      );
+
+      if (staleTmp.exists()) throw new AssertionError("Stale .manual_dl_*.tmp must be deleted on new download");
+      if (!freshTmp.exists()) throw new AssertionError("Fresh .manual_dl_*.tmp must not be deleted");
+      if (!unrelatedTmp.exists()) throw new AssertionError("Unrelated .tmp file must not be deleted");
+      if (!Files.exists(symlinkTmp.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Symlink temp file must not be deleted or followed");
+      }
+      if (!outsideFile.exists()) throw new AssertionError("Symlink target outside Document/Manual must stay intact");
+      freshTmp.delete();
+      unrelatedTmp.delete();
+      symlinkTmp.delete();
+
       // 9. Bodyless POST /submit sends 0 bytes and says so
       ManualHttpClient.HttpResult submitRes = ManualHttpClient.requestJson(
         "POST", pinnedOrigin + "/v1/device/reviews/rvw_1/submit", pinnedOrigin, "tok_123", null, 5000, loopbackFactory
