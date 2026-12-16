@@ -229,10 +229,10 @@ export function SettingsView({
           },
           {
             key: PERM_FILE_WRITE,
-            title: "Write dedicated notes (FILE:WRITE)",
+            title: "Save plan PDFs and notes (FILE:WRITE)",
             status: permissions.fileWrite,
             rationale:
-              "Needed to create new annotatable sheets in Note/Manual without touching your originals.",
+              "Needed to save plan PDFs and create notes you can write on without changing your originals.",
           },
         ].map((item) => (
           <View key={item.key} style={styles.permRow}>
@@ -240,12 +240,14 @@ export function SettingsView({
               <Text style={sharedStyles.bodyText}>{item.title}</Text>
               <Text style={sharedStyles.mutedText}>{permLabel(item.status)}</Text>
             </View>
-            <Pressable
-              style={sharedStyles.secondaryBtn}
-              onPress={() => handleRequestPermission(item.key, item.rationale)}
-            >
-              <Text style={sharedStyles.secondaryBtnText}>Request</Text>
-            </Pressable>
+            {item.status === 0 ? (
+              <Pressable
+                style={sharedStyles.secondaryBtn}
+                onPress={() => handleRequestPermission(item.key, item.rationale)}
+              >
+                <Text style={sharedStyles.secondaryBtnText}>Request</Text>
+              </Pressable>
+            ) : null}
           </View>
         ))}
       </View>
