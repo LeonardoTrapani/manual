@@ -145,8 +145,7 @@ export function PlansView({
         <View style={styles.intro}>
           <Text style={sharedStyles.sectionTitle}>Review a plan</Text>
           <Text style={sharedStyles.bodyText}>
-            Write on any pages in the PDF. Tap Send review in the Supernote toolbar when you’re
-            done.
+            Write on any pages in the PDF. Tap Plugins › Send review when you’re done.
           </Text>
         </View>
       )}
