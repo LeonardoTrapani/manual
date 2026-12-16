@@ -503,3 +503,81 @@ export const preparePngForPdf = (bytes: Uint8Array): Promise<PdfImageData> => {
     }));
   });
 };
+
+const decodedLuminance = (
+  decoded: ReturnType<typeof decodeToColorAndAlpha>,
+  pixelIndex: number,
+): number => {
+  const raw =
+    decoded.channels === 1
+      ? (decoded.color[pixelIndex] ?? 255)
+      : ((decoded.color[pixelIndex * 3] ?? 255) +
+          (decoded.color[pixelIndex * 3 + 1] ?? 255) +
+          (decoded.color[pixelIndex * 3 + 2] ?? 255)) /
+        3;
+
+  if (!decoded.hasTransparency) return raw;
+
+  const alpha = (decoded.alpha[pixelIndex] ?? 255) / 255;
+
+  return raw * alpha + 255 * (1 - alpha);
+};
+
+const decodePngPixels = (bytes: Uint8Array) => {
+  const parsed = parsePngChunks(bytes);
+  const maxRawBytes = parsed.width * parsed.height * 8 + parsed.height * 2 + 1024;
+
+  return decompressBytes(parsed.idat, "deflate", maxRawBytes).then((raw) => ({
+    width: parsed.width,
+    height: parsed.height,
+    pixels: decodeToColorAndAlpha(parsed, raw),
+  }));
+};
+
+/**
+ * Verifies that a full-page capture (`capturePng`) actually contains the rendered section's dark
+ * printed pixels (`basePng`) underneath, rather than being a blank ink-only canvas or a different
+ * page. Samples every second pixel and requires >= 85% of dark base pixels to stay dark within
+ * a 1-pixel radius in the capture.
+ */
+export const pngContainsBaseContent = (
+  basePng: Uint8Array,
+  capturePng: Uint8Array,
+): Promise<boolean> =>
+  Promise.all([decodePngPixels(basePng), decodePngPixels(capturePng)])
+    .then(([base, capture]) => {
+      if (capture.width !== base.width || capture.height < base.height) return false;
+
+      let darkBase = 0;
+      let darkMatched = 0;
+
+      for (let y = 0; y < base.height; y += 2) {
+        for (let x = 0; x < base.width; x += 2) {
+          if (decodedLuminance(base.pixels, y * base.width + x) >= 128) continue;
+
+          darkBase += 1;
+          let matched = false;
+
+          for (let dy = -1; dy <= 1 && !matched; dy += 1) {
+            const cy = y + dy;
+
+            if (cy < 0 || cy >= capture.height) continue;
+
+            for (let dx = -1; dx <= 1 && !matched; dx += 1) {
+              const cx = x + dx;
+
+              if (cx < 0 || cx >= capture.width) continue;
+
+              if (decodedLuminance(capture.pixels, cy * capture.width + cx) < 200) {
+                matched = true;
+              }
+            }
+          }
+
+          if (matched) darkMatched += 1;
+        }
+      }
+
+      return darkBase === 0 || darkMatched / darkBase >= 0.85;
+    })
+    .catch(() => false);

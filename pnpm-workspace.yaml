@@ -42,6 +42,8 @@ catalog:
   oxlint-plugin-effect: 0.32.4
   # Independent PDF parser for tests (metadata, Unicode text extraction, lossless image decoding).
   pdfjs-dist: 6.5.438
+  # Headless Chromium browser tests against real workerd pages (matches cached chromium-1248).
+  playwright-core: 1.64.0
   # Matches plugin/package.json (React 19.0.0) for the headless simulator renderer.
   react: 19.0.0
   react-test-renderer: 19.0.0

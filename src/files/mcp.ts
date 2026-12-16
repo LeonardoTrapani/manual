@@ -10,6 +10,7 @@ import {
   BACKUP_FORMAT,
   BACKUP_VERSION,
   DEFAULT_RESTORE_LIMITS,
+  HOSTED_RESTORE_UPLOAD_BYTES,
   WorkspaceBackup,
 } from "./backup.ts";
 import { DocumentExporter } from "./export.ts";
@@ -42,7 +43,7 @@ export const FILE_TOOLS = [
     name: "manual_backup",
     title: "Back up the whole workspace",
     description:
-      "Returns a short-lived download link for a streaming ZIP backup of the whole workspace (sessions, documents, all revisions, section PNGs, notes, statuses, ids, original ink JSON byte for byte, and a versioned SHA-256 manifest). Never includes credentials, tokens, pairing codes, recovery keys or event secrets.",
+      "Returns a short-lived download link for a streaming ZIP backup of the whole workspace (sessions, documents, all revisions, section PNGs, notes, statuses, ids, original ink JSON byte for byte, and a versioned SHA-256 manifest). Never includes credentials, passkeys, recovery keys, OAuth grants/tokens, pairing codes, or event secrets. Warns if the estimated archive exceeds the 100 MB single-request upload limit of manual_restore on hosted Manual Cloud.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -54,7 +55,7 @@ export const FILE_TOOLS = [
     name: "manual_restore",
     title: "Restore a workspace from backup",
     description:
-      "Returns a one-time upload link (PUT/POST) to restore a workspace backup ZIP into an empty workspace (an untouched sample document does not count). Everything in the archive (manifest version, SHA-256 digests, sizes, counts, path names, schemas and references) is validated before anything becomes visible; a failed or interrupted upload leaves the workspace empty and reusable.",
+      "Returns a one-time upload link (PUT/POST, up to 100 MB per request on hosted Manual Cloud / Cloudflare Free & Pro) to restore a workspace backup ZIP into an empty workspace (an untouched sample document does not count). Everything in the archive (manifest version, SHA-256 digests, sizes, counts, path names, schemas and references) is validated before anything becomes visible; a failed or interrupted upload leaves the workspace empty and reusable. Never modifies the workspace's sign-in or credentials.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -204,7 +205,14 @@ export class FileTools extends Context.Service<
       const filename = "manual-workspace-backup.zip";
       const link = yield* links.issue(agentId, baseUrl, { kind: "backup", filename });
 
-      return yield* jsonToolResult({
+      const exceedsRestoreUploadLimit = summary.estimatedBytes > HOSTED_RESTORE_UPLOAD_BYTES;
+      const estimatedMb = (summary.estimatedBytes / 1_000_000).toFixed(1);
+
+      const restoreWarning = exceedsRestoreUploadLimit
+        ? `Estimated backup size (~${estimatedMb} MB) exceeds the 100 MB single-request upload limit for manual_restore on hosted Manual Cloud (Cloudflare Free and Pro plans reject larger request bodies with HTTP 413 before reaching the Worker). Download and keep this backup safely, but manual_restore on hosted Manual Cloud will refuse archives above 100 MB.`
+        : undefined;
+
+      const basePayload = {
         format: summary.format,
         version: summary.version,
         expiresAt: link.expiresAt,
@@ -212,13 +220,20 @@ export class FileTools extends Context.Service<
         blobBytes: summary.blobBytes,
         inkBytes: summary.inkBytes,
         estimatedBytes: summary.estimatedBytes,
+        restoreUploadLimitBytes: HOSTED_RESTORE_UPLOAD_BYTES,
+        exceedsRestoreUploadLimit,
         file: {
           url: link.url,
           filename,
           contentType: "application/zip",
-          description: `Streaming workspace backup ZIP (${summary.counts.documents} document(s), ${summary.counts.revisions} revision(s), ${summary.counts.prompts} note(s), ${summary.counts.blobs} PNG blob(s); excludes credentials, tokens, pairing codes, recovery keys and event secrets)`,
+          description: `Streaming workspace backup ZIP (${summary.counts.documents} document(s), ${summary.counts.revisions} revision(s), ${summary.counts.prompts} note(s), ${summary.counts.blobs} PNG blob(s); excludes credentials, passkeys, recovery keys, OAuth grants/tokens, pairing codes and event secrets)`,
         },
-      });
+      };
+
+      const payload =
+        restoreWarning === undefined ? basePayload : { ...basePayload, restoreWarning };
+
+      return yield* jsonToolResult(payload);
     });
 
     const runRestore = Effect.fn("FileTools.restore")(function* (
@@ -251,7 +266,7 @@ export class FileTools extends Context.Service<
           contentType: "application/zip",
           maxBytes: DEFAULT_RESTORE_LIMITS.maxCompressedBytes,
           description:
-            "One-time upload link (PUT or POST) for a workspace backup ZIP; accepted only while this workspace remains empty",
+            "One-time upload link (PUT or POST, up to 100 MB on hosted Manual Cloud / Cloudflare Free & Pro) for a workspace backup ZIP; accepted only while this workspace remains empty",
         },
       });
     });

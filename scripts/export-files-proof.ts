@@ -2,8 +2,10 @@
 //   - output/clean.pdf
 //   - output/annotated.pdf
 //   - output/document-archive.zip
-// Uses synthetic data against a throwaway local Manual instance and verifies every output with
-// independent PDF (pdfjs-dist) and ZIP (node:zlib) readers.
+// Uses the real 12-section `longplan` document (`test/fixtures/longplan/v1.json`, `v2.json`) and
+// real marked Nomad pages (`marked/02.png`, `marked/06.png`, `marked/11.png`), including two notes
+// on section 06 (`stop`), and verifies every output with independent PDF (pdfjs-dist) and ZIP
+// (node:zlib) readers.
 
 import assert from "node:assert/strict";
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
@@ -13,15 +15,41 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { canonicalJson } from "../src/core/ids.ts";
-import { figureTotalAtBottom } from "../test/fixtures/locusScenario.ts";
+import { jsonText } from "../src/core/json.ts";
 import { maxPixelDiffAgainstPng, readPdfIndependent } from "../test/fixtures/pdfRead.ts";
-import { Canvas, locusWireframePng, moveTotalUpArrowPng } from "../test/fixtures/synth.ts";
-import { GLYPH_SECTION } from "../test/fixtures/textInk.ts";
+import { moveTotalUpArrowPng } from "../test/fixtures/synth.ts";
 import { readZipIndependent } from "../test/fixtures/zipRead.ts";
-import { deviceGet, startHarness, tool } from "../test/helpers.ts";
+import { startHarness } from "../test/helpers.ts";
 
 const PromptRes = Schema.Struct({
   prompt: Schema.Struct({ id: Schema.String, sessionId: Schema.String }),
+});
+
+const RpcEnvelope = Schema.Struct({
+  result: Schema.Struct({
+    content: Schema.Array(Schema.Struct({ text: Schema.String })),
+  }),
+});
+
+const PublishData = Schema.Struct({
+  documentId: Schema.String,
+  revision: Schema.Finite,
+});
+
+const PdfExportData = Schema.Struct({
+  files: Schema.Struct({
+    clean: Schema.Struct({ url: Schema.String }),
+    annotated: Schema.Struct({ url: Schema.String }),
+  }),
+});
+
+const ArchiveExportData = Schema.Struct({
+  file: Schema.Struct({ url: Schema.String }),
+});
+
+const PlanDoc = Schema.Struct({
+  title: Schema.String,
+  sections: Schema.Array(Schema.Json),
 });
 
 class ProofError extends Schema.TaggedError<ProofError, { readonly brand: unique symbol }>()(
@@ -42,20 +70,67 @@ const program = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const outDir = path.resolve(process.argv[2] ?? "output");
+  const fixtureDir = path.resolve("test/fixtures/longplan");
+
+  const dejavuFont = path.resolve(
+    "apps/cloud/node_modules/dejavu-fonts-ttf/ttf/DejaVuSansMono.ttf",
+  );
 
   yield* fs.makeDirectory(outDir, { recursive: true });
 
   const h = yield* Effect.acquireRelease(
-    tryAsync(() => startHarness({ host: "none" })),
+    tryAsync(() =>
+      startHarness({
+        host: "none",
+        projects: [{ key: "launch", label: "Launch Plan" }],
+        render: { fontFamily: "DejaVu Sans Mono", fontFile: dejavuFont },
+      }),
+    ),
     (harness) => Effect.ignore(tryAsync(() => harness.close())),
   );
+
+  const baseUrl = h.url;
+  const deviceToken = h.deviceToken;
+  const agentToken = h.agentToken;
+
+  const callTool = <S extends Schema.Top & Schema.Decoder<unknown>>(
+    name: string,
+    args: Readonly<Record<string, Schema.Json>>,
+    schema: S,
+  ) =>
+    Effect.gen(function* () {
+      const reqBody = yield* jsonText({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+
+      const req = HttpClientRequest.bodyText(
+        HttpClientRequest.bearerToken(HttpClientRequest.post(`${baseUrl}/mcp`), agentToken),
+        reqBody,
+        "application/json",
+      );
+
+      const res = yield* HttpClient.execute(req);
+      const text = yield* res.text;
+
+      assert.equal(res.status, 200, `MCP ${name} failed: ${text}`);
+      const env = yield* Schema.decodeEffect(Schema.fromJsonString(RpcEnvelope))(text);
+
+      const first = yield* Effect.fromOption(Arr.get(env.result.content, 0)).pipe(
+        Effect.mapError((cause) => ProofError.make({ message: `Empty MCP ${name} reply`, cause })),
+      );
+
+      return yield* Schema.decodeEffect(Schema.fromJsonString(schema))(first.text);
+    });
 
   const postPrompt = (form: FormData) =>
     Effect.gen(function* () {
       const req = HttpClientRequest.bodyFormData(
         HttpClientRequest.bearerToken(
-          HttpClientRequest.post(`${h.url}/v1/device/prompts`),
-          h.deviceToken,
+          HttpClientRequest.post(`${baseUrl}/v1/device/prompts`),
+          deviceToken,
         ),
         form,
       );
@@ -63,142 +138,150 @@ const program = Effect.gen(function* () {
       const res = yield* HttpClient.execute(req);
       const text = yield* res.text;
 
+      assert.equal(res.status, 202, `Prompt upload failed: ${text}`);
+
       return yield* Schema.decodeEffect(Schema.fromJsonString(PromptRes))(text);
     });
 
-  const downloadBytes = (url: string) =>
+  const downloadBytes = (url: string, bearer?: string) =>
     Effect.gen(function* () {
-      const res = yield* HttpClient.execute(HttpClientRequest.get(url));
+      const baseReq = HttpClientRequest.get(url);
+      const req = bearer === undefined ? baseReq : HttpClientRequest.bearerToken(baseReq, bearer);
+      const res = yield* HttpClient.execute(req);
+
+      assert.equal(res.status, 200, `GET ${url} returned ${res.status}`);
       const buf = yield* res.arrayBuffer;
 
       return new Uint8Array(buf);
     });
 
-  const wireframe = locusWireframePng();
-  const arrow = moveTotalUpArrowPng();
+  const v1Text = yield* fs.readFileString(path.join(fixtureDir, "v1.json"));
+  const v2Text = yield* fs.readFileString(path.join(fixtureDir, "v2.json"));
+  const v1Doc = yield* Schema.decodeEffect(Schema.fromJsonString(PlanDoc))(v1Text);
+  const v2Doc = yield* Schema.decodeEffect(Schema.fromJsonString(PlanDoc))(v2Text);
 
-  const rawInk =
-    '{"coordSpace":"android_px",  "proof": true, "strokes": [[[120, 140], [380, 260]]]}';
+  const marked02 = yield* fs.readFile(path.join(fixtureDir, "marked", "02.png"));
+  const marked06 = yield* fs.readFile(path.join(fixtureDir, "marked", "06.png"));
+  const marked11 = yield* fs.readFile(path.join(fixtureDir, "marked", "11.png"));
+  const lassoArrow = moveTotalUpArrowPng();
 
-  const form1 = new FormData();
+  const pub = yield* callTool(
+    "manual_publish",
+    {
+      projectKey: "launch",
+      title: v1Doc.title,
+      sections: v1Doc.sections,
+    },
+    PublishData,
+  );
 
-  form1.set(
+  const documentId = pub.documentId;
+
+  const v1RolloutPng = yield* downloadBytes(
+    `${baseUrl}/v1/device/documents/${documentId}/revisions/1/sections/rollout.png`,
+    deviceToken,
+  );
+
+  const rawInk02 =
+    '{"coordSpace":"android_px",  "section": "rollout", "strokes": [[[84, 480], [330, 560]]]}';
+
+  const form02 = new FormData();
+
+  form02.set(
     "meta",
     canonicalJson({
-      clientId: "proof-page-0001",
+      clientId: "proof-longplan-02",
       kind: "page",
-      target: { pageKey: "pk_proof_1", projectKey: "locus" },
-      page: { fileKind: "NOTE", page: 0, width: 702, height: 936 },
+      target: { pageKey: "pk_lp_02", documentId, revision: 1, sectionId: "rollout" },
+      page: { fileKind: "NOTE", page: 0, width: 1404, height: 1840 },
     }),
   );
-  form1.set("image", new Blob([wireframe], { type: "image/png" }), "page.png");
+  form02.set("image", new Blob([marked02], { type: "image/png" }), "02.png");
+  form02.set("ink", rawInk02);
 
-  const r1 = yield* postPrompt(form1);
+  const note02 = yield* postPrompt(form02);
 
-  const pub = yield* tryAsync(() =>
-    tool(h, "manual_publish", {
-      sessionId: r1.prompt.sessionId,
-      title: "Spese di più città",
-      sections: [
-        GLYPH_SECTION,
-        {
-          id: "layout",
-          title: "Layout schermo",
-          body: `Revisione iniziale con nota allegata:\n\n![wireframe](annotation:${r1.prompt.id})`,
-          figure: figureTotalAtBottom,
-        },
-        {
-          id: "notes-free",
-          title: "Note di chiusura",
-          body: "Questa sezione non ha annotazioni e rimane pulita in entrambi i PDF.",
-        },
-      ],
-      resolves: [r1.prompt.id],
-    }),
-  );
+  const rawInk06 =
+    '{"coordSpace":"android_px",  "section": "stop", "strokes": [[[64, 510], [740, 495]]]}';
 
-  const documentId = String(pub.data.documentId);
+  const form06a = new FormData();
 
-  const v1GlyphResp = yield* tryAsync(() =>
-    deviceGet(h, `/v1/device/documents/${documentId}/revisions/1/sections/glyphs.png`),
-  );
-
-  // SAFETY: section PNG endpoint returns raw Uint8Array bytes for image/png responses.
-  const v1GlyphPng = v1GlyphResp.body as Uint8Array;
-
-  const fullCanvas = new Canvas(1404, 1872);
-
-  fullCanvas.rect(72, 120, 620, 140, 4);
-  fullCanvas.arrow(380, 460, 380, 270, 5);
-  const fullPagePng = fullCanvas.png();
-
-  const form2 = new FormData();
-
-  form2.set(
+  form06a.set(
     "meta",
     canonicalJson({
-      clientId: "proof-full-0002",
-      kind: "lasso",
-      target: { pageKey: "pk_proof_doc1", documentId, revision: 1, sectionId: "glyphs" },
-      page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
-      rect: { x: 72, y: 120, width: 620, height: 140 },
+      clientId: "proof-longplan-06a",
+      kind: "page",
+      target: { pageKey: "pk_lp_06", documentId, revision: 1, sectionId: "stop" },
+      page: { fileKind: "NOTE", page: 0, width: 1404, height: 1840 },
     }),
   );
-  form2.set("image", new Blob([arrow], { type: "image/png" }), "lasso.png");
-  form2.set("page", new Blob([fullPagePng], { type: "image/png" }), "page.png");
-  form2.set("ink", rawInk);
+  form06a.set("image", new Blob([marked06], { type: "image/png" }), "06.png");
+  form06a.set("ink", rawInk06);
 
-  const r2 = yield* postPrompt(form2);
+  const note06a = yield* postPrompt(form06a);
 
-  const form3 = new FormData();
+  const form06b = new FormData();
 
-  form3.set(
+  form06b.set(
     "meta",
     canonicalJson({
-      clientId: "proof-lasso-0003",
+      clientId: "proof-longplan-06b",
       kind: "lasso",
-      target: { pageKey: "pk_proof_doc2", documentId, revision: 1, sectionId: "layout" },
-      page: { fileKind: "NOTE", page: 1, width: 1404, height: 1872 },
-      rect: { x: 100, y: 200, width: 400, height: 520 },
-      text: "Sposta il totale in alto",
+      target: { pageKey: "pk_lp_06_follow", documentId, revision: 1, sectionId: "stop" },
+      page: { fileKind: "NOTE", page: 1, width: 1404, height: 1840 },
+      rect: { x: 140, y: 260, width: 420, height: 540 },
+      text: "Page on-call immediately when sync errors exceed 1%",
     }),
   );
-  form3.set("image", new Blob([arrow], { type: "image/png" }), "lasso.png");
+  form06b.set("image", new Blob([lassoArrow], { type: "image/png" }), "lasso.png");
 
-  yield* postPrompt(form3);
+  const note06b = yield* postPrompt(form06b);
 
-  yield* tryAsync(() =>
-    tool(h, "manual_update", {
+  const form11 = new FormData();
+
+  form11.set(
+    "meta",
+    canonicalJson({
+      clientId: "proof-longplan-11",
+      kind: "lasso",
+      target: { pageKey: "pk_lp_11", documentId, revision: 1, sectionId: "owner" },
+      page: { fileKind: "NOTE", page: 0, width: 1404, height: 1840 },
+      rect: { x: 80, y: 460, width: 620, height: 220 },
+    }),
+  );
+  form11.set("image", new Blob([lassoArrow], { type: "image/png" }), "lasso11.png");
+  form11.set("page", new Blob([marked11], { type: "image/png" }), "11.png");
+
+  const note11 = yield* postPrompt(form11);
+
+  yield* callTool(
+    "manual_update",
+    {
       documentId,
       baseRevision: 1,
-      sections: [
-        GLYPH_SECTION,
-        { id: "layout", title: "Layout v2", body: "Totale spostato in alto dopo le note." },
-        { id: "notes-free", title: "Note di chiusura", body: "Invariata in v2." },
-      ],
-      resolves: [r2.prompt.id],
-      note: "Applied Nomad feedback",
-    }),
+      title: v2Doc.title,
+      sections: v2Doc.sections,
+      resolves: [note02.prompt.id, note06a.prompt.id, note06b.prompt.id, note11.prompt.id],
+      note: "Applied Nomad launch-plan review notes",
+    },
+    PublishData,
   );
 
-  const pdfLinks = yield* tryAsync(() =>
-    tool(h, "manual_export", {
-      documentId,
-      revision: 1,
-      format: "pdf",
-    }),
+  const pdfLinks = yield* callTool(
+    "manual_export",
+    { documentId, revision: 1, format: "pdf" },
+    PdfExportData,
   );
 
-  const archiveLink = yield* tryAsync(() =>
-    tool(h, "manual_export", {
-      documentId,
-      format: "archive",
-    }),
+  const archiveLink = yield* callTool(
+    "manual_export",
+    { documentId, format: "archive" },
+    ArchiveExportData,
   );
 
-  const cleanBytes = yield* downloadBytes(String(pdfLinks.data.files.clean.url));
-  const annotBytes = yield* downloadBytes(String(pdfLinks.data.files.annotated.url));
-  const archiveBytes = yield* downloadBytes(String(archiveLink.data.file.url));
+  const cleanBytes = yield* downloadBytes(pdfLinks.files.clean.url);
+  const annotBytes = yield* downloadBytes(pdfLinks.files.annotated.url);
+  const archiveBytes = yield* downloadBytes(archiveLink.file.url);
 
   const cleanPath = path.join(outDir, "clean.pdf");
   const annotPath = path.join(outDir, "annotated.pdf");
@@ -214,27 +297,54 @@ const program = Effect.gen(function* () {
 
   const zip = readZipIndependent(archiveBytes);
 
-  const firstPage = yield* Effect.fromOption(Arr.get(cleanPdf.pages, 0)).pipe(
-    Effect.mapError((cause) => ProofError.make({ message: "clean PDF has no page 0", cause })),
+  assert.equal(cleanPdf.pageCount, 12);
+  assert.equal(annotPdf.pageCount, 13);
+
+  const cleanPage2 = yield* Effect.fromOption(Arr.get(cleanPdf.pages, 1)).pipe(
+    Effect.mapError((cause) => ProofError.make({ message: "clean PDF missing page 2", cause })),
   );
 
-  const firstImg = yield* Effect.fromOption(Arr.get(firstPage.images, 0)).pipe(
+  const cleanPage2Img = yield* Effect.fromOption(Arr.get(cleanPage2.images, 0)).pipe(
     Effect.mapError((cause) =>
-      ProofError.make({ message: "clean PDF page 0 has no image", cause }),
+      ProofError.make({ message: "clean PDF page 2 has no image", cause }),
     ),
   );
 
-  const pixelDiff = yield* Effect.fromOption(maxPixelDiffAgainstPng(firstImg, v1GlyphPng)).pipe(
+  const pixelDiff = yield* Effect.fromOption(
+    maxPixelDiffAgainstPng(cleanPage2Img, v1RolloutPng),
+  ).pipe(
     Effect.mapError((cause) =>
-      ProofError.make({ message: "clean PDF page 0 dimensions mismatch", cause }),
+      ProofError.make({ message: "clean PDF page 2 size mismatch", cause }),
     ),
   );
 
-  assert.equal(cleanPdf.pageCount, 3);
-  assert.ok(Str.includes("Perché costa 5 €")(firstPage.text));
   assert.deepEqual(pixelDiff, { maxDiff: 0, diffCount: 0 });
-  assert.equal(annotPdf.pageCount, 4);
-  assert.equal(zip.get(`notes/${r2.prompt.id}/ink.json`)?.bytes.toString("utf8"), rawInk);
+  assert.ok(Str.includes("Who gets access?")(cleanPage2.text));
+
+  const annotPage2 = yield* Effect.fromOption(Arr.get(annotPdf.pages, 1)).pipe(
+    Effect.mapError((cause) => ProofError.make({ message: "annotated PDF missing page 2", cause })),
+  );
+
+  const annotPage6 = yield* Effect.fromOption(Arr.get(annotPdf.pages, 5)).pipe(
+    Effect.mapError((cause) => ProofError.make({ message: "annotated PDF missing page 6", cause })),
+  );
+
+  const annotPage7 = yield* Effect.fromOption(Arr.get(annotPdf.pages, 6)).pipe(
+    Effect.mapError((cause) => ProofError.make({ message: "annotated PDF missing page 7", cause })),
+  );
+
+  const annotPage12 = yield* Effect.fromOption(Arr.get(annotPdf.pages, 11)).pipe(
+    Effect.mapError((cause) =>
+      ProofError.make({ message: "annotated PDF missing page 12", cause }),
+    ),
+  );
+
+  assert.ok(Str.includes("Who gets access?")(annotPage2.text));
+  assert.ok(Str.includes("When do we pause?")(annotPage6.text));
+  assert.ok(Str.includes("Page on-call immediately")(annotPage7.text));
+  assert.ok(Str.includes("Who makes the call?")(annotPage12.text));
+  assert.equal(zip.get(`notes/${note02.prompt.id}/ink.json`)?.bytes.toString("utf8"), rawInk02);
+  assert.equal(zip.get(`notes/${note06a.prompt.id}/ink.json`)?.bytes.toString("utf8"), rawInk06);
 
   process.stdout.write(
     `${canonicalJson({

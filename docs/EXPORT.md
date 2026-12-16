@@ -10,8 +10,8 @@ Manual.
 | Tool             | Arguments                                               | What it returns                                                                                                                                                                                                                                      |
 | ---------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `manual_export`  | `{ documentId, revision?, format: "pdf" \| "archive" }` | Short-lived download link(s) with filenames, descriptions and cached source byte counts. `pdf` returns both `clean` and `annotated` PDFs for `revision` (default latest); `archive` returns a ZIP of every revision (or just `revision` when given). |
-| `manual_backup`  | `{}`                                                    | Short-lived download link for a streaming ZIP backup of the whole workspace, with row counts and estimated size.                                                                                                                                     |
-| `manual_restore` | `{}`                                                    | One-time upload link (`PUT` or `POST`, `application/zip`) accepted only while the workspace is empty (an untouched sample document does not count).                                                                                                  |
+| `manual_backup`  | `{}`                                                    | Short-lived download link for a streaming ZIP backup of the whole workspace, with row counts, estimated size, and an upfront warning if the archive exceeds the 100 MB hosted restore upload limit.                                                  |
+| `manual_restore` | `{}`                                                    | One-time upload link (`PUT` or `POST`, `application/zip`, up to `100 MB` per request on Cloudflare Free/Pro) accepted only while the workspace is empty (an untouched sample document does not count).                                               |
 
 ## PDFs
 
@@ -33,13 +33,18 @@ not the reason.)
   accents and `€` while changing zero visible pixels.
 - **Annotated PDF**:
   - Sections without notes stay in the file as clean pages.
-  - Notes that carry a full-page capture (`kind: "page"`, or a lasso with `page`) appear inline
-    using that full-page image.
+  - A full-page capture (`kind: "page"`, or a lasso carrying `page`) replaces the clean section page
+    inline **only** when it provably covers the full section (`fileKind === "NOTE"`, `page === 0`,
+    matching width, height at least the section height) **and** contains the rendered section's dark
+    content underneath (verified pixel-wise). Otherwise — including blank/ink-only captures, captures
+    of another page, or tall multi-page sections spanning multiple Nomad pages — the full clean
+    section page stays in the PDF with its text layer intact, and each capture is appended as a
+    captioned page right after it.
   - A lasso without a full-page image is overlaid inline at its `rect` only when the coordinate
     spaces provably match (`fileKind === "NOTE"`, `page === 0`, `page.width === section.width`,
     in-bounds `rect`, matching aspect ratio). Otherwise it is appended on its own captioned page;
     ink is never placed in a guessed position.
-  - Multiple notes on the same section all appear.
+  - Multiple notes on the same section all appear, and the section's text is never lost.
 
 ## Document archives and workspace backups
 
@@ -51,17 +56,23 @@ not the reason.)
   SHA-256 and byte size per entry), `data/*.ndjson` tables (`sessions`, `page_bindings`,
   `documents`, `revisions`, `renders`, `prompts`, `blobs`), `ink/<promptId>.json` byte for byte,
   and `blobs/<blobId>.png` streamed one blob at a time.
-- **No secrets or event logs**: backups never export or restore credentials, tokens, pairing codes,
-  connector state, delivery queues, recovery keys, or the event tables (`events`, `event_state`,
-  `event_subscriptions`, `event_deliveries`, `event_verifications`, including webhook signing
-  secrets). Host-specific session bindings (`thread_id`, connector ownership) are cleared on
-  restore, and restoring never emits events for restored notes or revisions.
-- **Validated atomic restore**: the streaming ZIP reader checks path safety, compression method,
-  CRC-32, Central Directory/EOCD consistency, zip-bomb expansion ratios, per-entry and total byte
-  caps (`512 MiB` max), manifest version, 1-to-1 SHA-256 digests, counts, schemas, PNG headers, and
-  foreign keys while staging blobs one at a time. Nothing becomes visible until one final SQLite
-  transaction commits; a failed or interrupted upload cleans up staged data and leaves the workspace
-  empty and reusable. Old revisions, notes, statuses, ids and raw ink JSON survive byte for byte.
+- **No secrets, sign-in state or event logs**: backups never export or restore credentials, tokens,
+  pairing codes, passkeys, WebAuthn challenges, recovery keys, browser sessions, OAuth codes, OAuth
+  grants, OAuth access/refresh tokens, connector state, delivery queues, or the event tables
+  (`events`, `event_state`, `event_subscriptions`, `event_deliveries`, `event_verifications`,
+  including webhook signing secrets). Host-specific session bindings (`thread_id`, connector
+  ownership) are cleared on restore, restoring never emits events for restored notes or revisions,
+  and restoring never alters the sign-in or credentials of the target workspace.
+- **Validated atomic restore & upload limit**: the streaming ZIP reader checks path safety,
+  compression method, CRC-32, Central Directory/EOCD consistency, zip-bomb expansion ratios,
+  per-entry and total byte caps (`100 MB` / `100,000,000` bytes compressed upload cap matching
+  Cloudflare's Free and Pro incoming request body limit; `200 MiB` uncompressed cap), manifest
+  version, 1-to-1 SHA-256 digests, counts, schemas, PNG headers, and foreign keys while staging
+  blobs one at a time. `manual_backup` warns upfront if the estimated archive exceeds `100 MB` so
+  users learn before trying to restore on hosted Manual Cloud. Nothing becomes visible until one
+  final SQLite transaction commits; a failed or interrupted upload cleans up staged data and leaves
+  the workspace empty and reusable. Old revisions, notes, statuses, ids and raw ink JSON survive
+  byte for byte.
 
 ## Download and upload link security
 
@@ -70,5 +81,6 @@ not the reason.)
   minutes.
 - Every download sends `Content-Disposition: attachment`, `Cache-Control: no-store`,
   `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.
-- Links are bound to the agent credential that created them and stop working immediately if that
-  credential is revoked. Restore upload links are single-use.
+- Links are bound to the issuing static agent credential or OAuth grant. They keep working when an
+  OAuth access token is refreshed, and stop working immediately if the credential or OAuth grant is
+  revoked. Restore upload links are single-use.

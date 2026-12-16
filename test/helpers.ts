@@ -42,21 +42,27 @@ export const startHarness = async (
     login?: boolean;
     /** The allowlist; a project without `t3Project` is read by polling only. */
     projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
+    /** Optional rasterizer font override (e.g. DejaVu Sans Mono for deterministic proofs). */
+    render?: { fontFamily?: string; fontFile?: string };
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
   const t3 = await startFakeT3(opts.t3);
 
-  const config = resolveConfig({
+  const baseConfig = {
     port: 0,
     dataDir: join(dir, "data"),
     projects: opts.projects ?? PROJECTS,
     agentHost:
       (opts.host ?? "t3") === "t3"
-        ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 }
-        : { kind: "none" },
+        ? { kind: "t3" as const, url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 }
+        : { kind: "none" as const },
     dispatch: { intervalMs: 0 },
-  });
+  };
+
+  const config = resolveConfig(
+    opts.render === undefined ? baseConfig : { ...baseConfig, render: opts.render },
+  );
 
   const h = { dir, t3 } as Harness;
   h.login = () => {

@@ -12,7 +12,11 @@ import * as Str from "effect/String";
 
 import { Database } from "../src/core/db.ts";
 import { canonicalJson, sha256 } from "../src/core/ids.ts";
-import { WorkspaceBackup, isWorkspaceEmpty } from "../src/files/backup.ts";
+import {
+  HOSTED_RESTORE_UPLOAD_BYTES,
+  WorkspaceBackup,
+  isWorkspaceEmpty,
+} from "../src/files/backup.ts";
 import { canOverlayLasso } from "../src/files/export.ts";
 import { NOMAD_HEIGHT_PT, NOMAD_WIDTH_PT, streamPdf, type PdfPageSpec } from "../src/files/pdf.ts";
 import { preparePngForPdf } from "../src/files/pngCodec.ts";
@@ -26,10 +30,15 @@ import { figureTotalAtBottom } from "./fixtures/locusScenario.ts";
 import { layoutSection } from "../src/render/render.ts";
 import { maxPixelDiffAgainstPng, readPdfIndependent } from "./fixtures/pdfRead.ts";
 import { Canvas, locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
-import { GLYPH_SECTION } from "./fixtures/textInk.ts";
 import { credentials, inWorker, rpc, send, upload, workerHost } from "./fixtures/worker.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool } from "./helpers.ts";
+
+const UNICODE_ENGLISH_SECTION = {
+  id: "budget",
+  title: "Café résumé & naïve façade",
+  body: "The café résumé lists a naïve façade repair for 5 € — Zürich to Montréal, déjà vu.",
+};
 
 const runTest = <A, E>(program: Effect.Effect<A, E, HttpClient.HttpClient | Scope.Scope>) =>
   program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
@@ -262,7 +271,12 @@ const ArchiveManifestSchema = Schema.Struct({
 
 const PromptRespSchema = Schema.Struct({ prompt: Schema.Struct({ id: Schema.String }) });
 
-const BackupLinkSchema = Schema.Struct({ file: Schema.Struct({ url: Schema.String }) });
+const BackupLinkSchema = Schema.Struct({
+  restoreUploadLimitBytes: Schema.Int,
+  exceedsRestoreUploadLimit: Schema.Boolean,
+  restoreWarning: Schema.optionalKey(Schema.String),
+  file: Schema.Struct({ url: Schema.String }),
+});
 
 const RpcTextResultSchema = Schema.Struct({
   result: Schema.Struct({ content: Schema.Array(Schema.Struct({ text: Schema.String })) }),
@@ -287,10 +301,10 @@ describe("PDF writer and PNG codec", () => {
 
         const layout = layoutSection(
           {
-            docTitle: "Spese di più città",
+            docTitle: "Café résumé & naïve façade",
             documentId: "doc_pdfcheck",
             revision: 3,
-            section: GLYPH_SECTION,
+            section: UNICODE_ENGLISH_SECTION,
             annotationImage: () => null,
           },
           "DejaVu Sans Mono, monospace",
@@ -325,7 +339,7 @@ describe("PDF writer and PNG codec", () => {
         const pdfWithText = yield* collectStream(
           streamPdf(
             {
-              title: "Spese di più città · 5 €",
+              title: "Café résumé & naïve façade · 5 €",
               subject: "Revision 3",
               keywords: "documentId=doc_pdfcheck, revision=3, variant=clean",
               createdAtMs: FIXED_EPOCH_MS,
@@ -337,7 +351,7 @@ describe("PDF writer and PNG codec", () => {
         const pdfWithoutText = yield* collectStream(
           streamPdf(
             {
-              title: "Spese di più città · 5 €",
+              title: "Café résumé & naïve façade · 5 €",
               subject: "Revision 3",
               keywords: "documentId=doc_pdfcheck, revision=3, variant=clean",
               createdAtMs: FIXED_EPOCH_MS,
@@ -357,7 +371,7 @@ describe("PDF writer and PNG codec", () => {
         );
 
         assert.equal(parsed.pageCount, 3);
-        assert.equal(parsed.title, "Spese di più città · 5 €");
+        assert.equal(parsed.title, "Café résumé & naïve façade · 5 €");
         assert.equal(parsed.subject, "Revision 3");
         assert.equal(parsed.creator, "Manual");
 
@@ -369,11 +383,11 @@ describe("PDF writer and PNG codec", () => {
         assert.ok(Math.abs(page2.widthPt - NOMAD_WIDTH_PT) < 0.05);
         assert.ok(Math.abs(page2.heightPt - NOMAD_HEIGHT_PT) < 0.05);
 
-        assert.ok(Str.includes("Spese di più città")(page1.text));
-        assert.ok(Str.includes("Perché costa 5 €")(page1.text));
-        assert.ok(Str.includes("doc_pdfcheck · rev 3 · glyphs")(page1.text));
+        assert.ok(Str.includes("Café résumé & naïve façade")(page1.text));
+        assert.ok(Str.includes("naïve façade repair for 5 €")(page1.text));
+        assert.ok(Str.includes("doc_pdfcheck · rev 3 · budget")(page1.text));
 
-        for (const glyph of ["è", "é", "à", "ì", "ò", "ù", "€"]) {
+        for (const glyph of ["é", "ï", "ç", "ü", "à", "—", "€"]) {
           assert.ok(Str.includes(glyph)(page1.text), `expected extracted text to contain ${glyph}`);
         }
 
@@ -640,19 +654,19 @@ describe("Local Manual export, backup, restore and link security", () => {
         const pub = yield* Effect.promise(() =>
           tool(src, "manual_publish", {
             sessionId,
-            title: "Spese di più città",
+            title: "Café Budget Plan",
             sections: [
-              GLYPH_SECTION,
+              UNICODE_ENGLISH_SECTION,
               {
                 id: "layout",
-                title: "Layout schermo",
-                body: "Sposta il totale in alto.",
+                title: "Screen layout",
+                body: "Move the total to the top.",
                 figure: figureTotalAtBottom,
               },
               {
                 id: "untouched",
-                title: "Sezione senza note",
-                body: "Questa sezione resta pulita nel PDF annotato.",
+                title: "Untouched section",
+                body: "This section stays clean in the annotated PDF.",
               },
             ],
             resolves: [prompt1Id],
@@ -661,8 +675,8 @@ describe("Local Manual export, backup, restore and link security", () => {
 
         const docId = String(pub.data.documentId);
 
-        const v1GlyphResp = yield* Effect.promise(() =>
-          deviceGet(src, `/v1/device/documents/${docId}/revisions/1/sections/glyphs.png`),
+        const v1BudgetResp = yield* Effect.promise(() =>
+          deviceGet(src, `/v1/device/documents/${docId}/revisions/1/sections/budget.png`),
         );
 
         const v1LayoutResp = yield* Effect.promise(() =>
@@ -674,12 +688,14 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
 
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
-        const v1GlyphPng = v1GlyphResp.body as Uint8Array;
+        const v1BudgetPng = v1BudgetResp.body as Uint8Array;
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
         const v1LayoutPng = v1LayoutResp.body as Uint8Array;
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
         const v1UntouchedPng = v1UntouchedResp.body as Uint8Array;
 
+        // A full-page capture that does NOT include the section underneath: annotated PDF must
+        // preserve the full clean section page AND include this capture as a captioned page.
         const annotatedFullPage = new Canvas(1404, 1872);
 
         annotatedFullPage.rect(100, 100, 300, 200, 4);
@@ -693,7 +709,7 @@ describe("Local Manual export, backup, restore and link security", () => {
           canonicalJson({
             clientId: "local-full-0002",
             kind: "page",
-            target: { pageKey: "pk_doc_g", documentId: docId, revision: 1, sectionId: "glyphs" },
+            target: { pageKey: "pk_doc_g", documentId: docId, revision: 1, sectionId: "budget" },
             page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
           }),
         );
@@ -739,7 +755,7 @@ describe("Local Manual export, backup, restore and link security", () => {
               target: { pageKey: "pk_doc_l1", documentId: docId, revision: 1, sectionId: "layout" },
               page: { fileKind: "NOTE", page: 1, width: 1404, height: 1872 },
               rect: { x: 100, y: 200, width: 400, height: 520 },
-              text: "Sposta sopra",
+              text: "Move total up",
             },
             unalignedLassoPng,
           ),
@@ -750,9 +766,9 @@ describe("Local Manual export, backup, restore and link security", () => {
             documentId: docId,
             baseRevision: 1,
             sections: [
-              GLYPH_SECTION,
-              { id: "layout", title: "Layout v2", body: "Totale spostato in alto." },
-              { id: "untouched", title: "Sezione senza note", body: "Resta invariata." },
+              UNICODE_ENGLISH_SECTION,
+              { id: "layout", title: "Layout v2", body: "Total moved to the top." },
+              { id: "untouched", title: "Untouched section", body: "Unchanged." },
             ],
             resolves: [fullNoteId],
             note: "Applied pen edits",
@@ -805,20 +821,20 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
 
         assert.equal(cleanPdf.pageCount, 3);
-        assert.equal(cleanPdf.title, "Spese di più città");
+        assert.equal(cleanPdf.title, "Café Budget Plan");
         assert.equal(cleanPdf.subject, "Revision 1");
 
         const cp0 = Option.getOrThrow(Arr.get(cleanPdf.pages, 0));
         const cp1 = Option.getOrThrow(Arr.get(cleanPdf.pages, 1));
         const cp2 = Option.getOrThrow(Arr.get(cleanPdf.pages, 2));
 
-        assert.ok(Str.includes("Perché costa 5 €")(cp0.text));
+        assert.ok(Str.includes("naïve façade repair for 5 €")(cp0.text));
         assert.ok(Str.includes("Locus")(cp1.text));
         assert.ok(Str.includes("Total")(cp1.text));
-        assert.ok(Str.includes("Sezione senza note")(cp2.text));
+        assert.ok(Str.includes("Untouched section")(cp2.text));
         assert.deepEqual(
           Option.getOrThrow(
-            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(cp0.images, 0)), v1GlyphPng),
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(cp0.images, 0)), v1BudgetPng),
           ),
           { maxDiff: 0, diffCount: 0 },
         );
@@ -829,45 +845,61 @@ describe("Local Manual export, backup, restore and link security", () => {
           { maxDiff: 0, diffCount: 0 },
         );
 
-        assert.equal(annotPdf.pageCount, 4);
+        // 5 pages: clean budget + captioned non-containing page capture + layout with aligned lasso
+        // + captioned unaligned lasso + clean untouched section.
+        assert.equal(annotPdf.pageCount, 5);
 
         const ap0 = Option.getOrThrow(Arr.get(annotPdf.pages, 0));
         const ap1 = Option.getOrThrow(Arr.get(annotPdf.pages, 1));
         const ap2 = Option.getOrThrow(Arr.get(annotPdf.pages, 2));
         const ap3 = Option.getOrThrow(Arr.get(annotPdf.pages, 3));
+        const ap4 = Option.getOrThrow(Arr.get(annotPdf.pages, 4));
 
+        assert.ok(
+          Str.includes("naïve façade repair for 5 €")(ap0.text),
+          "clean section stays in annotated PDF when full-page capture lacks section content",
+        );
         assert.deepEqual(
           Option.getOrThrow(
-            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap0.images, 0)), fullPagePng),
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap0.images, 0)), v1BudgetPng),
           ),
           { maxDiff: 0, diffCount: 0 },
-          "full-page note appears inline losslessly",
+        );
+        assert.ok(
+          Str.includes("Page note on Café résumé & naïve façade")(ap1.text),
+          "non-containing full-page capture is appended on its own captioned page",
+        );
+        assert.deepEqual(
+          Option.getOrThrow(
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap1.images, 0)), fullPagePng),
+          ),
+          { maxDiff: 0, diffCount: 0 },
         );
         assert.equal(
-          ap1.images.length,
+          ap2.images.length,
           2,
           "provably aligned lasso is overlaid on the section page",
         );
         assert.deepEqual(
           Option.getOrThrow(
-            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap1.images, 0)), v1LayoutPng),
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap2.images, 0)), v1LayoutPng),
           ),
           { maxDiff: 0, diffCount: 0 },
         );
         assert.ok(
-          Str.includes("Lasso note on Layout schermo")(ap2.text) &&
-            Str.includes("Sposta sopra")(ap2.text),
+          Str.includes("Lasso note on Screen layout")(ap3.text) &&
+            Str.includes("Move total up")(ap3.text),
           "unaligned lasso is appended on its own captioned page",
         );
         assert.deepEqual(
           Option.getOrThrow(
-            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap2.images, 0)), unalignedLassoPng),
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap3.images, 0)), unalignedLassoPng),
           ),
           { maxDiff: 0, diffCount: 0 },
         );
         assert.deepEqual(
           Option.getOrThrow(
-            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap3.images, 0)), v1UntouchedPng),
+            maxPixelDiffAgainstPng(Option.getOrThrow(Arr.get(ap4.images, 0)), v1UntouchedPng),
           ),
           { maxDiff: 0, diffCount: 0 },
           "sections without notes remain in the annotated PDF",
@@ -896,8 +928,8 @@ describe("Local Manual export, backup, restore and link security", () => {
         assert.ok(archZip.has("revisions/r2/clean.pdf"));
         assert.ok(archZip.has("revisions/r2/annotated.pdf"));
         assert.deepEqual(
-          archZip.get("revisions/r1/sections/glyphs.png")?.bytes,
-          Buffer.from(v1GlyphPng),
+          archZip.get("revisions/r1/sections/budget.png")?.bytes,
+          Buffer.from(v1BudgetPng),
         );
         assert.deepEqual(
           archZip.get("revisions/r2/sections/layout.png")?.bytes,
@@ -974,6 +1006,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         const restoreMeta = yield* Effect.promise(() => tool(dst, "manual_restore", {}));
 
         assert.equal(restoreMeta.data.oneTime, true);
+        assert.equal(restoreMeta.data.upload.maxBytes, HOSTED_RESTORE_UPLOAD_BYTES);
 
         const uploadUrl = String(restoreMeta.data.upload.url);
         const uploadResp = yield* httpPutZip(uploadUrl, backupBytes);
@@ -989,8 +1022,8 @@ describe("Local Manual export, backup, restore and link security", () => {
         assert.equal(notEmpty.result.isError, true);
         assert.equal(notEmpty.data.error, "workspace_not_empty");
 
-        const dstV1GlyphResp = yield* Effect.promise(() =>
-          deviceGet(dst, `/v1/device/documents/${docId}/revisions/1/sections/glyphs.png`),
+        const dstV1BudgetResp = yield* Effect.promise(() =>
+          deviceGet(dst, `/v1/device/documents/${docId}/revisions/1/sections/budget.png`),
         );
 
         const dstV2LayoutResp = yield* Effect.promise(() =>
@@ -998,7 +1031,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
 
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
-        assert.deepEqual(Buffer.from(dstV1GlyphResp.body as Uint8Array), Buffer.from(v1GlyphPng));
+        assert.deepEqual(Buffer.from(dstV1BudgetResp.body as Uint8Array), Buffer.from(v1BudgetPng));
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
         assert.deepEqual(Buffer.from(dstV2LayoutResp.body as Uint8Array), Buffer.from(v2LayoutPng));
 
@@ -1095,6 +1128,62 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
         srcDb.run("UPDATE event_state SET pruned_through_seq = 5 WHERE one = 1");
 
+        srcDb.run(
+          "INSERT INTO passkeys (id, credential_id, public_key, counter, label, created_at) VALUES (?, ?, ?, 0, ?, ?)",
+          "pk_src_1",
+          "passkey_secret_do_not_export",
+          Buffer.from("pk_bytes_secret"),
+          "Source Passkey",
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO recovery_keys (one, key_hash, created_at) VALUES (1, ?, ?)",
+          "recovery_secret_do_not_export",
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO passkey_challenges (id, kind, challenge, expires_at, created_at) VALUES (?, 'recover', ?, ?, ?)",
+          "chg_src_1",
+          "challenge_secret_do_not_export",
+          now + 60_000,
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO browser_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
+          "browser_sess_secret_do_not_export",
+          now,
+          now + 60_000,
+        );
+        srcDb.run(
+          "INSERT INTO oauth_grants (id, client_id, client_name, scope, resource, created_at) VALUES (?, ?, ?, 'mcp', 'https://manual.example/mcp', ?)",
+          "grt_src_do_not_export",
+          "client_src",
+          "Source Client",
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO oauth_codes (code_hash, client_id, client_name, redirect_uri, code_challenge, scope, resource, expires_at, created_at) VALUES (?, ?, ?, 'https://app.example/cb', 'chal', 'mcp', 'https://manual.example/mcp', ?, ?)",
+          "oauth_code_secret_do_not_export",
+          "client_src",
+          "Source Client",
+          now + 60_000,
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO oauth_access_tokens (token_hash, grant_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+          "oauth_access_secret_do_not_export",
+          "grt_src_do_not_export",
+          now + 60_000,
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO oauth_refresh_tokens (token_hash, grant_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+          "oauth_refresh_secret_do_not_export",
+          "grt_src_do_not_export",
+          now + 60_000,
+          now,
+        );
+
         const backupRes = yield* rpc(tokens.agent, "manual_backup", {});
         const backupJson = yield* Effect.promise(() => backupRes.json());
         const rpcDecoded = yield* Schema.decodeUnknownEffect(RpcTextResultSchema)(backupJson);
@@ -1104,21 +1193,41 @@ describe("Local Manual export, backup, restore and link security", () => {
           firstText,
         );
 
+        assert.equal(backupData.restoreUploadLimitBytes, HOSTED_RESTORE_UPLOAD_BYTES);
+        assert.equal(backupData.exceedsRestoreUploadLimit, false);
+        assert.equal(backupData.restoreWarning, undefined);
+
         const backupPath = new URL(backupData.file.url).pathname;
         const downloaded = yield* send(backupPath, { method: "GET" });
         const buf = yield* Effect.promise(() => downloaded.arrayBuffer());
         const validBackup = new Uint8Array(buf);
         const backupEntries = readZipIndependent(validBackup);
 
+        const forbiddenSecrets = [
+          "whsec_secret_do_not_export",
+          "passkey_secret_do_not_export",
+          "recovery_secret_do_not_export",
+          "challenge_secret_do_not_export",
+          "browser_sess_secret_do_not_export",
+          "grt_src_do_not_export",
+          "oauth_code_secret_do_not_export",
+          "oauth_access_secret_do_not_export",
+          "oauth_refresh_secret_do_not_export",
+        ];
+
         for (const [entryPath, entry] of backupEntries) {
-          assert.ok(
-            !Str.includes("event")(entryPath),
-            `event table must never be exported: ${entryPath}`,
-          );
-          assert.ok(
-            !Str.includes("whsec_secret_do_not_export")(entry.bytes.toString("utf8")),
-            `event signing secret leaked in ${entryPath}`,
-          );
+          for (const forbidden of ["event", "passkey", "recovery", "browser", "oauth"]) {
+            assert.ok(
+              !Str.includes(forbidden)(entryPath),
+              `excluded table must never be exported: ${entryPath}`,
+            );
+          }
+
+          const content = entry.bytes.toString("utf8");
+
+          for (const secret of forbiddenSecrets) {
+            assert.ok(!Str.includes(secret)(content), `secret ${secret} leaked in ${entryPath}`);
+          }
         }
 
         const targetHost = workerHost();
@@ -1230,6 +1339,31 @@ describe("Local Manual export, backup, restore and link security", () => {
 
               yield* Effect.promise(() => targetHost.alarm.setAlarm(earlierAlarm));
 
+              const targetDb = yield* Database;
+              const targetNow = yield* Clock.currentTimeMillis;
+
+              // Seed target workspace sign-in state; restore must leave it untouched.
+              targetDb.run(
+                "INSERT INTO passkeys (id, credential_id, public_key, counter, label, created_at) VALUES (?, ?, ?, 0, ?, ?)",
+                "pk_dst_keep",
+                "dst_passkey_cred_id",
+                Buffer.from("dst_pk_bytes"),
+                "Target Passkey",
+                targetNow,
+              );
+              targetDb.run(
+                "INSERT INTO recovery_keys (one, key_hash, created_at) VALUES (1, ?, ?)",
+                "dst_recovery_hash",
+                targetNow,
+              );
+              targetDb.run(
+                "INSERT INTO oauth_grants (id, client_id, client_name, scope, resource, created_at) VALUES (?, ?, ?, 'mcp', 'https://manual.example/mcp', ?)",
+                "grt_dst_keep",
+                "client_dst",
+                "Target Client",
+                targetNow,
+              );
+
               const ok = yield* targetBackup.restore(bytesToStream(validBackup, 512));
 
               assert.equal(ok.restored, true);
@@ -1247,7 +1381,26 @@ describe("Local Manual export, backup, restore and link security", () => {
                 "restore must never delay an earlier workspace alarm",
               );
 
-              const targetDb = yield* Database;
+              const keptPasskey = targetDb.get<{ credential_id: string }>(
+                "SELECT credential_id FROM passkeys WHERE id = 'pk_dst_keep'",
+              );
+
+              const keptRecovery = targetDb.get<{ key_hash: string }>(
+                "SELECT key_hash FROM recovery_keys WHERE one = 1",
+              );
+
+              const keptGrant = targetDb.get<{ id: string }>(
+                "SELECT id FROM oauth_grants WHERE id = 'grt_dst_keep'",
+              );
+
+              const leakedGrant = targetDb.get<{ id: string }>(
+                "SELECT id FROM oauth_grants WHERE id = 'grt_src_do_not_export'",
+              );
+
+              assert.equal(keptPasskey?.credential_id, "dst_passkey_cred_id");
+              assert.equal(keptRecovery?.key_hash, "dst_recovery_hash");
+              assert.equal(keptGrant?.id, "grt_dst_keep");
+              assert.equal(leakedGrant, undefined);
 
               const eventCount = targetDb.get<{ count: number }>(
                 "SELECT COUNT(*) AS count FROM events",
@@ -1272,6 +1425,195 @@ describe("Local Manual export, backup, restore and link security", () => {
             }),
             targetHost,
           ),
+        );
+      }),
+    ));
+
+  it("preserves full text on tall multi-page sections and replaces inline when a full-page capture contains the section", () =>
+    runTest(
+      Effect.gen(function* () {
+        const h = yield* Effect.acquireRelease(
+          Effect.promise(() => startHarness({ host: "none" })),
+          (harness) => Effect.promise(() => harness.close()),
+        );
+
+        const longBody = Arr.join(
+          Arr.makeBy(
+            48,
+            (i) =>
+              `Paragraph ${i + 1}: Offline drafts keep queued edits safe on the Nomad until sync succeeds.`,
+          ),
+          "\n\n",
+        );
+
+        const pub = yield* Effect.promise(() =>
+          tool(h, "manual_publish", {
+            projectKey: "locus",
+            title: "Tall Section & Inline Capture Test",
+            sections: [
+              {
+                id: "short",
+                title: "Short overview",
+                body: "Single-page summary with café budget of 5 €.",
+              },
+              {
+                id: "tall",
+                title: "Tall specification",
+                body: `${longBody}\n\nClosing line at the very bottom of page two.`,
+              },
+            ],
+          }),
+        );
+
+        const docId = String(pub.data.documentId);
+
+        const shortPngResp = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${docId}/revisions/1/sections/short.png`),
+        );
+
+        // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
+        const shortPng = shortPngResp.body as Uint8Array;
+
+        // Genuine full-page capture containing the rendered short section: replaces inline cleanly.
+        yield* Effect.promise(() =>
+          sendPrompt(
+            h,
+            {
+              clientId: "tall-test-short-inline",
+              kind: "page",
+              target: { pageKey: "pk_short", documentId: docId, revision: 1, sectionId: "short" },
+              page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
+            },
+            shortPng,
+          ),
+        );
+
+        // Tall section spans multiple Nomad pages: captures of page 0 and page 1 (1404x1872 each)
+        // must NEVER replace and truncate the tall section PNG.
+        const page0Canvas = new Canvas(1404, 1872);
+
+        page0Canvas.rect(80, 120, 420, 120, 4);
+
+        const page1Canvas = new Canvas(1404, 1872);
+
+        page1Canvas.arrow(300, 400, 300, 180, 4);
+
+        yield* Effect.promise(() =>
+          sendPrompt(
+            h,
+            {
+              clientId: "tall-test-page-0",
+              kind: "page",
+              target: { pageKey: "pk_tall_0", documentId: docId, revision: 1, sectionId: "tall" },
+              page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
+            },
+            page0Canvas.png(),
+          ),
+        );
+
+        yield* Effect.promise(() =>
+          sendPrompt(
+            h,
+            {
+              clientId: "tall-test-page-1",
+              kind: "page",
+              target: { pageKey: "pk_tall_1", documentId: docId, revision: 1, sectionId: "tall" },
+              page: { fileKind: "NOTE", page: 1, width: 1404, height: 1872 },
+            },
+            page1Canvas.png(),
+          ),
+        );
+
+        const exp = yield* Effect.promise(() =>
+          tool(h, "manual_export", { documentId: docId, revision: 1, format: "pdf" }),
+        );
+
+        const annotResp = yield* httpGet(String(exp.data.files.annotated.url));
+
+        assert.equal(annotResp.status, 200);
+
+        const annotPdf = yield* Effect.acquireRelease(
+          readPdfIndependent(annotResp.bytes),
+          (pdf) => pdf.close,
+        );
+
+        // 4 pages: short (1 inline page) + tall full section + tall page 0 capture + tall page 1 capture.
+        assert.equal(annotPdf.pageCount, 4);
+
+        const p0 = Option.getOrThrow(Arr.get(annotPdf.pages, 0));
+        const p1 = Option.getOrThrow(Arr.get(annotPdf.pages, 1));
+        const p2 = Option.getOrThrow(Arr.get(annotPdf.pages, 2));
+        const p3 = Option.getOrThrow(Arr.get(annotPdf.pages, 3));
+
+        assert.ok(Str.includes("café budget of 5 €")(p0.text));
+        assert.ok(Str.includes("Paragraph 1:")(p1.text));
+        assert.ok(
+          Str.includes("Closing line at the very bottom of page two.")(p1.text),
+          "tall section retains its full text from top to bottom",
+        );
+        assert.ok(Str.includes("Page note on Tall specification")(p2.text));
+        assert.ok(Str.includes("Captured from NOTE page 0")(p2.text));
+        assert.ok(Str.includes("Page note on Tall specification")(p3.text));
+        assert.ok(Str.includes("Captured from NOTE page 1")(p3.text));
+      }),
+    ));
+
+  it("warns at backup time when estimated workspace archive exceeds the 100 MB hosted restore limit", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const tokens = yield* credentials;
+        const db = yield* Database;
+        const now = yield* Clock.currentTimeMillis;
+
+        db.run(
+          "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_big', 'locus', 'Big Workspace', 'device', ?, ?)",
+          now,
+          now,
+        );
+
+        // Record metadata for 11 referenced blobs totaling 110 MB (exceeds HOSTED_RESTORE_UPLOAD_BYTES).
+        for (let i = 0; i < 11; i += 1) {
+          const id = `blob_big_${i}`;
+
+          db.run(
+            "INSERT INTO blobs (id, mime, width, height, sha256, bytes, created_at) VALUES (?, 'image/png', 1404, 1872, ?, ?, ?)",
+            id,
+            `deadbeef${i}`,
+            new Uint8Array(0),
+            now,
+          );
+          db.run(
+            "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
+            id,
+            10_000_000,
+            now,
+          );
+          db.run(
+            "INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, meta_json, image_blob_id, status, created_at) VALUES (?, 'dev_1', ?, ?, 'ses_big', 'page', '{}', ?, 'received', ?)",
+            `ann_big_${i}`,
+            `big-client-${i}`,
+            `req_hash_${i}`,
+            id,
+            now,
+          );
+        }
+
+        const backupRes = yield* rpc(tokens.agent, "manual_backup", {});
+        const backupJson = yield* Effect.promise(() => backupRes.json());
+        const rpcDecoded = yield* Schema.decodeUnknownEffect(RpcTextResultSchema)(backupJson);
+        const firstText = Option.getOrThrow(Arr.get(rpcDecoded.result.content, 0)).text;
+
+        const backupData = yield* Schema.decodeEffect(Schema.fromJsonString(BackupLinkSchema))(
+          firstText,
+        );
+
+        assert.equal(backupData.restoreUploadLimitBytes, HOSTED_RESTORE_UPLOAD_BYTES);
+        assert.equal(backupData.exceedsRestoreUploadLimit, true);
+        assert.ok(
+          backupData.restoreWarning !== undefined &&
+            Str.includes("100 MB")(backupData.restoreWarning) &&
+            Str.includes("413")(backupData.restoreWarning),
+          "manual_backup warns upfront about the 100 MB Cloudflare upload cap",
         );
       }),
     ));

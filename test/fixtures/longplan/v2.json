@@ -1,0 +1,1937 @@
+{
+  "title": "OFFLINE DRAFTS   /   LAUNCH PLAN",
+  "sections": [
+    {
+      "id": "scope",
+      "title": "01 / 12   What are we shipping?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Launch brief",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 01 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "LAUNCH BRIEF",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Offline drafts",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Save on the train. Sync on arrival.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Ship local editing on iOS.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Keep shared notes read-only.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "SUCCESS",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "No lost edits after reconnecting.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "rollout",
+      "title": "02 / 12   Who gets access?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Rollout",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 02 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "ROLLOUT",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "5%",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "of users to start",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-0",
+            "x": 10,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "black",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-1",
+            "x": 72,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-2",
+            "x": 134,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-3",
+            "x": 196,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-4",
+            "x": 258,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-5",
+            "x": 320,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-6",
+            "x": 382,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-7",
+            "x": 444,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-8",
+            "x": 506,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-9",
+            "x": 568,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-10",
+            "x": 630,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-11",
+            "x": 692,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-12",
+            "x": 754,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-13",
+            "x": 816,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-14",
+            "x": 878,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-15",
+            "x": 940,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-16",
+            "x": 1002,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-17",
+            "x": 1064,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-18",
+            "x": 1126,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "rect",
+            "id": "cell-19",
+            "x": 1188,
+            "y": 489,
+            "width": 56,
+            "height": 74,
+            "fill": "white",
+            "radius": 2,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Start with one small group.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Keep each account in its group.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "ELIGIBILITY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Latest iOS build, signed in.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "storage",
+      "title": "03 / 12   Where do edits live?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Local storage",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 03 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "LOCAL STORAGE",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "On this device",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "One durable copy per edit.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Write to the local queue first.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Remove it only after sync.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "ON RESTART",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Resume the queue in edit order.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "conflicts",
+      "title": "04 / 12   What if two edits collide?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Conflict handling",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 04 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "CONFLICT HANDLING",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Keep both",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Never discard a newer edit.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Compare the server revision.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Save a copy if it changed.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "RECOVERY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Let the writer choose a draft.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "signals",
+      "title": "05 / 12   What do we measure?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Measure sync",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 05 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "MEASURE SYNC",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Sync errors",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Watch the first upload per draft.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Count failed first uploads.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Divide by all first uploads.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "WINDOW",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Use the last ten minutes.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stop",
+      "title": "06 / 12   When do we pause?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Stop rule",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 06 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "STOP RULE",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Pause above 1%",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "first-upload error rate",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Pause new enrollments.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Keep queued edits on the device.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "RECOVERY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Resume after a clean window.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "support",
+      "title": "07 / 12   How can support help?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Support guide",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 07 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "SUPPORT GUIDE",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Keep the app",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "A pending draft lives locally.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Ask the writer to reconnect.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Avoid a reinstall or sign-out.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "ESCALATION",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Send the error code to mobile.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "rollback",
+      "title": "08 / 12   Can we turn it off?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Rollback",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 08 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "ROLLBACK",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Disable edits",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Switch off new offline writes.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Preserve all pending drafts.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Let the upload queue drain.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "VERIFICATION",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Reopen the draft on the web.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "timeline",
+      "title": "09 / 12   What happens when?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Launch morning",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 09 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "LAUNCH MORNING",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "09:00",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Enable the first 5%.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "09:10   Check the sync report.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "09:20   Hold if errors > 1%.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "DECISION LOG",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Maya records each decision.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "comms",
+      "title": "10 / 12   What do we tell users?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Release notes",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 10 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "RELEASE NOTES",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Write offline",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Changes sync when you reconnect.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Show the note to enabled users.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Link to the recovery guide.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "CHANNELS",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "In-app tips and the help center.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "owner",
+      "title": "11 / 12   Who makes the call?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Launch owner",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 11 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "LAUNCH OWNER",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "Maya Chen",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "makes the rollout decision",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Maya can pause enrollment.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Mobile handles queue recovery.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "BACKUP",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Eli covers the afternoon.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    },
+    {
+      "id": "review",
+      "title": "12 / 12   How did it go?",
+      "body": "",
+      "figure": {
+        "width": 1260,
+        "height": 1480,
+        "caption": "Next day",
+        "shapes": [
+          {
+            "type": "text",
+            "id": "index",
+            "x": 1248,
+            "y": 82,
+            "text": "SECTION 12 / 12",
+            "size": 48,
+            "weight": "bold",
+            "anchor": "end",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "heading",
+            "x": 10,
+            "y": 82,
+            "text": "NEXT DAY",
+            "size": 52,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-a",
+            "x1": 6,
+            "y1": 122,
+            "x2": 1253,
+            "y2": 122,
+            "strokeWidth": 4,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "decision",
+            "x": 9,
+            "y": 310,
+            "text": "09:00 review",
+            "size": 96,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "meaning",
+            "x": 12,
+            "y": 418,
+            "text": "Compare sync with the prior day.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-b",
+            "x1": 6,
+            "y1": 790,
+            "x2": 1253,
+            "y2": 790,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "action",
+            "x": 12,
+            "y": 882,
+            "text": "ON LAUNCH DAY",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "first",
+            "x": 12,
+            "y": 999,
+            "text": "Reconcile all failed uploads.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "second",
+            "x": 12,
+            "y": 1097,
+            "text": "Read every lost-draft report.",
+            "size": 54,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "line",
+            "id": "rule-c",
+            "x1": 6,
+            "y1": 1197,
+            "x2": 1253,
+            "y2": 1197,
+            "strokeWidth": 3,
+            "stroke": "black"
+          },
+          {
+            "type": "text",
+            "id": "check",
+            "x": 12,
+            "y": 1298,
+            "text": "SIGN-OFF",
+            "size": 39,
+            "weight": "bold",
+            "anchor": "start",
+            "fill": "black"
+          },
+          {
+            "type": "text",
+            "id": "check-text",
+            "x": 12,
+            "y": 1405,
+            "text": "Archive the launch decision log.",
+            "size": 53,
+            "weight": "normal",
+            "anchor": "start",
+            "fill": "black"
+          }
+        ]
+      }
+    }
+  ]
+}
