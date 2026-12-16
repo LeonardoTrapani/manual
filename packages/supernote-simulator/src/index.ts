@@ -16,6 +16,13 @@ export {
   type SectionFixture,
 } from "./fixtures.ts";
 
+export {
+  checkInkReceived,
+  InkCheckError,
+  type InkCheckReport,
+  type PageReferences,
+} from "./inkCheck.ts";
+
 export { MarkError, markSidecarPathFor } from "./marks.ts";
 
 export {

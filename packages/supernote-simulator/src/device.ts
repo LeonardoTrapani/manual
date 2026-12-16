@@ -24,6 +24,7 @@ import {
   type FixtureError,
   type HandwritingFixtureName,
 } from "./fixtures.ts";
+import type { PageReferences } from "./inkCheck.ts";
 import { markSidecarPathFor } from "./marks.ts";
 import {
   createManualNativeStorage,
@@ -625,6 +626,29 @@ export class SupernoteDevice {
     return this.core
       .renderPageRgba(targetPath, targetPage, includeUnsaved)
       .pipe(Effect.mapBoth({ onSuccess: encodePng, onFailure: toDeviceError }));
+  }
+
+  /**
+   * Draws a page of the open file (or of `filePath`) without its ink and with it, as PNGs of the
+   * same size: the references of `checkInkReceived`.
+   */
+  renderPageReferences(
+    page: number,
+    filePath?: string,
+  ): Effect.Effect<PageReferences, DeviceError, FileSystem.FileSystem> {
+    const { core } = this;
+
+    return Effect.flatMap(this.resolveTargetFile(filePath), (target) =>
+      core.renderPageLayers(target, page, true).pipe(
+        Effect.mapBoth({
+          onSuccess: ({ blank, marked }) => ({
+            blank: encodePng(blank),
+            marked: encodePng(marked),
+          }),
+          onFailure: toDeviceError,
+        }),
+      ),
+    );
   }
 
   /**

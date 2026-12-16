@@ -212,6 +212,11 @@ function readBytesStream(
   });
 }
 
+interface PageLayers {
+  readonly blank: RgbaImage;
+  readonly marked: RgbaImage;
+}
+
 function renderElementsOnImage(base: RgbaImage, elements: ReadonlyArray<StoredElement>): RgbaImage {
   const out = cloneRgba(base);
   const { erasedNums, eraserUuids } = collectErasedState(elements);
@@ -907,6 +912,17 @@ export class SupernoteDeviceCore {
     pageIndex: number,
     includeUnsaved: boolean,
   ): Effect.Effect<RgbaImage, DocError, FileSystem.FileSystem> {
+    return this.renderPageLayers(filePath, pageIndex, includeUnsaved).pipe(
+      Effect.map(({ marked }) => marked),
+    );
+  }
+
+  /** Draws a page without its ink and with it. Only strokes are drawn, no other elements. */
+  renderPageLayers(
+    filePath: string,
+    pageIndex: number,
+    includeUnsaved: boolean,
+  ): Effect.Effect<PageLayers, DocError, FileSystem.FileSystem> {
     const core = this;
 
     return Effect.gen(function* () {
@@ -937,20 +953,19 @@ export class SupernoteDeviceCore {
           }
         }
 
-        if (page === undefined) return base;
+        if (page === undefined) return { blank: base, marked: base };
 
-        return renderElementsOnImage(
-          base,
-          includeUnsaved ? page.canvasElements : page.savedElements,
-        );
+        const drawn = includeUnsaved ? page.canvasElements : page.savedElements;
+
+        return { blank: base, marked: renderElementsOnImage(base, drawn) };
       }
 
       const { page } = yield* core.loadDocPage(filePath, pageIndex);
       const base = yield* core.renderCleanDocRgba(filePath, pageIndex, page);
       const elements = yield* core.loadSavedElements(filePath, pageIndex);
 
-      return renderElementsOnImage(base, elements);
-    }).pipe(Effect.withSpan("SupernoteCore.renderPageRgba"));
+      return { blank: base, marked: renderElementsOnImage(base, elements) };
+    }).pipe(Effect.withSpan("SupernoteCore.renderPageLayers"));
   }
 
   /** Draws a DOC page without ink. A page image that cannot be read is an error, not a blank page. */

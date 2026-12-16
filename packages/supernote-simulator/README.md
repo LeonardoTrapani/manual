@@ -75,6 +75,26 @@ network.dropAfterCommit({ pathMatch: "/submit", method: "POST", remaining: 1 });
 network.cutAfter(2, { pathMatch: "/pages/", method: "POST" }); // then offline until setOffline(false)
 ```
 
+### Checking that the handwriting reached the agent
+
+An image that is not empty proves nothing: the page alone is not empty. `checkInkReceived` compares the image the agent received with the page without ink and with its ink:
+
+```ts
+const references = yield * device.renderPageReferences(0, pdfPath); // { blank, marked } PNGs
+const report = yield * checkInkReceived(receivedPng, references); // { inkPixels, tolerancePx }
+```
+
+It fails with an `InkCheckError` whose `reason` is:
+
+- `ink_missing`: some ink is not where it was drawn. This covers the blank page, another page's ink, shifted strokes and a single missing stroke.
+- `page_differs`: all the ink is there, but so is something else (such as erased ink), or the page behind it is another one.
+- `no_ink_in_reference`: the marked page shows no ink, so the check would prove nothing.
+- `size_mismatch` or `unreadable_image`: the images cannot be compared. The received image must have the page's proportions and 0.5 to 2 times its size.
+
+Tolerance: an edge may be off by 0.25% of the image width, at least 2 px (4 px on a 1404 px page, 5 px on a 1920 px page), and no pixel may be off by more. Ink counts from a brightness change of 64 out of 255 on the marked page and must change the received image by 32 in the same direction; the rest of the page may differ by 64. Ink with less contrast, such as gray on a dark figure, is not checked. On a 1404 px page, strokes thicker than about 16 px may be rejected although they are right, because the plugin draws them without pressure.
+
+For a lasso image, crop both references to the lasso rectangle with `cropRgba` first. The references show strokes only, no other elements. Take them before anything else is written or erased on the page.
+
 ## Fidelity & Verification Matrix
 
 Every simulated behavior below is classified by how it is verified:
