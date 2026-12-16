@@ -25,7 +25,7 @@ import {
 } from "../core/blobs.ts";
 import { Database } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
-import { jsonText } from "../core/json.ts";
+import { canonicalJson } from "../core/ids.ts";
 import { BlobStore } from "./blobStore.ts";
 
 /** A Durable Object without a pending alarm says null. */
@@ -37,10 +37,23 @@ export interface AlarmLike {
   setAlarm: (scheduledTime: number) => Promise<void>;
 }
 
+/** In-memory holds and active deletes shared across service rebuilds (reconfiguration). */
+export interface R2BlobsCoordination {
+  readonly held: MutableHashSet.MutableHashSet<string>;
+  readonly deleting: MutableHashSet.MutableHashSet<string>;
+}
+
+export const makeR2BlobsCoordination = (): R2BlobsCoordination => ({
+  held: MutableHashSet.empty<string>(),
+  deleting: MutableHashSet.empty<string>(),
+});
+
 export interface R2BlobsOptions {
   /** Everything this space stores is under it: no other space's keys can be named from here. */
   readonly prefix: string;
   readonly alarm: AlarmLike;
+  /** Shared across service rebuilds so active restore holds and in-flight deletes survive. */
+  readonly coordination?: R2BlobsCoordination;
 }
 
 /** Longer than any request lives: an object this old without a row will never get one. */
@@ -80,7 +93,11 @@ export class R2Blobs extends Context.Service<
     readonly sweep: Effect.Effect<void, AppError>;
   }
 >()("manual/cloudflare/r2Blobs") {
-  static readonly make = Effect.fn("R2Blobs.make")(function* ({ alarm, prefix }: R2BlobsOptions) {
+  static readonly make = Effect.fn("R2Blobs.make")(function* ({
+    alarm,
+    coordination,
+    prefix,
+  }: R2BlobsOptions) {
     const db = yield* Database;
     const objects = yield* BlobStore;
 
@@ -92,12 +109,22 @@ export class R2Blobs extends Context.Service<
 
     const keyOf = (id: string) => `${prefix}${id}`;
 
-    /** Ids a restore staged and has not yet committed or dropped. */
-    const held = MutableHashSet.empty<string>();
+    /** Ids a restore staged and has not yet committed or dropped, and ids currently being deleted. */
+    const { deleting, held } = coordination ?? makeR2BlobsCoordination();
+
+    const isStoredSync = (id: string) =>
+      db.get("SELECT 1 AS found FROM blobs WHERE id = ?", id) !== undefined;
 
     const forget = (ids: ReadonlyArray<string>) =>
       attempt(() =>
-        db.tx(() => Arr.forEach(ids, (id) => db.run("DELETE FROM r2_objects WHERE id = ?", id))),
+        db.tx(() =>
+          Arr.forEach(ids, (id) =>
+            db.run(
+              "DELETE FROM r2_objects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.id = r2_objects.id)",
+              id,
+            ),
+          ),
+        ),
       );
 
     const removeObjects = (ids: ReadonlyArray<string>) =>
@@ -113,8 +140,7 @@ export class R2Blobs extends Context.Service<
       yield* Effect.tryPromise({ try: () => alarm.setAlarm(at), catch: alarmFailed });
     });
 
-    const isStored = (id: string) =>
-      attempt(() => db.get("SELECT 1 AS found FROM blobs WHERE id = ?", id) !== undefined);
+    const isStored = (id: string) => attempt(() => isStoredSync(id));
 
     /** Runs when the request ends, however it ends. The record of an orphan stays for the sweep. */
     const settle = (id: string) =>
@@ -163,28 +189,36 @@ export class R2Blobs extends Context.Service<
       id: string,
       image: UploadedImage,
     ) {
-      const already = yield* isStored(id);
-
-      if (already) {
-        return yield* new AppError({
-          status: 409,
-          code: "blob_exists",
-          message: `Blob ${id} is already stored`,
-        });
-      }
-
-      if (MutableHashSet.has(held, id)) {
-        return yield* new AppError({
-          status: 409,
-          code: "blob_staging",
-          message: `Blob ${id} is being restored by another upload`,
-        });
-      }
-
-      // Acquired before the object, so released after its settle: the sweep never sees it unheld
-      // while this scope may still commit it.
+      // Check stored/held/deleting and reserve `id` in one synchronous step so `held` and
+      // `deleting` remain disjoint and no sweep can select or delete `id` while staged.
       yield* Effect.acquireRelease(
-        Effect.sync(() => MutableHashSet.add(held, id)),
+        attempt(() => {
+          if (isStoredSync(id)) {
+            throw new AppError({
+              status: 409,
+              code: "blob_exists",
+              message: `Blob ${id} is already stored`,
+            });
+          }
+
+          if (MutableHashSet.has(held, id)) {
+            throw new AppError({
+              status: 409,
+              code: "blob_staging",
+              message: `Blob ${id} is being restored by another upload`,
+            });
+          }
+
+          if (MutableHashSet.has(deleting, id)) {
+            throw new AppError({
+              status: 409,
+              code: "blob_deleting",
+              message: `Blob ${id} is being removed by cleanup; upload the backup again`,
+            });
+          }
+
+          MutableHashSet.add(held, id);
+        }),
         () => Effect.sync(() => MutableHashSet.remove(held, id)),
       );
 
@@ -192,9 +226,16 @@ export class R2Blobs extends Context.Service<
     });
 
     const missing = Effect.fn("Blobs.missing")((ids: ReadonlyArray<string>) =>
-      Effect.filter(ids, (id) => Effect.map(objects.exists(keyOf(id)), (found) => !found), {
-        concurrency: 8,
-      }),
+      Effect.filter(
+        ids,
+        (id) =>
+          MutableHashSet.has(deleting, id)
+            ? Effect.succeed(true)
+            : Effect.map(objects.exists(keyOf(id)), (found) => !found),
+        {
+          concurrency: 8,
+        },
+      ),
     );
 
     const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>
@@ -217,25 +258,60 @@ export class R2Blobs extends Context.Service<
         ANSWER_BYTES,
       );
 
-    const sweep = Effect.gen(function* () {
-      const before = (yield* Clock.currentTimeMillis) - Duration.toMillis(ORPHAN_AGE);
-      const kept = yield* held.pipe(Arr.fromIterable, jsonText);
+    const reserveOrphans = (before: number) =>
+      Effect.acquireRelease(
+        attempt(() => {
+          const excluded = canonicalJson([
+            ...Arr.fromIterable(held),
+            ...Arr.fromIterable(deleting),
+          ]);
 
-      const old = yield* attempt(() =>
-        db.all<{ id: string }>(
-          `SELECT id ${ORPHANS} AND created_at <= ?
-             AND id NOT IN (SELECT value FROM json_each(?)) LIMIT ?`,
-          before,
-          kept,
-          SWEEP_BATCH,
-        ),
+          const candidates = db.all<{ id: string }>(
+            `SELECT id ${ORPHANS} AND created_at <= ?
+               AND id NOT IN (SELECT value FROM json_each(?)) LIMIT ?`,
+            before,
+            excluded,
+            SWEEP_BATCH,
+          );
+
+          const reserved = Arr.filter(
+            Arr.map(candidates, (object) => object.id),
+            (id) =>
+              !MutableHashSet.has(held, id) &&
+              !MutableHashSet.has(deleting, id) &&
+              !isStoredSync(id),
+          );
+
+          Arr.forEach(reserved, (id) => MutableHashSet.add(deleting, id));
+
+          return reserved;
+        }),
+        (reserved) =>
+          Effect.sync(() => {
+            Arr.forEach(reserved, (id) => MutableHashSet.remove(deleting, id));
+          }),
       );
 
-      const removed =
-        old.length === 0 ? Effect.void : removeObjects(Arr.map(old, (object) => object.id));
+    const sweep = Effect.gen(function* () {
+      const before = (yield* Clock.currentTimeMillis) - Duration.toMillis(ORPHAN_AGE);
 
-      yield* Effect.catch(removed, (error) =>
-        Effect.logWarning("manual: orphans not deleted, trying again later", error),
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const reserved = yield* reserveOrphans(before);
+
+          if (reserved.length === 0) return;
+
+          // Re-check right before deleting that each reserved key is still an unheld orphan.
+          const stillOrphans = yield* attempt(() =>
+            Arr.filter(reserved, (id) => !MutableHashSet.has(held, id) && !isStoredSync(id)),
+          );
+
+          if (stillOrphans.length === 0) return;
+
+          yield* Effect.catch(removeObjects(stillOrphans), (error) =>
+            Effect.logWarning("manual: orphans not deleted, trying again later", error),
+          );
+        }),
       );
 
       const left = yield* attempt(() => db.all(`SELECT id ${ORPHANS} LIMIT 1`));

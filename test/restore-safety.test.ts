@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Clock, Deferred, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
+import { Clock, Deferred, Effect, Exit, Fiber, Option, Schedule, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { TestClock } from "effect/testing";
 import { R2Blobs } from "../src/cloudflare/r2Blobs.ts";
-import type { AppError } from "../src/core/errors.ts";
 import { Database } from "../src/core/db.ts";
+import type { AppError } from "../src/core/errors.ts";
 import { WorkspaceBackup } from "../src/files/backup.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
-import { credentials, inWorker, upload, workerHost } from "./fixtures/worker.ts";
+import { bodyOf, credentials, inWorker, rpc, send, upload, workerHost } from "./fixtures/worker.ts";
 
 /**
  * A restore stages images in R2 under the ids of its backup, for as long as the upload takes. Nothing
@@ -99,6 +100,186 @@ const missingImages = Effect.gen(function* () {
 const age = Effect.flatMap(Database, (db) =>
   Effect.sync(() => db.run("UPDATE r2_objects SET created_at = created_at - ?", SIXTEEN_MINUTES)),
 );
+
+const makeTextBackup = () =>
+  inWorker(
+    Effect.gen(function* () {
+      const { agent } = yield* credentials;
+
+      yield* rpc(agent, "manual_publish", {
+        projectKey: "locus",
+        title: "Keep me",
+        sections: [{ id: "one", title: "One", body: "Important text" }],
+      });
+
+      const stream = yield* Effect.flatMap(WorkspaceBackup, (service) => service.backupStream);
+
+      return yield* Effect.promise(() => new Response(stream).bytes());
+    }),
+  );
+
+const SetupSample = Schema.Struct({
+  result: Schema.Struct({
+    structuredContent: Schema.Struct({
+      sampleDocument: Schema.Struct({
+        documentId: Schema.String,
+        sessionId: Schema.String,
+        title: Schema.String,
+      }),
+    }),
+  }),
+});
+
+const RestoreToolError = Schema.Struct({
+  result: Schema.Struct({
+    isError: Schema.Boolean,
+    content: Schema.Array(Schema.Struct({ text: Schema.String })),
+  }),
+});
+
+const ErrorBody = Schema.Struct({ error: Schema.String });
+
+const RestoreToolLink = Schema.Struct({
+  result: Schema.Struct({
+    structuredContent: Schema.Struct({
+      upload: Schema.Struct({ url: Schema.String }),
+    }),
+  }),
+});
+
+describe("untouched sample exemption", () => {
+  it("refuses restore when a real document is published in the welcome session, upfront and at commit", () =>
+    makeBackup().then((zip) =>
+      inWorker(
+        Effect.gen(function* () {
+          const { agent } = yield* credentials;
+          const db = yield* Database;
+          const service = yield* WorkspaceBackup;
+
+          const setupRes = yield* rpc(agent, "manual_setup", {});
+
+          const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result
+            .structuredContent;
+
+          // Issue a one-time restore link while only the untouched sample exists (tests commit-time check).
+          const earlyLinkRes = yield* rpc(agent, "manual_restore", {});
+
+          const earlyUrl = (yield* bodyOf(earlyLinkRes, RestoreToolLink)).result.structuredContent
+            .upload.url;
+
+          // Now publish a real user document into the welcome session.
+          yield* rpc(agent, "manual_publish", {
+            sessionId: sampleDocument.sessionId,
+            title: "My real plan",
+            sections: [{ id: "one", title: "One", body: "Keep me" }],
+          });
+
+          const emptyNow = yield* service.isEmpty;
+
+          assert.equal(emptyNow, false, "real doc in welcome session is not empty");
+
+          const refusedLinkRes = yield* rpc(agent, "manual_restore", {});
+          const refusedLink = (yield* bodyOf(refusedLinkRes, RestoreToolError)).result;
+          const refusedText = Option.getOrThrow(Arr.head(refusedLink.content)).text;
+
+          const refusedPayload = yield* Schema.decodeEffect(Schema.fromJsonString(ErrorBody))(
+            refusedText,
+          );
+
+          assert.equal(refusedLink.isError, true);
+          assert.equal(refusedPayload.error, "workspace_not_empty");
+
+          // Using the link issued before the publish must fail inside the commit transaction.
+          const putRes = yield* send(new URL(earlyUrl).pathname, { method: "PUT", body: zip });
+
+          assert.equal(putRes.status, 409);
+
+          const titles = Arr.map(
+            db.all<{ title: string }>("SELECT title FROM documents ORDER BY title"),
+            (row) => row.title,
+          );
+
+          assert.deepEqual(titles, ["My real plan", "Welcome to Manual"]);
+        }),
+      ),
+    ));
+
+  it("refuses restore when the sole document in the sample session is not the untouched seed", () =>
+    makeBackup().then((zip) =>
+      inWorker(
+        Effect.gen(function* () {
+          const { agent } = yield* credentials;
+          const db = yield* Database;
+          const service = yield* WorkspaceBackup;
+
+          const setupRes = yield* rpc(agent, "manual_setup", {});
+
+          const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result
+            .structuredContent;
+
+          // Replace the seed document with a different v1 document in the same sample session.
+          db.run("DELETE FROM revisions WHERE document_id = ?", sampleDocument.documentId);
+          db.run("DELETE FROM documents WHERE id = ?", sampleDocument.documentId);
+          yield* rpc(agent, "manual_publish", {
+            sessionId: sampleDocument.sessionId,
+            title: "My real plan",
+            sections: [{ id: "one", title: "One", body: "Keep me" }],
+          });
+
+          const emptyNow = yield* service.isEmpty;
+
+          assert.equal(emptyNow, false);
+
+          const body = yield* whole(zip);
+          const exit = yield* Effect.exit(service.restore(body));
+
+          assert.equal(codeOf(exit), "workspace_not_empty");
+          assert.deepEqual(
+            Arr.map(db.all<{ title: string }>("SELECT title FROM documents"), (row) => row.title),
+            ["My real plan"],
+          );
+        }),
+      ),
+    ));
+
+  it("still accepts restore when only the untouched sample exists, even with a cached render", () =>
+    makeBackup().then((zip) =>
+      inWorker(
+        Effect.gen(function* () {
+          const { agent } = yield* credentials;
+          const db = yield* Database;
+          const service = yield* WorkspaceBackup;
+          const now = yield* Clock.currentTimeMillis;
+
+          const setupRes = yield* rpc(agent, "manual_setup", {});
+
+          const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result
+            .structuredContent;
+
+          // Record a cached render for revision 1 of the sample document.
+          db.run(
+            "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES ('blob_sample_render', 'image/png', ?, 1404, 1872, ?, ?)",
+            Str.repeat(64)("0"),
+            pngOfSize(64),
+            now,
+          );
+          db.run(
+            "INSERT INTO renders (document_id, revision, section_id, blob_id) VALUES (?, 1, 'try-it', 'blob_sample_render')",
+            sampleDocument.documentId,
+          );
+
+          const emptyNow = yield* service.isEmpty;
+
+          assert.equal(emptyNow, true);
+
+          const body = yield* whole(zip);
+          const exit = yield* Effect.exit(service.restore(body));
+
+          assert.equal(codeOf(exit), "restored");
+        }),
+      ),
+    ));
+});
 
 describe("restore while other work runs", () => {
   it("refuses a second restore while one runs, and keeps its images when the first drops", () => {
@@ -292,6 +473,222 @@ describe("restore while other work runs", () => {
         }).pipe(Effect.scoped),
         host,
       ),
+    );
+  });
+
+  it("verifies every staged metadata table at commit and leaves the sample untouched on mismatch", () => {
+    const baseHost = workerHost();
+    const staged = Deferred.makeUnsafe<void>();
+    let insertedRows = 0;
+
+    // Signal deterministically as soon as the upload has staged all metadata rows.
+    const host = {
+      ...baseHost,
+      storage: {
+        transactionSync: baseHost.storage.transactionSync,
+        sql: {
+          exec: (
+            query: string,
+            ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
+              ? R
+              : never
+          ) => {
+            const result = baseHost.storage.sql.exec(query, ...bindings);
+
+            if (Str.includes("INSERT INTO restore_staged_rows")(query)) {
+              insertedRows += 1;
+
+              // Text-only backup has 2 sessions, 2 documents, 2 revisions = 6 rows.
+              if (insertedRows >= 6) Deferred.doneUnsafe(staged, Exit.void);
+            }
+
+            return result;
+          },
+        },
+      },
+    };
+
+    return makeTextBackup().then((zip) =>
+      inWorker(
+        Effect.gen(function* () {
+          const service = yield* WorkspaceBackup;
+          const db = yield* Database;
+          const gate = yield* Deferred.make<Ending>();
+
+          const body = yield* gated(zip, gate);
+          const running = yield* service.restore(body).pipe(Effect.exit, Effect.forkChild);
+
+          yield* Deferred.await(staged);
+
+          // Clear staged metadata rows (inline blobs and ink are already 0 for a text-only backup).
+          db.run("DELETE FROM restore_staged_rows");
+
+          yield* Deferred.succeed(gate, "finish");
+          const exit = yield* Fiber.join(running);
+
+          assert.equal(codeOf(exit), "restore_interrupted");
+
+          const titles = Arr.map(
+            db.all<{ title: string }>("SELECT title FROM documents"),
+            (row) => row.title,
+          );
+
+          assert.deepEqual(
+            titles,
+            ["Welcome to Manual"],
+            "the untouched sample stays intact when staged rows are missing",
+          );
+        }),
+        host,
+      ),
+    );
+  });
+
+  it("prevents an in-flight orphan sweep from deleting a key restored by a retry", () => {
+    const host = workerHost();
+
+    return makeBackup().then((zip) =>
+      Effect.gen(function* () {
+        // 1) A truncated upload leaves orphan tracking rows in r2_objects, then ages past ORPHAN_AGE.
+        yield* Effect.promise(() =>
+          inWorker(
+            Effect.gen(function* () {
+              const service = yield* WorkspaceBackup;
+              const db = yield* Database;
+              const truncated = yield* whole(zip.slice(0, -22));
+              const outcome = yield* Effect.exit(service.restore(truncated));
+
+              assert.notEqual(codeOf(outcome), "restored");
+              assert.equal(db.all("SELECT id FROM r2_objects").length, NOTES);
+              yield* age;
+            }),
+            host,
+          ),
+        );
+
+        // 2) Pause the bucket delete right after sweep selects the orphan keys.
+        const deleteStarted = Promise.withResolvers<ReadonlyArray<string>>();
+        const resumeDelete = Promise.withResolvers<void>();
+        const originalDelete = host.bucket.binding.delete;
+
+        host.bucket.binding.delete = (keys) => {
+          deleteStarted.resolve(keys);
+
+          return resumeDelete.promise.then(() => originalDelete(keys));
+        };
+
+        yield* Effect.promise(() =>
+          inWorker(
+            Effect.gen(function* () {
+              const service = yield* WorkspaceBackup;
+              const r2 = yield* R2Blobs;
+              const db = yield* Database;
+
+              const sweepFiber = yield* Effect.forkChild(r2.sweep);
+              const deletingKeys = yield* Effect.promise(() => deleteStarted.promise);
+
+              assert.equal(deletingKeys.length, NOTES);
+
+              // While deletion is in flight, retrying the same ZIP must not reuse/commit those keys.
+              const firstBody = yield* whole(zip);
+              const duringSweep = yield* Effect.exit(service.restore(firstBody));
+
+              assert.equal(codeOf(duringSweep), "blob_deleting");
+              assert.equal(db.all("SELECT id FROM blobs").length, 0);
+
+              // Let the sweep finish deleting the old orphans.
+              resumeDelete.resolve();
+              yield* Fiber.join(sweepFiber);
+              host.bucket.binding.delete = originalDelete;
+
+              assert.equal(host.bucket.objects.size, 0);
+              assert.equal(db.all("SELECT id FROM r2_objects").length, 0);
+
+              // Retrying now commits cleanly with every blob intact in R2 and SQLite.
+              const retryBody = yield* whole(zip);
+              const afterSweep = yield* Effect.exit(service.restore(retryBody));
+
+              assert.equal(codeOf(afterSweep), "restored");
+              assert.equal(host.bucket.objects.size, NOTES);
+              assert.equal(db.all("SELECT id FROM r2_objects").length, NOTES);
+
+              const images = yield* missingImages;
+
+              assert.deepEqual(images, { rows: NOTES, missing: 0 });
+            }),
+            host,
+          ),
+        );
+      }).pipe(Effect.runPromise),
+    );
+  });
+
+  it("re-checks orphan status right before deleting so a stored blob is never swept", () => {
+    const baseHost = workerHost();
+    const id = "blob_recheck_1";
+    let intercept = false;
+    let inserted = false;
+    let storedAt = 0;
+
+    // Simulate a blob becoming stored after sweep reserves it and right before R2 deletion.
+    const host = {
+      ...baseHost,
+      storage: {
+        transactionSync: baseHost.storage.transactionSync,
+        sql: {
+          exec: (
+            query: string,
+            ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
+              ? R
+              : never
+          ) => {
+            const res = baseHost.storage.sql.exec(query, ...bindings);
+
+            if (intercept && !inserted && query === "SELECT 1 AS found FROM blobs WHERE id = ?") {
+              inserted = true;
+              baseHost.storage.sql.exec(
+                "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, 'image/png', ?, 1, 1, ?, ?)",
+                id,
+                Str.repeat(64)("0"),
+                new Uint8Array(0),
+                storedAt,
+              );
+            }
+
+            return res;
+          },
+        },
+      },
+    };
+
+    return inWorker(
+      Effect.gen(function* () {
+        const db = yield* Database;
+        const r2 = yield* R2Blobs;
+        const now = yield* Clock.currentTimeMillis;
+        const bytes = pngOfSize(64);
+        const key = `spaces/TEST/blobs/${id}`;
+
+        storedAt = now;
+
+        // Seed an aged orphan in R2 and r2_objects.
+        host.bucket.objects.set(key, { bytes, contentType: "image/png" });
+        db.run(
+          "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
+          id,
+          bytes.byteLength,
+          now - SIXTEEN_MINUTES,
+        );
+
+        intercept = true;
+        yield* r2.sweep;
+        intercept = false;
+
+        assert.equal(host.bucket.calls.delete, 0, "re-check must skip R2 delete for stored blob");
+        assert.equal(host.bucket.objects.has(key), true, "stored blob must not be deleted from R2");
+        assert.equal(db.all("SELECT id FROM r2_objects WHERE id = ?", id).length, 1);
+      }),
+      host,
     );
   });
 });

@@ -29,7 +29,12 @@ import {
   durableObjectDatabaseLayer,
   type DurableObjectStorageLike,
 } from "manual/src/cloudflare/durableObjectSql.ts";
-import { R2Blobs, type AlarmLike } from "manual/src/cloudflare/r2Blobs.ts";
+import {
+  makeR2BlobsCoordination,
+  R2Blobs,
+  type AlarmLike,
+  type R2BlobsCoordination,
+} from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
 import { Database, type Db } from "manual/src/core/db.ts";
@@ -37,6 +42,7 @@ import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
+import { makeRestoreLease, RestoreLease, type RestoreLeaseState } from "manual/src/files/backup.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
@@ -124,8 +130,21 @@ const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page)$|\.png$/u;
 /** Past it the caller gives up too (the tablet after 30 s), and the next one must not wait. */
 const HEAVY_TIMEOUT = Duration.seconds(60);
 
-const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
-  const blobs = R2Blobs.blobsLayer({ prefix: imagePrefix(id), alarm: ports.alarm }).pipe(
+interface SharedSpaceState {
+  readonly restoreLease: RestoreLeaseState;
+  readonly blobCoordination: R2BlobsCoordination;
+}
+
+const serviceLayer = (
+  ports: SpacePorts,
+  { id, settings }: StoredSpace,
+  shared: SharedSpaceState,
+) => {
+  const blobs = R2Blobs.blobsLayer({
+    prefix: imagePrefix(id),
+    alarm: ports.alarm,
+    coordination: shared.blobCoordination,
+  }).pipe(
     Layer.provide(BlobStore.layer(ports.bucket)),
     Layer.provideMerge(durableObjectDatabaseLayer(ports.storage)),
   );
@@ -150,6 +169,7 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     Layer.succeed(DispatchSettings, PULL_ONLY),
     Layer.succeed(ThreadWaker, NoHost),
     Layer.succeed(ThreadBinder, NoHost),
+    Layer.succeed(RestoreLease, shared.restoreLease),
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
     SetupEnvironment.layer({
       workspaceName: Option.some(settings.label),
@@ -228,8 +248,13 @@ export class SpaceHost extends Context.Service<
   }
 >()("@manual/cloud/space/host/SpaceHost") {
   static readonly make = Effect.fn("SpaceHost.make")(function* (ports: SpacePorts) {
+    const shared: SharedSpaceState = {
+      restoreLease: makeRestoreLease(),
+      blobCoordination: makeR2BlobsCoordination(),
+    };
+
     const open = (stored: StoredSpace) =>
-      Effect.map(Layer.build(serviceLayer(ports, stored)), (services): RunningSpace => ({
+      Effect.map(Layer.build(serviceLayer(ports, stored, shared)), (services): RunningSpace => ({
         stored,
         services,
       }));
