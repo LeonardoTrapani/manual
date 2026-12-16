@@ -3,6 +3,7 @@ import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "reac
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
 import { ManualController, type ControllerSnapshot } from "./src/core/controller";
+import type { OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
 import { formatOriginHost } from "./src/core/origin";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
@@ -13,7 +14,7 @@ import {
   createSupernoteHostBridge,
 } from "./src/runtime/supernoteBridge";
 import { OutboxView } from "./src/ui/OutboxView";
-import { PlansView } from "./src/ui/PlansView";
+import { availablePlans, PlansView } from "./src/ui/PlansView";
 import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
@@ -145,6 +146,14 @@ function App(): React.JSX.Element {
     PluginManager.closePluginView().catch(() => {});
   };
 
+  const handleOpenPlan = (params: OpenPlanForReviewParams) => {
+    controller.openPlanForReview(params).catch(() => {
+      controller.setErrorBanner(
+        "Could not open the plan PDF. Check your connection and file permissions.",
+      );
+    });
+  };
+
   const handleManualRefresh = async () => {
     try {
       await controller.refreshActivePage();
@@ -184,7 +193,7 @@ function App(): React.JSX.Element {
         {(
           [
             ["sheet", "Sheet"],
-            ["plans", `Plans (${snap.documents.length})`],
+            ["plans", `Plans (${availablePlans(snap).length})`],
             ["outbox", snap.outbox.length > 0 ? `Outbox (${snap.outbox.length})` : "Outbox"],
             ["settings", "Settings"],
           ] as Array<[MainTab, string]>
@@ -212,6 +221,12 @@ function App(): React.JSX.Element {
         {tab === "sheet" ? (
           <SheetView
             snap={snap}
+            onOpenPlan={handleOpenPlan}
+            onSendReview={() => {
+              controller
+                .sendReview()
+                .catch(() => controller.setErrorBanner("Could not send the review."));
+            }}
             onSendPage={() => {
               controller.sendGesture("page").catch((err) => {
                 controller.setErrorBanner(getErrorMessage(err, "Could not send page."));
@@ -269,14 +284,7 @@ function App(): React.JSX.Element {
                 );
               });
             }}
-            onRefresh={() => {
-              controller
-                .pollOnce({ permissionPrompt: "always" })
-                .then(async () => setPermissions(await controller.checkPermissions()))
-                .catch((err) => {
-                  controller.setErrorBanner(getErrorMessage(err, "Could not refresh plans."));
-                });
-            }}
+            onOpenPlan={handleOpenPlan}
           />
         ) : null}
 

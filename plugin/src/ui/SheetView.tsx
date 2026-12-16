@@ -7,12 +7,16 @@ import {
   selectSheetSection,
   type ControllerSnapshot,
 } from "../core/controller";
+import type { OpenPlanForReviewParams } from "../core/types";
+import { reviewStatus } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
 
 type PreviewTab = "latest" | "previous" | "ink" | "history";
 
 interface SheetViewProps {
   snap: ControllerSnapshot;
+  onOpenPlan: (params: OpenPlanForReviewParams) => void;
+  onSendReview: () => void;
   onSendPage: () => void;
   onSelectProject: (projectKey: string) => void;
   onContinueBinding: () => void;
@@ -28,8 +32,79 @@ interface SheetViewProps {
   onGoToSettings: () => void;
 }
 
+function OpenPlan({
+  snap,
+  onOpenPlan,
+  onSendReview,
+  onSendPage,
+}: Pick<
+  SheetViewProps,
+  "snap" | "onOpenPlan" | "onSendReview" | "onSendPage"
+>): React.JSX.Element | null {
+  const file = snap.reviewFile;
+
+  if (!file) return null;
+
+  const status = reviewStatus(snap, file.documentId);
+
+  const latest = Math.max(
+    file.latestRevision,
+    snap.documents.find((doc) => doc.id === file.documentId)?.latestRevision ?? file.revision,
+  );
+
+  const newer = latest > file.revision;
+
+  return (
+    <View style={sharedStyles.card}>
+      <Text style={sharedStyles.eyebrow}>
+        Plan PDF · v{file.revision}
+        {snap.activePage ? ` · Page ${snap.activePage.page + 1} of ${file.pageCount}` : ""}
+      </Text>
+      <Text style={sharedStyles.sectionTitle}>{file.title}</Text>
+      {status ? <Text style={sharedStyles.bodyText}>{status}</Text> : null}
+      {newer ? (
+        <View style={styles.newVersion}>
+          <Text style={sharedStyles.bodyText}>
+            v{latest} is available. Manual keeps this PDF and your ink.
+          </Text>
+          <View style={sharedStyles.row}>
+            <Pressable
+              style={sharedStyles.primaryBtn}
+              disabled={snap.busy}
+              onPress={() => onOpenPlan({ documentId: file.documentId, revision: latest })}
+            >
+              <Text style={sharedStyles.primaryBtnText}>Open v{latest} PDF</Text>
+            </Pressable>
+          </View>
+          <View style={sharedStyles.divider} />
+        </View>
+      ) : null}
+      <Text style={sharedStyles.bodyText}>
+        Send all pages with new ink in v{file.revision}, or just this page.
+      </Text>
+      <View style={styles.spacer} />
+      <View style={sharedStyles.row}>
+        <Pressable
+          style={newer ? sharedStyles.secondaryBtn : sharedStyles.primaryBtn}
+          disabled={snap.busy}
+          onPress={onSendReview}
+        >
+          <Text style={newer ? sharedStyles.secondaryBtnText : sharedStyles.primaryBtnText}>
+            Send review
+          </Text>
+        </Pressable>
+        <Pressable style={sharedStyles.secondaryBtn} disabled={snap.busy} onPress={onSendPage}>
+          <Text style={sharedStyles.secondaryBtnText}>Send page</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 export function SheetView({
   snap,
+  onOpenPlan,
+  onSendReview,
   onSendPage,
   onSelectProject,
   onContinueBinding,
@@ -44,7 +119,7 @@ export function SheetView({
   const page = snap.activePage;
   const binding = page?.binding ?? null;
 
-  const latestRevision = snap.activeRevisionView;
+  const latestRevision = snap.reviewFile ? null : snap.activeRevisionView;
   const previousRevision = snap.previousRevisionView;
 
   const sectionSelection = useMemo(
@@ -108,60 +183,69 @@ export function SheetView({
         </View>
       ) : null}
 
-      <View style={sharedStyles.card}>
-        <View style={sharedStyles.rowBetween}>
-          <View style={styles.flex1}>
-            <Text style={sharedStyles.eyebrow}>CURRENT SHEET</Text>
-            <Text style={sharedStyles.sectionTitle}>
-              {page ? `${page.fileName} · page ${page.page + 1}` : "No sheet open"}
-            </Text>
-          </View>
-          {page ? (
-            <View style={sharedStyles.pill}>
-              <Text style={sharedStyles.pillText}>{page.fileKind}</Text>
+      {snap.reviewFile ? (
+        <OpenPlan
+          snap={snap}
+          onOpenPlan={onOpenPlan}
+          onSendReview={onSendReview}
+          onSendPage={onSendPage}
+        />
+      ) : (
+        <View style={sharedStyles.card}>
+          <View style={sharedStyles.rowBetween}>
+            <View style={styles.flex1}>
+              <Text style={sharedStyles.eyebrow}>CURRENT SHEET</Text>
+              <Text style={sharedStyles.sectionTitle}>
+                {page ? `${page.fileName} · page ${page.page + 1}` : "No sheet open"}
+              </Text>
             </View>
-          ) : null}
-        </View>
+            {page ? (
+              <View style={sharedStyles.pill}>
+                <Text style={sharedStyles.pillText}>{page.fileKind}</Text>
+              </View>
+            ) : null}
+          </View>
 
-        {binding ? (
-          <Text style={sharedStyles.mutedText}>
-            {binding.mode === "section"
-              ? page?.structureChanged
-                ? `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision} (structure changed: confirmation required)`
-                : `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
-              : page?.fileKind === "NOTE"
-                ? `Previous project: ${binding.projectLabel || binding.projectKey || "linked"} · confirm destination on each Send`
-                : `Project: ${binding.projectLabel || binding.projectKey || "linked"} · same session on each Send`}
-          </Text>
-        ) : page ? (
-          <Text style={sharedStyles.mutedText}>
-            New page: choose an allowlisted project on first Send.
-          </Text>
-        ) : (
-          <Text style={sharedStyles.mutedText}>
-            Open a note or document, draw, and tap Send from the sidebar or Lasso toolbar.
-          </Text>
-        )}
-
-        <View style={styles.spacer} />
-        <View style={sharedStyles.row}>
-          <Pressable
-            style={[
-              sharedStyles.primaryBtn,
-              (!page || snap.busy || !snap.auth || snap.auth.revoked) && sharedStyles.disabledBtn,
-            ]}
-            disabled={!page || snap.busy || !snap.auth || snap.auth.revoked}
-            onPress={onSendPage}
-          >
-            <Text style={sharedStyles.primaryBtnText}>
-              {snap.busy ? "Sending…" : "Send page ↗"}
+          {binding ? (
+            <Text style={sharedStyles.mutedText}>
+              {binding.mode === "section"
+                ? page?.structureChanged
+                  ? `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision} (structure changed: confirmation required)`
+                  : `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
+                : page?.fileKind === "NOTE"
+                  ? `Previous project: ${binding.projectLabel || binding.projectKey || "linked"} · confirm destination on each Send`
+                  : `Project: ${binding.projectLabel || binding.projectKey || "linked"} · same session on each Send`}
             </Text>
-          </Pressable>
+          ) : page ? (
+            <Text style={sharedStyles.mutedText}>
+              Choose a project the first time you send this page.
+            </Text>
+          ) : (
+            <Text style={sharedStyles.mutedText}>
+              Open a plan from Plans, or write in a notebook and tap Send.
+            </Text>
+          )}
+
+          <View style={styles.spacer} />
+          <View style={sharedStyles.row}>
+            <Pressable
+              style={[
+                sharedStyles.primaryBtn,
+                (!page || snap.busy || !snap.auth || snap.auth.revoked) && sharedStyles.disabledBtn,
+              ]}
+              disabled={!page || snap.busy || !snap.auth || snap.auth.revoked}
+              onPress={onSendPage}
+            >
+              <Text style={sharedStyles.primaryBtnText}>
+                {page?.fileKind === "NOTE" ? "Send" : "Send page"}
+              </Text>
+            </Pressable>
+          </View>
+          <Text style={[sharedStyles.mutedText, styles.hint]}>
+            Manual only sends what you choose to share.
+          </Text>
         </View>
-        <Text style={[sharedStyles.mutedText, styles.hint]}>
-          Manual only sends on an explicit gesture (page or Lasso), never on individual strokes.
-        </Text>
-      </View>
+      )}
 
       {snap.pendingProjectPick ? (
         <View style={sharedStyles.card}>
@@ -439,6 +523,7 @@ export function SheetView({
 }
 
 const styles = StyleSheet.create({
+  newVersion: { gap: 8, marginTop: 6 },
   scroll: {
     padding: 16,
     paddingBottom: 32,
