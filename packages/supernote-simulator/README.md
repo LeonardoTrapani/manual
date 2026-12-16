@@ -25,6 +25,20 @@ Proof artifacts are written to `output/simulator/` (git-ignored):
 - `longplan-summary.json` (assertion summary for the 12-section long-plan scenario)
 - `index.html` (self-contained HTML with embedded PNGs)
 
+Run the whole-plan PDF review against the same real boundaries (compiled plugin, `workerd`, official MCP client):
+
+```bash
+pnpm simulate:review [evidence-dir]
+```
+
+It writes PNGs of the plugin UI at each step, every page of the 12-page review PDF clean and marked, the images the agent received, `mcp-transcript.json`/`.md` and `index.json` to `evidence-dir` (default: a new folder under the system temp directory). The scenes, in `scripts/`:
+
+- `pdfReview.ts`: the 12-page review PDF and its page map, ink on display pages 2, 6 and 11, page 4 marked and erased, one Send review, the agent's single complete set, v2 opened as a new file with v1 and its `.mark` unchanged.
+- `reviewRecovery.ts`: the connection cut after the first page upload, a plugin kill and cold start, the submit's answer lost after the commit, then one review and one revision; a partly read review is reported as incomplete over MCP and cannot be resolved.
+- `reviewCases.ts`: empty review, repeated Send, new ink on v1 while v2 exists (confirm or cancel), an edited and a replaced PDF, an unknown PDF offline and online, another workspace's PDF, an unpaired and a revoked tablet. Each refusal sends nothing and leaves the PDF and its ink unchanged.
+
+UI PNGs are a wireframe of the mounted React Native tree (`src/uiCapture.ts`, rasterized with resvg), not the tablet's pixels.
+
 Run the simulator unit & JVM conformance tests:
 
 ```bash
@@ -102,7 +116,9 @@ Measured limits (fixture `plan-02`, black ink 7 px, drawn the way the plugin dra
 
 The edge tolerance above is a neighbourhood radius; a shift of the whole drawing fails earlier because every stroke moves at once. Gray inks `0x9D` and `0xC9` pass. On the images the agent received in `pnpm simulate`, the NOTE page (1404×1872) passes with 35,897 ink pixels, the lasso image (730×560) passes against references cropped to the lasso, its context page passes against the full references, and the blank page fails with `ink_missing`.
 
-For a lasso image, crop both references to the lasso rectangle with `cropRgba` first. The references show strokes only, no other elements. Take them before anything else is written or erased on the page.
+The scenarios that send ink run `proveInkReceived` (`scripts/inkProof.ts`): the received image must pass, and the page without ink, the same ink moved 8 px and a check against another page with ink must fail.
+
+For a lasso image, crop both references to the lasso rectangle with `cropRgba` first (`cropReferences` in `scripts/inkProof.ts`). The references show strokes only, no other elements. Take them before anything else is written or erased on the page.
 
 ## Fidelity & Verification Matrix
 
