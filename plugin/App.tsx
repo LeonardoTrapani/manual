@@ -121,6 +121,7 @@ function App(): React.JSX.Element {
     };
   }, [controller]);
 
+  const pending = snap.outbox.length + snap.reviewOutbox.length;
   const authToken = snap.auth?.token ?? null;
   const authRevoked = Boolean(snap.auth?.revoked);
 
@@ -201,7 +202,7 @@ function App(): React.JSX.Element {
           [
             ["sheet", "Sheet"],
             ["plans", `Plans (${availablePlans(snap).length})`],
-            ["outbox", snap.outbox.length > 0 ? `Outbox (${snap.outbox.length})` : "Outbox"],
+            ["outbox", pending > 0 ? `Outbox (${pending})` : "Outbox"],
             ["settings", "Settings"],
           ] as Array<[MainTab, string]>
         ).map(([key, label]) => (
@@ -209,7 +210,7 @@ function App(): React.JSX.Element {
             key={key}
             style={[styles.navTab, tab === key && styles.navTabActive]}
             onPress={() => {
-              if (key !== tab) dismissReview();
+              if (tab === "sheet" && key !== tab) dismissReview();
 
               setTab(key);
             }}
@@ -315,6 +316,11 @@ function App(): React.JSX.Element {
             onRetryAll={() => {
               controller.flushOutbox(true).catch((err) => {
                 controller.setErrorBanner(getErrorMessage(err, "Could not retry outbox."));
+              });
+            }}
+            onRemoveReview={(clientId) => {
+              controller.dismissReviewOutboxItem(clientId).catch(() => {
+                controller.setErrorBanner("Could not remove the review from Outbox.");
               });
             }}
             onDismissOutboxItem={(id) => {
