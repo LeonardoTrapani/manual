@@ -1448,4 +1448,41 @@ describe("review: audit regression guards", () => {
       assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "poll ink sidecar");
     });
   });
+
+  it("surfaces delivered review outcome on Retry now while preserving banner for non-review sends", async () => {
+    await withPlan(async (plan) => {
+      // Queued review delivered via Retry now -> reviewNotice + banner match Send review delivered outcome.
+      plan.draw(2, 240);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+
+      const reviewSnap = plan.controller.getSnapshot();
+      assert.equal(reviewSnap.reviewOutbox.length, 0);
+      assert.equal(reviewSnap.reviewNotice?.outcome, "sent");
+      assert.deepEqual(reviewSnap.reviewNotice?.pages, [2]);
+
+      assert.match(reviewSnap.reviewNotice?.message ?? "", /Read my notes and revise the plan/);
+
+      assert.equal(reviewSnap.banner?.kind, "ok");
+      assert.match(reviewSnap.banner?.text ?? "", /Read my notes and revise the plan/);
+
+      // Non-review send delivered via Retry now -> keeps existing "1 send delivered from outbox." banner.
+      plan.controller.clearReviewNotice();
+      plan.host.currentPage = 4;
+      plan.draw(4, 300);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendGesture("page")).outcome, "queued_offline");
+
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+
+      const promptSnap = plan.controller.getSnapshot();
+      assert.equal(promptSnap.outbox.length, 0);
+      assert.equal(promptSnap.banner?.kind, "ok");
+      assert.equal(promptSnap.banner?.text, "1 send delivered from outbox.");
+    });
+  });
 });

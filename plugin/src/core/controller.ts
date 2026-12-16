@@ -2481,32 +2481,37 @@ export class ManualController {
         this.upsertActiveDocumentReview(sentReview.review);
       }
 
-      if (reviewRes.needsConfirmation.length > 0) {
-        const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
+      const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
 
-        if (held) {
-          this.reviewSender.promptForQueuedStale(held, { force: forceAll });
-        }
-      }
+      const prompted = held
+        ? this.reviewSender.promptForQueuedStale(held, { force: forceAll })
+        : null;
 
-      const totalSent = res.sent.length + reviewRes.sent.length;
-      const firstDropped = res.dropped[0] ?? reviewRes.dropped[0];
+      const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
+      const firstDroppedReview = reviewRes.dropped[0];
       const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
       const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
 
-      if (totalSent > 0) {
+      if (firstDroppedReview) {
+        this.reviewSender.reportDroppedQueuedReview(
+          firstDroppedReview.item,
+          firstDroppedReview.error,
+        );
+      } else if (lastDeliveredReview && !prompted) {
+        this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
+      } else if (res.sent.length > 0 && !prompted) {
         this.setBanner(
           "ok",
-          `${totalSent} ${totalSent === 1 ? "send" : "sends"} delivered from outbox.`,
+          `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
         );
-      } else if (anyAuthRevoked) {
+      } else if (anyAuthRevoked && !prompted) {
         this.setBanner(
           "error",
           "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
         );
-      } else if (firstDropped) {
-        this.setBanner("error", `Send rejected: ${firstDropped.error.message}`);
-      } else if (anyBlockedOrigin) {
+      } else if (res.dropped[0] && !prompted) {
+        this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
+      } else if (anyBlockedOrigin && !prompted) {
         this.setBanner(
           "warn",
           "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
