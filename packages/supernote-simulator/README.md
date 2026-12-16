@@ -93,6 +93,15 @@ It fails with an `InkCheckError` whose `reason` is:
 
 Tolerance: an edge may be off by 0.25% of the image width, at least 2 px (4 px on a 1404 px page, 5 px on a 1920 px page), and no pixel may be off by more. Ink counts from a brightness change of 64 out of 255 on the marked page and must change the received image by 32 in the same direction; the rest of the page may differ by 64. Ink with less contrast, such as gray on a dark figure, is not checked. On a 1404 px page, strokes thicker than about 16 px may be rejected although they are right, because the plugin draws them without pressure.
 
+Measured limits (fixture `plan-02`, black ink 7 px, drawn the way the plugin draws it):
+
+| Page width | Whole drawing shifted, passes up to | Fails from | Stroke widths that pass | Fails at |
+| ---------- | ----------------------------------- | ---------- | ----------------------- | -------- |
+| 1404 px    | 2 px                                | 3 px       | 3 to 16 px              | 18 px    |
+| 1920 px    | 3 px                                | 4 px       | 3 to 18 px              | not seen |
+
+The edge tolerance above is a neighbourhood radius; a shift of the whole drawing fails earlier because every stroke moves at once. Gray inks `0x9D` and `0xC9` pass. On the images the agent received in `pnpm simulate`, the NOTE page (1404×1872) passes with 35,897 ink pixels, the lasso image (730×560) passes against references cropped to the lasso, its context page passes against the full references, and the blank page fails with `ink_missing`.
+
 For a lasso image, crop both references to the lasso rectangle with `cropRgba` first. The references show strokes only, no other elements. Take them before anything else is written or erased on the page.
 
 ## Fidelity & Verification Matrix
