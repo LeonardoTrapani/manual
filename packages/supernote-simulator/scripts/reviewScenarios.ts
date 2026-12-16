@@ -36,6 +36,7 @@ export const runReviewScenarios = (opts: ReviewScenarioOptions = {}) =>
     const ws = {
       stackUrl,
       pinnedOrigin: space.pinnedOrigin,
+      projectKey: space.projectKey,
       agent: space.agent,
       network,
       evidence,

@@ -10,7 +10,7 @@ import * as Arr from "effect/Array";
 import type { HttpClient } from "effect/http";
 import * as Str from "effect/String";
 
-import { mcpClient, provisioned } from "../../../apps/cloud/test/fixtures/clients.ts";
+import { mcpClient, PROJECT, provisioned } from "../../../apps/cloud/test/fixtures/clients.ts";
 import {
   overHttp,
   parsed,
@@ -369,7 +369,12 @@ export const runReviewCases = (params: {
     );
 
     const otherPlan = yield* reviewPlan(1, "OTHER WORKSPACE PLAN");
-    const otherPublished = yield* publishPlan({ ...ws, agent: otherAgent }, otherPlan);
+
+    const otherPublished = yield* publishPlan(
+      { ...ws, agent: otherAgent, projectKey: PROJECT.key },
+      otherPlan,
+    );
+
     const otherRoutes = reviewRoutes(overHttp(ws.stackUrl, other.device));
     const otherPdf = yield* otherRoutes.pdf(otherPublished.documentId, 1);
 

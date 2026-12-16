@@ -16,7 +16,6 @@ import * as Rec from "effect/Record";
 import type { HttpClient } from "effect/http";
 import * as Str from "effect/String";
 
-import { PROJECT } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { readPdfIndependent, type ParsedPdf } from "../../../test/fixtures/pdfRead.ts";
 import {
   FileAnswer,
@@ -115,6 +114,7 @@ export const decodeJson = <S extends Schema.Top & Schema.Decoder<unknown>>(
 export interface Workspace {
   readonly stackUrl: string;
   readonly pinnedOrigin: string;
+  readonly projectKey: string;
   readonly agent: Client;
   readonly network: NetworkController;
   readonly evidence: ReviewEvidence;
@@ -156,7 +156,7 @@ export const pairTablet = (device: SupernoteDevice, origin: string, code: string
 export const publishPlan = (ws: Workspace, plan: ReviewPlan) =>
   Effect.gen(function* () {
     const answer = yield* ws.evidence.call(ws.agent, "manual_publish", {
-      projectKey: PROJECT.key,
+      projectKey: ws.projectKey,
       title: plan.title,
       sections: Arr.map(plan.sections, sectionJson),
     });
