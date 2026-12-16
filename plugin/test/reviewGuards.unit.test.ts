@@ -13,7 +13,7 @@ import {
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
 import type { NativeHttpBridge, PersistedState } from "../src/core/types";
-import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
+import { makeNodeMultipartBuilder, makeSdkAccessor } from "./nodeAdapters.ts";
 import { decodePng } from "./pngCodec.ts";
 import {
   makeErasedPageElements,
@@ -1299,6 +1299,100 @@ describe("review: audit regression guards", () => {
       assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
       assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
       assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "v1 offline ink sidecar");
+    });
+  });
+
+  it("fails closed when points are missing with visibility flags set or eraser trail references are invalid", async () => {
+    await withPlan(async (plan) => {
+      // Case 1: stroke with 0 returned points but 3 visible flags must be unreadable, never erased.
+      plan.draw(0);
+      plan.host.docElementsByPage[1] = [
+        {
+          uuid: "zero-pts-visible-flags",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([]),
+            flagDraw: makeSdkAccessor([true, true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+      ];
+
+      const zeroPts = await plan.controller.sendReview();
+      assert.equal(zeroPts.outcome, "needs_confirmation");
+      assert.deepEqual(zeroPts.prompt?.readyPages, [0]);
+      assert.deepEqual(
+        zeroPts.prompt?.unreadablePages.map((u) => u.page),
+        [1],
+      );
+      assert.deepEqual(plan.server.submittedReviews, []);
+
+      // Case 2: erased stroke with an invalid trail number (NaN) must fail closed, never be sent.
+      plan.host.docElementsByPage[1] = [
+        makeVisibleStroke("bad-num", Number.NaN, 260),
+        {
+          uuid: "eraser-valid-ref",
+          type: 0,
+          numInPage: 2,
+          thickness: 10,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 100, y: 260 },
+              { x: 700, y: 260 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([1]),
+          },
+        },
+      ];
+
+      const invalidStrokeNum = await plan.controller.sendReview();
+      assert.equal(invalidStrokeNum.outcome, "needs_confirmation");
+      assert.deepEqual(invalidStrokeNum.prompt?.readyPages, [0]);
+      assert.deepEqual(
+        invalidStrokeNum.prompt?.unreadablePages.map((u) => u.page),
+        [1],
+      );
+      assert.deepEqual(plan.server.submittedReviews, []);
+
+      // Case 3: eraser with a negative or unmatched trail reference must fail closed.
+      for (const badRef of [-1, 999, 1.5]) {
+        plan.host.docElementsByPage[1] = [
+          makeVisibleStroke("s-good", 1, 260),
+          {
+            uuid: `eraser-bad-ref-${badRef}`,
+            type: 0,
+            numInPage: 2,
+            thickness: 10,
+            stroke: {
+              penColor: 0x00,
+              penType: 10,
+              points: makeSdkAccessor([
+                { x: 100, y: 260 },
+                { x: 700, y: 260 },
+              ]),
+              flagDraw: makeSdkAccessor([true, true]),
+              eraseLineTrailNums: makeSdkAccessor([badRef]),
+            },
+          },
+        ];
+
+        const invalidRef = await plan.controller.sendReview();
+        assert.equal(invalidRef.outcome, "needs_confirmation");
+        assert.deepEqual(invalidRef.prompt?.readyPages, [0]);
+        assert.deepEqual(
+          invalidRef.prompt?.unreadablePages.map((u) => u.page),
+          [1],
+        );
+      }
+
+      assert.deepEqual(plan.server.submittedReviews, []);
     });
   });
 });

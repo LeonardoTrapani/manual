@@ -246,6 +246,10 @@ function isBooleanFlag(value: boolean | null | undefined): boolean {
   return value === true || value === false;
 }
 
+function isValidTrailNum(value: number | null | undefined): value is number {
+  return value !== null && value !== undefined && Number.isInteger(value) && value >= 0;
+}
+
 async function collectReviewErasedTrails(
   elements: SdkElement[],
 ): Promise<
@@ -254,6 +258,8 @@ async function collectReviewErasedTrails(
 > {
   const erasedTrailNums = new Set<number>();
   const eraserElementUuids = new Set<string>();
+  const nonEraserTrailNums = new Set<number>();
+  let hasInvalidNonEraserTrailNum = false;
 
   for (const el of elements) {
     if (el.type !== ELEMENT_TYPE_STROKE) {
@@ -282,7 +288,7 @@ async function collectReviewErasedTrails(
       eraserElementUuids.add(el.uuid);
       const erasedNums = await readAllAccessorItems(stroke.eraseLineTrailNums, eraseSize);
 
-      if (erasedNums.length !== eraseSize || erasedNums.some((num) => !Number.isFinite(num))) {
+      if (erasedNums.length !== eraseSize || erasedNums.some((num) => !isValidTrailNum(num))) {
         return {
           ok: false,
           reason: "incomplete_erase_trails",
@@ -292,6 +298,30 @@ async function collectReviewErasedTrails(
 
       for (const num of erasedNums) {
         erasedTrailNums.add(num);
+      }
+    } else if (isValidTrailNum(el.numInPage)) {
+      nonEraserTrailNums.add(el.numInPage);
+    } else {
+      hasInvalidNonEraserTrailNum = true;
+    }
+  }
+
+  if (erasedTrailNums.size > 0) {
+    if (hasInvalidNonEraserTrailNum) {
+      return {
+        ok: false,
+        reason: "incomplete_erase_trails",
+        message: "Incomplete erased-stroke data on this page.",
+      };
+    }
+
+    for (const num of erasedTrailNums) {
+      if (!nonEraserTrailNums.has(num)) {
+        return {
+          ok: false,
+          reason: "incomplete_erase_trails",
+          message: "Incomplete erased-stroke data on this page.",
+        };
       }
     }
   }
@@ -331,8 +361,17 @@ async function extractVisibleReviewStrokes(
     }
 
     const pointCount = await safeAccessorSize(stroke.points);
+    const flagCount = await safeAccessorSize(stroke.flagDraw);
 
     if (pointCount <= 0) {
+      if (flagCount > 0) {
+        return {
+          ok: false,
+          reason: "flag_draw_mismatch",
+          message: "Ambiguous erased-stroke state on this page.",
+        };
+      }
+
       continue;
     }
 
@@ -349,7 +388,6 @@ async function extractVisibleReviewStrokes(
       };
     }
 
-    const flagCount = await safeAccessorSize(stroke.flagDraw);
     let flags: boolean[] | null = null;
 
     if (flagCount > 0 && stroke.flagDraw) {
@@ -647,6 +685,8 @@ export async function extractDocPageInk(
     // Pass 1: collect erased trail numbers from eraser trails.
     const erasedTrailNums = new Set<number>();
     const eraserElementUuids = new Set<string>();
+    const nonEraserTrailNums = new Set<number>();
+    let hasInvalidNonEraserTrailNum = false;
 
     for (const el of elements) {
       if (el.type !== ELEMENT_TYPE_STROKE) {
@@ -677,10 +717,7 @@ export async function extractDocPageInk(
         eraserElementUuids.add(el.uuid);
         const erasedNums = await readAllAccessorItems(stroke.eraseLineTrailNums, eraseSize);
 
-        if (
-          erasedNums.length !== eraseSize ||
-          erasedNums.some((num) => typeof num !== "number" || !Number.isFinite(num))
-        ) {
+        if (erasedNums.length !== eraseSize || erasedNums.some((num) => !isValidTrailNum(num))) {
           return {
             ok: false,
             reason: "incomplete_erase_trails",
@@ -693,7 +730,25 @@ export async function extractDocPageInk(
         for (const num of erasedNums) {
           erasedTrailNums.add(num);
         }
+      } else if (isValidTrailNum(el.numInPage)) {
+        nonEraserTrailNums.add(el.numInPage);
+      } else {
+        hasInvalidNonEraserTrailNum = true;
       }
+    }
+
+    if (
+      erasedTrailNums.size > 0 &&
+      (hasInvalidNonEraserTrailNum ||
+        Array.from(erasedTrailNums).some((num) => !nonEraserTrailNums.has(num)))
+    ) {
+      return {
+        ok: false,
+        reason: "incomplete_erase_trails",
+        suggestLasso: true,
+        userMessage:
+          "Incomplete erased-stroke list on this DOC page. Use Lasso and tap Send to avoid sending erased strokes.",
+      };
     }
 
     // Pass 2: read visible points for non-erased strokes, splitting by flagDraw.
@@ -721,8 +776,19 @@ export async function extractDocPageInk(
       }
 
       const pointCount = await safeAccessorSize(stroke.points);
+      const flagCount = await safeAccessorSize(stroke.flagDraw);
 
       if (pointCount <= 0) {
+        if (flagCount > 0) {
+          return {
+            ok: false,
+            reason: "flag_draw_mismatch",
+            suggestLasso: true,
+            userMessage:
+              "Ambiguous erased-stroke state on this DOC page. Use Lasso and tap Send to send only visible marks.",
+          };
+        }
+
         continue;
       }
 
@@ -748,7 +814,6 @@ export async function extractDocPageInk(
         };
       }
 
-      const flagCount = await safeAccessorSize(stroke.flagDraw);
       let flags: boolean[] | null = null;
 
       if (flagCount > 0 && stroke.flagDraw) {
