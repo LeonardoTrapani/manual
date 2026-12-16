@@ -404,8 +404,13 @@ const wrapCaptionLine = (text: string, maxCols: number): ReadonlyArray<string> =
 export const streamPdf = (
   meta: PdfMetadata,
   pages: ReadableStream<PdfPageSpec>,
-): ReadableStream<Uint8Array<ArrayBuffer>> =>
-  new ReadableStream<Uint8Array<ArrayBuffer>>({
+): ReadableStream<Uint8Array<ArrayBuffer>> => {
+  // One step per read of the reader: the header, then one page, then the trailer. A slow client
+  // holds at most one page; a cancelled download cancels the pages, so no more are read.
+  let step = (): Promise<void> => Promise.resolve();
+  let stop = (): Promise<void> => Promise.resolve();
+
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
     start(controller) {
       let byteOffset = 0;
       const offsets = new Map<number, number>();
@@ -689,17 +694,18 @@ export const streamPdf = (
         });
       };
 
-      const pumpPages = (reader: ReadableStreamDefaultReader<PdfPageSpec>): Promise<void> =>
+      /** Emits the next page: false when there was none. */
+      const pumpPage = (reader: ReadableStreamDefaultReader<PdfPageSpec>): Promise<boolean> =>
         reader.read().then((next) => {
-          if (next.done) return undefined;
+          if (next.done) return false;
 
           const page = next.value;
-          const step = page.kind === "image" ? emitImagePage(page) : emitCaptionedPage(page);
+          const emitted = page.kind === "image" ? emitImagePage(page) : emitCaptionedPage(page);
 
-          return step.then(() => pumpPages(reader));
+          return emitted.then(() => true);
         });
 
-      const run = (): Promise<void> => {
+      const begin = (): void => {
         emit(
           new Uint8Array(
             new Uint8Array([
@@ -731,8 +737,10 @@ export const streamPdf = (
           5,
           "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
         );
+      };
 
-        return pumpPages(pages.getReader())
+      const finish = (): Promise<void> =>
+        Promise.resolve()
           .then(() => emitFonts(0))
           .then(() => {
             const kids = Arr.join(
@@ -758,8 +766,24 @@ export const streamPdf = (
             );
             controller.close();
           });
+
+      const reader = pages.getReader();
+      let begun = false;
+
+      step = () => {
+        if (!begun) {
+          begun = true;
+          begin();
+
+          return Promise.resolve();
+        }
+
+        return pumpPage(reader).then((more) => (more ? undefined : finish()));
       };
 
-      void run().catch((cause) => controller.error(cause));
+      stop = () => reader.cancel();
     },
+    pull: () => step(),
+    cancel: () => stop(),
   });
+};
