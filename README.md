@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.mp4"><img src="brand/hero.png" width="520" alt="A handwritten note changes the rollout plan from 100% to 5%."><br>Watch the film</a><br>
-  <sub>The film uses a simulated device.</sub>
+  <sub>The red handwriting is simulated.</sub>
 </p>
 
 <p align="center"><a href="docs/OVERVIEW.md">Examples and technical reference</a></p>

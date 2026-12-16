@@ -107,7 +107,15 @@ function App(): React.JSX.Element {
     });
 
     (async () => {
-      await controller.init();
+      try {
+        await controller.init();
+      } catch {
+        // The controller already reported the load error. Permissions are still available.
+        setPermissions(await controller.checkPermissions());
+
+        return;
+      }
+
       setPermissions(await controller.checkPermissions());
       await controller.refreshActivePage();
       await controller.pollOnce({ permissionPrompt: "once_per_session" });

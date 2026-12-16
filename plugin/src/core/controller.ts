@@ -127,6 +127,7 @@ export interface PollOptions {
 
 export interface ControllerSnapshot {
   initialized: boolean;
+  stateLoadFailed: boolean;
   privateRoot: string;
   externalRoot: string;
   auth: AuthState | null;
@@ -652,6 +653,7 @@ export class ManualController {
 
     return {
       initialized: this.initialized,
+      stateLoadFailed: this.stateLoadFailed,
       privateRoot: this.privateRoot,
       externalRoot: this.externalRoot,
       auth: this.state.auth ? { ...this.state.auth } : null,
@@ -899,17 +901,17 @@ export class ManualController {
       return this.initPromise;
     }
 
-    this.initPromise = this.doInit().finally(() => {
-      if (!this.initialized) {
-        this.initPromise = null;
-      }
+    this.initPromise = this.doInit().catch((err) => {
+      this.initPromise = null;
+      this.stateLoadFailed = true;
+      this.setBanner("error", getErrorMessage(err, "Could not load saved settings."));
+      throw err;
     });
 
     return this.initPromise;
   }
 
   private async doInit(): Promise<void> {
-    this.stateLoadFailed = false;
     const rawPluginDir = await this.host.getPluginDirPath();
 
     if (!rawPluginDir || !rawPluginDir.trim()) {
@@ -933,11 +935,8 @@ export class ManualController {
     try {
       raw = await this.storage.readPrivateText(this.privateRoot, STATE_REL_PATH);
     } catch (err) {
-      this.stateLoadFailed = true;
       const detail = getErrorMessage(err, "read error");
-      const msg = `Could not read local state (${detail}). Saved data was not cleared.`;
-      this.setBanner("error", msg);
-      throw new Error(msg);
+      throw new Error(`Could not read local state (${detail}). Saved data was not cleared.`);
     }
 
     if (raw !== null) {
@@ -946,22 +945,13 @@ export class ManualController {
       try {
         parsed = JSON.parse(raw) as Partial<PersistedState>;
       } catch {
-        this.stateLoadFailed = true;
-
-        const msg =
-          "Local state is corrupted: load blocked to avoid overwriting the outbox or bindings.";
-
-        this.setBanner("error", msg);
-        throw new Error(msg);
+        throw new Error(
+          "Local state is corrupted: load blocked to avoid overwriting the outbox or bindings.",
+        );
       }
 
       if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
-        this.stateLoadFailed = true;
-
-        const msg = "Unsupported local state version: load blocked to protect saved data.";
-
-        this.setBanner("error", msg);
-        throw new Error(msg);
+        throw new Error("Unsupported local state version: load blocked to protect saved data.");
       }
 
       const auth = parsed.auth ?? null;
@@ -1008,6 +998,11 @@ export class ManualController {
             ? parsed.cachedPromptImages
             : {},
       };
+    }
+
+    if (this.stateLoadFailed) {
+      this.banner = null;
+      this.stateLoadFailed = false;
     }
 
     this.initialized = true;

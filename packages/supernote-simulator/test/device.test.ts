@@ -256,6 +256,32 @@ describe("SupernoteDevice simulator core", () => {
       }),
     ));
 
+  it("keeps Settings usable without replacing unreadable saved data", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ name: "Nomad" });
+        const { storage } = device;
+        const path = "state/manual-state.json";
+        const corrupt = "{broken";
+
+        yield* Effect.promise(() => storage.writePrivateText(storage.privateRoot, path, corrupt));
+        yield* device.start();
+        yield* device.waitForText("Local state is corrupted");
+        yield* device.tap("Dismiss");
+        yield* device.tap("Settings");
+        yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
+        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.ciao-d0a.workers.dev");
+        yield* device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
+
+        const saved = yield* Effect.promise(() =>
+          storage.readPrivateText(storage.privateRoot, path),
+        );
+
+        assert.equal(saved, corrupt);
+      }),
+    ));
+
   it("boots real plugin/index.js + App.tsx, handles cold restart keeping private storage, and checks HTTPS", () =>
     runTest(
       Effect.gen(function* () {
