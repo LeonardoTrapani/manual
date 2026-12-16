@@ -17,6 +17,9 @@
     },
     "apps/connector": {
       "entry": ["test/**/*.test.ts"]
+    },
+    "packages/supernote-simulator": {
+      "entry": ["scripts/*.ts", "test/**/*.test.ts"]
     }
   }
 }
