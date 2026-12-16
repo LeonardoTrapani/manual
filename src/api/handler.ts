@@ -21,7 +21,7 @@ import * as Str from "effect/String";
 import { Blobs, uploadedImage, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
 import { Dispatcher } from "../core/dispatcher.ts";
-import { parseBody } from "../core/document.ts";
+import { parseBody, typefaceOf } from "../core/document.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { parseJson } from "../core/json.ts";
 import { Repository, type Store } from "../core/store.ts";
@@ -322,6 +322,7 @@ const sectionPng = (services: Services, target: SectionTarget) =>
       docTitle: source.title,
       documentId: doc.id,
       revision,
+      typeface: typefaceOf(source),
       section: section.value,
       annotationImage: (id) =>
         Option.fromUndefinedOr(images.get(id)).pipe(Option.flatten, Option.getOrNull),

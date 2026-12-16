@@ -2,7 +2,7 @@
 // arguments for clients; the server validates every argument again (src/mcp/server.ts and the
 // document normalizer), so a client that ignores them is still refused.
 
-import { FIGURE_LIMITS } from "../core/document.ts";
+import { FIGURE_LIMITS, TYPEFACES } from "../core/document.ts";
 import { FILE_TOOLS } from "../files/mcp.ts";
 
 /** The wire name of a figure's drawing items (the `figure.shapes` argument). */
@@ -131,6 +131,13 @@ const RESOLVES_SCHEMA = {
   description: "Annotation ids this revision addresses; the Nomad shows them as resolved.",
 } as const;
 
+const TYPEFACE_SCHEMA = {
+  type: "string",
+  enum: TYPEFACES,
+  description:
+    'Page typography, fixed on publish (default "mono"). Choose "serif" for long prose meant for slow reading; choose "mono" (or omit) for short notes, plans or code-heavy pages.',
+} as const;
+
 export const TOOLS = [
   {
     name: "manual_annotations",
@@ -180,6 +187,7 @@ export const TOOLS = [
             "Allowlisted project key (manual_list), when there is no sessionId. Enough on its own for a project no agent host wakes.",
         },
         title: { type: "string", maxLength: 200 },
+        typeface: TYPEFACE_SCHEMA,
         sections: SECTIONS_SCHEMA,
         resolves: RESOLVES_SCHEMA,
         note: {
@@ -204,6 +212,12 @@ export const TOOLS = [
         documentId: { type: "string" },
         baseRevision: { type: "integer", minimum: 1 },
         title: { type: "string", maxLength: 200 },
+        typeface: {
+          type: "string",
+          enum: TYPEFACES,
+          description:
+            "Optional; must match the document's fixed typeface. Omitting it inherits the existing typeface; passing a different value is rejected.",
+        },
         sections: SECTIONS_SCHEMA,
         resolves: RESOLVES_SCHEMA,
         note: { type: "string", maxLength: 2000 },

@@ -20,7 +20,7 @@ import * as Str from "effect/String";
 
 import { Blobs, uploadedImage } from "../core/blobs.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
-import { normalizeSource } from "../core/document.ts";
+import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
@@ -550,6 +550,7 @@ interface StagedBlobMeta {
 const SourceEnvelope = Schema.Struct({
   title: Schema.optionalKey(Schema.Unknown),
   sections: Schema.optionalKey(Schema.Unknown),
+  typeface: Schema.optionalKey(Schema.Unknown),
 });
 
 const StringArraySchema = Schema.Array(Schema.String);
@@ -578,7 +579,9 @@ const validateRevisionSource = (row: RevisionRecord): Effect.Effect<void, AppErr
       ),
     );
 
-    yield* attempt(() => normalizeSource(envelope.title, envelope.sections));
+    yield* attempt(
+      () => (parseTypeface(envelope), normalizeSource(envelope.title, envelope.sections)),
+    );
 
     const rawResolves = yield* parseJson(row.resolves_json).pipe(
       Effect.mapError((cause) =>

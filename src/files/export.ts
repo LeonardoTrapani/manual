@@ -19,7 +19,7 @@ import * as Str from "effect/String";
 
 import { Blobs, uploadedImage } from "../core/blobs.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
-import { parseBody, type Section } from "../core/document.ts";
+import { parseBody, typefaceOf, type Section, type Typeface } from "../core/document.ts";
 import { AppError, attempt, notFound } from "../core/errors.ts";
 import { canonicalJson } from "../core/ids.ts";
 import { jsonText, parseJson } from "../core/json.ts";
@@ -329,18 +329,19 @@ export class DocumentExporter extends Context.Service<
       readonly documentId: string;
       readonly revision: number;
       readonly docTitle: string;
+      readonly typeface: Typeface;
       readonly sessionId: string;
       readonly section: Section;
     }) =>
       Effect.gen(function* () {
-        const { docTitle, documentId, revision, section, sessionId } = params;
+        const { docTitle, documentId, revision, section, sessionId, typeface } = params;
         const embedded = yield* loadEmbeddedImages(section.body, sessionId);
 
         const lookupImage = (id: string) =>
           Option.fromUndefinedOr(embedded.get(id)).pipe(Option.flatten, Option.getOrNull);
 
         const layout = layoutSection(
-          { docTitle, documentId, revision, section, annotationImage: lookupImage },
+          { docTitle, documentId, revision, typeface, section, annotationImage: lookupImage },
           "monospace",
         );
 
@@ -360,6 +361,7 @@ export class DocumentExporter extends Context.Service<
           docTitle,
           documentId,
           revision,
+          typeface,
           section,
           annotationImage: lookupImage,
         });
@@ -373,6 +375,7 @@ export class DocumentExporter extends Context.Service<
       readonly documentId: string;
       readonly revision: number;
       readonly docTitle: string;
+      readonly typeface: Typeface;
       readonly sessionId: string;
       readonly section: Section;
       readonly notes: ReadonlyArray<ExportPromptRow>;
@@ -557,6 +560,7 @@ export class DocumentExporter extends Context.Service<
                   documentId: doc.id,
                   revision,
                   docTitle: source.title,
+                  typeface: typefaceOf(source),
                   sessionId: doc.session_id,
                   section,
                 }).pipe(
@@ -568,6 +572,7 @@ export class DocumentExporter extends Context.Service<
                   documentId: doc.id,
                   revision,
                   docTitle: source.title,
+                  typeface: typefaceOf(source),
                   sessionId: doc.session_id,
                   section,
                   notes: Arr.filter(notes, (note) => note.section_id === section.id),
@@ -691,6 +696,7 @@ export class DocumentExporter extends Context.Service<
                   documentId,
                   revision: row.revision,
                   docTitle: source.title,
+                  typeface: typefaceOf(source),
                   sessionId: detail.sessionId,
                   section,
                 }).pipe(

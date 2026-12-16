@@ -8,6 +8,7 @@ import {
   type Paint,
   type Section,
   type Shape,
+  type Typeface,
 } from "../core/document.ts";
 import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "./png.ts";
@@ -60,6 +61,7 @@ export interface SectionRenderInput {
   readonly docTitle: string;
   readonly documentId: string;
   readonly revision: number;
+  readonly typeface?: Typeface;
   readonly section: Section;
   /** Resolves `![](annotation:<id>)` blocks to the stored PNG. */
   readonly annotationImage: (id: string) => Uint8Array | null;
