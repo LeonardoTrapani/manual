@@ -1,13 +1,13 @@
 ---
 name: manual
-description: "Set up Manual, publish documents to a Supernote tablet, and read the handwritten notes that come back, through the Manual MCP server. Use ONLY when (a) the user explicitly asks to set up or use Manual (for example \"help me set up Manual\", \"put this plan on manual\", \"read my notes in Manual\"), or (b) a message contains the structured wake-up block with the lines \"manual-wake: v1\" and \"manual-session:\". Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings."
+description: "Set up Manual, publish documents to a Supernote tablet, and read the handwritten notes that come back, through the Manual MCP server. Use ONLY when (a) the user explicitly asks to set up or use Manual (for example \"help me set up Manual\", \"put this plan on manual\", \"read my notes in Manual\", \"read my notes and revise the plan\"), or (b) a message contains the structured wake-up block with the lines \"manual-wake: v1\" and \"manual-session:\". Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings."
 ---
 
 # Manual: documents on a Supernote, handwritten notes back
 
-Manual shows your answer on a Supernote tablet as a document whose sections
-render as page images, and relays the user's handwriting on those pages back
-to you. You use it only through the MCP tools of the `manual` server.
+Manual shows your answer on a Supernote tablet as a document (a plan PDF you can
+write across, or section notes) and relays the user's handwriting on those pages
+back to you. You use it only through the MCP tools of the `manual` server.
 
 ## When this skill applies
 
@@ -28,9 +28,11 @@ trigger: do not call Manual tools.
    safe: codes it gave earlier still work until they are used or expire.
 
 The server sees paired tablets only: never say that the plugin is installed.
-If no plugin download link is configured, say so; do not guess one.
-`sampleDocument` is the user's first try: they mark it, you read the note and
-publish the answer as its next revision.
+If no plugin download link is configured, say so; do not guess one. Never ask
+the user to paste their invite code or recovery key into chat.
+`sampleDocument` is the user's first review: in **Plans** they tap **Refresh**,
+open the sample, tap **Open plan PDF**, write on it and tap **Send review**;
+you read the notes and publish v2 so they can tap **Open v2 PDF**.
 
 ## Safety rules (always)
 
@@ -70,8 +72,9 @@ Only after an explicit request for Manual.
 
 **You may not be woken.** Only clients that subscribed to MCP Events, or that
 T3 Code wakes, hear about new notes. Everyone else checks the inbox when the
-user says they sent something: `manual_list {}` shows the sessions with
-`pendingAnnotations`. Never promise to notice a note by yourself.
+user says they sent a review or notes (for example "Read my notes and revise
+the plan."): `manual_list {}` shows the sessions with `pendingAnnotations`.
+Never promise to notice a note by yourself.
 
 1. **Read the notes.** Call `manual_annotations` with
    `{"sessionId": "<id>", "includePageImages": true}` on the first read

@@ -34,7 +34,7 @@ no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` eve
    **Create your workspace** enter the **Invite code** and tap **Create workspace with passkey**. Save the recovery key,
    then approve the agent on **Approve access**. Keep the invite code and recovery key in the browser or a password
    manager, never in the agent chat: the code the agent gives you is a different, short **Device code** for the
-   tablet.
+   tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 10 minutes. On the hosted alpha the link is the
    [v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
@@ -64,18 +64,20 @@ Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and
 4. In the plugin list, make sure **Manual** is enabled.
 5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
 
-The Plugins menu now has two entries: **Manual** opens the panel, and **Send** sends the current page.
+The Plugins menu has **Manual** to open the panel, **Send review** on plan PDFs, **Send page** on PDFs, and **Send** on
+notebooks (both also have **Lasso › Send**).
 The panel has four tabs: **Sheet**, **Plans**, **Outbox** and **Settings**.
 
 Manual asks for permissions when it first needs them:
 
-| Permission         | Why                                                               |
-| ------------------ | ----------------------------------------------------------------- |
-| Network (INTERNET) | Talk to your server                                               |
-| FILE:READ          | Read the page you send                                            |
-| FILE:WRITE         | Save the note before sending, and create new notes in Note/Manual |
+| Permission         | Why                                                                |
+| ------------------ | ------------------------------------------------------------------ |
+| Network (INTERNET) | Talk to your server                                                |
+| FILE:READ          | Read the page or plan PDF you send                                 |
+| FILE:WRITE         | Save plan PDFs in Document/Manual and section notes in Note/Manual |
 
-Manual opens each published revision in a dedicated note. Keep the notes and templates if you want to revisit earlier revisions.
+Manual saves each published revision as its own PDF in `Document/Manual` (and section notes in `Note/Manual`) without
+overwriting earlier files, so your ink stays on earlier revisions.
 
 ## Self-hosted on a Mac
 
@@ -347,42 +349,46 @@ a reminder.
 ```
 
 **2. Open it.** On the Nomad, go to **Plugins > Manual > Plans** and tap **Refresh**. Tap **Welcome to Manual**,
-then **Open & annotate**. Manual creates a new note with the page on it and opens it.
+then **Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
 
 **3. Write.** Cross out the **3** and write **5** above it.
 
-**4. Send once.** Tap **Plugins > Send**. Or open **Plugins > Manual** and, on **Sheet**, tap
-**Send page**. Wait for **Drawing sent. Waiting for agent…**
+**4. Send once.** Tap **Send review** in the toolbar (or open **Plugins > Manual** and, on **Sheet**, tap
+**Send review**). Wait for **Review sent** (with the hint to ask your agent, "Read my notes and revise the plan.").
+If you are offline, Manual shows **Review saved on this device** instead and retries automatically from **Outbox**.
+If any pages cannot be read reliably, Manual lists them so you can confirm sending the remaining pages and send the
+skipped ones with **Lasso › Send**.
 
-Nothing is sent while you write. Most agents do not start by themselves either: **Delivered** means the note is ready
-for an agent to read. Only an agent that subscribed to [MCP Events](EVENTS.md), or one that
-[T3 wakes](#optional-wake-an-agent-with-t3), hears about it.
+Nothing is sent while you write. Most agents do not start by themselves either: only an agent that subscribed to
+[MCP Events](EVENTS.md), or one that [T3 wakes](#optional-wake-an-agent-with-t3), hears about it without you asking.
 
 **5. Ask for the revision.** Tell your agent:
 
 ```text
-Use Manual to read my unread notes, including the images and the full-page images. Apply what I wrote
-to the same document as a new revision. Do not create a new document.
+Read my notes and revise the plan.
 ```
 
-**6. Check.** On the Nomad, open **Manual > Plans**, tap **Refresh**, then the document. It now shows
-**v2**, and the text should read "Remind me in 5 days." Tap **Open & annotate** to open v2 as its own note.
+**6. Check.** On the Nomad, open **Plugins > Manual > Plans**, tap **Refresh**, then **Welcome to Manual**. It now
+shows **v2**; tap **Open v2 PDF** to open it. The text should read "Remind me in 5 days."
 
-Version 1 stays as it was, with your ink: open it from **Recent notes** on **Sheet**, or in the
-`Note/Manual` folder. If v2 is wrong, write on v2 and send again.
+Version 1 stays in `Document/Manual` with your old ink untouched. If v2 needs another change, write on v2 and tap
+**Send review** again.
 
 That is the whole loop.
 
 ## Everyday use
 
-- **Whole page or part of it.** **Send** sends the full page. To point at one thing, select it with the
-  **Lasso** and tap **Send** on the lasso toolbar: the agent gets the selection, plus the full page for
-  context.
-- **Start from a blank page.** Draw, tap **Send** and choose a project. On your own notebooks Manual
+- **Whole plan or single section.** On a plan PDF, **Send review** sends all pages with new ink. In **Plans**,
+  **Open section note** opens a single section in a note.
+- **Notebooks, other PDFs and selections.** On notebooks, **Send** sends the current page. On PDFs, **Send page** sends
+  the current page. On both, select with the **Lasso** and tap **Lasso › Send** for a selection (with the full page for
+  context).
+- **Partial reviews.** If Manual cannot read some pages of a plan PDF reliably, it lists them before sending so you can
+  confirm sending the remaining pages, and send the skipped pages with **Lasso › Send**.
+- **Start from a blank page.** Draw in a notebook, tap **Send** and choose a project. On your own notebooks Manual
   asks where the page should go each time, because pages can move.
-- **PDFs and other documents.** If Manual cannot read the ink safely, it asks you to use the Lasso.
-- **Offline.** Unsent pages wait in **Outbox** and are retried while the plugin is open. Tap
-  **Retry now** to send them at once. Do not send the page again: that makes a second note.
+- **Offline.** A review saved offline shows **Review saved on this device** (never "sent"), waits in **Outbox**, and
+  retries automatically when you are online. Do not send it again.
 - **Status.** **Outbox** lists what you sent: **Delivered**, **Seen by agent**, then **Resolved in v2**.
 - **Handwriting only edits documents.** The skill tells the agent not to run commands or change project
   files because of a drawing. Ask for those in typed text.
@@ -431,7 +437,7 @@ pnpm cli revoke "<credential-id>"
 
 Then run `claude mcp remove --scope local manual` in `~/manual-demo`, and uninstall the plugin in
 **Settings > Apps > Plugins**. Your notes and documents stay in `~/.local/share/manual` on the Mac, and in
-`Note/Manual` and `MyStyle/Manual` on the Nomad.
+`Document/Manual`, `Note/Manual` and `MyStyle/Manual` on the Nomad.
 
 ## Optional: wake an agent with T3
 
@@ -478,8 +484,9 @@ Follow [step 6](#6-connect-your-agent) using the actual project directory in pla
 `~/manual-demo` when you configure and start the client. Verify that `manual_list` works from T3.
 
 Open a new **Supervised** thread in the mapped T3 project. Ask it to publish a new page in Demo
-with Manual. Open it under **Plans**, mark it up and tap **Send**. That same thread should receive
-your note. Refresh **Plans** to open the revision. The sample and other earlier documents stay separate.
+with Manual. Open it under **Plans** with **Open plan PDF**, mark it up and tap **Send review**. That same thread
+should receive your note. Refresh **Plans** and tap **Open v2 PDF** for the revision. The sample and other earlier
+documents stay separate.
 
 Manual never answers questions or approves anything in T3; a note waits until you do. The sign-in lasts
 30 days. Projects without a `t3Project` keep working as before. Details:

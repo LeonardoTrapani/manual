@@ -1,6 +1,6 @@
 # Manual
 
-Review an AI-generated plan on your Supernote Nomad. Circle what you'd change, write in the margin, and tap **Send**. Your agent returns a new version of the same page.
+Review an AI-generated plan on your Supernote Nomad. Circle what you'd change, write in the margin, and tap **Send review**. Your agent returns a new version of the same plan.
 
 **[Set up Manual](NOMAD.md)** · [Self-host](SETUP.md#self-hosted-on-a-mac) · [Troubleshooting](SETUP.md#troubleshooting)
 
@@ -26,10 +26,10 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 
 1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers the invite, the plugin and pairing.
 2. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
-3. **On the Nomad**, open **Plans → Open & annotate**. Mark the page and tap **Send**.
-4. **Back in chat**, ask the agent to read your notes and update the same document. Open **v2** in **Plans**. Your original stays intact.
+3. **On the Nomad**, open **Plans**, tap **Open plan PDF**, write on it by hand, and tap **Send review**.
+4. **Back in chat**, ask the agent: "Read my notes and revise the plan." Then open **Plans**, tap **Refresh**, and tap **Open v2 PDF**. Your old ink stays on v1.
 
-Any MCP client that can read images works. Once paired, sending a page needs no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them or, optionally, T3 ([on a Mac](SETUP.md#optional-wake-an-agent-with-t3), [with Manual Cloud](CONNECTOR.md)).
+Any MCP client that can read images works. After the one-time plugin copy, reviews need no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them or, optionally, T3 ([on a Mac](SETUP.md#optional-wake-an-agent-with-t3), [with Manual Cloud](CONNECTOR.md)).
 
 [Setup guide](NOMAD.md) · [Plugin](../plugin/README.md) · [Agent skill](../skills/manual/SKILL.md) · [Device protocol](PROTOCOL.md)
 

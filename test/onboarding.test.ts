@@ -88,6 +88,10 @@ describe("manual_setup", () => {
         assert.equal(paired.pairedTablets[0]?.name, "Nomad");
         assert.match(paired.plugin.installed, /^unknown/u);
         assert.ok(Str.includes(sample.title)(paired.nextStep));
+        assert.ok(Str.includes("Open plan PDF")(paired.nextStep));
+        assert.ok(Str.includes("Send review")(paired.nextStep));
+        assert.doesNotMatch(paired.nextStep, /\bannotate\b/iu);
+        assert.ok(!Str.includes("Plugins > Send")(paired.nextStep));
 
         const form = new FormData();
 
@@ -117,6 +121,7 @@ describe("manual_setup", () => {
 
         assert.equal(waiting.status, "sample_note_waiting");
         assert.ok(Str.includes(sample.sessionId)(waiting.nextStep));
+        assert.ok(Str.includes("Open v2 PDF")(waiting.nextStep));
 
         // Read but not answered yet, as after an interrupted turn: it still waits.
         const read = yield* rpc(agent, "manual_annotations", { sessionId: sample.sessionId });
@@ -145,6 +150,7 @@ describe("manual_setup", () => {
 
         assert.equal(answered.status, "ready");
         assert.match(answered.nextStep, /version 2 of "Welcome to Manual"/u);
+        assert.ok(Str.includes("Open v2 PDF")(answered.nextStep));
 
         // A second tablet, or the same one after a reinstall, pairs without an operator.
         yield* pairedToken(answered.pairingCode.code);
@@ -470,6 +476,12 @@ describe("The sample document", () => {
 
         assert.equal(sample?.title, SAMPLE_DOCUMENT.title);
         assert.ok(section !== undefined);
+        assert.ok(Str.includes("Send review")(section.body));
+        assert.ok(Str.includes("Open v2 PDF")(section.body));
+        assert.ok(Str.includes("Read my notes and revise the plan.")(section.body));
+        assert.ok(!Str.includes("Plugins > Send")(section.body));
+        assert.doesNotMatch(section.body, /\bannotate\b/iu);
+        assert.ok(Str.includes("Send review")(section.figure?.caption ?? ""));
 
         const { height } = layoutSection(
           {

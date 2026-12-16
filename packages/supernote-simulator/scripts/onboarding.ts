@@ -204,8 +204,15 @@ const isDelivered = (entry: { readonly url: string; readonly status?: number }) 
 
 const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
   Effect.gen(function* () {
-    const { sampleDocument } = yield* setupAt(agent, "needs_sample_note");
-    const sample = yield* Effect.mapError(Effect.fromNullishOr(sampleDocument), failed);
+    const paired = yield* setupAt(agent, "needs_sample_note");
+    const sample = yield* Effect.mapError(Effect.fromNullishOr(paired.sampleDocument), failed);
+
+    yield* check(
+      Str.includes("Open plan PDF")(paired.nextStep) &&
+        Str.includes("Send review")(paired.nextStep) &&
+        !Str.includes("Plugins > Send")(paired.nextStep),
+      `Expected needs_sample_note nextStep to name Open plan PDF and Send review, got: ${paired.nextStep}`,
+    );
     const firstNote = yield* openSample(tablet, "v1");
     const blank = yield* tablet.renderPagePng(firstNote, 0, true);
 
@@ -286,7 +293,12 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
 
     yield* check(secondNote !== firstNote, "Expected version 2 in a .note of its own");
     yield* check(Buffer.from(kept).equals(marked), "Expected the handwriting kept on version 1");
-    yield* setupAt(agent, "ready");
+    const ready = yield* setupAt(agent, "ready");
+
+    yield* check(
+      Str.includes("Open v2 PDF")(ready.nextStep),
+      `Expected ready nextStep to name Open v2 PDF, got: ${ready.nextStep}`,
+    );
 
     recorder.record({
       id: "open-sample-v2",

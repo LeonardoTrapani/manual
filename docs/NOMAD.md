@@ -34,16 +34,16 @@ A browser opens on **Sign in to Manual**. If you already have a workspace, sign 
 
 Keep the invite code and the recovery key in the browser or a password manager. Never paste them into the agent chat.
 
-The agent then tells you the next step, and gives you a short **Device code** for the tablet. Ask again after each step,
-or whenever you need a new code.
+The agent then tells you the next step, and gives you a different, short **Device code** for the tablet (like
+`7K2M9Q-ABCD-EFGH`). Ask again after each step, or whenever you need a new code.
 
 ## 3. Install the plugin
 
 1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg)
    from the v0.1.0-alpha.1 prerelease.
 2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
-3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg` and tap
-   **Install**.
+3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg`, tap
+   **Install**, and make sure **Manual** is enabled.
 
 You copy the file only once. After that, reviews need no Drive or cloud sync. Supernote does not review plugins from
 outside its InkHub: install only this file.
@@ -56,27 +56,30 @@ outside its InkHub: install only this file.
 
 Allow network access when Manual asks.
 
-<!-- BEGIN first review: rewrite this whole section when the native-PDF controls land. -->
-
 ## 5. Your first review
 
 Every new workspace starts with the sample document **Welcome to Manual**. On the Supernote:
 
 1. Open **Plugins → Manual → Plans**, tap **Refresh** and tap **Welcome to Manual**.
-2. Tap **Open & annotate**. Manual opens the page in a new note.
+2. Tap **Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
 3. On the card, cross out **3** and write **5**.
-4. Tap **Plugins → Send**. Nothing is sent before you do.
+4. Tap **Send review** in the toolbar. Nothing is sent before you do.
+
+Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead and retries from
+**Outbox** when you reconnect. If any pages cannot be read reliably, Manual lists them before sending so you can
+confirm sending the remaining pages; send the skipped pages with **Lasso › Send**.
 
 Then tell your agent:
 
 ```text
-I sent my note in Manual. Read it and update the same document.
+Read my notes and revise the plan.
 ```
 
-Back on the Supernote, open **Plans**, tap **Refresh** and open **Welcome to Manual**: it is now version 2. Your
-original ink stays on version 1.
+Back on the Supernote, open **Plans**, tap **Refresh**, tap **Welcome to Manual**, and tap **Open v2 PDF**. Your old
+ink stays on v1.
 
-<!-- END first review -->
+In **Plans**, **Open section note** opens a single section in a note. Outside plans, notebooks have **Send**, PDFs have
+**Send page**, and both have **Lasso › Send** for a selection.
 
 ## Optional: run Manual yourself
 
