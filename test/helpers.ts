@@ -44,6 +44,8 @@ export const startHarness = async (
     projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
     /** Optional rasterizer font override (e.g. DejaVu Sans Mono for deterministic proofs). */
     render?: { fontFamily?: string; fontFile?: string };
+    /** Keep the sample document a new workspace starts with. Without it, the workspace has no documents. */
+    sample?: boolean;
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
@@ -84,6 +86,21 @@ export const startHarness = async (
   };
 
   await boot();
+
+  if (opts.sample !== true) {
+    // As if someone removed it: the event log keeps it from coming back on restart.
+    h.app.db.tx(() => {
+      const sessions = "SELECT id FROM sessions WHERE created_by = 'sample'";
+      const documents = `SELECT id FROM documents WHERE session_id IN (${sessions})`;
+
+      h.app.db.run(`DELETE FROM renders WHERE document_id IN (${documents})`);
+      h.app.db.run(`DELETE FROM revisions WHERE document_id IN (${documents})`);
+      h.app.db.run(`DELETE FROM documents WHERE session_id IN (${sessions})`);
+      h.app.db.run(`DELETE FROM deliveries WHERE session_id IN (${sessions})`);
+      h.app.db.run(`DELETE FROM sessions WHERE created_by = 'sample'`);
+    });
+  }
+
   const { code } = h.app.store.createPairingCode();
 
   const paired = await fetch(`${h.url}/v1/pair`, {

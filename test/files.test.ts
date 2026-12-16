@@ -625,7 +625,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
 
         const dst = yield* Effect.acquireRelease(
-          Effect.promise(() => startHarness({ host: "none" })),
+          Effect.promise(() => startHarness({ host: "none", sample: true })),
           (h) => Effect.promise(() => h.close()),
         );
 
