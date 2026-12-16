@@ -12,7 +12,7 @@ import {
 } from "../build/test-dist/bridge/eventBus.js";
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
-import type { PersistedState } from "../src/core/types";
+import type { NativeHttpBridge, PersistedState } from "../src/core/types";
 import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
 import { decodePng } from "./pngCodec.ts";
 import {
@@ -1060,6 +1060,105 @@ describe("review: audit regression guards", () => {
       const third = await plan.controller.sendGesture("page");
       assert.equal(third.outcome, "needs_project");
       assert.equal(plan.server.recordedPrompts.length, 2);
+    });
+  });
+
+  it("treats a truncated HTTP 200 submit response as outcome unknown and reconciles without creating a second review", async () => {
+    await withPlan(async (plan) => {
+      let truncateNextSubmit = true;
+      const buildMultipart = makeNodeMultipartBuilder();
+
+      const makeNativeHttp = (): NativeHttpBridge => ({
+        async requestJson(method, url, _expectedOrigin, bearerToken, jsonBody) {
+          const headers = new Headers({ Accept: "application/json" });
+
+          if (bearerToken) {
+            headers.set("Authorization", `Bearer ${bearerToken}`);
+          }
+
+          if (jsonBody !== null) {
+            headers.set("Content-Type", "application/json");
+          }
+
+          const reqInit: RequestInit = { method, headers };
+
+          if (jsonBody !== null) {
+            reqInit.body = jsonBody;
+          }
+
+          const res = await fetch(url, reqInit);
+
+          const text = await res.text();
+
+          if (truncateNextSubmit && method === "POST" && url.endsWith("/submit") && res.ok) {
+            truncateNextSubmit = false;
+
+            return { status: res.status, body: text.slice(0, Math.floor(text.length / 2)) };
+          }
+
+          return { status: res.status, body: text };
+        },
+        async uploadPromptMultipart(
+          url,
+          _expectedOrigin,
+          bearerToken,
+          metaJson,
+          imageAbsPath,
+          imageFileName,
+          _pageAbsPath,
+          inkAbsPath,
+        ) {
+          const form = new FormData();
+          form.append("meta", metaJson);
+          const imagePart = await buildMultipart(imageAbsPath, imageFileName);
+          // SAFETY: Node FormData accepts the File returned by makeNodeMultipartBuilder.
+          form.append("image", imagePart as never);
+
+          if (inkAbsPath) {
+            form.append("ink", readFileSync(inkAbsPath, "utf8"));
+          }
+
+          const headers = new Headers({ Accept: "application/json" });
+
+          if (bearerToken) {
+            headers.set("Authorization", `Bearer ${bearerToken}`);
+          }
+
+          const res = await fetch(url, { method: "POST", headers, body: form });
+
+          return { status: res.status, body: await res.text() };
+        },
+      });
+
+      const startNative = async () => {
+        const api = new ManualApiClient({
+          allowLoopbackHttp: true,
+          nativeHttp: makeNativeHttp(),
+        });
+
+        const ctrl = new ManualController(plan.host, plan.storage, api);
+        await ctrl.init();
+
+        return ctrl;
+      };
+
+      const firstController = await startNative();
+      plan.draw(2);
+
+      const first = await firstController.sendReview();
+      assert.equal(first.outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(firstController.getSnapshot().reviewOutbox.length, 1);
+
+      const restarted = await startNative();
+      const second = await restarted.sendReview();
+      assert.equal(second.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+
+      const third = await restarted.sendReview();
+      assert.equal(third.outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
     });
   });
 });

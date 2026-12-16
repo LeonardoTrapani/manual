@@ -508,7 +508,12 @@ export class ReviewOutboxManager {
           break;
         }
 
-        if (apiErr.isRetryable) {
+        const outcomeUnknown =
+          apiErr.isRetryable ||
+          apiErr.code === "invalid_json" ||
+          (apiErr.status >= 200 && apiErr.status < 300);
+
+        if (outcomeUnknown) {
           item.attempts += 1;
           item.state = "pending";
           item.nextRetryAt = currentTime + computeBackoffMs(item.attempts);
