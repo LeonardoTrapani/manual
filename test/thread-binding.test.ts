@@ -116,6 +116,7 @@ describe("publishing from an existing T3 thread", () => {
     );
     const { data } = await tool(h, "manual_list", {});
     assert.deepEqual(data.sessions, before.data.sessions, "no session or document was created");
+    assert.equal(h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM documents")?.n, 0);
     assert.equal(calls(h, "start").length + calls(h, "send").length, 0);
   });
 
