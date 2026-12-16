@@ -10,6 +10,16 @@ const Label = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(80));
 
 const Project = Schema.Struct({ key: ProjectKey, label: Label });
 
+/** The one project every new self-serve workspace starts with, so nothing needs configuring. */
+export const DEFAULT_PROJECTS: ReadonlyArray<typeof Project.Type> = [
+  { key: ProjectKey.make("notes"), label: "Notes" },
+];
+
+export const defaultSpaceSettings = (label: string): SpaceSettings => ({
+  label,
+  projects: [...DEFAULT_PROJECTS],
+});
+
 const uniqueKeys = Schema.makeFilter(
   (projects: ReadonlyArray<typeof Project.Type>) =>
     Arr.dedupe(Arr.map(projects, (project) => project.key)).length === projects.length,

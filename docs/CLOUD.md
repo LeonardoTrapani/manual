@@ -9,41 +9,110 @@ It has run only on this repository's test machines, in `workerd`, Cloudflare's o
 been deployed to a Cloudflare account: do the [first deploy](#first-deploy) with synthetic notes.
 
 ```
-Nomad plugin ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per space
-MCP client   ──HTTPS──▶    /v1/device, /mcp     ├─▶ Images (private R2 bucket), under spaces/<id>/
-connector    ──HTTPS──▶    /v1/connector        └─▶ Renderer (Worker without a URL: resvg, DejaVu)
+MCP client   ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per workspace
+Nomad plugin ──HTTPS──▶    /mcp, /v1/device      ├─▶ Images (private R2 bucket), under spaces/<id>/
+Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, DejaVu)
+connector    ──HTTPS──▶    /v1/connector
 operator     ──HTTPS──▶    /v1/admin
-                             └─▶ Registry (Durable Object: ids and labels of the spaces)
+                             └─▶ Registry (Durable Object: workspace ids, single-use invites, pre-routing challenges)
 ```
 
-| Part     | What it does                                                                                   |
-| -------- | ---------------------------------------------------------------------------------------------- |
-| Gateway  | Finds the space a credential names and hands the request over. Keeps no data, grants nothing.  |
-| Space    | One tenant: devices, agents, notes, documents and the delivery queue. It authenticates.        |
-| Images   | Bytes of notes and of drawn sections. No public URL, no signed link; only spaces read it.      |
-| Renderer | Draws one section at a time. WebAssembly memory never shrinks, so it is kept out of the space. |
-| Registry | Makes ids unique and lists spaces for the operator. No device or agent request reaches it.     |
+| Part     | What it does                                                                                              |
+| -------- | --------------------------------------------------------------------------------------------------------- |
+| Gateway  | Serves OAuth discovery/pages, finds the workspace a credential names, and hands the request over.         |
+| Space    | One private workspace: passkeys, recovery key, OAuth grants/tokens, devices, notes, documents and queue.  |
+| Images   | Bytes of notes and of drawn sections. No public URL, no signed link; only spaces read it.                 |
+| Renderer | Draws one section at a time. WebAssembly memory never shrinks, so it is kept out of the space.            |
+| Registry | Keeps workspace ids unique, stores single-use invite digests, and issues pre-routing WebAuthn challenges. |
 
 ## Who may do what
 
-| Credential      | Looks like         | Opens                                               | Issued by                    |
-| --------------- | ------------------ | --------------------------------------------------- | ---------------------------- |
-| Operator token  | `mnl_opr_…`        | `/v1/admin/*` only                                  | `new-token`, on your machine |
-| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes              | the operator                 |
-| Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its space                         | pairing                      |
-| Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its space                                 | the operator                 |
-| Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its space: the queue, no notes | the operator, one per space  |
+| Credential      | Looks like         | Opens                                                     | Issued by                       |
+| --------------- | ------------------ | --------------------------------------------------------- | ------------------------------- |
+| Operator token  | `mnl_opr_…`        | `/v1/admin/*` only                                        | `new-token`, on your machine    |
+| Invite code     | `mnl_inv_…`        | Creates one private workspace at `/create` (single use)   | `pnpm operator invite`          |
+| Passkey         | WebAuthn (ES256+)  | Signs into the workspace (`/signin`, `/authorize`, `/`)   | Workspace creation / recovery   |
+| Recovery key    | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Shown once on create/recover    |
+| OAuth access    | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`              |
+| OAuth refresh   | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`              |
+| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | the operator (or workspace)     |
+| Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                         |
+| Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`     |
+| Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its workspace: the queue, no notes   | `pnpm operator connector-token` |
 
-- There is no sign-up. Only the operator creates spaces and the codes and tokens that open them, so the
-  operator is the root of trust.
-- The last six characters of a token are the space. They only route: the space checks the rest against
-  its own digests, so a token sent to another space is an unknown one. An unknown space answers the same
-  401 as a wrong token.
-- The Worker stores the SHA-256 of the operator token, never the token. Spaces store digests too.
-- Inside a space every paired tablet and agent sees everything, as in a local Manual. Give two people
-  who should not read each other two spaces.
-- Ten wrong pairing codes within ten minutes revoke that space's outstanding codes, and no other's.
-- A request over plain `http://` gets 403 `https_required`.
+- **Private-alpha lock**: there is no public sign-up. Only an active, unexpired single-use invite from
+  the operator can create a workspace. Consuming an invite binds a permanent workspace id before
+  provisioning the Space Durable Object so a crash between the two objects neither loses the invite nor
+  creates two workspaces.
+- **Zero-directory routing**: the last six characters of tokens, authorization codes, browser sessions
+  and recovery keys are the workspace id. Discoverable passkeys carry the workspace id in `userHandle`.
+  The Gateway only routes; the Space Durable Object verifies every credential against its own SHA-256
+  digests. An unknown workspace answers the same error as a wrong credential.
+- **Digests only**: the Worker stores the SHA-256 of the operator token, Registry stores SHA-256 digests
+  of invite codes, and Spaces store SHA-256 digests of every device token, agent token, OAuth code,
+  access token, refresh token, session cookie and recovery key.
+- **Inside a workspace**: every paired tablet and authorized MCP client sees that workspace's notes and
+  documents, and never another workspace's.
+- **Brute-force guards**: ten wrong pairing codes within ten minutes revoke that workspace's outstanding
+  codes; five wrong recovery key attempts within fifteen minutes lock recovery for fifteen minutes
+  (persisted in SQLite).
+- A request over plain `http://` gets `403 https_required` (loopback is permitted only under `alchemy dev`).
+
+## OAuth 2.1 and passkeys
+
+An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `https://<origin>/mcp`:
+
+1. `/mcp` without a valid token answers `401` with
+   `WWW-Authenticate: Bearer resource_metadata="https://<origin>/.well-known/oauth-protected-resource/mcp"`.
+2. The client discovers Protected Resource Metadata (`/.well-known/oauth-protected-resource/mcp`) and
+   Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
+3. The client registers dynamically at `POST /register` (RFC 7591). Dynamic registration is stateless:
+   it returns a self-contained, length-limited `client_id` (`mc1_…`) that is re-validated on every use,
+   so nothing is stored for unauthenticated callers.
+4. The client opens `/authorize` in the browser (PKCE `S256` required, exact `redirect_uri` match with
+   RFC 8252 loopback port flexibility, `resource` checked against `https://<origin>/mcp`, scope `manual`).
+5. The person signs in with a discoverable passkey (`/signin`, user verification required) or creates a
+   workspace with an operator invite (`/create`, which initializes one default project `"Notes"` so
+   nothing needs configuring), saves their one-time recovery key, and approves the consent screen
+   (showing client name, exact redirect host and permissions).
+6. `/authorize` redirects back with a single-use 60-second code and `iss` (RFC 9207). `/token` exchanges
+   it for a 1-hour access token and a rotating refresh token. Replaying an authorization code or reusing
+   an already-rotated refresh token revokes the entire grant immediately. `/revoke` (RFC 7009) revokes
+   the grant behind any access or refresh token.
+
+### Recovery key
+
+When a workspace is created (or recovered), a high-entropy 256-bit recovery key is generated and shown
+once. Only its SHA-256 digest is stored in SQLite.
+
+Using the recovery key at `/recover`:
+
+- Verifies the key (rate-limited: 5 failures in 15 minutes locks recovery for 15 minutes).
+- Registers a new passkey (user verification required).
+- Rotates the recovery key immediately (the previous key stops working and the new key is shown once).
+- **Revokes nothing silently**: existing passkeys and active OAuth client grants remain active, and the
+  recovery confirmation page displays how many previous passkeys and active grants exist. If a device was
+  lost or compromised, revoke active client grants on the workspace page (`/`) or ask the operator to run
+  `pnpm operator revoke <space> <credential>`.
+
+## Deployment variables
+
+| Variable                       | Required          | Rules and purpose                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MANUAL_OPERATOR_TOKEN_SHA256` | Always            | 64 lowercase hex digits (SHA-256 of `MANUAL_OPERATOR_TOKEN`).                                                                                                                                                                                                                                                                      |
+| `MANUAL_PUBLIC_URL`            | Production        | Canonical `https://` origin (no path, query, credentials or trailing slash). Sets OAuth `issuer`, protected `resource`, passkey RP ID/origin and links. Loopback `http://localhost:<port>` / `http://127.0.0.1:<port>` is allowed only under `alchemy dev` (when omitted in `alchemy dev`, falls back to the local `workerd` URL). |
+| `MANUAL_WORKER_NAME`           | Optional (opt-in) | Stable Cloudflare Worker script name (`^[a-z0-9](?:[a-z0-9-]{0,52}[a-z0-9])?$`), e.g. `manual` gives `https://manual.<account>.workers.dev`.                                                                                                                                                                                       |
+| `MANUAL_PLUGIN_URL`            | Optional          | `https://` download link for `Manual.snplg`, shown on workspace and onboarding surfaces.                                                                                                                                                                                                                                           |
+
+> **Changing `MANUAL_WORKER_NAME` on an existing deployment**: Alchemy identifies the Worker by its
+> script name, and Cloudflare attaches Durable Object storage (`Space` and `Registry`) to that Worker
+> script. Changing `MANUAL_WORKER_NAME` (or setting it after a deployment that used Alchemy's generated
+> name) plans a replacement Worker under a new script name and new `workers.dev` URL:
+>
+> - `RemovalPolicy.protect()` on the Gateway stops Alchemy from deleting the old Worker (and its Durable Objects).
+> - A new Worker starts with an empty Registry and empty Durable Objects — existing workspaces stay on the old script.
+> - Changing the hostname also changes the WebAuthn RP ID (invalidating existing passkeys) and OAuth `issuer`.
+>   Set `MANUAL_WORKER_NAME` before the first production deploy and keep it fixed.
 
 ## First deploy
 
@@ -53,49 +122,63 @@ than the Free plan's allowance per request, so use Workers Paid.
 ```sh
 pnpm install --frozen-lockfile
 cd apps/cloud
-export ALCHEMY_TELEMETRY_DISABLED=1      # optional: Alchemy sends usage data otherwise
-pnpm operator new-token                  # offline: prints the token and its digest
+export ALCHEMY_TELEMETRY_DISABLED=1          # optional: Alchemy sends usage data otherwise
+pnpm operator new-token                      # offline: prints the token and its digest
 ```
 
 Put `MANUAL_OPERATOR_TOKEN` in a password manager. Only the digest is deployed:
 
 ```sh
-export MANUAL_OPERATOR_TOKEN_SHA256=…    # 64 hex digits; without it the stack refuses to start
-pnpm exec alchemy plan --stage prod      # asks for Cloudflare credentials the first time
-pnpm exec alchemy deploy --stage prod    # prints the Worker's https://….workers.dev URL
+export MANUAL_OPERATOR_TOKEN_SHA256=…        # 64 hex digits; without it the stack refuses to start
+export MANUAL_WORKER_NAME=manual             # optional: choose before first deploy
+export MANUAL_PUBLIC_URL=https://manual.<account>.workers.dev
+export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg
+pnpm exec alchemy plan --stage prod          # asks for Cloudflare credentials the first time
+pnpm exec alchemy deploy --stage prod        # prints the Worker's https://….workers.dev URL
 ```
 
 - Outside a terminal, Alchemy takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Give the token
   only Workers and R2 permissions on that account.
 - Always use the same `--stage`: another one is another, empty, Manual Cloud.
 - Alchemy's state is in `apps/cloud/.alchemy/`, outside git. Keep it, or deploy again with `--adopt`.
-- The Gateway and the bucket are protected: Alchemy refuses a plan that would delete them, and with
-  them every space.
+- The Gateway and the R2 bucket are protected (`RemovalPolicy.protect()`), `workers.dev` is enabled, and
+  preview URLs are disabled (`previewsEnabled: false`).
 
-## Create a space and pair
+## Invite a person (recommended) or manage spaces manually
 
 ```sh
-export MANUAL_CLOUD_URL=https://….workers.dev
+export MANUAL_CLOUD_URL=https://manual.<account>.workers.dev
 read -rs MANUAL_OPERATOR_TOKEN && export MANUAL_OPERATOR_TOKEN   # paste it: not in the shell history
 
-pnpm operator create-space "Studio" --project locus=Locus --project "casa=Casa mia"   # prints 7K2M9Q
-pnpm operator pair 7K2M9Q                # one code, one tablet, 10 minutes
-pnpm operator agent-token 7K2M9Q laptop  # shown once
+pnpm operator invite "Alice"                 # prints mnl_inv_… (single use, default 7 days)
+pnpm operator invites                        # lists active unused invites
+pnpm operator revoke-invite <invite-id>      # revokes an unused invite
 ```
 
-1. In the plugin, enter the Worker's URL, with no path, and the code. Case, spaces and dashes do not
-   matter.
-2. Give the agent `https://….workers.dev/mcp` and its token, as for
-   [any other Manual](../README.md#connect-the-agent).
-3. Send the code and the token through a channel you trust, and never both tablets' codes to one person.
+Send the invite code through a trusted channel. The person adds `https://<origin>/mcp` to their MCP
+client, creates their workspace at `/create` with the invite and a passkey, saves their recovery key, and
+approves the client. Their workspace starts with one default project `"Notes"`.
 
-| Command                                       | What it does                                               |
-| --------------------------------------------- | ---------------------------------------------------------- |
-| `spaces`                                      | Lists ids and labels.                                      |
-| `update-space <space> <label> --project k=L…` | Replaces the label and the whole project list. Notes stay. |
-| `connector-token <space> [name]`              | Issues the space's [connector](CONNECTOR.md) token, once.  |
-| `credentials <space>`                         | Lists active tablets, agents and the connector.            |
-| `revoke <space> <credential>`                 | Stops one at its next request, and its event streams now.  |
+Static operator provisioning also still works (existing `mnl_agt_` tokens continue to work alongside OAuth):
+
+```sh
+pnpm operator create-space "Studio"                                     # defaults to project Notes
+pnpm operator create-space "Studio" --project locus=Locus               # custom projects
+pnpm operator pair 7K2M9Q                                               # one code, one tablet, 10 minutes
+pnpm operator agent-token 7K2M9Q laptop                                 # shown once
+```
+
+| Command                                       | What it does                                                       |
+| --------------------------------------------- | ------------------------------------------------------------------ |
+| `invite [label] [--ttl-hours N]`              | Creates a single-use invite code (1..720 hours, default 168).      |
+| `invites`                                     | Lists active unused invites.                                       |
+| `revoke-invite <invite>`                      | Revokes an unused invite.                                          |
+| `spaces`                                      | Lists workspace ids and labels.                                    |
+| `create-space <label> [--project k=L…]`       | Creates a workspace (defaults to `notes=Notes` if no `--project`). |
+| `update-space <space> <label> --project k=L…` | Replaces the label and the whole project list. Notes stay.         |
+| `connector-token <space> [name]`              | Issues the space's [connector](CONNECTOR.md) token, once.          |
+| `credentials <space>`                         | Lists active tablets, static agents, OAuth grants and connector.   |
+| `revoke <space> <credential>`                 | Stops one at its next request, and its event streams now.          |
 
 To change the operator token, generate a new one and deploy its digest: the old one stops at once, and
 tablets and agents do not notice.
@@ -131,21 +214,29 @@ these reads them:
 - Never deployed to Cloudflare: CPU time, memory and latency there are unmeasured. `workerd` on a laptop
   does not enforce the 128 MB per isolate. Measured on one, resvg's WebAssembly memory stays under 50 MB
   for the largest sections, because it draws half a page at a time.
+- **Client ID Metadata Documents (CIMD / SEP-991)** are not supported (`client_id_metadata_document_supported: false`):
+  dereferencing arbitrary caller-supplied HTTPS `client_id` URLs from the unauthenticated Gateway Worker
+  would add an SSRF surface (Workers `fetch` cannot pin resolved IPs) and couple sign-in to third-party
+  client availability. MCP clients (Claude, ChatGPT, official SDK) fall back to Dynamic Client Registration
+  (`POST /register`).
+- **Confidential OAuth clients** (`client_secret_basic` / `client_secret_post` / `private_key_jwt`) are
+  not supported; only OAuth 2.1 public clients (`token_endpoint_auth_method: "none"`) with PKCE `S256`
+  are accepted.
 - One request with images runs at a time per space (60 s at most); the others wait. Spaces do not wait
   for each other.
 - A section embeds at most 12 MiB of images and 8 million source pixels, against 40 MiB and 16 million
   on a local Manual: one image at the protocol's limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`
   says how many notes are left.
-- The wrong-code counter is in memory: it restarts when Cloudflare unloads an idle space. Codes have 40
-  random bits and live ten minutes.
+- The wrong-pairing-code counter is in memory: it restarts when Cloudflare unloads an idle space. Codes have 40
+  random bits and live ten minutes. (Recovery key rate-limiting is persisted in SQLite.)
 - No command deletes a space, exports one, or moves a local Manual's data here. Nothing is backed up.
 - The operator can issue a token for any space, and so read it. Notes are not end-to-end encrypted.
 
 ## Develop
 
 ```sh
-pnpm --filter @manual/cloud test       # workerd on loopback, no account, about half a minute
+pnpm --filter @manual/cloud test       # workerd on loopback, no account, under a minute
 pnpm --filter @manual/cloud typecheck
 ```
 

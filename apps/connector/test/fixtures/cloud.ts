@@ -108,6 +108,10 @@ const localSpaces = (clock: Clock.Clock) =>
           }),
       });
 
+    const unsupported = Effect.fail(
+      new AppError({ status: 501, code: "unsupported", message: "Not used in connector fixture" }),
+    );
+
     const layer = Layer.succeed(Spaces, {
       fetch: (id, request) => inside(id, (host) => host.fetch(request)),
       list: Effect.succeed([]),
@@ -125,6 +129,31 @@ const localSpaces = (clock: Clock.Clock) =>
           inside(id, (host) => host.configure(id, settings)),
           true,
         ),
+      createInvite: () => unsupported,
+      listInvites: unsupported,
+      revokeInvite: () => unsupported,
+      beginInviteRegistration: () => unsupported,
+      consumeRegistrationChallenge: () => unsupported,
+      completeInvite: () => unsupported,
+      beginPasskeyLogin: unsupported,
+      consumePasskeyLoginChallenge: () => unsupported,
+      isProvisioned: (id) => inside(id, (host) => host.isProvisioned),
+      provisionWithPasskey: (id, input) => inside(id, (host) => host.provisionWithPasskey(input)),
+      verifyPasskeyLogin: (id, input) => inside(id, (host) => host.verifyPasskeyLogin(input)),
+      beginRecovery: (id, input) => inside(id, (host) => host.beginRecovery(input)),
+      completeRecovery: (id, input) => inside(id, (host) => host.completeRecovery(input)),
+      inspectSession: (id, secret) =>
+        Effect.map(
+          inside(id, (host) => host.inspectSession(secret)),
+          Option.fromNullOr,
+        ),
+      revokeSession: (id, secret) => inside(id, (host) => host.revokeSession(secret)),
+      revokeGrantBySession: (id, secret, grantId) =>
+        inside(id, (host) => host.revokeGrantBySession(secret, grantId)),
+      issueAuthCode: (id, input) => inside(id, (host) => host.issueAuthCode(input)),
+      exchangeAuthCode: (id, input) => inside(id, (host) => host.exchangeAuthCode(input)),
+      exchangeRefreshToken: (id, input) => inside(id, (host) => host.exchangeRefreshToken(input)),
+      revokeOAuthToken: (id, input) => inside(id, (host) => host.revokeOAuthToken(input)),
       createPairingCode: (id) => inside(id, (host) => host.createPairingCode),
       createAgentToken: (id, name) => inside(id, (host) => host.createAgentToken(name)),
       createConnectorToken: (id, name) => inside(id, (host) => host.createConnectorToken(name)),
@@ -147,7 +176,10 @@ export const localCloud = Effect.gen(function* () {
       Layer.provide(spaces.layer),
       Layer.provide(
         ConfigProvider.layer(
-          ConfigProvider.fromUnknown({ MANUAL_OPERATOR_TOKEN_SHA256: sha256(OPERATOR_TOKEN) }),
+          ConfigProvider.fromUnknown({
+            MANUAL_OPERATOR_TOKEN_SHA256: sha256(OPERATOR_TOKEN),
+            MANUAL_PUBLIC_URL: "https://cloud.example",
+          }),
         ),
       ),
     ),

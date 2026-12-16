@@ -213,7 +213,7 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
             hash,
           );
 
-        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 5);
+        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 6);
 
         assert.throws(() =>
           db.tx(() => {

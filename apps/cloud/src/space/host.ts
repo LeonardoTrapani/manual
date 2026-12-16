@@ -1,11 +1,12 @@
 // One space: the same service as a local Manual (devices, MCP, documents), on a Durable Object's
-// SQLite and R2. It starts only once an operator has configured it.
+// SQLite and R2, plus the workspace's passkey, recovery key and OAuth 2.1 authority. It starts
+// only once an operator or an invite has provisioned it.
 //
 // Notes queue in the `deliveries` table, and nothing here wakes an agent: the space's connector, if it
 // has one, works that queue from next to the agent's host (docs/CONNECTOR.md). MCP clients read the
 // notes with or without it.
 
-import { Context, Duration, Effect, Layer, Option, ScopedRef, Semaphore } from "effect";
+import { Clock, Context, Duration, Effect, Layer, Option, ScopedRef, Semaphore } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { ConnectorApi } from "manual/src/api/connector.ts";
@@ -20,6 +21,7 @@ import {
 import { R2Blobs, type AlarmLike } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
+import { Database, type Db } from "manual/src/core/db.ts";
 import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
@@ -29,11 +31,43 @@ import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
 import type { RenderJob } from "../renderer/contract.ts";
-import type { SpaceSettings } from "../settings.ts";
+import { defaultSpaceSettings, type SpaceSettings } from "../settings.ts";
 import type { SpaceId } from "../spaceId.ts";
-import { SpaceMissing, type SpaceOperations } from "./contract.ts";
+import {
+  SpaceMissing,
+  type BeginRecoveryInput,
+  type CompleteRecoveryInput,
+  type ExchangeCodeInput,
+  type ExchangeRefreshInput,
+  type IssueAuthCodeInput,
+  type PasskeyLoginInput,
+  type ProvisionWithPasskeyInput,
+  type RevokeTokenInput,
+  type SpaceOperations,
+} from "./contract.ts";
+import {
+  consumeRecoveryChallenge,
+  exchangeOAuthCode,
+  exchangeOAuthRefresh,
+  finalizeRecoveryPasskey,
+  findPasskeyByCredentialId,
+  issueOAuthCode,
+  readSessionInfo,
+  recordPasskeySignIn,
+  revokeBrowserSession,
+  revokeGrantBySession,
+  revokeOAuthToken,
+  startRecoveryChallenge,
+  storeInitialIdentity,
+} from "./identity.ts";
 import { remoteRasterizerLayer } from "./rasterizer.ts";
 import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
+import {
+  buildRegistrationOptions,
+  decodeAuthenticationCredentialId,
+  verifyPasskeyAuthentication,
+  verifyPasskeyRegistration,
+} from "./webauthn.ts";
 
 export interface SpacePorts {
   readonly storage: DurableObjectStorageLike;
@@ -61,7 +95,7 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
   );
 
   const config = {
-    // No browser calls a space, so no page's origin is allowed.
+    // No browser calls a space directly, so no page's origin is allowed.
     publicBaseUrl: Option.none(),
     projects: Arr.map(settings.projects, (project) => ({
       ...project,
@@ -101,6 +135,13 @@ const timedOut = () =>
 /** A request of this space's, to the service that runs it. */
 type Handle = (typeof ManualApi)["Service"]["handle"];
 
+type RunningSpace = {
+  readonly stored: StoredSpace;
+  readonly services: Context.Context<
+    ConnectorApi | ConnectorFeed | ManualApi | Repository | Inbox | R2Blobs | Database
+  >;
+};
+
 /**
  * The space this Durable Object is, running once it is configured. Its services live as long as the
  * layer's scope: the object in memory, not one event.
@@ -109,8 +150,23 @@ export class SpaceHost extends Context.Service<
   SpaceHost,
   Pick<
     SpaceOperations,
-    "configure" | "createAgentToken" | "createConnectorToken" | "revokeCredential"
+    | "configure"
+    | "provisionWithPasskey"
+    | "verifyPasskeyLogin"
+    | "beginRecovery"
+    | "completeRecovery"
+    | "inspectSession"
+    | "revokeSession"
+    | "revokeGrantBySession"
+    | "issueAuthCode"
+    | "exchangeAuthCode"
+    | "exchangeRefreshToken"
+    | "revokeOAuthToken"
+    | "createAgentToken"
+    | "createConnectorToken"
+    | "revokeCredential"
   > & {
+    readonly isProvisioned: ReturnType<SpaceOperations["isProvisioned"]>;
     readonly createPairingCode: ReturnType<SpaceOperations["createPairingCode"]>;
     readonly listCredentials: ReturnType<SpaceOperations["listCredentials"]>;
     /** Never fails: every error is an HTTP response. */
@@ -120,10 +176,12 @@ export class SpaceHost extends Context.Service<
 >()("@manual/cloud/space/host/SpaceHost") {
   static readonly make = Effect.fn("SpaceHost.make")(function* (ports: SpacePorts) {
     const start = (space: Option.Option<StoredSpace>) =>
-      Option.map(space, (stored) => serviceLayer(ports, stored)).pipe(
-        Option.map(Layer.build),
-        Effect.transposeOption,
-      );
+      Option.map(space, (stored) =>
+        Effect.map(Layer.build(serviceLayer(ports, stored)), (services): RunningSpace => ({
+          stored,
+          services,
+        })),
+      ).pipe(Effect.transposeOption);
 
     const stored = yield* Effect.mapError(readSpace(ports.storage), toAppError);
     const running = yield* stored.pipe(start, ScopedRef.fromAcquire);
@@ -152,7 +210,7 @@ export class SpaceHost extends Context.Service<
         ScopedRef.get(running),
         Option.match({
           onNone: () => refuse(request),
-          onSome: (services) =>
+          onSome: ({ services }) =>
             Str.startsWith(CONNECTOR_PATH)(new URL(request.url).pathname)
               ? Context.get(services, ConnectorApi).handle(request)
               : serve(Context.get(services, ManualApi).handle, request),
@@ -160,18 +218,35 @@ export class SpaceHost extends Context.Service<
       ),
     );
 
-    const services = Effect.flatMap(
+    const active = Effect.flatMap(
       ScopedRef.get(running),
       Option.match({
         onNone: () => Effect.fail(SpaceMissing.make()),
-        onSome: (context) => Effect.succeed(context),
+        onSome: (space) => Effect.succeed(space),
       }),
     );
 
     const withStore = <A>(use: (store: Store) => A) =>
-      Effect.flatMap(services, (context) => attempt(() => use(Context.get(context, Repository))));
+      Effect.flatMap(active, ({ services }) =>
+        attempt(() => use(Context.get(services, Repository))),
+      );
 
-    const feed = Effect.map(services, (context) => Context.get(context, ConnectorFeed));
+    const withDb = <A>(use: (db: Db, now: number, space: StoredSpace) => A) =>
+      Effect.gen(function* () {
+        const current = yield* active;
+        const now = yield* Clock.currentTimeMillis;
+
+        return yield* attempt(() =>
+          use(Context.get(current.services, Database), now, current.stored),
+        );
+      });
+
+    const notifyInbox = Effect.flatMap(
+      active,
+      ({ services }) => Context.get(services, Inbox).changed,
+    );
+
+    const feed = Effect.map(active, ({ services }) => Context.get(services, ConnectorFeed));
 
     const listCredentials = Effect.gen(function* () {
       const own = yield* withStore((store) => store.listCredentials());
@@ -186,7 +261,7 @@ export class SpaceHost extends Context.Service<
       if (!own) return yield* Effect.flatMap(feed, ({ revoke }) => revoke(id));
 
       // An event stream it has open ends now, not at its next sign of life.
-      yield* Effect.flatMap(services, (context) => Context.get(context, Inbox).changed);
+      yield* notifyInbox;
 
       return true;
     });
@@ -201,11 +276,235 @@ export class SpaceHost extends Context.Service<
       yield* ScopedRef.set(running, start(Option.some(space)));
     });
 
+    const isProvisioned = Effect.map(ScopedRef.get(running), Option.isSome);
+
+    const provisionWithPasskey = Effect.fn("Space.provisionWithPasskey")(function* (
+      input: ProvisionWithPasskeyInput,
+    ) {
+      const current = yield* ScopedRef.get(running);
+
+      if (Option.isSome(current)) {
+        return yield* new AppError({
+          status: 409,
+          code: "space_already_exists",
+          message: "Workspace was already created with this invite",
+        });
+      }
+
+      const verified = yield* verifyPasskeyRegistration({
+        credentialJson: input.credentialJson,
+        expectedChallenge: input.challenge,
+        expectedOrigin: input.expectedOrigin,
+        expectedRPID: input.expectedRPID,
+      });
+
+      const space: StoredSpace = {
+        id: input.spaceId,
+        settings: defaultSpaceSettings(input.label),
+      };
+
+      yield* Effect.mapError(writeSpace(ports.storage, space), toAppError);
+      yield* ScopedRef.set(running, start(Option.some(space)));
+
+      const now = yield* Clock.currentTimeMillis;
+
+      const built = yield* Effect.flatMap(
+        ScopedRef.get(running),
+        Option.match({
+          onNone: () =>
+            Effect.fail(
+              new AppError({
+                status: 500,
+                code: "internal",
+                message: "Workspace did not initialize",
+              }),
+            ),
+          onSome: (started) => Effect.succeed(started),
+        }),
+      );
+
+      return yield* attempt(() =>
+        storeInitialIdentity(Context.get(built.services, Database), now, verified),
+      );
+    });
+
+    const verifyPasskeyLogin = Effect.fn("Space.verifyPasskeyLogin")(function* (
+      input: PasskeyLoginInput,
+    ) {
+      const current = yield* active;
+      const db = Context.get(current.services, Database);
+      const credId = decodeAuthenticationCredentialId(input.credentialJson);
+
+      if (Option.isNone(credId)) {
+        return yield* new AppError({
+          status: 400,
+          code: "invalid_passkey",
+          message: "Malformed passkey assertion",
+        });
+      }
+
+      const storedPasskey = yield* attempt(() => findPasskeyByCredentialId(db, credId.value));
+
+      if (Option.isNone(storedPasskey)) {
+        return yield* new AppError({
+          status: 401,
+          code: "unknown_passkey",
+          message: "Passkey is not recognized for this workspace",
+        });
+      }
+
+      const verified = yield* verifyPasskeyAuthentication({
+        credentialJson: input.credentialJson,
+        expectedChallenge: input.challenge,
+        expectedOrigin: input.expectedOrigin,
+        expectedRPID: input.expectedRPID,
+        expectedSpaceId: current.stored.id,
+        storedCredential: storedPasskey.value,
+      });
+
+      const now = yield* Clock.currentTimeMillis;
+
+      return yield* attempt(() =>
+        recordPasskeySignIn(db, now, storedPasskey.value.rowId, verified.newCounter),
+      );
+    });
+
+    const beginRecovery = Effect.fn("Space.beginRecovery")(function* (input: BeginRecoveryInput) {
+      const current = yield* active;
+      const db = Context.get(current.services, Database);
+      const now = yield* Clock.currentTimeMillis;
+
+      const started = yield* attempt(() => startRecoveryChallenge(db, now, input.recoveryKey));
+
+      const options = yield* buildRegistrationOptions({
+        rpID: input.expectedRPID,
+        spaceId: current.stored.id,
+        label: current.stored.settings.label,
+        challenge: started.challenge,
+        excludeCredentialIds: started.excludeCredentialIds,
+      });
+
+      return {
+        challengeId: started.challengeId,
+        options,
+        existingPasskeys: started.existingPasskeys,
+        activeGrants: started.activeGrants,
+      };
+    });
+
+    const completeRecovery = Effect.fn("Space.completeRecovery")(function* (
+      input: CompleteRecoveryInput,
+    ) {
+      const current = yield* active;
+      const db = Context.get(current.services, Database);
+      const now = yield* Clock.currentTimeMillis;
+
+      const challenge = yield* attempt(() =>
+        consumeRecoveryChallenge(db, now, input.challengeId, input.recoveryKey),
+      );
+
+      const verified = yield* verifyPasskeyRegistration({
+        credentialJson: input.credentialJson,
+        expectedChallenge: challenge,
+        expectedOrigin: input.expectedOrigin,
+        expectedRPID: input.expectedRPID,
+      });
+
+      const finishNow = yield* Clock.currentTimeMillis;
+
+      return yield* attempt(() =>
+        finalizeRecoveryPasskey(db, finishNow, input.recoveryKey, verified),
+      );
+    });
+
+    const inspectSession = Effect.fn("Space.inspectSession")((sessionSecret: string) =>
+      withDb((db, now, space) =>
+        Option.getOrNull(readSessionInfo(db, now, sessionSecret, space.settings.label)),
+      ),
+    );
+
+    const revokeSession = Effect.fn("Space.revokeSession")((sessionSecret: string) =>
+      withDb((db, now) => revokeBrowserSession(db, now, sessionSecret)),
+    );
+
+    const revokeGrantBySessionOp = Effect.fn("Space.revokeGrantBySession")(function* (
+      sessionSecret: string,
+      grantId: string,
+    ) {
+      const revoked = yield* withDb((db, now) =>
+        revokeGrantBySession(db, now, sessionSecret, grantId),
+      );
+
+      if (revoked) yield* notifyInbox;
+
+      return revoked;
+    });
+
+    const issueAuthCode = Effect.fn("Space.issueAuthCode")((input: IssueAuthCodeInput) =>
+      withDb((db, now) => issueOAuthCode(db, now, input)),
+    );
+
+    const exchangeAuthCode = Effect.fn("Space.exchangeAuthCode")(function* (
+      input: ExchangeCodeInput,
+    ) {
+      const outcome = yield* withDb((db, now) =>
+        exchangeOAuthCode(db, now, {
+          code: input.code,
+          clientId: input.clientId,
+          redirectUri: input.redirectUri,
+          codeVerifier: input.codeVerifier,
+          resource: Option.fromUndefinedOr(input.resource),
+        }),
+      );
+
+      if (outcome.kind === "revoked_and_failed") {
+        yield* notifyInbox;
+
+        return yield* outcome.error;
+      }
+
+      return outcome.tokens;
+    });
+
+    const exchangeRefreshToken = Effect.fn("Space.exchangeRefreshToken")(function* (
+      input: ExchangeRefreshInput,
+    ) {
+      const outcome = yield* withDb((db, now) =>
+        exchangeOAuthRefresh(db, now, {
+          refreshToken: input.refreshToken,
+          clientId: input.clientId,
+          resource: Option.fromUndefinedOr(input.resource),
+          scope: Option.fromUndefinedOr(input.scope),
+        }),
+      );
+
+      if (outcome.kind === "revoked_and_failed") {
+        yield* notifyInbox;
+
+        return yield* outcome.error;
+      }
+
+      return outcome.tokens;
+    });
+
+    const revokeOAuthTokenOp = Effect.fn("Space.revokeOAuthToken")(function* (
+      input: RevokeTokenInput,
+    ) {
+      const revoked = yield* withDb((db, now) =>
+        revokeOAuthToken(db, now, {
+          token: input.token,
+          clientId: Option.fromUndefinedOr(input.clientId),
+        }),
+      );
+
+      if (revoked) yield* notifyInbox;
+    });
+
     const alarm = Effect.flatMap(
       ScopedRef.get(running),
       Option.match({
         onNone: () => Effect.void,
-        onSome: (context) => Context.get(context, R2Blobs).sweep,
+        onSome: ({ services }) => Context.get(services, R2Blobs).sweep,
       }),
     );
 
@@ -213,6 +512,18 @@ export class SpaceHost extends Context.Service<
       fetch,
       alarm,
       configure,
+      isProvisioned,
+      provisionWithPasskey,
+      verifyPasskeyLogin,
+      beginRecovery,
+      completeRecovery,
+      inspectSession,
+      revokeSession,
+      revokeGrantBySession: revokeGrantBySessionOp,
+      issueAuthCode,
+      exchangeAuthCode,
+      exchangeRefreshToken,
+      revokeOAuthToken: revokeOAuthTokenOp,
       createPairingCode: withStore((store) => store.createPairingCode()),
       createAgentToken: (name: string) => withStore((store) => store.createAgentToken(name)),
       createConnectorToken: (name: string) => Effect.flatMap(feed, ({ issue }) => issue(name)),

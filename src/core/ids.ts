@@ -6,9 +6,10 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const newId = (prefix: string): string =>
   `${prefix}_${randomBytes(9).toString("base64url")}`;
 
-/** A tablet's token, an agent's, or (Manual Cloud only) a connector's or the operator's. */
-export const newToken = (kind: "dev" | "agt" | "con" | "opr"): string =>
-  `mnl_${kind}_${randomBytes(32).toString("base64url")}`;
+/** A tablet's token, an agent's, or (Manual Cloud only) an operator, connector, invite, OAuth, recovery or session secret. */
+export const newToken = (
+  kind: "dev" | "agt" | "con" | "opr" | "inv" | "cod" | "oat" | "ort" | "rec" | "ses",
+): string => `mnl_${kind}_${randomBytes(32).toString("base64url")}`;
 
 /** `length` random Crockford base32 characters, 5 bits each. */
 export const newCrockford = (length: number): string =>
@@ -29,6 +30,15 @@ export const normalizePairingCode = (code: string): string =>
 
 export const sha256 = (data: string | Uint8Array): string =>
   createHash("sha256").update(data).digest("hex");
+
+export const sha256Base64Url = (data: string | Uint8Array): string =>
+  createHash("sha256").update(data).digest("base64url");
+
+export const randomBase64Url = (byteLength: number): string =>
+  randomBytes(byteLength).toString("base64url");
+
+export const randomBase64 = (byteLength: number): string =>
+  randomBytes(byteLength).toString("base64");
 
 /** Stable JSON (sorted keys) so idempotency hashes do not depend on key order. */
 export const canonicalJson = (value: unknown): string => {

@@ -1,6 +1,6 @@
-// The operator's routes: create spaces, hand out and revoke credentials. They are the only way in:
-// there is no sign-up. The operator's token is not a credential of any space, so it opens none of
-// the device or MCP routes; it can issue credentials that do, so it is the root of trust.
+// The operator's routes: create spaces, issue invites, hand out and revoke credentials. They are
+// the root of trust: there is no public sign-up. The operator's token is not a credential of any
+// space, so it opens none of the device or MCP routes.
 
 import { Config, Context, Effect, Layer, Option, Redacted, Schema } from "effect";
 import * as Arr from "effect/Array";
@@ -24,7 +24,18 @@ export const OPERATOR_PATH = "/v1/admin/";
 
 const BODY_BYTES = 64 * 1024;
 
-const ROUTE = /^\/v1\/admin\/spaces(?:\/([^/]+)(?:\/([a-z-]+)(?:\/([\w-]+))?)?)?$/u;
+const DEFAULT_INVITE_TTL_HOURS = 168;
+
+const SPACE_ROUTE = /^\/v1\/admin\/spaces(?:\/([^/]+)(?:\/([a-z-]+)(?:\/([\w-]+))?)?)?$/u;
+
+const INVITE_ROUTE = /^\/v1\/admin\/invites(?:\/([\w-]+))?$/u;
+
+const CreateInviteBody = Schema.Struct({
+  label: Schema.optionalKey(Schema.Trim.check(Schema.isMaxLength(80))),
+  ttlHours: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(720)),
+  ),
+});
 
 /**
  * The SHA-256 of the operator's token, never the token: whoever reads the Worker's settings can not
@@ -117,7 +128,7 @@ export class Operator extends Context.Service<
       }
     };
 
-    const route = (request: Request, [, id, kind = "", item]: RegExpExecArray) => {
+    const routeSpace = (request: Request, [, id, kind = "", item]: RegExpExecArray) => {
       if (id === undefined) return collection(request);
 
       const space = Schema.decodeOption(SpaceId)(id);
@@ -133,14 +144,54 @@ export class Operator extends Context.Service<
       );
     };
 
+    const routeInvites = (request: Request, [, id]: RegExpExecArray) => {
+      if (id === undefined) {
+        if (request.method === "GET") {
+          return Effect.flatMap(spaces.listInvites, (invites) => jsonResponse({ invites }));
+        }
+
+        if (request.method === "POST") {
+          return Effect.gen(function* () {
+            const input = yield* decodeBody(request, CreateInviteBody);
+
+            const invite = yield* spaces.createInvite(
+              input.label ?? "",
+              input.ttlHours ?? DEFAULT_INVITE_TTL_HOURS,
+            );
+
+            return yield* jsonResponse({ invite }, 201);
+          });
+        }
+
+        return noRoute;
+      }
+
+      if (request.method === "DELETE") {
+        return Effect.gen(function* () {
+          const revoked = yield* spaces.revokeInvite(id);
+
+          return revoked
+            ? emptyResponse(204)
+            : yield* failWith(404, "invite_not_found", "No such active invite");
+        });
+      }
+
+      return noRoute;
+    };
+
     const handle = Effect.fn("Operator.handle")(function* (request: Request) {
       if (!isOperator(request)) {
         return yield* failWith(401, "unauthorized", "A valid operator token is required");
       }
 
-      return yield* Option.match(Option.fromNullOr(ROUTE.exec(new URL(request.url).pathname)), {
+      const { pathname } = new URL(request.url);
+      const inviteMatch = Option.fromNullOr(INVITE_ROUTE.exec(pathname));
+
+      if (Option.isSome(inviteMatch)) return yield* routeInvites(request, inviteMatch.value);
+
+      return yield* Option.match(Option.fromNullOr(SPACE_ROUTE.exec(pathname)), {
         onNone: () => noRoute,
-        onSome: (match) => route(request, match),
+        onSome: (match) => routeSpace(request, match),
       });
     });
 

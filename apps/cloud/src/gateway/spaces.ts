@@ -1,13 +1,33 @@
-// The spaces as the gateway sees them: one `fetch` per space for its devices and agents, and what the
-// operator may do. Behind it are the two Durable Object classes of this Worker.
+// The spaces as the gateway sees them: one `fetch` per space for its devices and agents, plus
+// operator, invite, passkey and OAuth calls. Behind it are the two Durable Object classes.
 
 import { Cause, Context, Effect, Layer, Match, Option, Schema } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppError } from "manual/src/core/errors.ts";
 
-import { type RegisteredSpace, Registry } from "../registry/contract.ts";
+import {
+  Registry,
+  type ActiveInvite,
+  type ConsumedRegistrationChallenge,
+  type InviteRegistrationStart,
+  type IssuedInvite,
+  type PasskeyLoginStart,
+  type RegisteredSpace,
+} from "../registry/contract.ts";
 import type { SpaceSettings } from "../settings.ts";
-import { Space, type SpaceOperations } from "../space/contract.ts";
+import {
+  Space,
+  type BeginRecoveryInput,
+  type CompleteRecoveryInput,
+  type ExchangeCodeInput,
+  type ExchangeRefreshInput,
+  type IssueAuthCodeInput,
+  type PasskeyLoginInput,
+  type ProvisionWithPasskeyInput,
+  type RevokeTokenInput,
+  type SpaceOperations,
+} from "../space/contract.ts";
+import type { SessionInfo } from "../space/identity.ts";
 import { newSpaceId, type SpaceId } from "../spaceId.ts";
 
 /** The registry is one object. Its name must never change. */
@@ -74,6 +94,73 @@ export class Spaces extends Context.Service<
       space: SpaceId,
       settings: SpaceSettings,
     ) => Effect.Effect<boolean, AppError>;
+    readonly createInvite: (
+      label: string,
+      ttlHours: number,
+    ) => Effect.Effect<IssuedInvite, AppError>;
+    readonly listInvites: Effect.Effect<ReadonlyArray<ActiveInvite>, AppError>;
+    readonly revokeInvite: (id: string) => Effect.Effect<boolean, AppError>;
+    readonly beginInviteRegistration: (
+      codeHash: string,
+      requestedLabel: string,
+    ) => Effect.Effect<InviteRegistrationStart, AppError>;
+    readonly consumeRegistrationChallenge: (
+      challengeId: string,
+      codeHash: string,
+    ) => Effect.Effect<ConsumedRegistrationChallenge, AppError>;
+    readonly completeInvite: (
+      inviteId: string,
+      spaceId: SpaceId,
+      label: string,
+    ) => Effect.Effect<void, AppError>;
+    readonly beginPasskeyLogin: Effect.Effect<PasskeyLoginStart, AppError>;
+    readonly consumePasskeyLoginChallenge: (challengeId: string) => Effect.Effect<string, AppError>;
+    readonly isProvisioned: (space: SpaceId) => Effect.Effect<boolean, AppError>;
+    readonly provisionWithPasskey: (
+      space: SpaceId,
+      input: ProvisionWithPasskeyInput,
+    ) => Effect.Effect<Answer<"provisionWithPasskey">, AppError>;
+    readonly verifyPasskeyLogin: (
+      space: SpaceId,
+      input: PasskeyLoginInput,
+    ) => Effect.Effect<Answer<"verifyPasskeyLogin">, AppError>;
+    readonly beginRecovery: (
+      space: SpaceId,
+      input: BeginRecoveryInput,
+    ) => Effect.Effect<Answer<"beginRecovery">, AppError>;
+    readonly completeRecovery: (
+      space: SpaceId,
+      input: CompleteRecoveryInput,
+    ) => Effect.Effect<Answer<"completeRecovery">, AppError>;
+    readonly inspectSession: (
+      space: SpaceId,
+      sessionSecret: string,
+    ) => Effect.Effect<Option.Option<SessionInfo>, AppError>;
+    readonly revokeSession: (
+      space: SpaceId,
+      sessionSecret: string,
+    ) => Effect.Effect<void, AppError>;
+    readonly revokeGrantBySession: (
+      space: SpaceId,
+      sessionSecret: string,
+      grantId: string,
+    ) => Effect.Effect<boolean, AppError>;
+    readonly issueAuthCode: (
+      space: SpaceId,
+      input: IssueAuthCodeInput,
+    ) => Effect.Effect<Answer<"issueAuthCode">, AppError>;
+    readonly exchangeAuthCode: (
+      space: SpaceId,
+      input: ExchangeCodeInput,
+    ) => Effect.Effect<Answer<"exchangeAuthCode">, AppError>;
+    readonly exchangeRefreshToken: (
+      space: SpaceId,
+      input: ExchangeRefreshInput,
+    ) => Effect.Effect<Answer<"exchangeRefreshToken">, AppError>;
+    readonly revokeOAuthToken: (
+      space: SpaceId,
+      input: RevokeTokenInput,
+    ) => Effect.Effect<void, AppError>;
     readonly createPairingCode: (
       space: SpaceId,
     ) => Effect.Effect<Answer<"createPairingCode">, AppError>;
@@ -135,6 +222,37 @@ export class Spaces extends Context.Service<
 
         return found;
       }),
+      createInvite: (label, ttlHours) => reached(registry().createInvite(label, ttlHours)),
+      listInvites: Effect.suspend(() => reached(registry().listInvites())).pipe(
+        Effect.withSpan("Spaces.listInvites"),
+      ),
+      revokeInvite: (id) => reached(registry().revokeInvite(id)),
+      beginInviteRegistration: (codeHash, requestedLabel) =>
+        reached(registry().beginInviteRegistration(codeHash, requestedLabel)),
+      consumeRegistrationChallenge: (challengeId, codeHash) =>
+        reached(registry().consumeRegistrationChallenge(challengeId, codeHash)),
+      completeInvite: (inviteId, spaceId, label) =>
+        reached(registry().completeInvite(inviteId, spaceId, label)),
+      beginPasskeyLogin: Effect.suspend(() => reached(registry().beginPasskeyLogin())).pipe(
+        Effect.withSpan("Spaces.beginPasskeyLogin"),
+      ),
+      consumePasskeyLoginChallenge: (challengeId) =>
+        reached(registry().consumePasskeyLoginChallenge(challengeId)),
+      isProvisioned: (space) => reached(object(space).isProvisioned()),
+      provisionWithPasskey: (space, input) => reached(object(space).provisionWithPasskey(input)),
+      verifyPasskeyLogin: (space, input) => reached(object(space).verifyPasskeyLogin(input)),
+      beginRecovery: (space, input) => reached(object(space).beginRecovery(input)),
+      completeRecovery: (space, input) => reached(object(space).completeRecovery(input)),
+      inspectSession: Effect.fn("Spaces.inspectSession")((space: SpaceId, sessionSecret: string) =>
+        Effect.map(reached(object(space).inspectSession(sessionSecret)), Option.fromNullOr),
+      ),
+      revokeSession: (space, sessionSecret) => reached(object(space).revokeSession(sessionSecret)),
+      revokeGrantBySession: (space, sessionSecret, grantId) =>
+        reached(object(space).revokeGrantBySession(sessionSecret, grantId)),
+      issueAuthCode: (space, input) => reached(object(space).issueAuthCode(input)),
+      exchangeAuthCode: (space, input) => reached(object(space).exchangeAuthCode(input)),
+      exchangeRefreshToken: (space, input) => reached(object(space).exchangeRefreshToken(input)),
+      revokeOAuthToken: (space, input) => reached(object(space).revokeOAuthToken(input)),
       createPairingCode: (space) => reached(object(space).createPairingCode()),
       createAgentToken: (space, name) => reached(object(space).createAgentToken(name)),
       createConnectorToken: (space, name) => reached(object(space).createConnectorToken(name)),
