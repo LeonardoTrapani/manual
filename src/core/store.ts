@@ -857,6 +857,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const agentAnnotations = (q: {
     readonly sessionId?: string | undefined;
     readonly documentId?: string | undefined;
+    readonly reviewId?: Option.Option<string>;
+    readonly after?: Option.Option<string>;
     /** pending: unread; unresolved: unread + seen but not resolved; all: history. */
     readonly status: "pending" | "unresolved" | "all";
     readonly limit: number;
@@ -866,6 +868,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     db.tx(() => {
       const where: string[] = [];
       const params: (string | number)[] = [];
+      const sessionId = Option.fromUndefinedOr(q.sessionId);
+      const documentId = Option.fromUndefinedOr(q.documentId);
+      const reviewId = q.reviewId ?? Option.none();
+      const after = q.after ?? Option.none();
 
       if (q.sessionId) {
         if (!getSessionRow(q.sessionId)) notFound("Session");
@@ -879,6 +885,81 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         params.push(q.documentId);
       }
 
+      if (Option.isSome(reviewId)) {
+        const review =
+          db.get<{
+            readonly session_id: string;
+            readonly document_id: string;
+            readonly state: string;
+          }>("SELECT session_id, document_id, state FROM reviews WHERE id = ?", reviewId.value) ??
+          notFound("Review");
+
+        if (review.state !== "submitted") notFound("Review");
+
+        if (Option.isSome(sessionId) && review.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && review.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        where.push("review_id = ?");
+        params.push(reviewId.value);
+      }
+
+      if (Option.isSome(after)) {
+        const cursor =
+          db.get<{
+            readonly rowid: number;
+            readonly created_at: number;
+            readonly review_id: string | SqlNull;
+            readonly review_page: number | SqlNull;
+            readonly session_id: string;
+            readonly document_id: string | SqlNull;
+          }>(
+            "SELECT rowid, created_at, review_id, review_page, session_id, document_id FROM prompts WHERE id = ?",
+            after.value,
+          ) ?? notFound("Annotation");
+
+        if (Option.isSome(sessionId) && cursor.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && cursor.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        if (Option.isSome(reviewId) && cursor.review_id !== reviewId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to review ${reviewId.value}`,
+          );
+        }
+
+        where.push(
+          "(created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid) > (?, ?, ?, ?)",
+        );
+        params.push(
+          cursor.created_at,
+          cursor.review_id ?? "",
+          cursor.review_page ?? -1,
+          cursor.rowid,
+        );
+      }
+
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
 
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
@@ -886,7 +967,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       const found = db.all<PromptRow>(
         // The pages of a review have one time: they stay together, in page order.
-        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), review_page, rowid LIMIT ?`,
+        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
         ...params,
         q.limit,
       );

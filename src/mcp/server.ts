@@ -64,6 +64,8 @@ const maybe = <S extends Schema.Top>(schema: S) => schema.pipe(Schema.NullOr, Sc
 const AnnotationsArgs = Schema.Struct({
   sessionId: maybe(Text),
   documentId: maybe(Text),
+  reviewId: maybe(Text),
+  after: maybe(Text),
   status: Schema.optionalKey(Schema.Unknown),
   includeImages: Schema.optionalKey(Schema.Unknown),
   includePageImages: Schema.optionalKey(Schema.Unknown),
@@ -545,15 +547,6 @@ const threadFor = Effect.fnUntraced(function* (
   return id;
 });
 
-/** What an agent must not miss when one answer could not hold a review. */
-const unfinishedReview = (review: ReturnType<Store["reviews"]["summaries"]>[number]) =>
-  review.unread === 0
-    ? Result.failVoid
-    : Result.succeed<Content>({
-        type: "text",
-        text: `Review ${review.id} is not complete: ${review.unread} of its ${review.annotationIds.length} pages are still unread. Call manual_annotations again until none is, before you revise the document.`,
-      });
-
 type WebhookEventsPort = (typeof WebhookEvents)["Service"];
 
 /** The tools over the store; `binder` confirms threads for `manual_publish`, `modules` answer the tools of their own files. */
@@ -597,6 +590,8 @@ const makeTools = (
       store.agentAnnotations({
         sessionId: input.sessionId ?? undefined,
         documentId: input.documentId ?? undefined,
+        reviewId: Option.fromNullishOr(input.reviewId),
+        after: Option.fromNullishOr(input.after),
         status,
         limit: Math.min(50, input.limit ?? 20),
         fitting: (rows) =>
@@ -620,13 +615,29 @@ const makeTools = (
     }
 
     const reviews = yield* attempt(() => store.reviews.summaries(read.rows));
-    const summary = { annotations: read.annotations, reviews, remaining: read.remaining };
+    const warnings = yield* attempt(() => store.reviews.incompleteWarnings(read.rows, status));
+
+    const nextCursor =
+      status !== "pending" && read.remaining > 0
+        ? Arr.last(read.rows).pipe(Option.map((row) => row.id))
+        : Option.none();
+
+    const summary = Option.match(nextCursor, {
+      onNone: () => ({ annotations: read.annotations, reviews, remaining: read.remaining }),
+      onSome: (next) => ({
+        annotations: read.annotations,
+        reviews,
+        remaining: read.remaining,
+        next,
+      }),
+    });
+
     const text = yield* jsonText(summary);
 
     return {
       content: [
         { type: "text", text },
-        ...Arr.filterMap(reviews, unfinishedReview),
+        ...Arr.map(warnings, (warning): Content => ({ type: "text", text: warning })),
         ...Arr.flatten(images),
       ],
       structuredContent: summary,

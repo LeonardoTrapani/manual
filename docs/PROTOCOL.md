@@ -301,6 +301,15 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   page missing. A submitted review never expires.
 - A review belongs to the device that began it: any other device gets `404`, a
   revoked one `401`.
+- Reading a review on the agent side (`manual_annotations`): optional `reviewId`
+  filters to one submitted review's pages in page order, and optional `after`
+  (an annotation id) continues behind that row in the same stable order; unknown
+  ids or ids from another session, document or review are refused. For `status`
+  `"unresolved"` and `"all"`, an answer with `remaining > 0` carries `next` (the
+  value to pass as `after`); `"pending"` omits `next` because reading marks
+  returned annotations seen. Whenever an answer omits any page of a review it
+  mentions (regardless of `unread`), the text names the missing pages and the
+  exact `manual_annotations` call that fetches them.
 - Resolving a review on the agent side (`manual_update` `resolves`): pass either
   the review id (`rvw_…`) or any of its annotation ids. If any annotation id in
   `resolves` belongs to a review, the same rules apply as for the review id: all
