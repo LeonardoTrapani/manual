@@ -25,20 +25,46 @@ export type NetworkFault =
       readonly status: number;
       readonly body?: string;
       readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
       readonly remaining?: number;
     }
-  | { readonly kind: "drop_after_commit"; readonly pathMatch?: string; readonly remaining?: number }
+  | {
+      readonly kind: "drop_before_send";
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+      readonly remaining?: number;
+      readonly message?: string;
+    }
+  | {
+      readonly kind: "drop_after_commit";
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+      readonly remaining?: number;
+    }
+  | {
+      readonly kind: "cut_after";
+      readonly after: number;
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+    }
   | {
       readonly kind: "redirect";
       readonly status: 301 | 302 | 307 | 308;
       readonly location: string;
       readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
       readonly remaining?: number;
     }
-  | { readonly kind: "stall"; readonly pathMatch?: string; readonly remaining?: number }
+  | {
+      readonly kind: "stall";
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+      readonly remaining?: number;
+    }
   | {
       readonly kind: "gate";
       readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
       readonly gate: Deferred.Deferred<void>;
       readonly onHeld?: () => void;
       readonly remaining?: number;
@@ -61,6 +87,7 @@ export interface RawHttpResponse {
 interface ActiveFault {
   readonly fault: NetworkFault;
   remaining: number;
+  remainingAfter: number;
 }
 
 function normalizeOriginKey(origin: string): string {
@@ -125,8 +152,43 @@ export class NetworkController {
   addFault(fault: NetworkFault): void {
     this.faults.push({
       fault,
-      remaining: fault.remaining ?? Number.POSITIVE_INFINITY,
+      remaining: fault.kind === "cut_after" ? 1 : (fault.remaining ?? Number.POSITIVE_INFINITY),
+      remainingAfter: fault.kind === "cut_after" ? Math.max(0, Math.floor(fault.after)) : 0,
     });
+  }
+
+  /** Drops matching requests before they reach the server. */
+  dropBeforeSend(
+    opts: {
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+      readonly remaining?: number;
+      readonly message?: string;
+    } = {},
+  ): void {
+    this.addFault({ kind: "drop_before_send", ...opts });
+  }
+
+  /** Lets matching requests reach the server, then drops the response before delivery. */
+  dropAfterCommit(
+    opts: {
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+      readonly remaining?: number;
+    } = {},
+  ): void {
+    this.addFault({ kind: "drop_after_commit", ...opts });
+  }
+
+  /** Allows `after` matching requests to proceed, then cuts the connection (`offline = true`). */
+  cutAfter(
+    after: number,
+    opts: {
+      readonly pathMatch?: string;
+      readonly method?: "GET" | "POST";
+    } = {},
+  ): void {
+    this.addFault({ kind: "cut_after", after, ...opts });
   }
 
   clearFaults(): void {
@@ -147,15 +209,42 @@ export class NetworkController {
     this.requestLog.length = 0;
   }
 
-  private consumeMatchingFault(pathname: string): Option.Option<NetworkFault> {
+  private consumeMatchingFault(
+    method: "GET" | "POST",
+    pathname: string,
+  ): Option.Option<NetworkFault> {
     for (let i = 0; i < this.faults.length; i += 1) {
       const entry = this.faults[i];
 
       if (entry === undefined) continue;
 
+      if (entry.fault.method !== undefined && entry.fault.method !== method) continue;
+
       const match = entry.fault.pathMatch;
 
       if (match !== undefined && !Str.includes(match)(pathname)) continue;
+
+      if (entry.fault.kind === "cut_after") {
+        if (entry.remainingAfter <= 0) {
+          this.faults.splice(i, 1);
+          this.offline = true;
+
+          return Option.some({
+            kind: "drop_before_send",
+            message: "ECONNRESET: simulated connection cut",
+          });
+        }
+
+        entry.remainingAfter -= 1;
+
+        if (entry.remainingAfter <= 0) {
+          this.faults.splice(i, 1);
+          this.offline = true;
+          i -= 1;
+        }
+
+        continue;
+      }
 
       entry.remaining -= 1;
 
@@ -185,6 +274,22 @@ export class NetworkController {
     };
 
     return Effect.gen(function* () {
+      if (fault.kind === "drop_before_send") {
+        const now = yield* Clock.currentTimeMillis;
+
+        record({
+          method: req.method,
+          url: req.url,
+          resolvedUrl,
+          fault: "drop_before_send",
+          durationMs: now - startedAt,
+        });
+
+        return yield* NetworkError.make({
+          message: fault.message ?? "ECONNRESET: connection dropped before reaching server",
+        });
+      }
+
       if (fault.kind === "stall") {
         const now = yield* Clock.currentTimeMillis;
 
@@ -328,7 +433,9 @@ export class NetworkController {
     const resolveUrl = (url: string) => this.resolveUrl(url);
     const isOffline = () => this.offline;
     const getLatencyMs = () => this.latencyMs;
-    const consumeFault = (pathname: string) => this.consumeMatchingFault(pathname);
+
+    const consumeFault = (method: "GET" | "POST", pathname: string) =>
+      this.consumeMatchingFault(method, pathname);
 
     const record = (entry: NetworkRequestRecord) => {
       this.record(entry);
@@ -367,7 +474,7 @@ export class NetworkController {
         return yield* NetworkError.make({ message: "ECONNREFUSED: simulated device offline" });
       }
 
-      const faultOpt = consumeFault(parsed.pathname);
+      const faultOpt = consumeFault(req.method, parsed.pathname);
 
       const work = Effect.gen(function* () {
         const latency = getLatencyMs();

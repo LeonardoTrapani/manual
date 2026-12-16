@@ -4,6 +4,23 @@ import * as Arr from "effect/Array";
 
 export type DeviceType = 4 | 5;
 
+export type FileAppType = "NOTE" | "DOC";
+
+export type EraseRepresentation = "eraser_trail" | "flag_draw" | "remove";
+
+export type NonStrokeElementType = 100 | 200 | 500 | 501 | 502 | 600 | 700 | 800;
+
+export interface NonStrokeElementInput {
+  readonly id?: string;
+  readonly type: NonStrokeElementType;
+  readonly rect?: Rect;
+  readonly text?: string;
+}
+
+export type StrokePartRange =
+  | { readonly startPoint: number; readonly endPoint: number }
+  | { readonly rect: Rect };
+
 export type PermissionName =
   | "plugin.permission.INTERNET"
   | "plugin.permission.FILE:READ"
@@ -95,6 +112,8 @@ export interface StoredElement {
   readonly points: ReadonlyArray<StrokePoint>;
   readonly flagDraw: ReadonlyArray<boolean>;
   readonly eraseLineTrailNums: ReadonlyArray<number>;
+  readonly rect?: Rect;
+  readonly text?: string;
 }
 
 export interface StoredPage {
@@ -104,6 +123,7 @@ export interface StoredPage {
   readonly basePngPath?: string;
   readonly savedElements: ReadonlyArray<StoredElement>;
   readonly unsavedElements: ReadonlyArray<StoredElement>;
+  readonly hadMarks?: boolean;
 }
 
 export interface NetworkRequestRecord {

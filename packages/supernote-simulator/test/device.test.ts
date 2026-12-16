@@ -183,11 +183,12 @@ describe("SupernoteDevice simulator core", () => {
 
         assert.equal(elementsRes.success, true);
         const first = elementsRes.result?.[0];
-        assert.ok(first !== undefined);
+        assert.ok(first !== undefined && first.stroke !== undefined);
+        const firstStroke = first.stroke;
 
         // Verify sn-plugin-lib's real ElementDataAccessor size() === -1 quirk on empty accessors
-        const pointCount = yield* Effect.promise(() => first.stroke.points.size());
-        const eraseCount = yield* Effect.promise(() => first.stroke.eraseLineTrailNums.size());
+        const pointCount = yield* Effect.promise(() => firstStroke.points.size());
+        const eraseCount = yield* Effect.promise(() => firstStroke.eraseLineTrailNums.size());
         assert.equal(pointCount, 2);
         assert.equal(eraseCount, -1);
 
