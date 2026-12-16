@@ -30,12 +30,16 @@ no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` eve
 
 1. **Connect your agent.** Add the address as a Streamable HTTP MCP server, or add the
    [`agent-plugin`](../agent-plugin/README.md) folder, which also brings the skill.
-2. **Sign in** when the browser opens: on **Create your workspace**, enter the **Invite code** and tap **Create
-   workspace with passkey**. Save the recovery key, then approve the agent on **Approve access**.
+2. **Sign in** when the browser opens on **Sign in to Manual**. New here? Tap **Create with an invite** first, then on
+   **Create your workspace** enter the **Invite code** and tap **Create workspace with passkey**. Save the recovery key,
+   then approve the agent on **Approve access**. Keep the invite code and recovery key in the browser or a password
+   manager, never in the agent chat: the code the agent gives you is a different, short **Device code** for the
+   tablet.
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 10 minutes. On the hosted alpha the link is the
    [v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
-4. **[Install the plugin](#install-the-supernote-plugin).**
+4. **[Install the plugin](#install-the-supernote-plugin).** You copy the file once; reviews after that need no Drive or
+   cloud sync.
 5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted
    address already in **Server HTTPS URL**. If you self-host, edit it to match your server. Enter the **Device code**
    from your agent and tap **Pair**.

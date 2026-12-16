@@ -25,13 +25,17 @@ Ask your agent:
 Help me set up Manual.
 ```
 
-When the browser opens, sign in with your invite:
+A browser opens on **Sign in to Manual**. If you already have a workspace, sign in with your passkey. If you are new:
 
-1. On **Create your workspace**, enter the **Invite code** and tap **Create workspace with passkey**.
-2. **Save your recovery key.** It is shown once, and it is how you get back in if you lose the passkey.
-3. On **Approve access**, approve your agent.
+1. Tap **Create with an invite**, not the passkey button: you have no passkey yet.
+2. On **Create your workspace**, enter the **Invite code** and tap **Create workspace with passkey**.
+3. **Save your recovery key.** It is shown once, and it is how you get back in if you lose the passkey.
+4. On **Approve access**, approve your agent.
 
-The agent then tells you the next step. Ask again after each step, or whenever you need a new pairing code.
+Keep the invite code and the recovery key in the browser or a password manager. Never paste them into the agent chat.
+
+The agent then tells you the next step, and gives you a short **Device code** for the tablet. Ask again after each step,
+or whenever you need a new code.
 
 ## 3. Install the plugin
 
@@ -41,13 +45,14 @@ The agent then tells you the next step. Ask again after each step, or whenever y
 3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg` and tap
    **Install**.
 
-Supernote does not review plugins from outside its InkHub: install only this file.
+You copy the file only once. After that, reviews need no Drive or cloud sync. Supernote does not review plugins from
+outside its InkHub: install only this file.
 
 ## 4. Pair
 
 1. Open a notebook and tap **Plugins → Manual → Settings**.
 2. **Server HTTPS URL** already shows `https://manual.ciao-d0a.workers.dev`, under **Manual Cloud · private alpha**.
-3. Enter the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
+3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
 
 Allow network access when Manual asks.
 
