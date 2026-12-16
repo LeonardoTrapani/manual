@@ -974,3 +974,59 @@ describe("review: native toolbar", () => {
     assert.deepEqual(seen, ["send_review", "send_review"]);
   });
 });
+
+describe("review: audit regression guards", () => {
+  it("refuses as file_changed when plan A's PDF is replaced with previously downloaded plan B", async () => {
+    await withPlan(async (plan) => {
+      const planBPdf = makeFakePdfBytes("Other Plan B v1");
+      plan.server.registerRevision({
+        documentId: "doc_other",
+        sessionId: "sess_other",
+        title: "Other Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: planBPdf,
+      });
+
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_other",
+        revision: 1,
+      });
+
+      // Replace plan A's PDF with previously downloaded plan B's bytes, leaving A's ink sidecar.
+      writeFileSync(`${plan.path}.mark`, "plan A ink sidecar");
+      writeFileSync(plan.path, planBPdf);
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(2);
+
+      const res = await plan.controller.sendReview();
+      assert.equal(res.outcome, "file_changed");
+      assert.deepEqual(plan.server.submittedReviews, []);
+      assert.deepEqual(reviewPosts(plan), []);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "plan A ink sidecar");
+
+      // Plan B's own binding must still point to plan B's path, not plan A's path.
+      const state = readState(plan);
+
+      const bBinding = Object.values(state.reviewFiles ?? {}).find(
+        (b) => b.documentId === "doc_other",
+      );
+
+      assert.equal(bBinding?.localPath, openedB.path);
+
+      // Also verify a moved/renamed plan A (recorded via reviewFiles.localPath, not reviewCreatedPaths).
+      const movedA = join(plan.storage.externalStorageDir, "Document", "Moved Plan A.pdf");
+      writeFileSync(movedA, plan.pdf);
+      plan.host.currentFilePath = movedA;
+      plan.host.docElementsByPage = {};
+      assert.equal((await plan.controller.sendReview()).outcome, "nothing_to_send");
+
+      writeFileSync(movedA, planBPdf);
+      plan.draw(2);
+      const movedRes = await plan.controller.sendReview();
+      assert.equal(movedRes.outcome, "file_changed");
+      assert.deepEqual(plan.server.submittedReviews, []);
+    });
+  });
+});
