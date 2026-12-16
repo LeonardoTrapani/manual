@@ -1,13 +1,14 @@
 /**
  * Real PDF inspection and rasterization for the Supernote simulator, backed by Mozilla pdfjs-dist.
- * Reads page counts and dimensions directly from PDF bytes and renders real page content at the
- * requested pixel size without ever substituting placeholders.
+ * Page counts and sizes come from the PDF's bytes, and pages are drawn from the PDF's content.
+ * pdf.js skips content it cannot read and only logs a warning, which would leave a blank or black
+ * area that looks like a real page, so every such warning is a failure here.
  */
 
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { Effect, Predicate, Schema } from "effect";
+import { Effect, Predicate, Schema, Semaphore } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -17,10 +18,10 @@ import type { PageSize, RgbaImage } from "./types.ts";
 
 const requireFromHere = createRequire(import.meta.url);
 
-const STANDARD_FONTS_URL = new URL(
-  "standard_fonts/",
-  pathToFileURL(requireFromHere.resolve("pdfjs-dist/package.json")),
-).href;
+/** pdf.js reads this with `fs.readFile`, so it is a path with a trailing slash, not a file: URL. */
+const STANDARD_FONTS_DIR = fileURLToPath(
+  new URL("standard_fonts/", pathToFileURL(requireFromHere.resolve("pdfjs-dist/package.json"))),
+);
 
 /** Computes lowercase hex SHA-256 using WebCrypto (no `node:crypto` dependency). */
 export function sha256Hex(bytes: Uint8Array): Effect.Effect<string, PdfError> {
@@ -117,6 +118,54 @@ export function fitPdfPageToScreen(widthPt: number, heightPt: number, screen: Pa
   };
 }
 
+/** True for the pdf.js log lines that mean some content was dropped or replaced. */
+function reportsLostContent(line: string): boolean {
+  return (
+    Str.startsWith("Warning: ")(line) ||
+    (Str.startsWith("Info: ")(line) && Str.includes("flate stream")(line))
+  );
+}
+
+/** pdf.js logs through module-wide state, so one document is read at a time. */
+const pdfJsLock = Semaphore.makeUnsafe(1);
+
+/** Runs `use` and fails if pdf.js reported content it could not read, even when `use` succeeded. */
+function failOnLostContent<A>(use: Effect.Effect<A, PdfError>): Effect.Effect<A, PdfError> {
+  const guarded = Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const { warn, info } = console;
+      const lost: Array<string> = [];
+
+      const capture =
+        (forward: typeof warn): typeof warn =>
+        (...args) => {
+          const line = String(args[0]);
+
+          if (reportsLostContent(line)) lost.push(line);
+          else if (!Str.startsWith("Info: ")(line)) forward(...args);
+        };
+
+      console.warn = capture(warn);
+      console.info = capture(info);
+
+      return { warn, info, lost };
+    }),
+    ({ lost }) =>
+      Effect.filterOrFail(
+        use,
+        () => lost.length === 0,
+        () => PdfError.make({ message: `PDF content cannot be drawn: ${Arr.join(lost, "; ")}` }),
+      ),
+    ({ warn, info }) =>
+      Effect.sync(() => {
+        console.warn = warn;
+        console.info = info;
+      }),
+  );
+
+  return pdfJsLock.withPermit(guarded);
+}
+
 function openPdfDocument(bytes: Uint8Array) {
   return Effect.gen(function* () {
     if (!isPdfBytes(bytes)) {
@@ -125,10 +174,12 @@ function openPdfDocument(bytes: Uint8Array) {
 
     const loadingTask = pdfjs.getDocument({
       data: new Uint8Array(bytes),
-      standardFontDataUrl: STANDARD_FONTS_URL,
-      useSystemFonts: true,
-      stopAtErrors: true,
-      verbosity: pdfjs.VerbosityLevel.ERRORS,
+      standardFontDataUrl: STANDARD_FONTS_DIR,
+      // The bundled fonts draw the same page on every machine.
+      useSystemFonts: false,
+      // With `stopAtErrors: true` pdf.js resolves the page before it rejects, and the error is lost.
+      stopAtErrors: false,
+      verbosity: pdfjs.VerbosityLevel.INFOS,
     });
 
     const doc = yield* Effect.tryPromise({
@@ -156,7 +207,7 @@ function closeLoadingTask(loadingTask: pdfjs.PDFDocumentLoadingTask): Effect.Eff
 
 /** Parses PDF bytes and returns the page count and point dimensions of every page. */
 export function inspectPdfBytes(bytes: Uint8Array): Effect.Effect<PdfDocumentInfo, PdfError> {
-  return Effect.acquireUseRelease(
+  const inspect = Effect.acquireUseRelease(
     openPdfDocument(bytes),
     ({ doc }) =>
       Effect.gen(function* () {
@@ -199,7 +250,9 @@ export function inspectPdfBytes(bytes: Uint8Array): Effect.Effect<PdfDocumentInf
         return { pageCount: doc.numPages, pages } satisfies PdfDocumentInfo;
       }),
     ({ loadingTask }) => closeLoadingTask(loadingTask),
-  ).pipe(Effect.withSpan("Pdf.inspectPdfBytes"));
+  );
+
+  return failOnLostContent(inspect).pipe(Effect.withSpan("Pdf.inspectPdfBytes"));
 }
 
 function renderPdfPageOnCanvas(
@@ -301,7 +354,7 @@ export function renderPdfPageBytes(
       });
     }
 
-    return yield* Effect.acquireUseRelease(
+    const render = Effect.acquireUseRelease(
       openPdfDocument(bytes),
       ({ doc }) =>
         Effect.gen(function* () {
@@ -323,5 +376,7 @@ export function renderPdfPageBytes(
         }),
       ({ loadingTask }) => closeLoadingTask(loadingTask),
     );
+
+    return yield* failOnLostContent(render);
   }).pipe(Effect.withSpan("Pdf.renderPdfPageBytes"));
 }
