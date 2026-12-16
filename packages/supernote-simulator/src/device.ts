@@ -21,7 +21,6 @@ import * as Str from "effect/String";
 
 import {
   loadHandwritingFixture,
-  scaleHandwritingSheet,
   type FixtureError,
   type HandwritingFixtureName,
 } from "./fixtures.ts";
@@ -36,7 +35,7 @@ import { sha256Hex } from "./pdf.ts";
 import { encodePng } from "./png.ts";
 import { HeadlessReactHost, UiError } from "./reactHost.ts";
 import { bootPluginProcess, type BootedPluginProcess, type RuntimeError } from "./runtime.ts";
-import { screenSizeForDevice, SupernoteDeviceCore } from "./sdk.ts";
+import { SupernoteDeviceCore } from "./sdk.ts";
 import type {
   DeviceType,
   EraseRepresentation,
@@ -269,15 +268,17 @@ export class SupernoteDevice {
       const path = yield* Path.Path;
       yield* fs.makeDirectory(path.dirname(absPath), { recursive: true });
       yield* fs.writeFile(absPath, bytes);
-      core.invalidateDocCache(absPath);
+      core.onFileWritten(absPath);
 
       return absPath;
     }).pipe(Effect.mapError(toDeviceError), Effect.withSpan("SupernoteDevice.writeExternalFile"));
   }
 
   /**
-   * Renames or moves a file in external storage outside the plugin, carrying along its `.mark`
-   * sidecar when present (unless `includeSidecar: false`).
+   * Renames or moves a file in external storage outside the plugin, with its `.mark` sidecar when
+   * there is one (unless `includeSidecar: false`). Like a file manager it never overwrites: a taken
+   * name, or a sidecar waiting there that would lend the file someone else's ink, is an error.
+   * A file that was open stays open under its old path until `open` is called again.
    */
   moveFile(
     fromPathOrRelative: string,
@@ -295,6 +296,12 @@ export class SupernoteDevice {
 
       if (!exists) {
         return yield* DeviceError.make({ message: `Source file not found: ${fromAbs}` });
+      }
+
+      for (const taken of [toAbs, markSidecarPathFor(toAbs)]) {
+        if (yield* fs.exists(taken)) {
+          return yield* DeviceError.make({ message: `Target already exists: ${taken}` });
+        }
       }
 
       yield* fs.makeDirectory(path.dirname(toAbs), { recursive: true });
@@ -316,8 +323,8 @@ export class SupernoteDevice {
   }
 
   /**
-   * Replaces an existing file's bytes outside the plugin (leaving any `.mark` sidecar untouched)
-   * and invalidates cached PDF metadata so subsequent SDK calls see the new bytes.
+   * Replaces an existing file's bytes outside the plugin, as a sync or USB copy does, and leaves
+   * any `.mark` sidecar untouched.
    */
   replaceFile(
     pathOrRelative: string,
@@ -335,7 +342,7 @@ export class SupernoteDevice {
       }
 
       yield* fs.writeFile(absPath, bytes);
-      core.invalidateDocCache(absPath);
+      core.onFileWritten(absPath);
 
       return absPath;
     }).pipe(Effect.mapError(toDeviceError), Effect.withSpan("SupernoteDevice.replaceFile"));
@@ -413,63 +420,11 @@ export class SupernoteDevice {
   writeFixtureOn(
     page: number,
     fixtureName: HandwritingFixtureName,
-    opts: {
-      readonly filePath?: string;
-      readonly offsetX?: number;
-      readonly offsetY?: number;
-    } = {},
+    filePath?: string,
   ): Effect.Effect<void, DeviceError | FixtureError, FileSystem.FileSystem | Path.Path> {
-    const device = this;
-
-    return Effect.gen(function* () {
-      const sheet = yield* loadHandwritingFixture(fixtureName);
-
-      if (opts.offsetX === undefined && opts.offsetY === undefined) {
-        yield* device.writeOn(page, sheet, opts.filePath);
-
-        return;
-      }
-
-      const target = yield* device.resolveTargetFile(opts.filePath);
-
-      const metaOpt = yield* device.core.loadDocMeta(target).pipe(Effect.mapError(toDeviceError));
-
-      let pageSize = screenSizeForDevice(device.core.deviceType);
-
-      if (Option.isSome(metaOpt)) {
-        const meta = metaOpt.value;
-
-        if (meta.kind === "pdf") {
-          const pdfSize = meta.pageSizes[page];
-
-          if (pdfSize === undefined) {
-            return yield* DeviceError.make({
-              message: `PDF page ${page} out of range (document has ${meta.pageCount} pages)`,
-            });
-          }
-
-          pageSize = pdfSize;
-        } else {
-          const legacyPage = meta.pages[page];
-
-          if (legacyPage !== undefined) {
-            pageSize = { width: legacyPage.width, height: legacyPage.height };
-          }
-        }
-      }
-
-      const scaled = scaleHandwritingSheet(
-        sheet,
-        pageSize,
-        Object.assign(
-          {},
-          opts.offsetX === undefined ? undefined : { offsetX: opts.offsetX },
-          opts.offsetY === undefined ? undefined : { offsetY: opts.offsetY },
-        ),
-      );
-
-      yield* device.writeOn(page, scaled, target);
-    }).pipe(Effect.withSpan("SupernoteDevice.writeFixtureOn"));
+    return Effect.flatMap(loadHandwritingFixture(fixtureName), (sheet) =>
+      this.writeOn(page, sheet, filePath),
+    ).pipe(Effect.withSpan("SupernoteDevice.writeFixtureOn"));
   }
 
   /** Adds a non-stroke element (e.g. type 700 geometry, 500 text, 100 title) to a page. */

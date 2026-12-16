@@ -1,164 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { NodeHttpServer, NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem, Layer, Match, Path, type Scope, Stream } from "effect";
+import { Effect, FileSystem, Match, Path } from "effect";
 import * as Arr from "effect/Array";
-import { FetchHttpClient, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Str from "effect/String";
 
-import { streamPdf, type PdfPageSpec } from "../../../src/files/pdf.ts";
 import { SupernoteDevice } from "../src/device.ts";
 import { loadHandwritingFixture, scaleHandwritingSheet } from "../src/fixtures.ts";
 import { markSidecarPathFor } from "../src/marks.ts";
 import { NetworkController } from "../src/network.ts";
-import { PdfError, sha256Hex } from "../src/pdf.ts";
+import { sha256Hex } from "../src/pdf.ts";
 import { createBlankRgba, decodePng, encodePng } from "../src/png.ts";
-import type { Rect, RgbaImage } from "../src/types.ts";
-
-const platform = Layer.mergeAll(
-  NodeServices.layer,
-  NodeHttpServer.layerTest,
-  FetchHttpClient.layer,
-);
-
-type TestEnv = Layer.Success<typeof platform> | Scope.Scope;
-
-const runTest = <A, E>(eff: Effect.Effect<A, E, TestEnv>) =>
-  eff.pipe(Effect.scoped, Effect.provide(platform), Effect.runPromise);
-
-function fillRectRgba(img: RgbaImage, rect: Rect, gray: number): RgbaImage {
-  const left = Math.max(0, Math.min(img.width, Math.round(rect.left)));
-  const top = Math.max(0, Math.min(img.height, Math.round(rect.top)));
-  const right = Math.max(left, Math.min(img.width, Math.round(rect.right)));
-  const bottom = Math.max(top, Math.min(img.height, Math.round(rect.bottom)));
-
-  for (let y = top; y < bottom; y += 1) {
-    for (let x = left; x < right; x += 1) {
-      const idx = (y * img.width + x) * 4;
-      img.data[idx] = gray;
-      img.data[idx + 1] = gray;
-      img.data[idx + 2] = gray;
-      img.data[idx + 3] = 255;
-    }
-  }
-
-  return img;
-}
-
-function countDarkPixelsInRect(pngBytes: Uint8Array, rect?: Rect): number {
-  const img = decodePng(pngBytes);
-  const left = rect === undefined ? 0 : Math.max(0, Math.round(rect.left));
-  const top = rect === undefined ? 0 : Math.max(0, Math.round(rect.top));
-  const right = rect === undefined ? img.width : Math.min(img.width, Math.round(rect.right));
-  const bottom = rect === undefined ? img.height : Math.min(img.height, Math.round(rect.bottom));
-  let dark = 0;
-
-  for (let y = top; y < bottom; y += 1) {
-    for (let x = left; x < right; x += 1) {
-      const idx = (y * img.width + x) * 4;
-
-      if (
-        (img.data[idx] ?? 255) < 64 &&
-        (img.data[idx + 1] ?? 255) < 64 &&
-        (img.data[idx + 2] ?? 255) < 64
-      ) {
-        dark += 1;
-      }
-    }
-  }
-
-  return dark;
-}
-
-function buildStreamPdfBytes(
-  title: string,
-  pages: ReadonlyArray<PdfPageSpec>,
-): Effect.Effect<Uint8Array, PdfError> {
-  const readable = streamPdf(
-    {
-      title,
-      subject: "Simulator test PDF",
-      keywords: "sim-test",
-      createdAtMs: 1_700_000_000_000,
-    },
-    new ReadableStream<PdfPageSpec>({
-      start(controller) {
-        for (const page of pages) {
-          controller.enqueue(page);
-        }
-
-        controller.close();
-      },
-    }),
-  );
-
-  return Stream.fromReadableStream({
-    evaluate: () => readable,
-    onError: (cause) => PdfError.make({ message: String(cause) }),
-  }).pipe(
-    Stream.runFold(
-      (): Array<Uint8Array> => [],
-      (acc, chunk) => {
-        acc.push(chunk);
-
-        return acc;
-      },
-    ),
-    Effect.map((chunks) => new Uint8Array(Buffer.concat(chunks))),
-  );
-}
-
-function makeThreePageTestPdf(): Effect.Effect<Uint8Array, PdfError> {
-  // Page 0: exact 3:4 Nomad page (1404x1872) with a dark square in the top-left quadrant.
-  const page0 = fillRectRgba(
-    createBlankRgba(1404, 1872, 255),
-    { left: 120, top: 160, right: 480, bottom: 520 },
-    16,
-  );
-
-  // Page 1: landscape 4:3 page (1404x1053) with a dark square in the bottom-right quadrant.
-  const page1 = fillRectRgba(
-    createBlankRgba(1404, 1053, 255),
-    { left: 900, top: 600, right: 1260, bottom: 920 },
-    16,
-  );
-
-  // Page 2: captioned page with visible Helvetica heading, text, rule, border, and embedded PNG.
-  const page2Thumb = fillRectRgba(
-    createBlankRgba(400, 300, 255),
-    { left: 50, top: 50, right: 350, bottom: 250 },
-    32,
-  );
-
-  return buildStreamPdfBytes("Whole-plan review test", [
-    { kind: "image", png: encodePng(page0) },
-    { kind: "image", png: encodePng(page1) },
-    {
-      kind: "captioned",
-      png: encodePng(page2Thumb),
-      heading: "Section 3: Rollout verification",
-      lines: ["Ensure the rendered PDF page contains real text and vector geometry."],
-    },
-  ]);
-}
-
-const readFileBytes = (filePath: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-
-    return yield* fs.stream(filePath).pipe(
-      Stream.runFold(
-        (): Array<Uint8Array> => [],
-        (acc, chunk) => {
-          acc.push(chunk);
-
-          return acc;
-        },
-      ),
-      Effect.map((chunks) => new Uint8Array(Buffer.concat(chunks))),
-    );
-  });
+import {
+  buildStreamPdfBytes,
+  countDarkPixelsInRect,
+  fillRectRgba,
+  makeThreePageTestPdf,
+  readFileBytes,
+  runTest,
+} from "./pdfSupport.ts";
 
 const startFaultTestServer = Effect.gen(function* () {
   const server = yield* HttpServer.HttpServer;
@@ -207,7 +68,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
     runTest(
       Effect.gen(function* () {
         const path = yield* Path.Path;
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
 
         const nomad = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4 });
         const pdfPath = yield* nomad.writeExternalFile("Document/Manual/plan v1.pdf", pdfBytes);
@@ -370,7 +231,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "sim-pdf-restart-" });
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
         const expectedSha = yield* sha256Hex(pdfBytes);
 
         const device1 = yield* SupernoteDevice.make({ name: "Nomad", rootDir });
@@ -442,7 +303,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
 
         assert.equal(elsAfterReboot.success, true);
         assert.equal(elsAfterReboot.result?.length, 1);
-        assert.equal(elsAfterReboot.result?.[0]?.uuid, "margin-note");
+        assert.equal(elsAfterReboot.result?.[0]?.numInPage, 1);
       }),
     ));
 
@@ -451,7 +312,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "sim-erase-" });
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
 
         const device = yield* SupernoteDevice.make({
           name: "Nomad",
@@ -509,7 +370,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
         assert.equal(count0.result, 4);
 
         const eraserEl = els0.result?.[3];
-        assert.ok(eraserEl !== undefined && eraserEl.stroke !== undefined);
+        assert.ok(eraserEl !== undefined && eraserEl.stroke !== null);
         const eraserStroke = eraserEl.stroke;
         const eraserSize = yield* Effect.promise(() => eraserStroke.eraseLineTrailNums.size());
 
@@ -521,13 +382,13 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
         assert.deepEqual(eraserNums, [1]);
 
         const flagEl = els0.result?.[1];
-        assert.ok(flagEl !== undefined && flagEl.stroke !== undefined);
+        assert.ok(flagEl !== undefined && flagEl.stroke !== null);
         const flagStroke = flagEl.stroke;
         const flagsAllFalse = yield* Effect.promise(() => flagStroke.flagDraw.getRange(0, 2));
         assert.deepEqual(flagsAllFalse, [false, false]);
 
         const partEl = els0.result?.[2];
-        assert.ok(partEl !== undefined && partEl.stroke !== undefined);
+        assert.ok(partEl !== undefined && partEl.stroke !== null);
         const partStroke = partEl.stroke;
         const partialFlags = yield* Effect.promise(() => partStroke.flagDraw.getRange(0, 5));
         assert.deepEqual(partialFlags, [true, false, false, true, false]);
@@ -607,7 +468,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
   it("supports non-stroke elements (e.g. type 700 geometry) and PluginFileAPI.getElementCounts", () =>
     runTest(
       Effect.gen(function* () {
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
         const device = yield* SupernoteDevice.make({ name: "Nomad" });
         const pdfPath = yield* device.writeExternalFile("Document/Manual/geo.pdf", pdfBytes);
         const beforeSha = yield* device.sha256(pdfPath);
@@ -641,20 +502,30 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
         assert.equal(badNeg.success, false);
         assert.equal(badOob.success, false);
 
+        // Parameters are rejected with the library's own code and text
+        assert.deepEqual(badEmpty.error, {
+          code: 107,
+          message: "getElementCounts.notePath cannot be an empty string",
+        });
+
+        assert.deepEqual(badNeg.error, {
+          code: 107,
+          message: "getElementCounts.page must be >= 0",
+        });
+
         const elsRes = yield* Effect.promise(() => sn.PluginFileAPI.getElements(1, pdfPath));
         assert.equal(elsRes.success, true);
         const geo = elsRes.result?.[0];
         const txt = elsRes.result?.[1];
         assert.ok(geo !== undefined && txt !== undefined);
         assert.equal(geo.type, 700);
-        assert.equal(geo.stroke, undefined);
-        assert.ok(geo.geometry !== undefined);
+        assert.equal(geo.stroke, null);
+        assert.equal(geo.geometry?.type, "GEO_polygon");
+        assert.deepEqual(geo.geometry.points[2], { x: 400, y: 300 });
         assert.equal(txt.type, 500);
-        assert.equal(txt.stroke, undefined);
+        assert.equal(txt.stroke, null);
+        assert.equal(txt.geometry, null);
         assert.equal(txt.textBox?.textContentFull, "Typed comment");
-
-        geo.recycle();
-        assert.ok(Arr.contains(device.core.recycledUuids, "box-geo"));
 
         const marks = yield* Effect.promise(() => sn.PluginFileAPI.getMarkPages(pdfPath));
         const afterSha = yield* device.sha256(pdfPath);
@@ -667,7 +538,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
     runTest(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const pdfV1 = yield* makeThreePageTestPdf();
+        const pdfV1 = yield* makeThreePageTestPdf;
 
         const pdfV2 = yield* buildStreamPdfBytes("Replacement 1-page PDF", [
           {
@@ -753,7 +624,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
   it("scopes toolbar and lasso button presses by open file type (NOTE vs DOC) and supports multiple sidebar buttons", () =>
     runTest(
       Effect.gen(function* () {
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
         const device = yield* SupernoteDevice.make({ name: "Nomad" });
         const sn = yield* device.core.createSnPluginLibModule();
 
@@ -951,13 +822,49 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
         );
 
         assert.equal(p2Ok.status, 202);
+
+        // 4. Page uploads are multipart: the same faults apply, and other methods pass through
+        srv.received.length = 0;
+        const imagePath = `${device.storage.privateRoot}/page.png`;
+        yield* device.writeExternalFile(imagePath, encodePng(createBlankRgba(60, 80, 255)));
+
+        const uploadPage = Effect.tryPromise({
+          try: () =>
+            device.storage.uploadPromptMultipart(
+              "https://manual.sim.local/v1/device/reviews/r1/pages/3",
+              "https://manual.sim.local",
+              null,
+              "{}",
+              imagePath,
+              "page.png",
+              null,
+              null,
+              2000,
+            ),
+          catch: (cause) => String(cause),
+        });
+
+        net.dropBeforeSend({ pathMatch: "/pages/", method: "GET" });
+        net.dropBeforeSend({ pathMatch: "/pages/", method: "POST", remaining: 1 });
+        net.dropAfterCommit({ pathMatch: "/pages/", method: "POST", remaining: 1 });
+
+        const droppedBefore = yield* Effect.flip(uploadPage);
+        const receivedBefore = srv.received.length;
+        const droppedAfter = yield* Effect.flip(uploadPage);
+        const receivedAfter = srv.received.length;
+        const delivered = yield* uploadPage;
+
+        assert.match(droppedBefore, /before reaching server/u);
+        assert.match(droppedAfter, /after server committed/u);
+        assert.deepEqual([receivedBefore, receivedAfter, srv.received.length], [0, 1, 2]);
+        assert.equal(delivered.status, 202);
       }),
     ));
 
   it("writes plan-02, plan-06, and plan-11 handwriting fixtures on PDF pages scaled from their own page size", () =>
     runTest(
       Effect.gen(function* () {
-        const pdfBytes = yield* makeThreePageTestPdf();
+        const pdfBytes = yield* makeThreePageTestPdf;
         const nomad = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4 });
         const pdfPath = yield* nomad.writeExternalFile("Document/Manual/longplan.pdf", pdfBytes);
         const origSha = yield* nomad.sha256(pdfPath);
@@ -987,7 +894,7 @@ describe("SupernoteDevice real PDF, marks, erasing, buttons, and network faults"
         const expectedScale1 = Math.min(1404 / plan06.width, 1053 / plan06.height);
         const els1 = yield* Effect.promise(() => sn.PluginFileAPI.getElements(1, pdfPath));
         const firstEl1 = els1.result?.[0];
-        assert.ok(firstEl1 !== undefined && firstEl1.stroke !== undefined);
+        assert.ok(firstEl1 !== undefined && firstEl1.stroke !== null);
         const firstStroke1 = firstEl1.stroke;
         const pts1 = yield* Effect.promise(() => firstStroke1.points.getRange(0, 1));
         const expectedFirstPt = plan06.strokes[0]?.points[0];

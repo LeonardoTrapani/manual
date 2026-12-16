@@ -1,12 +1,13 @@
 /**
- * Sidecar `.mark` persistence and element/erasing helpers for simulated DOC/PDF pages.
- * Sidecar naming (`<docPath>.mark`) and JSON format are documented simulator assumptions.
+ * Pen marks: the `.mark` sidecar of a DOC file, and writing and erasing on a page's element list.
+ * The sidecar's name (`<docPath>.mark`) and JSON format are assumptions listed in the README.
  */
 
 import { Effect, FileSystem, Option, Order, Path, Predicate, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
+import { scaleHandwritingSheet } from "./fixtures.ts";
 import {
   isHandwritingSheet,
   type EraseRepresentation,
@@ -160,43 +161,26 @@ export function maxNumInPage(elements: ReadonlyArray<StoredElement>): number {
   return maxNum;
 }
 
+/**
+ * Turns handwriting into page elements numbered from `firstNum`. A sheet is scaled from its own
+ * size; its ids get the number as a prefix, so writing one sheet twice keeps every uuid unique.
+ */
 export function normalizeStrokes(
   input: WritableStrokes,
   targetPage: PageSize,
-  nextNumStart: number,
-  uuidPrefix: string,
+  firstNum: number,
 ): ReadonlyArray<StoredElement> {
-  if (isHandwritingSheet(input)) {
-    const scaleX = input.width > 0 ? targetPage.width / input.width : 1;
-    const scaleY = input.height > 0 ? targetPage.height / input.height : scaleX;
-    const scale = Math.min(scaleX, scaleY);
+  const strokes: ReadonlyArray<StrokeInput> = isHandwritingSheet(input)
+    ? Arr.map(scaleHandwritingSheet(input, targetPage), (stroke, idx) => ({
+        ...stroke,
+        id: `st_${firstNum + idx}_${stroke.id ?? "stroke"}`,
+      }))
+    : input;
 
-    return Arr.map(input.strokes, (stroke, idx): StoredElement => {
-      const points = Arr.map(stroke.points, ([x, y, pressure, tMs]): StrokePoint => ({
-        x: x * scale,
-        y: y * scale,
-        pressure,
-        tMs,
-      }));
-
-      return {
-        uuid: stroke.id.length > 0 ? `${uuidPrefix}_${stroke.id}` : `${uuidPrefix}_${idx}`,
-        type: 0,
-        numInPage: nextNumStart + idx,
-        thickness: (stroke.thickness ?? 7) * scale,
-        penColor: stroke.penColor ?? 0x00,
-        penType: stroke.penType ?? 1,
-        points,
-        flagDraw: Arr.map(points, () => true),
-        eraseLineTrailNums: [],
-      };
-    });
-  }
-
-  return Arr.map(input, (stroke: StrokeInput, idx): StoredElement => ({
-    uuid: stroke.id ?? `${uuidPrefix}_${idx}`,
+  return Arr.map(strokes, (stroke, idx): StoredElement => ({
+    uuid: stroke.id ?? `st_${firstNum + idx}`,
     type: 0,
-    numInPage: nextNumStart + idx,
+    numInPage: firstNum + idx,
     thickness: stroke.thickness ?? 7,
     penColor: stroke.penColor ?? 0x00,
     penType: stroke.penType ?? 1,
@@ -206,13 +190,32 @@ export function normalizeStrokes(
   }));
 }
 
+/** Appends elements; uuids identify elements for erasing, so a repeated one is refused. */
+export function appendElements(
+  existing: ReadonlyArray<StoredElement>,
+  added: ReadonlyArray<StoredElement>,
+): Effect.Effect<ReadonlyArray<StoredElement>, MarkError> {
+  const uuids = new Set(Arr.map(existing, (el) => el.uuid));
+
+  for (const el of added) {
+    if (uuids.has(el.uuid)) {
+      return Effect.fail(
+        MarkError.make({ message: `The page already has an element "${el.uuid}"` }),
+      );
+    }
+
+    uuids.add(el.uuid);
+  }
+
+  return Effect.succeed([...existing, ...added]);
+}
+
 export function buildNonStrokeElement(
   input: NonStrokeElementInput,
   numInPage: number,
-  uuidPrefix: string,
 ): StoredElement {
   const base: StoredElement = {
-    uuid: input.id ?? `${uuidPrefix}_el_${input.type}`,
+    uuid: input.id ?? `el_${numInPage}_${input.type}`,
     type: input.type,
     numInPage,
     thickness: 0,
@@ -289,21 +292,25 @@ function matchesSelector(el: StoredElement, selector: number | string): boolean 
   return el.uuid === selector || Str.endsWith(`_${selector}`)(el.uuid);
 }
 
-function makeEraserTrailElement(
-  targetNums: ReadonlyArray<number>,
-  numInPage: number,
-  uuid: string,
-): StoredElement {
+/**
+ * The eraser's own trail: a stroke element that crosses what it erased. It has real points and a
+ * black pen, so a plugin that draws it as ink shows a visible line instead of passing unnoticed.
+ */
+function makeEraserTrail(targets: ReadonlyArray<StoredElement>, numInPage: number): StoredElement {
+  const points = Arr.flatMap(targets, ({ points: path }) =>
+    Arr.filter([path[0], path[path.length - 1]], Predicate.isNotUndefined),
+  );
+
   return {
-    uuid,
+    uuid: `er_${numInPage}`,
     type: 0,
     numInPage,
     thickness: 20,
-    penColor: 0xfe,
+    penColor: 0x00,
     penType: 1,
-    points: [],
-    flagDraw: [],
-    eraseLineTrailNums: targetNums,
+    points,
+    flagDraw: Arr.map(points, () => true),
+    eraseLineTrailNums: Arr.map(targets, (el) => el.numInPage),
   };
 }
 
@@ -311,7 +318,6 @@ export function applyEraseStroke(
   elements: ReadonlyArray<StoredElement>,
   selector: number | string,
   mode: EraseRepresentation,
-  eraserUuid: string,
 ): Effect.Effect<ReadonlyArray<StoredElement>, MarkError> {
   const targetOpt = Arr.findFirst(elements, (el) => matchesSelector(el, selector));
 
@@ -335,10 +341,7 @@ export function applyEraseStroke(
     );
   }
 
-  const nextNum = maxNumInPage(elements) + 1;
-  const eraserEl = makeEraserTrailElement([target.numInPage], nextNum, eraserUuid);
-
-  return Effect.succeed([...elements, eraserEl]);
+  return Effect.succeed([...elements, makeEraserTrail([target], maxNumInPage(elements) + 1)]);
 }
 
 function pointInRect(pt: StrokePoint, rect: Rect): boolean {
@@ -359,63 +362,48 @@ export function applyEraseStrokePart(
   }
 
   const target = targetOpt.value;
-  let erasedCount = 0;
 
-  if ("startPoint" in range) {
-    if (
-      !Number.isInteger(range.startPoint) ||
-      !Number.isInteger(range.endPoint) ||
-      range.startPoint < 0 ||
-      range.endPoint <= range.startPoint ||
-      range.endPoint > target.points.length
-    ) {
-      return Effect.fail(
-        MarkError.make({
-          message: `Invalid stroke point range [${range.startPoint}, ${range.endPoint}) for stroke of length ${target.points.length}`,
-        }),
-      );
-    }
-
-    const updatedFlags = Arr.map(target.points, (_, idx) => {
-      if (idx >= range.startPoint && idx < range.endPoint) {
-        erasedCount += 1;
-
-        return false;
-      }
-
-      return target.flagDraw[idx] ?? true;
-    });
-
-    return Effect.succeed(
-      Arr.map(elements, (el) => (el.uuid === target.uuid ? { ...el, flagDraw: updatedFlags } : el)),
+  if (
+    "startPoint" in range &&
+    !(
+      Number.isInteger(range.startPoint) &&
+      Number.isInteger(range.endPoint) &&
+      range.startPoint >= 0 &&
+      range.endPoint > range.startPoint &&
+      range.endPoint <= target.points.length
+    )
+  ) {
+    return Effect.fail(
+      MarkError.make({
+        message: `Invalid stroke point range [${range.startPoint}, ${range.endPoint}) for stroke of length ${target.points.length}`,
+      }),
     );
   }
 
-  const updatedFlags = Arr.map(target.points, (pt, idx) => {
-    if (pointInRect(pt, range.rect)) {
-      erasedCount += 1;
+  const isErased = (pt: StrokePoint, idx: number): boolean =>
+    "startPoint" in range
+      ? idx >= range.startPoint && idx < range.endPoint
+      : pointInRect(pt, range.rect);
 
-      return false;
-    }
-
-    return target.flagDraw[idx] ?? true;
-  });
-
-  if (erasedCount === 0) {
+  if (!Arr.some(target.points, isErased)) {
     return Effect.fail(
       MarkError.make({ message: `No points of stroke "${String(selector)}" fell inside rect` }),
     );
   }
 
+  const flagDraw = Arr.map(
+    target.points,
+    (pt, idx) => !isErased(pt, idx) && (target.flagDraw[idx] ?? true),
+  );
+
   return Effect.succeed(
-    Arr.map(elements, (el) => (el.uuid === target.uuid ? { ...el, flagDraw: updatedFlags } : el)),
+    Arr.map(elements, (el) => (el.uuid === target.uuid ? { ...el, flagDraw } : el)),
   );
 }
 
 export function applyErasePage(
   elements: ReadonlyArray<StoredElement>,
   mode: EraseRepresentation,
-  eraserUuid: string,
 ): ReadonlyArray<StoredElement> {
   if (mode === "remove") {
     return Arr.filter(elements, (el) => el.type !== 0);
@@ -430,15 +418,9 @@ export function applyErasePage(
   }
 
   const { erasedNums, eraserUuids } = collectErasedState(elements);
+  const visible = Arr.filter(elements, (el) => isStrokeVisible(el, erasedNums, eraserUuids));
 
-  const visibleNums = Arr.filterMap(elements, (el) =>
-    isStrokeVisible(el, erasedNums, eraserUuids) ? Result.succeed(el.numInPage) : Result.failVoid,
-  );
-
-  if (visibleNums.length === 0) return elements;
-
-  const nextNum = maxNumInPage(elements) + 1;
-  const eraserEl = makeEraserTrailElement(visibleNums, nextNum, eraserUuid);
-
-  return [...elements, eraserEl];
+  return visible.length === 0
+    ? elements
+    : [...elements, makeEraserTrail(visible, maxNumInPage(elements) + 1)];
 }

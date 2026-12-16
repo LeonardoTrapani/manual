@@ -183,7 +183,7 @@ describe("SupernoteDevice simulator core", () => {
 
         assert.equal(elementsRes.success, true);
         const first = elementsRes.result?.[0];
-        assert.ok(first !== undefined && first.stroke !== undefined);
+        assert.ok(first !== undefined && first.stroke !== null);
         const firstStroke = first.stroke;
 
         // Verify sn-plugin-lib's real ElementDataAccessor size() === -1 quirk on empty accessors
@@ -192,7 +192,7 @@ describe("SupernoteDevice simulator core", () => {
         assert.equal(pointCount, 2);
         assert.equal(eraseCount, -1);
 
-        first.recycle();
+        snMod.PluginCommAPI.recycleElement(first.uuid);
         assert.ok(Arr.contains(device.core.recycledUuids, first.uuid));
 
         const composited = yield* Effect.promise(() =>

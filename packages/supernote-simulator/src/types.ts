@@ -120,10 +120,10 @@ export interface StoredPage {
   readonly width: number;
   readonly height: number;
   readonly templatePath?: string;
-  readonly basePngPath?: string;
+  /** What the note file holds; `saveCurrentNote` copies the canvas here. */
   readonly savedElements: ReadonlyArray<StoredElement>;
-  readonly unsavedElements: ReadonlyArray<StoredElement>;
-  readonly hadMarks?: boolean;
+  /** What the person sees, including strokes and erasures that are not saved yet. */
+  readonly canvasElements: ReadonlyArray<StoredElement>;
 }
 
 export interface NetworkRequestRecord {
