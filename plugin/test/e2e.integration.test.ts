@@ -16,7 +16,7 @@ import { after, before, describe, it } from "node:test";
 import { startHarness, tool, type Harness } from "../../test/helpers.ts";
 
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
-import { describePromptStatusIt, ManualController } from "../build/test-dist/core/controller.js";
+import { describePromptStatus, ManualController } from "../build/test-dist/core/controller.js";
 import { makeUniqueFileToken } from "../build/test-dist/core/crypto.js";
 import { decodePng, makeSyntheticSketchPng, makeUnmarkedDocPagePng } from "./pngCodec.ts";
 import {
@@ -183,7 +183,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(images.length, 1);
 
     // Repeat send on a bound free .note asks visible destination confirmation (no silent auto-send,
-    // protecting against page insert/delete/move/reorder), and confirming "Continua" reuses the same session!
+    // protecting against page insert/delete/move/reorder), and confirming "Continue" reuses the same session!
     h.t3.write((s) => {
       for (const t of Object.values(s.threads)) t.status = "completed";
     });
@@ -205,20 +205,20 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     // Agent publishes rev 1 with a tall section (so multi-page tiling triggers!) and a Total section
     const longLines = Array.from(
       { length: 42 },
-      (_, i) => `- Riga spesa ${i + 1}: voce dettagliata di esempio per superare 1872 px`,
+      (_, i) => `- Expense row ${i + 1}: detailed sample entry to exceed 1872 px`,
     ).join("\n");
 
     const pub = await tool(h, "manual_publish", {
       sessionId,
-      title: "Locus — schermata spese",
+      title: "Locus — expenses screen",
       resolves: [round1PromptId],
       sections: [
         {
           id: "expenses",
-          title: "Elenco spese lungo",
-          body: `${longLines}\n\n![Schizzo originale](annotation:${round1PromptId})`,
+          title: "Long expenses list",
+          body: `${longLines}\n\n![Original sketch](annotation:${round1PromptId})`,
         },
-        { id: "total", title: "Totale", body: "Footer fisso con Totale 1.750 EUR." },
+        { id: "total", title: "Total", body: "Pinned footer with Total 1,750 EUR." },
       ],
     });
 
@@ -262,7 +262,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
       assert.equal(tileImg.height, 1872);
     }
 
-    // Verify multi-page tall section keeps one-tap Invia on page 1 (second page) in the same thread!
+    // Verify multi-page tall section keeps one-tap Send on page 1 (second page) in the same thread!
     host.currentFilePath = openedTall.notePath;
     host.currentPage = 1;
     h.t3.write((s) => {
@@ -272,7 +272,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(
       tallPage2Send.outcome,
       "sent",
-      "multi-page section note page 2 keeps one-tap Invia",
+      "multi-page section note page 2 keeps one-tap Send",
     );
     assert.equal(tallPage2Send.prompt!.sessionId, sessionId);
     assert.equal(tallPage2Send.prompt!.sectionId, "expenses");
@@ -398,7 +398,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(
       resendSection.outcome,
       "sent",
-      "unaltered dedicated section note keeps one-tap Invia",
+      "unaltered dedicated section note keeps one-tap Send",
     );
     assert.equal(resendSection.prompt!.sessionId, sessionId, "section resend stays in same thread");
     assert.equal(resendSection.prompt!.documentId, documentId);
@@ -412,9 +412,9 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     const upd = await tool(h, "manual_update", {
       documentId,
       baseRevision: 1,
-      sections: [{ ...tot, body: "Totale 1.750 EUR spostato in cima." }, exp],
+      sections: [{ ...tot, body: "Total 1,750 EUR moved to the top." }, exp],
       resolves: [prompt2!.id],
-      note: "Totale spostato in alto",
+      note: "Moved Total to the top",
     });
 
     assert.equal(upd.data.status, "updated");
@@ -566,7 +566,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     host.currentFilePath = pageB;
     const mismatch = await controller.sendGesture("page", { projectKey: "locus" });
     assert.equal(mismatch.outcome, "error");
-    assert.match(mismatch.message, /cambiata/i);
+    assert.match(mismatch.message, /changed/i);
     assert.equal(controller.getSnapshot().outbox.length, 0);
 
     // 2. Page switches mid-capture (during generateNotePng) -> blocked, temp & outbox files cleaned!
@@ -580,7 +580,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     const midSwitch = await controller.sendGesture("page", { projectKey: "locus" });
     host.onGenerateNotePng = null;
     assert.equal(midSwitch.outcome, "error");
-    assert.match(midSwitch.message, /cambiata durante l’acquisizione/i);
+    assert.match(midSwitch.message, /changed during capture/i);
     assert.equal(controller.getSnapshot().outbox.length, 0);
     const captureDir = join(storage.privateRoot, "capture");
     assert.deepEqual(existsSync(captureDir) ? readdirSync(captureDir) : [], []);
@@ -634,15 +634,15 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
 
     const longBody = Array.from(
       { length: 42 },
-      (_, i) => `- Punto ${i + 1}: contenuto lungo per multipagina`,
+      (_, i) => `- Item ${i + 1}: long content for multi-page tiling`,
     ).join("\n");
 
     const pubLong = await tool(h, "manual_publish", {
       sessionId,
-      title: "Sezioni Lunghe",
+      title: "Long Sections",
       sections: [
-        { id: secA, title: "Variante Uno", body: longBody },
-        { id: secB, title: "Variante Due", body: "Breve sezione B" },
+        { id: secA, title: "Variant One", body: longBody },
+        { id: secB, title: "Variant Two", body: "Short section B" },
       ],
     });
 
@@ -675,7 +675,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
           revision: 1,
           sectionId: secA,
         }),
-      /Impossibile inserire la pagina 2|Simulated insertNotePage failure/,
+      /Could not insert page 2|Simulated insertNotePage failure/,
     );
     host.failInsertNotePageAt = null;
 
@@ -746,36 +746,38 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(controller.getSnapshot().outbox.length, 0);
 
     // Revoke new device token -> sendGesture must pause, mark auth.revoked, and clearly instruct
-    // in Italian to re-pair and re-send from the original sheet (old queue is never transferred).
+    // to re-pair and re-send from the original sheet (old queue is never transferred).
     h.app.store.revokeCredential(newAuth.deviceId);
     const revokedAttempt = await controller.sendGesture("page", { projectKey: "atlas" });
     assert.equal(revokedAttempt.outcome, "auth_required");
-    assert.match(revokedAttempt.message, /reinvia dal foglio originale/i);
-    assert.match(revokedAttempt.message, /vecchia coda resta bloccata/i);
+    assert.match(revokedAttempt.message, /re-send from the original sheet/i);
+    assert.match(revokedAttempt.message, /old outbox stays blocked/i);
     assert.equal(controller.getSnapshot().auth?.revoked, true);
     assert.equal(controller.getSnapshot().outbox.length, 1);
     assert.equal(controller.getSnapshot().outbox[0]!.state, "auth_required");
     assert.match(
       controller.getSnapshot().outbox[0]!.lastError ?? "",
-      /reinvia dal foglio originale/i,
+      /re-send from the original sheet/i,
     );
 
     // Re-pairing after 401 ALWAYS mints a new deviceId: old outbox item MUST stay blocked
-    // (never auto-transferred to the new account) with clear Italian guidance!
+    // (never auto-transferred to the new account) with clear guidance!
     const { code: codeAfterRevoke } = h.app.store.createPairingCode();
     const repairedAuth = await controller.pairDevice(h.url, codeAfterRevoke, "Nomad After Revoke");
     assert.notEqual(repairedAuth.deviceId, newAuth.deviceId);
     const afterRepairSnap = controller.getSnapshot();
     assert.equal(afterRepairSnap.outbox.length, 1);
-    assert.equal(afterRepairSnap.outbox[0]!.state, "blocked_origin_mismatch");
-    assert.match(afterRepairSnap.outbox[0]!.lastError ?? "", /reinvia dal foglio originale/i);
+    const afterRepairItem = afterRepairSnap.outbox[0];
+    assert.ok(afterRepairItem);
+    assert.equal(afterRepairItem.state, "blocked_origin_mismatch");
+    assert.match(afterRepairItem.lastError ?? "", /re-send from the original sheet/i);
     await controller.flushOutbox(true);
     assert.equal(
       controller.getSnapshot().outbox.length,
       1,
       "blocked item from revoked pairing must NEVER be transmitted to the new account",
     );
-    await controller.dismissOutboxItem(afterRepairSnap.outbox[0]!.id);
+    await controller.dismissOutboxItem(afterRepairItem.id);
     assert.equal(controller.getSnapshot().outbox.length, 0);
   });
 
@@ -797,7 +799,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.ok(pageKeyA && /^pk_[a-f0-9]{32}$/.test(pageKeyA));
 
     // 2. Insert a brand-new blank page at index 0 (old page 0 shifts to index 1, totalPages becomes 2).
-    // Tapping Invia MUST NOT auto-send to A; user chooses project B ("atlas") and gets a fresh opaque pageKey
+    // Tapping Send MUST NOT auto-send to A; user chooses project B ("atlas") and gets a fresh opaque pageKey
     // with ZERO 409 page_project_conflict!
     host.noteTotalPagesByPath[freeBook] = 2;
     const afterInsert = await controller.sendGesture("page");
@@ -824,7 +826,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.notEqual(sessionB, sessionA, "project B must start its own session");
     assert.notEqual(pageKeyB, pageKeyA, "project B must use a brand-new opaque pageKey");
 
-    // 3. Reorder at equal page count (totalPages remains 2): tapping Invia STILL prompts visibly!
+    // 3. Reorder at equal page count (totalPages remains 2): tapping Send STILL prompts visibly!
     const afterReorder = await controller.sendGesture("page");
     assert.equal(
       afterReorder.outcome,
@@ -834,7 +836,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(controller.getSnapshot().pendingProjectPick?.reason, "confirm_free_page");
     assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.projectKey, "atlas");
 
-    // Confirming "Continua nel progetto B" stays on sessionB with pageKeyB
+    // Confirming "Continue in project B" stays on sessionB with pageKeyB
     const continuedB = await controller.sendGesture("page", {
       continueBinding: true,
       expectedSlotKey: controller.getSnapshot().pendingProjectPick?.context.slotKey,
@@ -875,7 +877,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.notEqual(afterEvictCtrl.getSnapshot().activePage?.pageKey, pageKeyA);
     controller = afterEvictCtrl;
 
-    // 4. Unchanged offline retry ("retry invariato") binds its sessionId cleanly
+    // 4. Unchanged offline retry binds its sessionId cleanly
     const retryNote = join(storage.externalStorageDir, "Note", "OfflineRetryUnchanged.note");
     host.currentFilePath = retryNote;
     host.currentPage = 0;
@@ -944,10 +946,8 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     // 6. Dedicated Manual section note: unaltered keeps one-tap & same thread; altered structure blocks auto-send
     const pubSec = await tool(h, "manual_publish", {
       sessionId: sessionA,
-      title: "Piano Verifica Struttura",
-      sections: [
-        { id: "overview", title: "Panoramica", body: "Contenuto breve per verifica struttura." },
-      ],
+      title: "Structure Check Plan",
+      sections: [{ id: "overview", title: "Overview", body: "Short content for structure check." }],
     });
 
     const secDocId = pubSec.data.documentId;
@@ -960,7 +960,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
 
     assert.equal(openedSec.pageCount, 1);
 
-    // Unaltered dedicated section note: one-tap Invia sends directly to sessionA!
+    // Unaltered dedicated section note: one-tap Send sends directly to sessionA!
     const oneTapSec = await controller.sendGesture("page");
     assert.equal(oneTapSec.outcome, "sent");
     assert.equal(oneTapSec.prompt!.sessionId, sessionA);
@@ -1000,10 +1000,11 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     const p = controller.getSnapshot().activePrompts.find((x) => x.id === sent.prompt!.id);
     assert.equal(p?.status, "held");
     assert.equal(p?.reason, "host_auth_required");
-    const desc = describePromptStatusIt(p!);
-    assert.equal(desc.label, "Accesso T3 richiesto");
+    assert.ok(p);
+    const desc = describePromptStatus(p);
+    assert.equal(desc.label, "T3 sign-in required");
     assert.match(desc.detail, /t3-login/);
     assert.match(desc.detail, /t3-check/);
-    assert.match(desc.detail, /nessun OAuth T3 sul tablet/i);
+    assert.match(desc.detail, /no T3 OAuth on the tablet/i);
   });
 });

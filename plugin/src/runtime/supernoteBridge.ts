@@ -72,7 +72,7 @@ function asApiResponse<T>(raw: unknown): SdkApiResponse<T> {
     return raw as SdkApiResponse<T>;
   }
 
-  return { success: false, error: { code: -1, message: "Risposta SDK non valida" } };
+  return { success: false, error: { code: -1, message: "Invalid SDK response" } };
 }
 
 export function createSupernoteHostBridge(): SupernoteHostBridge {
@@ -186,7 +186,7 @@ function requireNativeModule(): RawNativeStorageModule {
 
   if (!mod) {
     throw new Error(
-      "Modulo nativo ManualNativeStorage non caricato. Verifica app.npk e reactPackages in PluginConfig.json.",
+      "Native module ManualNativeStorage is not loaded. Check app.npk and reactPackages in PluginConfig.json.",
     );
   }
 

@@ -27,6 +27,7 @@ import {
   utf8ByteLength,
 } from "./crypto";
 import { extractDocPageInk, type DocInkExtractionBlocked } from "./docInk";
+import { getErrorMessage } from "./errors";
 import { ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
@@ -179,34 +180,36 @@ export function targetScreenPixels(deviceType: number): { width: number; height:
   return { width: 1404, height: 1872 };
 }
 
-function describeOperatorHostReasonIt(reason: string | null): {
+export interface PromptStatusDescription {
   label: string;
   detail: string;
   tone: "info" | "warn" | "error" | "ok";
-} | null {
+}
+
+function describeOperatorHostReason(reason: string | null): PromptStatusDescription | null {
   if (reason === "host_auth_required") {
     return {
-      label: "Accesso T3 richiesto",
+      label: "T3 sign-in required",
       detail:
-        "Accesso a T3 mancante, scaduto o revocato sul server. Esegui `manual t3-login` (e verifica con `manual t3-check`) sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.",
+        "T3 sign-in is missing, expired, or revoked on the server. Run `manual t3-login` (and verify with `manual t3-check`) on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
       tone: "warn",
     };
   }
 
   if (reason === "host_permission_denied") {
     return {
-      label: "Permessi T3 insufficienti",
+      label: "T3 permissions insufficient",
       detail:
-        "Accesso a T3 approvato in sola lettura o senza permessi di invio. Esegui `manual t3-login` e controlla con `manual t3-check` sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.",
+        "T3 access was approved read-only or without send permissions. Run `manual t3-login` and verify with `manual t3-check` on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
       tone: "warn",
     };
   }
 
   if (reason === "host_unsupported") {
     return {
-      label: "T3 non compatibile",
+      label: "T3 incompatible",
       detail:
-        "T3 sul computer non supporta gli strumenti o la modalità coda richiesti da Manual. Verifica con `manual t3-check` sul computer e aggiorna T3 (nessun OAuth T3 sul tablet).",
+        "T3 on your computer does not support the tools or queue mode required by Manual. Check with `manual t3-check` on your computer and update T3 (no T3 OAuth on the tablet).",
       tone: "warn",
     };
   }
@@ -214,29 +217,25 @@ function describeOperatorHostReasonIt(reason: string | null): {
   return null;
 }
 
-export function describePromptStatusIt(prompt: PromptRecord): {
-  label: string;
-  detail: string;
-  tone: "info" | "warn" | "error" | "ok";
-} {
+export function describePromptStatus(prompt: PromptRecord): PromptStatusDescription {
   switch (prompt.status) {
     case "queued":
       if (prompt.reason === "agent_busy") {
         return {
-          label: "Agente occupato",
+          label: "Agent busy",
           detail:
-            "L’agente sta lavorando: riceverà questa nota insieme alle altre in attesa appena il thread torna libero.",
+            "The agent is busy and will receive this note with any others waiting as soon as the thread is free.",
           tone: "info",
         };
       }
 
       return {
-        label: "In coda",
-        detail: "Salvato sul server, in attesa di svegliare l’agente.",
+        label: "Queued",
+        detail: "Saved on the server, waiting for delivery.",
         tone: "info",
       };
     case "delivering": {
-      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
+      const operatorWait = describeOperatorHostReason(prompt.reason);
 
       if (operatorWait) {
         return operatorWait;
@@ -244,21 +243,21 @@ export function describePromptStatusIt(prompt: PromptRecord): {
 
       if (prompt.reason === "reconcile_pending") {
         return {
-          label: "Verifica consegna",
-          detail: "Verifica dello stato del risveglio dopo un’interruzione.",
+          label: "Verifying delivery",
+          detail: "Checking wake-up status after an interruption.",
           tone: "info",
         };
       }
 
       return {
-        label: "Invio all’agente",
-        detail: "Risveglio del thread in corso.",
+        label: "Sending to agent",
+        detail: "Waking the thread.",
         tone: "info",
       };
     }
 
     case "held": {
-      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
+      const operatorWait = describeOperatorHostReason(prompt.reason);
 
       if (operatorWait) {
         return operatorWait;
@@ -266,59 +265,58 @@ export function describePromptStatusIt(prompt: PromptRecord): {
 
       if (prompt.reason === "needs_input") {
         return {
-          label: "In attesa di risposta",
+          label: "Waiting for reply",
           detail:
-            "Il thread attende una risposta o approvazione in T3. Manual non risponde al posto tuo: rispondi in T3 e riprenderà in automatico.",
+            "The thread is waiting for a reply or approval in T3. Manual does not answer on your behalf: reply in T3 and delivery will resume automatically.",
           tone: "warn",
         };
       }
 
       if (prompt.reason === "agent_busy") {
         return {
-          label: "Agente occupato",
-          detail: "Il thread è occupato: Manual consegnerà la nota appena torna libero.",
+          label: "Agent busy",
+          detail: "The thread is busy; Manual will deliver this note as soon as it is free.",
           tone: "info",
         };
       }
 
       if (prompt.reason === "status_unknown") {
         return {
-          label: "Stato thread incerto",
-          detail:
-            "Lo stato del thread non è determinabile: nessun invio alla cieca, nuovo controllo automatico.",
+          label: "Thread status uncertain",
+          detail: "Thread status could not be determined: no blind resend, retrying automatically.",
           tone: "warn",
         };
       }
 
       if (prompt.reason === "host_timeout") {
         return {
-          label: "Timeout host",
-          detail: "L’host agente ha superato il tempo limite. Nuovo tentativo automatico.",
+          label: "Host timeout",
+          detail: "The agent host timed out. Retrying automatically.",
           tone: "warn",
         };
       }
 
       if (prompt.reason === "host_unavailable") {
         return {
-          label: "Host non raggiungibile",
-          detail: "Host agente non raggiungibile. Nuovo tentativo automatico.",
+          label: "Host unreachable",
+          detail: "Agent host is unreachable. Retrying automatically.",
           tone: "warn",
         };
       }
 
       if (prompt.reason === "host_failed" || prompt.reason === "host_invalid_output") {
         return {
-          label: "Errore host",
-          detail: `Errore temporaneo dell’host agente (${prompt.reason}). Nuovo tentativo automatico.`,
+          label: "Host error",
+          detail: `Temporary agent host error (${prompt.reason}). Retrying automatically.`,
           tone: "warn",
         };
       }
 
       return {
-        label: "In pausa",
+        label: "Paused",
         detail: prompt.reason
-          ? `Consegna in pausa (${prompt.reason}). Nuovo tentativo automatico.`
-          : "Consegna in pausa, riproverà in automatico.",
+          ? `Delivery paused (${prompt.reason}). Retrying automatically.`
+          : "Delivery paused; retrying automatically.",
         tone: "warn",
       };
     }
@@ -326,63 +324,63 @@ export function describePromptStatusIt(prompt: PromptRecord): {
     case "failed":
       if (prompt.reason === "thread_not_sendable") {
         return {
-          label: "Thread non scrivibile",
+          label: "Thread not writable",
           detail:
-            "Il thread T3 è in sola lettura, archiviato, rimosso o fuori dal progetto configurato: nessun messaggio è stato inviato.",
+            "The T3 thread is read-only, archived, deleted, or outside the configured project: no message was sent.",
           tone: "error",
         };
       }
 
       if (prompt.reason === "delivery_unconfirmed") {
         return {
-          label: "Consegna non confermata",
+          label: "Delivery unconfirmed",
           detail:
-            "Risveglio interrotto senza conferma certa: non reinviato alla cieca. La nota resta non letta e arriverà con il prossimo invio.",
+            "Wake-up was interrupted without confirmation and was not resent blindly. The note stays unread; run `manual recover` on your computer if the session remains blocked.",
           tone: "error",
         };
       }
 
       if (prompt.reason === "project_not_configured") {
         return {
-          label: "Progetto rimosso",
-          detail: "Il progetto non è più configurato sul server Manual.",
+          label: "Project removed",
+          detail: "This project is no longer configured on the Manual server.",
           tone: "error",
         };
       }
 
       if (prompt.reason === "thread_already_bound") {
         return {
-          label: "Thread già associato",
-          detail: "Il thread T3 è già collegato a un’altra sessione Manual.",
+          label: "Thread already bound",
+          detail: "This T3 thread is already linked to another Manual session.",
           tone: "error",
         };
       }
 
       return {
-        label: "Non consegnato",
+        label: "Not delivered",
         detail: prompt.reason
-          ? `Consegna fallita (${prompt.reason}). La nota resta non letta: il prossimo invio sveglierà l’agente con tutte le note in sospeso.`
-          : "Consegna fallita dopo vari tentativi. Il prossimo invio consegnerà anche questa nota.",
+          ? `Delivery failed (${prompt.reason}). The note remains unread and is still available on the server.`
+          : "Delivery failed after multiple attempts. The note remains unread and is still available on the server.",
         tone: "error",
       };
     case "delivered":
       return {
-        label: "Consegnato",
-        detail: "L’agente è stato svegliato.",
+        label: "Delivered",
+        detail: "Saved on the server and available for the agent to read.",
         tone: "info",
       };
     case "seen":
       return {
-        label: "Letto dall’agente",
-        detail: "L’agente ha visto il tuo disegno e sta preparando la revisione.",
+        label: "Seen by agent",
+        detail: "The agent read your drawing.",
         tone: "info",
       };
     case "resolved":
       return {
-        label: prompt.resolvedRevision ? `Risolto in v${prompt.resolvedRevision}` : "Risolto",
+        label: prompt.resolvedRevision ? `Resolved in v${prompt.resolvedRevision}` : "Resolved",
         detail: prompt.resolvedRevision
-          ? `Modifica applicata nella revisione v${prompt.resolvedRevision}.`
-          : "Modifica applicata dall’agente.",
+          ? `Changes applied in revision v${prompt.resolvedRevision}.`
+          : "Changes applied by the agent.",
         tone: "ok",
       };
   }
@@ -873,7 +871,7 @@ export class ManualController {
   private async persist(): Promise<void> {
     if (!this.privateRoot || !this.initialized || this.stateLoadFailed) {
       throw new Error(
-        "Stato locale non inizializzato o illeggibile: scrittura bloccata per proteggere i dati salvati.",
+        "Local state is uninitialized or unreadable: write blocked to protect saved data.",
       );
     }
 
@@ -881,9 +879,7 @@ export class ManualController {
     const serialized = JSON.stringify(this.state);
 
     if (utf8ByteLength(serialized) > MAX_PRIVATE_TEXT_BYTES) {
-      throw new Error(
-        "Lo stato locale supera il limite massimo di 4 MB e non può essere salvato in modo sicuro.",
-      );
+      throw new Error("Local state exceeds the 4 MB limit and cannot be saved safely.");
     }
 
     await this.storage.writePrivateText(this.privateRoot, STATE_REL_PATH, serialized);
@@ -912,15 +908,13 @@ export class ManualController {
     const rawPluginDir = await this.host.getPluginDirPath();
 
     if (!rawPluginDir || !rawPluginDir.trim()) {
-      throw new Error(
-        "Directory privata del plugin (PluginManager.getPluginDirPath) non disponibile.",
-      );
+      throw new Error("Plugin private directory (PluginManager.getPluginDirPath) is unavailable.");
     }
 
     const normalizedPluginDir = normalizeDevicePath(rawPluginDir).replace(/\/+$/, "");
 
     if (!normalizedPluginDir || normalizedPluginDir === "/") {
-      throw new Error("Percorso della directory privata del plugin non valido.");
+      throw new Error("Invalid plugin private directory path.");
     }
 
     // Confine all private state inside Supernote's Default Accessible Scope: files/plugins/<pluginID>/data.
@@ -935,8 +929,8 @@ export class ManualController {
       raw = await this.storage.readPrivateText(this.privateRoot, STATE_REL_PATH);
     } catch (err) {
       this.stateLoadFailed = true;
-      const detail = err instanceof Error ? err.message : "errore di lettura";
-      const msg = `Impossibile leggere lo stato locale (${detail}). I dati salvati non sono stati azzerati.`;
+      const detail = getErrorMessage(err, "read error");
+      const msg = `Could not read local state (${detail}). Saved data was not cleared.`;
       this.setBanner("error", msg);
       throw new Error(msg);
     }
@@ -950,7 +944,7 @@ export class ManualController {
         this.stateLoadFailed = true;
 
         const msg =
-          "Stato locale corrotto: caricamento bloccato per evitare di sovrascrivere coda o associazioni.";
+          "Local state is corrupted: load blocked to avoid overwriting the outbox or bindings.";
 
         this.setBanner("error", msg);
         throw new Error(msg);
@@ -959,8 +953,7 @@ export class ManualController {
       if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
         this.stateLoadFailed = true;
 
-        const msg =
-          "Versione dello stato locale non supportata: caricamento bloccato per proteggere i dati.";
+        const msg = "Unsupported local state version: load blocked to protect saved data.";
 
         this.setBanner("error", msg);
         throw new Error(msg);
@@ -1026,14 +1019,14 @@ export class ManualController {
     return { internet, fileRead, fileWrite };
   }
 
-  async ensurePermission(permission: string, rationaleIt: string): Promise<boolean> {
+  async ensurePermission(permission: string, rationale: string): Promise<boolean> {
     const current = await this.host.hasPermission(permission).catch(() => 0);
 
     if (current > 0) {
       return true;
     }
 
-    const granted = await this.host.requestPermission(permission, rationaleIt).catch(() => 0);
+    const granted = await this.host.requestPermission(permission, rationale).catch(() => 0);
 
     return granted === 1 || granted === 2;
   }
@@ -1075,11 +1068,11 @@ export class ManualController {
     return this.runSerialized(async () => {
       const hasNet = await this.ensurePermission(
         PERM_INTERNET,
-        "Manual richiede l’accesso alla rete HTTPS per associare il dispositivo al server.",
+        "Manual needs HTTPS network access to pair this device with the server.",
       );
 
       if (!hasNet) {
-        throw new Error("Permesso di rete negato. Abilita INTERNET nelle impostazioni del plugin.");
+        throw new Error("Network permission denied. Enable INTERNET in plugin settings.");
       }
 
       this.busy = true;
@@ -1097,7 +1090,7 @@ export class ManualController {
           if (!isSameOriginAndDevice(item, auth)) {
             item.state = "blocked_origin_mismatch";
             item.lastError =
-              "Bloccato: creato prima della riassociazione o su un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.";
+              "Blocked: created before re-pairing or on another server/device. It will not be transferred to the new account: remove it from the outbox and re-send from the original sheet.";
           }
         }
 
@@ -1123,17 +1116,16 @@ export class ManualController {
             throw err;
           }
 
-          syncWarning =
-            err instanceof Error ? err.message : "impossibile sincronizzare progetti/piani";
+          syncWarning = getErrorMessage(err, "could not sync projects/plans");
         }
 
         if (syncWarning) {
           this.setBanner(
             "warn",
-            `Associato a ${auth.origin.replace(/^https?:\/\//i, "")}, ma sincronizzazione iniziale non riuscita (${syncWarning}).`,
+            `Paired with ${auth.origin.replace(/^https?:\/\//i, "")}, but initial sync failed (${syncWarning}).`,
           );
         } else {
-          this.setBanner("ok", `Associato a ${auth.origin.replace(/^https?:\/\//i, "")}`);
+          this.setBanner("ok", `Paired with ${auth.origin.replace(/^https?:\/\//i, "")}`);
         }
 
         return auth;
@@ -1170,10 +1162,7 @@ export class ManualController {
       }
 
       await this.persist();
-      this.setBanner(
-        "info",
-        "Dispositivo dissociato. Gli invii in coda non verranno ritrasmessi a un altro server.",
-      );
+      this.setBanner("info", "Device unpaired. Queued items will not be sent to another server.");
     });
   }
 
@@ -1182,11 +1171,11 @@ export class ManualController {
   ): Promise<{ ok: boolean; name: string; version: string }> {
     const hasNet = await this.ensurePermission(
       PERM_INTERNET,
-      "Manual richiede la rete HTTPS per verificare la connessione al server.",
+      "Manual needs HTTPS network access to check the server connection.",
     );
 
     if (!hasNet) {
-      throw new Error("Permesso INTERNET necessario per verificare il server.");
+      throw new Error("INTERNET permission is required to check the server.");
     }
 
     return this.api.checkHealth(rawOrigin);
@@ -1296,7 +1285,7 @@ export class ManualController {
       notePath: filePath,
       fileKind,
       label: binding?.sectionTitle
-        ? `${binding.docTitle ?? "Piano"} · ${binding.sectionTitle} (v${binding.revision ?? 1})`
+        ? `${binding.docTitle ?? "Plan"} · ${binding.sectionTitle} (v${binding.revision ?? 1})`
         : `${basenameOf(filePath)} · p.${page + 1}`,
       documentId: binding?.documentId,
       revision: binding?.revision,
@@ -1355,7 +1344,7 @@ export class ManualController {
   }
 
   /**
-   * Handles explicit user send gesture ("Invia" sidebar button or Lasso "Invia" button).
+   * Handles explicit user send gesture ("Send" sidebar button or Lasso "Send" button).
    * Never invoked on individual pen strokes or approvals.
    */
   async sendGesture(kind: PromptKind, opts: SendGestureOptions = {}): Promise<SendGestureResult> {
@@ -1372,7 +1361,7 @@ export class ManualController {
     const pendingPick = this.pendingProjectPick;
 
     if (!this.state.auth) {
-      const msg = "Associa prima il Nomad a un server Manual HTTPS in Impostazioni.";
+      const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
       this.setBanner("warn", msg);
 
       return { outcome: "auth_required", message: msg };
@@ -1380,7 +1369,7 @@ export class ManualController {
 
     if (this.state.auth.revoked) {
       const msg =
-        "Token revocato: riassocia il dispositivo in Impostazioni e poi reinvia dal foglio originale.";
+        "Token revoked: pair this device again in Settings, then re-send from the original sheet.";
 
       this.setBanner("error", msg);
 
@@ -1389,16 +1378,16 @@ export class ManualController {
 
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
-      "Manual legge la pagina corrente per acquisire il tuo disegno.",
+      "Manual reads the current page to capture your drawing.",
     );
 
     const hasNet = await this.ensurePermission(
       PERM_INTERNET,
-      "Manual invia il tuo disegno al server Manual via HTTPS.",
+      "Manual sends your drawing to the Manual server over HTTPS.",
     );
 
     if (!hasRead || !hasNet) {
-      const msg = "Permessi FILE:READ e INTERNET necessari per inviare il disegno.";
+      const msg = "FILE:READ and INTERNET permissions are required to send your drawing.";
       this.setBanner("error", msg);
 
       return { outcome: "permission_denied", message: msg };
@@ -1407,7 +1396,7 @@ export class ManualController {
     const ctx = await this.refreshActivePageUnlocked();
 
     if (!ctx) {
-      const msg = "Apri una nota o un documento prima di premere Invia.";
+      const msg = "Open a note or document before tapping Send.";
       this.setBanner("warn", msg);
 
       return { outcome: "error", message: msg };
@@ -1428,7 +1417,7 @@ export class ManualController {
       this.pendingProjectPick = null;
 
       const msg =
-        "La pagina attiva è cambiata durante la scelta della destinazione. Riprova Invia sulla pagina desiderata.";
+        "The active page changed while choosing a destination. Tap Send again on the page you want.";
 
       this.setBanner("warn", msg);
 
@@ -1436,7 +1425,9 @@ export class ManualController {
     }
 
     if (opts.continueBinding && opts.projectKey) {
-      const msg = "Scelta destinazione non valida: scegli se continuare o avviare un nuovo thread.";
+      const msg =
+        "Invalid destination choice: either continue the existing session or start a new one.";
+
       this.setBanner("error", msg);
 
       return { outcome: "error", message: msg };
@@ -1451,7 +1442,7 @@ export class ManualController {
         this.pendingProjectPick = null;
 
         const msg =
-          "L’associazione precedente di questa pagina non è più disponibile. Scegli di nuovo il progetto.";
+          "The previous binding for this page is no longer available. Choose a project again.";
 
         this.setBanner("warn", msg);
 
@@ -1472,7 +1463,7 @@ export class ManualController {
           await this.persist();
 
           const msg =
-            "Sessione revocata: riassocia il Nomad in Impostazioni e poi reinvia dal foglio originale.";
+            "Session revoked: pair Nomad again in Settings, then re-send from the original sheet.";
 
           this.setBanner("error", msg);
 
@@ -1497,10 +1488,10 @@ export class ManualController {
 
       const pickMessage =
         reason === "unbound"
-          ? "Scegli il progetto per questa nuova pagina."
+          ? "Choose a project for this new page."
           : reason === "structure_changed"
-            ? "Struttura del quaderno modificata: conferma se continuare nel thread precedente o sceglierne uno nuovo."
-            : "Conferma la destinazione della pagina libera (continua nello stesso progetto o avvia un nuovo thread).";
+            ? "Notebook structure changed: confirm continuing the previous session or choose a new one."
+            : "Confirm destination for this free page (continue the same session or start a new one).";
 
       return {
         outcome: "needs_project",
@@ -1513,7 +1504,7 @@ export class ManualController {
       const allowed = this.projects.some((p) => p.key === opts.projectKey);
 
       if (this.projects.length > 0 && !allowed) {
-        const msg = "Progetto non presente nella allowlist del server.";
+        const msg = "Project is not in the server allowlist.";
         this.setBanner("error", msg);
 
         return { outcome: "error", message: msg };
@@ -1525,12 +1516,11 @@ export class ManualController {
     if (ctx.fileKind === "NOTE") {
       const hasWrite = await this.ensurePermission(
         PERM_FILE_WRITE,
-        "Manual salva la nota corrente prima di acquisire i tuoi tratti più recenti.",
+        "Manual saves the current note before capturing your latest strokes.",
       );
 
       if (!hasWrite) {
-        const msg =
-          "Permesso FILE:WRITE necessario per salvare la nota corrente prima di inviarla.";
+        const msg = "FILE:WRITE permission is required to save the current note before sending.";
 
         this.setBanner("error", msg);
 
@@ -1577,7 +1567,7 @@ export class ManualController {
         const mkOk = await this.host.makeDir(`${this.privateRoot}/capture`);
 
         if (!mkOk) {
-          const msg = "Impossibile preparare la cartella temporanea di acquisizione.";
+          const msg = "Could not prepare temporary capture directory.";
           this.setBanner("error", msg);
 
           return { outcome: "error", message: msg };
@@ -1587,7 +1577,7 @@ export class ManualController {
           const previewResp = await this.host.generateLassoPreview(captureLassoPath);
 
           if (!previewResp?.success || !previewResp.result?.imagePath) {
-            const msg = previewResp?.error?.message || "Seleziona prima i tratti con il Lazo.";
+            const msg = previewResp?.error?.message || "Select strokes with Lasso first.";
             this.setBanner("error", msg);
 
             return { outcome: "error", message: msg };
@@ -1647,7 +1637,7 @@ export class ManualController {
             };
           }
 
-          const msg = pageCapture.errorMessage || "Acquisizione pagina non riuscita.";
+          const msg = pageCapture.errorMessage || "Could not capture page.";
           this.setBanner("error", msg);
 
           return { outcome: "error", message: msg };
@@ -1667,7 +1657,7 @@ export class ManualController {
         await cleanupUncommittedOutboxFiles();
 
         const msg =
-          "La pagina attiva è cambiata durante l’acquisizione. Invio annullato per evitare di inviare il file sbagliato.";
+          "The active page changed during capture. Send canceled to avoid sending the wrong file.";
 
         this.setBanner("error", msg);
 
@@ -1802,8 +1792,8 @@ export class ManualController {
         await this.refreshActivePageUnlocked();
 
         const msg = delivered.replayed
-          ? "Già ricevuto dal server."
-          : "Disegno inviato. In attesa dell’agente…";
+          ? "Already received by the server."
+          : "Drawing sent. Waiting for agent…";
 
         this.setBanner("ok", msg);
 
@@ -1817,7 +1807,7 @@ export class ManualController {
 
       if (flush.authRevoked) {
         const msg =
-          "Token revocato: riassocia il Nomad in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata e non viene trasferita al nuovo account).";
+          "Token revoked: pair Nomad again in Settings and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
 
         this.setBanner("error", msg);
 
@@ -1827,13 +1817,13 @@ export class ManualController {
       const dropped = flush.dropped.find((d) => d.item.clientId === clientId);
 
       if (dropped) {
-        const msg = `Invio rifiutato (${dropped.error.code}): ${dropped.error.message}`;
+        const msg = `Send rejected (${dropped.error.code}): ${dropped.error.message}`;
         this.setBanner("error", msg);
 
         return { outcome: "error", message: msg };
       }
 
-      const msg = "Server non raggiungibile: salvato nella coda privata, riproverà in automatico.";
+      const msg = "Server unreachable: saved to private outbox and will retry automatically.";
       this.setBanner("warn", msg);
 
       return { outcome: "queued_offline", outboxItem, message: msg };
@@ -1865,7 +1855,7 @@ export class ManualController {
     const mkOk = await this.host.makeDir(captureDir);
 
     if (!mkOk) {
-      return { ok: false, errorMessage: "Impossibile creare la directory di acquisizione." };
+      return { ok: false, errorMessage: "Could not create capture directory." };
     }
 
     const suffix = role === "primary" ? "image" : "page";
@@ -1877,7 +1867,7 @@ export class ManualController {
       if (!saveResp?.success) {
         return {
           ok: false,
-          errorMessage: saveResp?.error?.message || "Impossibile salvare la nota corrente.",
+          errorMessage: saveResp?.error?.message || "Could not save the current note.",
         };
       }
 
@@ -1896,14 +1886,14 @@ export class ManualController {
         if (!pngResp?.success || !pngResp.result) {
           return {
             ok: false,
-            errorMessage: pngResp?.error?.message || "Impossibile esportare la pagina NOTE in PNG.",
+            errorMessage: pngResp?.error?.message || "Could not export NOTE page to PNG.",
           };
         }
 
         const info = await this.storage.fileInfo(rawPng);
 
         if (!info.exists || !info.isPng) {
-          return { ok: false, errorMessage: "PNG generato dalla nota non valido." };
+          return { ok: false, errorMessage: "Generated note PNG is invalid." };
         }
 
         const copied = await this.storage.copyFileToPrivate(rawPng, this.privateRoot, destRel);
@@ -1937,7 +1927,7 @@ export class ManualController {
             reason: "invalid_page_size",
             suggestLasso: true,
             userMessage:
-              "Impossibile leggere le dimensioni reali della pagina DOC. Seleziona i segni con il Lazo e premi Invia dal menu Lazo.",
+              "Could not read the actual DOC page dimensions. Select your marks with Lasso and tap Send from the Lasso toolbar.",
           },
         };
       }
@@ -1964,8 +1954,7 @@ export class ManualController {
       if (!docResp?.success || !docResp.result) {
         return {
           ok: false,
-          errorMessage:
-            docResp?.error?.message || "Impossibile generare immagine della pagina DOC.",
+          errorMessage: docResp?.error?.message || "Could not render DOC page image.",
         };
       }
 
@@ -2015,11 +2004,11 @@ export class ManualController {
       if (forceAll && this.state.auth && !this.state.auth.revoked) {
         const hasNet = await this.ensurePermission(
           PERM_INTERNET,
-          "Manual richiede la rete HTTPS per ritentare gli invii in coda.",
+          "Manual needs HTTPS network access to retry queued sends.",
         );
 
         if (!hasNet) {
-          this.setBanner("warn", "Permesso INTERNET necessario per inviare gli elementi in coda.");
+          this.setBanner("warn", "INTERNET permission is required to send queued items.");
 
           return;
         }
@@ -2031,19 +2020,24 @@ export class ManualController {
         forceAll,
       });
 
+      const firstDropped = res.dropped[0];
+
       if (res.sent.length > 0) {
-        this.setBanner("ok", `${res.sent.length} invio/i consegnato/i dalla coda.`);
+        this.setBanner(
+          "ok",
+          `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
+        );
       } else if (res.authRevoked) {
         this.setBanner(
           "error",
-          "Token revocato: riassocia il dispositivo in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata).",
+          "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
         );
-      } else if (res.dropped.length > 0) {
-        this.setBanner("error", `Invio rifiutato: ${res.dropped[0]!.error.message}`);
+      } else if (firstDropped) {
+        this.setBanner("error", `Send rejected: ${firstDropped.error.message}`);
       } else if (res.blockedOrigin.length > 0) {
         this.setBanner(
           "warn",
-          "Alcuni invii in coda appartengono a una precedente associazione o altro server e restano bloccati: rimuovili e reinvia dal foglio originale.",
+          "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
         );
       }
 
@@ -2119,7 +2113,7 @@ export class ManualController {
       const granted = await this.host
         .requestPermission(
           PERM_INTERNET,
-          "Manual richiede la rete HTTPS per sincronizzare aggiornamenti e coda con il server.",
+          "Manual needs HTTPS network access to sync updates and the outbox with the server.",
         )
         .catch(() => 0);
 
@@ -2129,7 +2123,7 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "Permesso INTERNET necessario per sincronizzare aggiornamenti e coda. Tocca Aggiorna o abilitalo in Impostazioni.",
+          "INTERNET permission is required to sync updates and the outbox. Tap Refresh or enable it in Settings.",
         );
 
         return;
@@ -2219,7 +2213,7 @@ export class ManualController {
           await this.persist();
           this.setBanner(
             "error",
-            "Dispositivo revocato sul server. Riassocia in Impostazioni; eventuali invii in coda andranno reinviati dal foglio originale.",
+            "Device revoked on the server. Pair again in Settings; any queued items must be re-sent from the original sheet.",
           );
         }
 
@@ -2243,11 +2237,11 @@ export class ManualController {
       if (this.state.auth && !this.state.auth.revoked) {
         const hasNet = await this.ensurePermission(
           PERM_INTERNET,
-          "Manual richiede la rete HTTPS per aprire il piano dal server.",
+          "Manual needs HTTPS network access to load the plan from the server.",
         );
 
         if (!hasNet) {
-          throw new Error("Permesso INTERNET necessario per caricare il piano.");
+          throw new Error("INTERNET permission is required to load the plan.");
         }
 
         this.pollNetPromptedThisSession = false;
@@ -2334,7 +2328,7 @@ export class ManualController {
       }
     }
 
-    // Also cache section PNGs for the previous revision so "Originale" preview works after reopen.
+    // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
       for (const prevSection of this.previousRevisionView.sections) {
         try {
@@ -2380,7 +2374,7 @@ export class ManualController {
     const auth = this.state.auth;
 
     if (!auth || auth.revoked) {
-      throw new Error("Non associato");
+      throw new Error("Not paired");
     }
 
     const existing = this.state.cachedSectionPngs[relativePngUrl];
@@ -2520,21 +2514,23 @@ export class ManualController {
     const auth = this.state.auth;
 
     if (!auth || auth.revoked) {
-      throw new Error("Associa il dispositivo prima di aprire un piano.");
+      throw new Error("Pair this device before opening a plan.");
     }
 
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
-      "Manual legge la cartella dedicata Note/Manual per aprire la revisione.",
+      "Manual reads the dedicated Note/Manual folder to open the revision.",
     );
 
     const hasWrite = await this.ensurePermission(
       PERM_FILE_WRITE,
-      "Manual crea una nuova nota dedicata in Note/Manual senza mai sovrascrivere i tuoi file originali.",
+      "Manual creates a new dedicated note in Note/Manual without ever overwriting your original files.",
     );
 
     if (!hasRead || !hasWrite) {
-      throw new Error("Permessi FILE:READ e FILE:WRITE richiesti per creare il foglio annotabile.");
+      throw new Error(
+        "FILE:READ and FILE:WRITE permissions are required to create the annotatable sheet.",
+      );
     }
 
     this.busy = true;
@@ -2551,7 +2547,7 @@ export class ManualController {
       const section = revView.sections.find((s) => s.id === params.sectionId);
 
       if (!section) {
-        throw new Error("Sezione non trovata nella revisione selezionata.");
+        throw new Error("Section not found in the selected revision.");
       }
 
       // Reuse ONLY a verified, completely bound note created by this account for this exact section & revision.
@@ -2567,7 +2563,7 @@ export class ManualController {
           const opened = await this.host.openFile(verified.notePath, 0);
 
           if (!opened?.success) {
-            throw new Error(opened?.error?.message || "Impossibile aprire la nota esistente.");
+            throw new Error(opened?.error?.message || "Could not open the existing note.");
           }
 
           await this.host.closePluginView().catch(() => {});
@@ -2597,7 +2593,7 @@ export class ManualController {
       const mkDirOk = await this.host.makeDir(noteDir);
 
       if (!mkDirOk) {
-        throw new Error("Impossibile creare la cartella Note/Manual per il piano.");
+        throw new Error("Could not create the Note/Manual folder for the plan.");
       }
 
       // Never overwrite or reuse any unknown/partial file already on disk: pick a fresh non-existing path.
@@ -2628,7 +2624,7 @@ export class ManualController {
       );
 
       if (!tilesRes.tiles || tilesRes.tiles.length === 0) {
-        throw new Error("Preparazione template PNG non riuscita.");
+        throw new Error("Could not prepare template PNGs.");
       }
 
       const created = await this.host.createNote({
@@ -2641,7 +2637,7 @@ export class ManualController {
       if (!created?.success || !created.result) {
         throw new Error(
           created?.error?.message ||
-            "Impossibile creare la nota annotabile con il template PNG della sezione.",
+            "Could not create annotatable note with the section PNG template.",
         );
       }
 
@@ -2654,7 +2650,7 @@ export class ManualController {
 
         if (!inserted?.success || !inserted.result) {
           throw new Error(
-            inserted?.error?.message || `Impossibile inserire la pagina ${i + 1} della sezione.`,
+            inserted?.error?.message || `Could not insert page ${i + 1} of the section.`,
           );
         }
       }
@@ -2668,7 +2664,7 @@ export class ManualController {
         totalPagesResp.result !== tilesRes.tiles.length
       ) {
         throw new Error(
-          "Verifica multipagina fallita: la nota creata non ha il numero di pagine previsto e non verrà associata.",
+          "Multi-page verification failed: the created note does not have the expected page count and will not be bound.",
         );
       }
 
@@ -2716,14 +2712,14 @@ export class ManualController {
       const opened = await this.host.openFile(notePath, 0);
 
       if (!opened?.success) {
-        throw new Error(opened?.error?.message || "Nota creata, ma impossibile aprirla.");
+        throw new Error(opened?.error?.message || "Note created, but could not be opened.");
       }
 
       await this.host.closePluginView().catch(() => {});
 
       this.setBanner(
         "ok",
-        `Aperto ${section.title} v${params.revision} (${tilesRes.tiles.length} ${tilesRes.tiles.length === 1 ? "pagina" : "pagine"})`,
+        `Opened ${section.title} v${params.revision} (${tilesRes.tiles.length} ${tilesRes.tiles.length === 1 ? "page" : "pages"})`,
       );
 
       return {
@@ -2746,7 +2742,7 @@ export class ManualController {
       const res = await this.host.openFile(notePath, page);
 
       if (!res?.success) {
-        throw new Error(res?.error?.message || "Impossibile aprire la nota selezionata.");
+        throw new Error(res?.error?.message || "Could not open the selected note.");
       }
 
       await this.host.closePluginView().catch(() => {});

@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { describePromptStatusIt, type ControllerSnapshot } from "../core/controller";
+import { describePromptStatus, type ControllerSnapshot } from "../core/controller";
+import { formatOutboxState } from "../core/outbox";
 import { sharedStyles } from "./theme";
 
 interface OutboxViewProps {
@@ -19,11 +20,11 @@ export function OutboxView({
       <View style={sharedStyles.card}>
         <View style={sharedStyles.rowBetween}>
           <View style={styles.flex1}>
-            <Text style={sharedStyles.eyebrow}>CODA PRIVATA OFFLINE</Text>
+            <Text style={sharedStyles.eyebrow}>PRIVATE OFFLINE OUTBOX</Text>
             <Text style={sharedStyles.sectionTitle}>
               {snap.outbox.length === 0
-                ? "Nessun invio in sospeso"
-                : `${snap.outbox.length} invio/i in coda`}
+                ? "No pending sends"
+                : `${snap.outbox.length} ${snap.outbox.length === 1 ? "pending send" : "pending sends"}`}
             </Text>
           </View>
           {snap.outbox.length > 0 ? (
@@ -32,29 +33,29 @@ export function OutboxView({
               disabled={snap.busy}
               onPress={onRetryAll}
             >
-              <Text style={sharedStyles.primaryBtnText}>Riprova ora</Text>
+              <Text style={sharedStyles.primaryBtnText}>Retry now</Text>
             </Pressable>
           ) : null}
         </View>
 
         <Text style={sharedStyles.mutedText}>
-          Ogni invio mantiene lo stesso clientId per retry idempotenti e non viene mai trasmesso ad
-          un server o dispositivo diverso da quello di creazione.
+          Retries never create duplicate notes, and queued items are never sent to a different
+          server or pairing than the one they were created for.
         </Text>
 
         {snap.outbox.map((item) => (
           <View key={item.id} style={[sharedStyles.subtleCard, styles.itemGap]}>
             <View style={sharedStyles.rowBetween}>
               <Text style={sharedStyles.bodyText}>
-                {item.kind === "lasso" ? "Lazo" : "Pagina"} · {item.meta.page.fileKind} p.
+                {item.kind === "lasso" ? "Lasso" : "Page"} · {item.meta.page.fileKind} p.
                 {item.meta.page.page + 1}
               </Text>
               <View style={sharedStyles.pill}>
-                <Text style={sharedStyles.pillText}>{item.state}</Text>
+                <Text style={sharedStyles.pillText}>{formatOutboxState(item.state)}</Text>
               </View>
             </View>
             <Text style={sharedStyles.mutedText}>
-              Tentativi: {item.attempts} · ID: {item.clientId.slice(0, 14)}…
+              Attempts: {item.attempts} · ID: {item.clientId.slice(0, 14)}…
             </Text>
             {item.lastError ? <Text style={sharedStyles.bodyText}>{item.lastError}</Text> : null}
             <View style={styles.btnRow}>
@@ -62,7 +63,7 @@ export function OutboxView({
                 style={sharedStyles.secondaryBtn}
                 onPress={() => onDismissOutboxItem(item.id)}
               >
-                <Text style={sharedStyles.secondaryBtnText}>Rimuovi dalla coda</Text>
+                <Text style={sharedStyles.secondaryBtnText}>Remove from outbox</Text>
               </Pressable>
             </View>
           </View>
@@ -70,18 +71,18 @@ export function OutboxView({
       </View>
 
       <View style={sharedStyles.card}>
-        <Text style={sharedStyles.eyebrow}>STATO INVII SUL SERVER</Text>
+        <Text style={sharedStyles.eyebrow}>SERVER SEND STATUS</Text>
         {snap.activePrompts.length === 0 ? (
-          <Text style={sharedStyles.mutedText}>Nessun prompt recente registrato.</Text>
+          <Text style={sharedStyles.mutedText}>No recent prompts recorded.</Text>
         ) : (
           snap.activePrompts.slice(0, 20).map((prompt) => {
-            const desc = describePromptStatusIt(prompt);
+            const desc = describePromptStatus(prompt);
 
             return (
               <View key={prompt.id} style={[sharedStyles.subtleCard, styles.itemGap]}>
                 <View style={sharedStyles.rowBetween}>
                   <Text style={sharedStyles.bodyText}>
-                    {prompt.kind === "lasso" ? "Lazo" : "Pagina"}
+                    {prompt.kind === "lasso" ? "Lasso" : "Page"}
                     {prompt.sectionId ? ` · ${prompt.sectionId}` : ""}
                     {prompt.revision ? ` v${prompt.revision}` : ""}
                   </Text>

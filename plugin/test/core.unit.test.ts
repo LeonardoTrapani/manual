@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { after, before, describe, it } from "node:test";
 
 import {
@@ -24,7 +25,7 @@ import {
 import { normalizeOrigin, resolvePinnedUrl } from "../build/test-dist/core/origin.js";
 import { extractDocPageInk, safeAccessorSize } from "../build/test-dist/core/docInk.js";
 import {
-  describePromptStatusIt,
+  describePromptStatus,
   evaluateBindingCertainty,
   getLatestSectionAnnotation,
   ManualController,
@@ -35,6 +36,8 @@ import {
   selectSheetSection,
 } from "../build/test-dist/core/controller.js";
 import { ManualApiClient, ManualApiError } from "../build/test-dist/core/apiClient.js";
+import { getErrorMessage, isErrorValue } from "../build/test-dist/core/errors.js";
+import { formatOutboxState } from "../build/test-dist/core/outbox.js";
 import {
   BUTTON_ID_MANUAL,
   BUTTON_ID_SEND_LASSO,
@@ -103,8 +106,9 @@ describe("crypto & origin security guards", () => {
     const readmeSrc = readFileSync(join(PLUGIN_ROOT, "README.md"), "utf8");
     assert.ok(readmeSrc.includes("MyStyle"), "README must mention MyStyle folder");
     assert.ok(
-      readmeSrc.includes("Settings → Apps → Plugins → Add Plugin"),
-      "README must include Settings → Apps → Plugins → Add Plugin instructions",
+      readmeSrc.includes("Settings > Apps > Plugins") &&
+        readmeSrc.includes("Select Plugin Package"),
+      "README must include Settings > Apps > Plugins and Select Plugin Package instructions",
     );
     assert.match(
       readmeSrc,
@@ -580,14 +584,14 @@ describe("state resilience, section ink isolation & service status mapping", () 
       writeFileSync(stateFile, "{corrupted_json", "utf8");
 
       const ctrl = new ManualController(h, st, api);
-      await assert.rejects(() => ctrl.init(), /corrotto/i);
+      await assert.rejects(() => ctrl.init(), /corrupted/i);
       // Original file must remain intact (never overwritten with emptyState!)
       assert.equal(readFileSync(stateFile, "utf8"), "{corrupted_json");
 
       // Oversized (>4MB) state file must also reject init without wiping
       writeFileSync(stateFile, "x".repeat(4 * 1024 * 1024 + 64), "utf8");
       const ctrl2 = new ManualController(h, st, api);
-      await assert.rejects(() => ctrl2.init(), /maximum allowed size|leggere lo stato/i);
+      await assert.rejects(() => ctrl2.init(), /maximum allowed size|read local state/i);
       assert.ok(readFileSync(stateFile).byteLength > 4 * 1024 * 1024);
 
       // Direct writePrivateText > 4MB is rejected before writing
@@ -993,101 +997,116 @@ describe("state resilience, section ink isolation & service status mapping", () 
     };
 
     assert.equal(
-      describePromptStatusIt({ ...base, status: "queued", reason: "agent_busy" }).label,
-      "Agente occupato",
+      describePromptStatus({ ...base, status: "queued", reason: "agent_busy" }).label,
+      "Agent busy",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "reconcile_pending" }).label,
-      "Verifica consegna",
+      describePromptStatus({ ...base, status: "delivering", reason: "reconcile_pending" }).label,
+      "Verifying delivery",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "needs_input" }).label,
-      "In attesa di risposta",
+      describePromptStatus({ ...base, status: "held", reason: "needs_input" }).label,
+      "Waiting for reply",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "status_unknown" }).label,
-      "Stato thread incerto",
+      describePromptStatus({ ...base, status: "held", reason: "status_unknown" }).label,
+      "Thread status uncertain",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "host_timeout" }).label,
-      "Timeout host",
+      describePromptStatus({ ...base, status: "held", reason: "host_timeout" }).label,
+      "Host timeout",
     );
 
     // Operator-wait T3 MCP OAuth / contract reasons (both held and delivering reconciliation):
     // must point to t3-login / t3-check on the computer and explicitly exclude T3 OAuth on the tablet.
-    const authHeld = describePromptStatusIt({
+    const authHeld = describePromptStatus({
       ...base,
       status: "held",
       reason: "host_auth_required",
     });
 
-    assert.equal(authHeld.label, "Accesso T3 richiesto");
+    assert.equal(authHeld.label, "T3 sign-in required");
     assert.equal(authHeld.tone, "warn");
     assert.match(authHeld.detail, /t3-login/);
     assert.match(authHeld.detail, /t3-check/);
     assert.match(authHeld.detail, /computer/i);
-    assert.match(authHeld.detail, /nessun OAuth T3 sul tablet/i);
+    assert.match(authHeld.detail, /no T3 OAuth on the tablet/i);
 
-    const permHeld = describePromptStatusIt({
+    const permHeld = describePromptStatus({
       ...base,
       status: "held",
       reason: "host_permission_denied",
     });
 
-    assert.equal(permHeld.label, "Permessi T3 insufficienti");
+    assert.equal(permHeld.label, "T3 permissions insufficient");
     assert.equal(permHeld.tone, "warn");
     assert.match(permHeld.detail, /t3-login/);
     assert.match(permHeld.detail, /t3-check/);
     assert.match(permHeld.detail, /computer/i);
-    assert.match(permHeld.detail, /nessun OAuth T3 sul tablet/i);
+    assert.match(permHeld.detail, /no T3 OAuth on the tablet/i);
 
-    const unsupHeld = describePromptStatusIt({
+    const unsupHeld = describePromptStatus({
       ...base,
       status: "held",
       reason: "host_unsupported",
     });
 
-    assert.equal(unsupHeld.label, "T3 non compatibile");
+    assert.equal(unsupHeld.label, "T3 incompatible");
     assert.equal(unsupHeld.tone, "warn");
     assert.match(unsupHeld.detail, /t3-check/);
     assert.match(unsupHeld.detail, /computer/i);
-    assert.match(unsupHeld.detail, /nessun OAuth T3 sul tablet/i);
+    assert.match(unsupHeld.detail, /no T3 OAuth on the tablet/i);
 
     assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_auth_required" }).label,
-      "Accesso T3 richiesto",
+      describePromptStatus({ ...base, status: "delivering", reason: "host_auth_required" }).label,
+      "T3 sign-in required",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_permission_denied" })
+      describePromptStatus({ ...base, status: "delivering", reason: "host_permission_denied" })
         .label,
-      "Permessi T3 insufficienti",
+      "T3 permissions insufficient",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_unsupported" }).label,
-      "T3 non compatibile",
+      describePromptStatus({ ...base, status: "delivering", reason: "host_unsupported" }).label,
+      "T3 incompatible",
     );
 
-    const notSendable = describePromptStatusIt({
+    const notSendable = describePromptStatus({
       ...base,
       status: "failed",
       reason: "thread_not_sendable",
     });
 
-    assert.equal(notSendable.label, "Thread non scrivibile");
+    assert.equal(notSendable.label, "Thread not writable");
     assert.equal(notSendable.tone, "error");
-    assert.match(notSendable.detail, /sola lettura|archiviato/i);
+    assert.match(notSendable.detail, /read-only|archived/i);
+
+    const unconfirmed = describePromptStatus({
+      ...base,
+      status: "failed",
+      reason: "delivery_unconfirmed",
+    });
+
+    assert.equal(unconfirmed.label, "Delivery unconfirmed");
+    assert.match(unconfirmed.detail, /manual recover/);
+
+    const delivered = describePromptStatus({ ...base, status: "delivered", reason: null });
+    assert.equal(delivered.label, "Delivered");
+    assert.match(delivered.detail, /available for the agent to read/i);
+    assert.ok(!/woken/i.test(delivered.detail));
+
+    const seen = describePromptStatus({ ...base, status: "seen", reason: null });
+    assert.equal(seen.label, "Seen by agent");
+    assert.match(seen.detail, /read your drawing/i);
+    assert.ok(!/revision/i.test(seen.detail));
 
     assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "delivery_unconfirmed" }).label,
-      "Consegna non confermata",
+      describePromptStatus({ ...base, status: "failed", reason: "project_not_configured" }).label,
+      "Project removed",
     );
     assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "project_not_configured" }).label,
-      "Progetto rimosso",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "thread_already_bound" }).label,
-      "Thread già associato",
+      describePromptStatus({ ...base, status: "failed", reason: "thread_already_bound" }).label,
+      "Thread already bound",
     );
   });
 });
@@ -1867,15 +1886,15 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     const rev2 = {
       documentId: "doc_1",
       sessionId: "ses_1",
-      title: "Piano",
+      title: "Plan",
       revision: 2,
       latestRevision: 2,
       createdAt: "2026-12-15T10:00:00Z",
       sections: [
         {
           id: "intro",
-          title: "Introduzione",
-          body: "Testo intro",
+          title: "Introduction",
+          body: "Intro text",
           png: "/v1/device/documents/doc_1/revisions/2/sections/intro.png",
           annotations: [],
         },
@@ -1891,7 +1910,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
       documentId: "doc_1",
       revision: 1,
       sectionId: "old_removed_sec",
-      sectionTitle: "Vecchia Sezione",
+      sectionTitle: "Old Section",
       sessionId: "ses_1",
       updatedAt: "2026-12-15T09:00:00Z",
     };
@@ -1900,7 +1919,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     assert.equal(selRemoved.section, null, "must NOT fall back to sections[0]");
     assert.equal(selRemoved.removedInRevision, 2);
     assert.equal(selRemoved.removedSectionId, "old_removed_sec");
-    assert.equal(selRemoved.removedSectionTitle, "Vecchia Sezione");
+    assert.equal(selRemoved.removedSectionTitle, "Old Section");
 
     // Present section resolves normally
     const selPresent = selectSheetSection(rev2, { ...boundToRemoved, sectionId: "intro" });
@@ -1915,7 +1934,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     // SheetView renders explicit removed-section message without opening another section
     const sheetSrc = readFileSync(join(PLUGIN_ROOT, "src", "ui", "SheetView.tsx"), "utf8");
     assert.match(sheetSrc, /selectSheetSection/);
-    assert.match(sheetSrc, /Sezione rimossa in v\{sectionSelection\.removedInRevision\}/);
+    assert.match(sheetSrc, /Section removed in v\{sectionSelection\.removedInRevision\}/);
   });
 
   it("P6: App.tsx foreground polling effect depends on stable primitive authToken/authRevoked", () => {
@@ -1927,5 +1946,77 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
       !/\}, \[controller, isForeground, snap\.auth\]\);/.test(appSrc),
       "polling effect must not depend on recreated snap.auth object reference",
     );
+  });
+
+  it("extracts Error messages safely without instanceof, rejects arbitrary objects, and preserves token redaction", async () => {
+    assert.equal(getErrorMessage(new Error("boom"), "fallback"), "boom");
+    assert.equal(getErrorMessage(new TypeError("bad type"), "fallback"), "bad type");
+    assert.equal(
+      getErrorMessage(
+        new ManualApiError({ status: 500, code: "err", message: "api failure" }),
+        "fallback",
+      ),
+      "api failure",
+    );
+    assert.equal(getErrorMessage(new DOMException("aborted", "AbortError"), "fallback"), "aborted");
+    assert.equal(
+      getErrorMessage(runInNewContext('new Error("cross-realm")'), "fallback"),
+      "cross-realm",
+    );
+    assert.equal(getErrorMessage(new Error(""), "fallback"), "fallback");
+
+    // Plain objects, forged toStringTag, and mutated non-string error messages must fall back safely.
+    assert.equal(isErrorValue({ message: "spoofed" }), false);
+    assert.equal(getErrorMessage({ message: "spoofed" }, "fallback"), "fallback");
+    assert.equal(
+      getErrorMessage({ [Symbol.toStringTag]: "Error", message: "forged" }, "fallback"),
+      "fallback",
+    );
+    assert.equal(
+      getErrorMessage(Object.assign(new Error("ok"), { message: { leaked: true } }), "fallback"),
+      "fallback",
+    );
+    assert.equal(getErrorMessage("raw string", "fallback"), "fallback");
+    assert.equal(getErrorMessage(null, "fallback"), "fallback");
+
+    const secretToken = "mnl_dev_secret_token_999";
+
+    const client = new ManualApiClient({
+      allowLoopbackHttp: true,
+      fetchImpl: async () => {
+        throw new Error(`request failed with Bearer ${secretToken}`);
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        client.listProjects({
+          origin: "http://127.0.0.1:8787",
+          deviceId: "dev_1",
+          token: secretToken,
+          deviceName: "Nomad",
+          pairedAt: "2026-12-16T00:00:00Z",
+        }),
+      (cause: unknown) => {
+        const msg = getErrorMessage(cause, "");
+        assert.ok(msg.includes("[redacted]"));
+        assert.ok(!msg.includes(secretToken));
+
+        return true;
+      },
+    );
+  });
+
+  it("formats all five outbox states cleanly without exposing raw enum values or retry jargon", () => {
+    assert.equal(formatOutboxState("pending"), "Waiting");
+    assert.equal(formatOutboxState("sending"), "Sending");
+    assert.equal(formatOutboxState("error"), "Failed");
+    assert.equal(formatOutboxState("blocked_origin_mismatch"), "Blocked");
+    assert.equal(formatOutboxState("auth_required"), "Pair again");
+
+    const outboxSrc = readFileSync(join(PLUGIN_ROOT, "src", "ui", "OutboxView.tsx"), "utf8");
+    assert.match(outboxSrc, /formatOutboxState\(item\.state\)/);
+    assert.ok(!/\{item\.state\}/.test(outboxSrc));
+    assert.ok(!/idempotent/i.test(outboxSrc));
   });
 });
