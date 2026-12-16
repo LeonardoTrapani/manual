@@ -13,6 +13,7 @@ import type {
   SessionView,
 } from "./types";
 import { normalizeOrigin, resolvePinnedUrl, type OriginOptions } from "./origin";
+import { getErrorMessage } from "./errors";
 
 export class ManualApiError extends Error {
   readonly status: number;
@@ -65,7 +66,12 @@ function redactToken(text: string, token?: string): string {
   return text.split(token).join("[redacted]");
 }
 
-function parseErrorBodyText(status: number, bodyText: string): { code: string; message: string } {
+interface HttpErrorBody {
+  code: string;
+  message: string;
+}
+
+function parseErrorBodyText(status: number, bodyText: string): HttpErrorBody {
   if (bodyText) {
     try {
       const json = JSON.parse(bodyText) as { error?: { code?: string; message?: string } };
@@ -81,16 +87,16 @@ function parseErrorBodyText(status: number, bodyText: string): { code: string; m
     }
   }
 
-  return { code: `http_${status}`, message: `Errore HTTP ${status}` };
+  return { code: `http_${status}`, message: `HTTP error ${status}` };
 }
 
-async function parseErrorBody(res: Response): Promise<{ code: string; message: string }> {
+async function parseErrorBody(res: Response): Promise<HttpErrorBody> {
   try {
     const text = await res.text();
 
     return parseErrorBodyText(res.status, text);
   } catch {
-    return { code: `http_${res.status}`, message: `Errore HTTP ${res.status}` };
+    return { code: `http_${res.status}`, message: `HTTP error ${res.status}` };
   }
 }
 
@@ -107,14 +113,14 @@ function mapNativeHttpError(err: unknown, token?: string): ManualApiError {
       ? (err as { code: string }).code
       : "";
 
-  const rawMsg = err instanceof Error ? err.message : "Errore di rete";
+  const rawMsg = getErrorMessage(err, "Network error");
   const safeMsg = redactToken(rawMsg, token);
 
   if (code === "HTTP_REDIRECT_BLOCKED" || /redirect blocked/i.test(safeMsg)) {
     return new ManualApiError({
       status: 302,
       code: "redirect_blocked",
-      message: "Redirect bloccato per proteggere il token e i dati del dispositivo",
+      message: "Redirect blocked to protect device token and data",
       isNetworkError: false,
     });
   }
@@ -149,7 +155,7 @@ function parseNativeHttpJson<T>(
     throw new ManualApiError({
       status: res.status,
       code: "redirect_blocked",
-      message: "Redirect bloccato per proteggere il token e i dati del dispositivo",
+      message: "Redirect blocked to protect device token and data",
     });
   }
 
@@ -170,7 +176,7 @@ function parseNativeHttpJson<T>(
     throw new ManualApiError({
       status: res.status,
       code: "invalid_json",
-      message: "Risposta JSON non valida dal server",
+      message: "Invalid JSON response from server",
     });
   }
 }
@@ -195,7 +201,7 @@ export class ManualApiClient {
       this.fetchImpl = (url, init) => fetch(url, init);
     } else {
       throw new Error(
-        "ManualApiClient richiede il trasporto nativo redirect-safe (nativeHttp) in produzione.",
+        "ManualApiClient requires the redirect-safe native transport (nativeHttp) in production.",
       );
     }
 
@@ -260,7 +266,7 @@ export class ManualApiClient {
       throw new ManualApiError({
         status: 0,
         code: "transport_unavailable",
-        message: "Trasporto HTTP di test non configurato",
+        message: "Test HTTP transport not configured",
       });
     }
 
@@ -280,7 +286,7 @@ export class ManualApiClient {
         throw new ManualApiError({
           status: res.status,
           code: "redirect_blocked",
-          message: "Redirect bloccato per proteggere il token e i dati del dispositivo",
+          message: "Redirect blocked to protect device token and data",
         });
       }
 
@@ -301,7 +307,7 @@ export class ManualApiClient {
         throw err;
       }
 
-      const rawMsg = err instanceof Error ? err.message : "Errore di rete";
+      const rawMsg = getErrorMessage(err, "Network error");
       throw new ManualApiError({
         status: 0,
         code: "network_error",
@@ -353,7 +359,7 @@ export class ManualApiClient {
       throw new ManualApiError({
         status: 500,
         code: "invalid_pair_response",
-        message: "Risposta di associazione incompleta",
+        message: "Incomplete pairing response",
       });
     }
 

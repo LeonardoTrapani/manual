@@ -3,6 +3,7 @@ import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "reac
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
 import { ManualController, type ControllerSnapshot } from "./src/core/controller";
+import { getErrorMessage } from "./src/core/errors";
 import { formatOriginHost } from "./src/core/origin";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
@@ -102,7 +103,7 @@ function App(): React.JSX.Element {
     };
 
     const detachQueue = hostActionQueue.attach((action) => {
-      handleAction(action).catch((err) => reportError(err, "Errore durante l’azione richiesta."));
+      handleAction(action).catch((err) => reportError(err, "Action failed."));
     });
 
     (async () => {
@@ -111,7 +112,7 @@ function App(): React.JSX.Element {
       await controller.refreshActivePage();
       await controller.pollOnce({ permissionPrompt: "once_per_session" });
       setPermissions(await controller.checkPermissions());
-    })().catch((err) => reportError(err, "Impossibile inizializzare il plugin Manual."));
+    })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
     return () => {
       detachQueue();
@@ -131,9 +132,7 @@ function App(): React.JSX.Element {
 
     const timer = setInterval(() => {
       controller.pollOnce().catch((err) => {
-        controller.setErrorBanner(
-          err instanceof Error && err.message ? err.message : "Errore durante la sincronizzazione.",
-        );
+        controller.setErrorBanner(getErrorMessage(err, "Sync failed."));
       });
     }, FOREGROUND_POLL_MS);
 
@@ -152,9 +151,7 @@ function App(): React.JSX.Element {
       await controller.pollOnce({ permissionPrompt: "always" });
       setPermissions(await controller.checkPermissions());
     } catch (err) {
-      controller.setErrorBanner(
-        err instanceof Error && err.message ? err.message : "Impossibile aggiornare lo stato.",
-      );
+      controller.setErrorBanner(getErrorMessage(err, "Could not refresh status."));
     }
   };
 
@@ -168,14 +165,14 @@ function App(): React.JSX.Element {
           <Text style={styles.hostLabel} numberOfLines={1}>
             {snap.auth
               ? snap.auth.revoked
-                ? "Token revocato"
+                ? "Token revoked"
                 : formatOriginHost(snap.auth.origin)
-              : "Non associato"}
+              : "Not paired"}
           </Text>
         </View>
         <View style={sharedStyles.row}>
           <Pressable style={styles.headerBtn} onPress={handleManualRefresh}>
-            <Text style={styles.headerBtnText}>Aggiorna</Text>
+            <Text style={styles.headerBtnText}>Refresh</Text>
           </Pressable>
           <Pressable style={styles.closeBtn} onPress={handleClose}>
             <Text style={styles.closeBtnText}>✕</Text>
@@ -186,10 +183,10 @@ function App(): React.JSX.Element {
       <View style={styles.navBar}>
         {(
           [
-            ["sheet", "Foglio"],
-            ["plans", `Piani (${snap.documents.length})`],
-            ["outbox", snap.outbox.length > 0 ? `Coda (${snap.outbox.length})` : "Coda"],
-            ["settings", "Impostazioni"],
+            ["sheet", "Sheet"],
+            ["plans", `Plans (${snap.documents.length})`],
+            ["outbox", snap.outbox.length > 0 ? `Outbox (${snap.outbox.length})` : "Outbox"],
+            ["settings", "Settings"],
           ] as Array<[MainTab, string]>
         ).map(([key, label]) => (
           <Pressable
@@ -206,7 +203,7 @@ function App(): React.JSX.Element {
         <View style={styles.banner}>
           <Text style={styles.bannerText}>{snap.banner.text}</Text>
           <Pressable onPress={() => controller.clearBanner()}>
-            <Text style={styles.bannerDismiss}>Chiudi</Text>
+            <Text style={styles.bannerDismiss}>Dismiss</Text>
           </Pressable>
         </View>
       ) : null}
@@ -217,20 +214,14 @@ function App(): React.JSX.Element {
             snap={snap}
             onSendPage={() => {
               controller.sendGesture("page").catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : "Invio pagina non riuscito.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not send page."));
               });
             }}
             onSelectProject={(projectKey) => {
               const kind = snap.pendingProjectPick?.kind ?? "page";
               const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
               controller.sendGesture(kind, { projectKey, expectedSlotKey }).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Invio con progetto non riuscito.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not send to project."));
               });
             }}
             onContinueBinding={() => {
@@ -241,9 +232,7 @@ function App(): React.JSX.Element {
                 .sendGesture(kind, { continueBinding: true, expectedSlotKey, expectedPageKey })
                 .catch((err) => {
                   controller.setErrorBanner(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : "Invio sul thread esistente non riuscito.",
+                    getErrorMessage(err, "Could not send to existing session."),
                   );
                 });
             }}
@@ -252,15 +241,13 @@ function App(): React.JSX.Element {
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
+                  getErrorMessage(err, "Could not open section for annotation."),
                 );
               });
             }}
             onOpenRecentNote={(notePath) => {
               controller.openRecentNote(notePath).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la nota selezionata.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not open selected note."));
               });
             }}
             onGoToSettings={() => setTab("settings")}
@@ -272,17 +259,13 @@ function App(): React.JSX.Element {
             snap={snap}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Impossibile caricare il piano.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not load plan."));
               });
             }}
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
+                  getErrorMessage(err, "Could not open section for annotation."),
                 );
               });
             }}
@@ -291,11 +274,7 @@ function App(): React.JSX.Element {
                 .pollOnce({ permissionPrompt: "always" })
                 .then(async () => setPermissions(await controller.checkPermissions()))
                 .catch((err) => {
-                  controller.setErrorBanner(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : "Aggiornamento piani non riuscito.",
-                  );
+                  controller.setErrorBanner(getErrorMessage(err, "Could not refresh plans."));
                 });
             }}
           />
@@ -306,11 +285,7 @@ function App(): React.JSX.Element {
             snap={snap}
             onRetryAll={() => {
               controller.flushOutbox(true).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Impossibile ritentare la coda.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not retry outbox."));
               });
             }}
             onDismissOutboxItem={(id) => {
@@ -318,7 +293,7 @@ function App(): React.JSX.Element {
                 controller.setErrorBanner(
                   err instanceof Error && err.message
                     ? err.message
-                    : "Impossibile rimuovere dalla coda.",
+                    : "Could not remove item from outbox.",
                 );
               });
             }}

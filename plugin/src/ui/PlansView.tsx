@@ -1,7 +1,7 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
-  describePromptStatusIt,
+  describePromptStatus,
   getLatestSectionAnnotation,
   type ControllerSnapshot,
 } from "../core/controller";
@@ -30,17 +30,17 @@ export function PlansView({
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
       <View style={[sharedStyles.rowBetween, styles.headerRow]}>
-        <Text style={sharedStyles.sectionTitle}>Piani pubblicati</Text>
+        <Text style={sharedStyles.sectionTitle}>Published plans</Text>
         <Pressable style={sharedStyles.secondaryBtn} onPress={onRefresh}>
-          <Text style={sharedStyles.secondaryBtnText}>Aggiorna</Text>
+          <Text style={sharedStyles.secondaryBtnText}>Refresh</Text>
         </Pressable>
       </View>
 
       {snap.documents.length === 0 ? (
         <View style={sharedStyles.card}>
           <Text style={sharedStyles.bodyText}>
-            Nessun piano pubblicato ancora. Disegna su una pagina bianca e tocca Invia per iniziare
-            un thread con l’agente.
+            No published plans yet. Ask your agent to publish a document, or draw on a page and tap
+            Send to start a session.
           </Text>
         </View>
       ) : (
@@ -59,7 +59,7 @@ export function PlansView({
                   <Text style={sharedStyles.pillText}>v{doc.latestRevision}</Text>
                 </View>
               </View>
-              <Text style={sharedStyles.mutedText}>Aggiornato: {doc.updatedAt}</Text>
+              <Text style={sharedStyles.mutedText}>Updated: {doc.updatedAt}</Text>
             </Pressable>
           );
         })
@@ -67,12 +67,12 @@ export function PlansView({
 
       {rev ? (
         <View style={sharedStyles.card}>
-          <Text style={sharedStyles.eyebrow}>SEZIONI · REVISIONE v{rev.revision}</Text>
+          <Text style={sharedStyles.eyebrow}>SECTIONS · REVISION v{rev.revision}</Text>
           <Text style={sharedStyles.sectionTitle}>{rev.title}</Text>
           <View style={sharedStyles.divider} />
           {rev.sections.map((section) => {
             const latestAnn = getLatestSectionAnnotation(section, snap.activePrompts);
-            const status = latestAnn ? describePromptStatusIt(latestAnn) : null;
+            const status = latestAnn ? describePromptStatus(latestAnn) : null;
 
             return (
               <View key={section.id} style={sharedStyles.subtleCard}>
@@ -85,7 +85,7 @@ export function PlansView({
                   ) : null}
                 </View>
                 <Text style={sharedStyles.mutedText} numberOfLines={3}>
-                  {section.body || section.figure?.caption || "Contiene una figura vettoriale"}
+                  {section.body || section.figure?.caption || "Contains a vector figure"}
                 </Text>
                 <View style={styles.btnRow}>
                   <Pressable
@@ -99,7 +99,7 @@ export function PlansView({
                       })
                     }
                   >
-                    <Text style={sharedStyles.primaryBtnText}>Apri e annota</Text>
+                    <Text style={sharedStyles.primaryBtnText}>Open & annotate</Text>
                   </Pressable>
                 </View>
               </View>

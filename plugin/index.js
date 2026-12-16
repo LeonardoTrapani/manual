@@ -26,14 +26,14 @@ PluginManager.registerButton(1, ["NOTE", "DOC"], {
 
 PluginManager.registerButton(1, ["NOTE", "DOC"], {
   id: BUTTON_ID_SEND_PAGE,
-  name: "Invia",
+  name: "Send",
   icon: Image.resolveAssetSource(require("./assets/icon_send.png")).uri,
   showType: 1,
 });
 
 PluginManager.registerButton(2, ["NOTE", "DOC"], {
   id: BUTTON_ID_SEND_LASSO,
-  name: "Invia",
+  name: "Send",
   icon: Image.resolveAssetSource(require("./assets/icon_send.png")).uri,
   editDataTypes: [0, 1, 2, 3, 4, 5],
   showType: 1,

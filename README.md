@@ -4,6 +4,8 @@ Manual turns handwriting on a Supernote Nomad into prompts for a coding agent,
 and shows the agent's answer back on the Nomad as a document you can write on
 again.
 
+**[Start with the Nomad guide](docs/NOMAD.md)** to install the plugin, pair your Mac and turn a handwritten edit into a second revision.
+
 ```
 Nomad plugin ──HTTPS (Tailscale Serve :8443)──▶ manual (127.0.0.1:8787, SQLite)
      ▲  GET section PNGs, statuses                     │  wake-up: T3 MCP (OAuth) t3_thread_launch|send
@@ -12,7 +14,7 @@ Nomad plugin ──HTTPS (Tailscale Serve :8443)──▶ manual (127.0.0.1:8787
                          agent (any MCP client) ◀── MCP /mcp: annotations (images), publish, update, list
 ```
 
-1. Draw on a blank page (or lasso something) and tap **Invia** in the plugin.
+1. Draw on a blank page (or lasso something) and tap **Send** in the plugin.
 2. Manual stores the image durably and, if T3 is set up for the project, starts a
    new thread there (or wakes the existing one for that page/document). Without
    T3 the note waits until an MCP client reads it.
@@ -69,14 +71,15 @@ All of them can serve several MCP clients at once, each with its own token.
 
 ## Setup
 
-On a Mac or any machine with a checkout:
+For a first install with the tablet, follow the [Nomad quick start](docs/NOMAD.md). This section
+describes every option, on a Mac or any machine with a checkout:
 
 ```sh
 pnpm install
 pnpm cli init            # writes ~/.config/manual/config.json (or $MANUAL_CONFIG)
 ```
 
-Edit the config:
+Edit the config. The comments here are explanations: the file itself is plain JSON, so leave them out.
 
 ```jsonc
 {
@@ -193,8 +196,9 @@ Do not use `tailscale serve reset` (it removes every Serve config, including 443
 pnpm cli pair                     # one-time code, valid 10 minutes
 ```
 
-Enter the code in the plugin. It calls `POST /v1/pair` and stores a device
-token. List or revoke credentials with `pnpm cli credentials` and
+In the plugin's **Settings**, enter the **Server HTTPS URL** and tap **Check HTTPS** before you create
+the code. Then enter it in **Device code** and tap **Pair**. The plugin calls `POST /v1/pair` and stores
+a device token. List or revoke credentials with `pnpm cli credentials` and
 `pnpm cli revoke <id>`.
 
 ### Connect the agent
@@ -204,10 +208,26 @@ runs, or any other MCP client with HTTP transport and custom headers (Claude
 Code shown). Agents on the same machine can use the loopback URL:
 
 ```sh
-pnpm cli agent-token claude
-claude mcp add --transport http manual http://127.0.0.1:8787/mcp \
-  --header "Authorization: Bearer mnl_agt_…"
+pnpm cli agent-token claude       # shown once: copy the mnl_agt_… line
 ```
+
+Keep the token out of your shell history: do not run the example command it prints with the token
+filled in. In zsh, run this line on its own and paste the token (nothing is shown):
+
+```sh
+read -rs "MANUAL_TOKEN?Paste the token: "
+```
+
+Then, in the directory where you start Claude Code:
+
+```sh
+claude mcp add --scope local --transport http manual http://127.0.0.1:8787/mcp \
+  --header "Authorization: Bearer $MANUAL_TOKEN"
+unset MANUAL_TOKEN
+```
+
+Local scope applies to that directory only and stores the token in your own `~/.claude.json`. Never put
+it in a chat, `.mcp.json` or a tracked settings file.
 
 Install the skill where your agent loads skills (Claude Code shown):
 
@@ -234,7 +254,8 @@ Nothing wakes the client, so you do: "read my notes on Manual and answer there".
    `manual_update {documentId, baseRevision, sections, resolves}` for the next revision.
 
 The session lives in Manual, not in the client: any later conversation, or another client, can pick
-it up. On the Nomad such a note shows `delivered` once it waits for a client, and `seen` once read.
+it up. On the Nomad such a note shows **Delivered** once it waits for a client, and **Seen by agent**
+once read.
 To start from the computer, call `manual_publish` with `projectKey` alone.
 
 ## VPS (Docker)

@@ -54,7 +54,7 @@ export async function safeAccessorSize<T>(accessor?: SdkDataAccessor<T> | null):
   }
 
   if (typeof accessor.size !== "function") {
-    throw new Error("Accessor size() non disponibile");
+    throw new Error("Accessor size() unavailable");
   }
 
   const n = await accessor.size();
@@ -67,7 +67,7 @@ export async function safeAccessorSize<T>(accessor?: SdkDataAccessor<T> | null):
     return n;
   }
 
-  throw new Error(`Lunghezza accessor non valida: ${String(n)}`);
+  throw new Error(`Invalid accessor length: ${String(n)}`);
 }
 
 export async function readAllAccessorItems<T>(
@@ -85,7 +85,7 @@ export async function readAllAccessorItems<T>(
     const chunk = await accessor.getRange(start, count);
 
     if (!Array.isArray(chunk)) {
-      throw new Error("Risposta getRange non valida");
+      throw new Error("Invalid getRange response");
     }
 
     for (const item of chunk) {
@@ -207,7 +207,7 @@ export async function extractDocPageInk(
       reason: "invalid_page_size",
       suggestLasso: true,
       userMessage:
-        "Dimensioni pagina DOC non valide. Seleziona i tuoi segni con il Lazo e premi Invia dal menu Lazo.",
+        "Invalid DOC page dimensions. Select your marks with Lasso and tap Send from the Lasso toolbar.",
     };
   }
 
@@ -222,7 +222,7 @@ export async function extractDocPageInk(
         reason: "elements_unavailable",
         suggestLasso: true,
         userMessage:
-          "Impossibile leggere con certezza l’inchiostro del documento DOC. Usa il Lazo e premi Invia per inviare l’immagine esatta.",
+          "Could not reliably read handwriting on this DOC page. Use Lasso and tap Send to capture the exact image.",
       };
     }
 
@@ -239,7 +239,7 @@ export async function extractDocPageInk(
           reason: "unsupported_elements",
           suggestLasso: true,
           userMessage:
-            "La pagina DOC contiene annotazioni non a tratto semplice. Usa il Lazo e premi Invia per acquisirle fedelmente.",
+            "This DOC page contains non-stroke annotations. Use Lasso and tap Send to capture them accurately.",
         };
       }
 
@@ -251,7 +251,7 @@ export async function extractDocPageInk(
           reason: "incomplete_points",
           suggestLasso: true,
           userMessage:
-            "Dati del tratto mancanti sulla pagina DOC. Usa il Lazo e premi Invia per acquisire l’immagine esatta.",
+            "Missing stroke data on this DOC page. Use Lasso and tap Send to capture the exact image.",
         };
       }
 
@@ -270,7 +270,7 @@ export async function extractDocPageInk(
             reason: "incomplete_erase_trails",
             suggestLasso: true,
             userMessage:
-              "Elenco dei tratti cancellati incompleto su questa pagina DOC. Usa il Lazo e premi Invia per evitare tratti già cancellati.",
+              "Incomplete erased-stroke list on this DOC page. Use Lasso and tap Send to avoid sending erased strokes.",
           };
         }
 
@@ -300,8 +300,7 @@ export async function extractDocPageInk(
           ok: false,
           reason: "incomplete_points",
           suggestLasso: true,
-          userMessage:
-            "Punti del tratto non disponibili sulla pagina DOC. Usa il Lazo e premi Invia.",
+          userMessage: "Stroke points unavailable on this DOC page. Use Lasso and tap Send.",
         };
       }
 
@@ -329,7 +328,7 @@ export async function extractDocPageInk(
           reason: "incomplete_points",
           suggestLasso: true,
           userMessage:
-            "Lettura parziale dei tratti sulla pagina DOC. Usa il Lazo e premi Invia per evitare tratti mancanti.",
+            "Partial stroke read on this DOC page. Use Lasso and tap Send to avoid missing strokes.",
         };
       }
 
@@ -343,7 +342,7 @@ export async function extractDocPageInk(
             reason: "flag_draw_mismatch",
             suggestLasso: true,
             userMessage:
-              "Stato dei tratti cancellati ambiguo su questa pagina DOC. Usa il Lazo e premi Invia per inviare solo i segni visibili.",
+              "Ambiguous erased-stroke state on this DOC page. Use Lasso and tap Send to send only visible marks.",
           };
         }
 
@@ -355,7 +354,7 @@ export async function extractDocPageInk(
             reason: "flag_draw_mismatch",
             suggestLasso: true,
             userMessage:
-              "Stato dei tratti cancellati incompleto su questa pagina DOC. Usa il Lazo e premi Invia per inviare solo i segni visibili.",
+              "Incomplete erased-stroke state on this DOC page. Use Lasso and tap Send to send only visible marks.",
           };
         }
       }
@@ -382,7 +381,7 @@ export async function extractDocPageInk(
             reason: "coordinate_scale_mismatch",
             suggestLasso: true,
             userMessage:
-              "Le coordinate dei tratti non corrispondono alle dimensioni pagina DOC. Usa il Lazo e premi Invia.",
+              "Stroke coordinates do not match the DOC page dimensions. Use Lasso and tap Send.",
           };
         }
 
@@ -415,7 +414,7 @@ export async function extractDocPageInk(
           reason: "marks_check_failed",
           suggestLasso: true,
           userMessage:
-            "Impossibile verificare se la pagina DOC contiene annotazioni. Usa il Lazo e premi Invia.",
+            "Could not check whether this DOC page has annotations. Use Lasso and tap Send.",
         };
       }
 
@@ -425,7 +424,7 @@ export async function extractDocPageInk(
           reason: "marks_missing_from_elements",
           suggestLasso: true,
           userMessage:
-            "La pagina DOC risulta annotata ma i tratti non sono leggibili. Seleziona i segni con il Lazo e premi Invia.",
+            "This DOC page has annotations, but its strokes could not be read. Select your marks with Lasso and tap Send.",
         };
       }
 
@@ -434,7 +433,7 @@ export async function extractDocPageInk(
         reason: "no_visible_ink",
         suggestLasso: true,
         userMessage:
-          "Nessun tratto visibile trovato su questa pagina DOC. Disegna prima sulla pagina oppure usa il Lazo e premi Invia.",
+          "No visible strokes found on this DOC page. Draw on the page first, or use Lasso and tap Send.",
       };
     }
 
@@ -452,7 +451,7 @@ export async function extractDocPageInk(
       reason: "read_error",
       suggestLasso: true,
       userMessage:
-        "Errore durante la lettura dei tratti sulla pagina DOC. Usa il Lazo e premi Invia per acquisire i segni fedelmente.",
+        "Error reading strokes on this DOC page. Use Lasso and tap Send to capture your marks accurately.",
     };
   } finally {
     for (const el of elements) {
