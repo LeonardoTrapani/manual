@@ -9,6 +9,7 @@
 import {
   Clock,
   Context,
+  Deferred,
   Duration,
   Effect,
   Layer,
@@ -22,7 +23,7 @@ import * as Str from "effect/String";
 import { ConnectorApi } from "manual/src/api/connector.ts";
 import { ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
-import { errorResponse, releaseUnread } from "manual/src/api/web.ts";
+import { errorResponse } from "manual/src/api/web.ts";
 import { BlobStore, type R2BucketLike } from "manual/src/cloudflare/blobStore.ts";
 import {
   durableObjectDatabaseLayer,
@@ -49,7 +50,9 @@ import { defaultSpaceSettings, type SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, type SpaceId } from "../spaceId.ts";
 import {
   SpaceMissing,
+  type BeginNewRecoveryKeyInput,
   type BeginRecoveryInput,
+  type CompleteNewRecoveryKeyInput,
   type CompleteRecoveryInput,
   type ExchangeCodeInput,
   type ExchangeRefreshInput,
@@ -73,14 +76,23 @@ import {
   revokeOAuthToken,
   startRecoveryChallenge,
   storeInitialIdentity,
+  unknownPasskey,
 } from "./identity.ts";
-import { remoteRasterizerLayer } from "./rasterizer.ts";
-import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
 import {
+  consumeNewRecoveryKeyChallenge,
+  finishNewRecoveryKey,
+  startNewRecoveryKey,
+} from "./newRecoveryKey.ts";
+import { remoteRasterizerLayer } from "./rasterizer.ts";
+import { refuse } from "./refusal.ts";
+import { readSpace, writeSpace, writeSpaceWith, type StoredSpace } from "./settingsTable.ts";
+import {
+  buildAuthenticationOptions,
   buildRegistrationOptions,
   decodeAuthenticationCredentialId,
   verifyPasskeyAuthentication,
   verifyPasskeyRegistration,
+  type VerifiedPasskeyRegistration,
 } from "./webauthn.ts";
 
 export interface SpacePorts {
@@ -152,16 +164,6 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
   );
 };
 
-/** The same answers as an unknown credential gets: a space id can not be probed. */
-const refusal = (request: Request) =>
-  new URL(request.url).pathname === "/v1/pair"
-    ? new AppError({
-        status: 401,
-        code: "invalid_pairing_code",
-        message: "Pairing code is invalid, used or expired",
-      })
-    : new AppError({ status: 401, code: "unauthorized", message: "A valid token is required" });
-
 const timedOut = () =>
   new AppError({ status: 503, code: "request_timeout", message: "The request took too long" });
 
@@ -195,6 +197,8 @@ export class SpaceHost extends Context.Service<
     | "verifyPasskeyLogin"
     | "beginRecovery"
     | "completeRecovery"
+    | "beginNewRecoveryKey"
+    | "completeNewRecoveryKey"
     | "inspectSession"
     | "revokeSession"
     | "revokeGrantBySession"
@@ -215,17 +219,19 @@ export class SpaceHost extends Context.Service<
   }
 >()("@manual/cloud/space/host/SpaceHost") {
   static readonly make = Effect.fn("SpaceHost.make")(function* (ports: SpacePorts) {
+    const open = (stored: StoredSpace) =>
+      Effect.map(Layer.build(serviceLayer(ports, stored)), (services): RunningSpace => ({
+        stored,
+        services,
+      }));
+
     const start = (space: Option.Option<StoredSpace>) =>
-      Option.map(space, (stored) =>
-        Effect.map(Layer.build(serviceLayer(ports, stored)), (services): RunningSpace => ({
-          stored,
-          services,
-        })),
-      ).pipe(Effect.transposeOption);
+      Effect.transposeOption(Option.map(space, open));
 
     const stored = yield* Effect.mapError(readSpace(ports.storage), toAppError);
     const running = yield* stored.pipe(start, ScopedRef.fromAcquire);
     const heavy = yield* Semaphore.make(1);
+    const provisioning = yield* Semaphore.make(1);
 
     const serve = (handle: Handle, request: Request) =>
       HEAVY.test(new URL(request.url).pathname)
@@ -238,12 +244,6 @@ export class SpaceHost extends Context.Service<
             Effect.catchCause((cause) => errorResponse(cause, request)),
           )
         : handle(request);
-
-    const refuse = (request: Request) =>
-      Effect.fail(refusal(request)).pipe(
-        Effect.catchCause((cause) => errorResponse(cause, request)),
-        Effect.ensuring(releaseUnread(request)),
-      );
 
     const fetch = Effect.fn("Space.fetch")((request: Request) =>
       Effect.flatMap(
@@ -318,8 +318,14 @@ export class SpaceHost extends Context.Service<
 
     const isProvisioned = Effect.map(ScopedRef.get(running), Option.isSome);
 
-    const provisionWithPasskey = Effect.fn("Space.provisionWithPasskey")(function* (
-      input: ProvisionWithPasskeyInput,
+    /**
+     * The workspace and its first passkey are written in one transaction, after the services (and so
+     * the tables) exist: interrupted at any point before it, there is still no workspace, and the
+     * same invite creates it.
+     */
+    const createSpace = Effect.fnUntraced(function* (
+      space: StoredSpace,
+      passkey: VerifiedPasskeyRegistration,
     ) {
       const current = yield* ScopedRef.get(running);
 
@@ -331,6 +337,30 @@ export class SpaceHost extends Context.Service<
         });
       }
 
+      const identity = yield* Deferred.make<ReturnType<typeof storeInitialIdentity>>();
+      const now = yield* Clock.currentTimeMillis;
+
+      const created = Effect.gen(function* () {
+        const opened = yield* open(space);
+        const db = Context.get(opened.services, Database);
+
+        const stored = yield* writeSpaceWith(ports.storage, db, space, () =>
+          storeInitialIdentity(db, now, passkey),
+        ).pipe(Effect.mapError(toAppError));
+
+        yield* Deferred.succeed(identity, stored);
+
+        return Option.some(opened);
+      });
+
+      yield* ScopedRef.set(running, created);
+
+      return yield* Deferred.await(identity);
+    });
+
+    const provisionWithPasskey = Effect.fn("Space.provisionWithPasskey")(function* (
+      input: ProvisionWithPasskeyInput,
+    ) {
       const verified = yield* verifyPasskeyRegistration({
         credentialJson: input.credentialJson,
         expectedChallenge: input.challenge,
@@ -338,39 +368,14 @@ export class SpaceHost extends Context.Service<
         expectedRPID: input.expectedRPID,
       });
 
-      const space: StoredSpace = {
-        id: input.spaceId,
-        settings: defaultSpaceSettings(input.label),
-      };
+      const space = { id: input.spaceId, settings: defaultSpaceSettings(input.label) };
 
-      yield* Effect.mapError(writeSpace(ports.storage, space), toAppError);
-      yield* ScopedRef.set(running, start(Option.some(space)));
-
-      const now = yield* Clock.currentTimeMillis;
-
-      const built = yield* Effect.flatMap(
-        ScopedRef.get(running),
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              new AppError({
-                status: 500,
-                code: "internal",
-                message: "Workspace did not initialize",
-              }),
-            ),
-          onSome: (started) => Effect.succeed(started),
-        }),
-      );
-
-      return yield* attempt(() =>
-        storeInitialIdentity(Context.get(built.services, Database), now, verified),
-      );
+      // One at a time: whoever comes second finds the workspace there.
+      return yield* provisioning.withPermits(1)(createSpace(space, verified));
     });
 
-    const verifyPasskeyLogin = Effect.fn("Space.verifyPasskeyLogin")(function* (
-      input: PasskeyLoginInput,
-    ) {
+    /** The stored passkey that answered `input.challenge`. */
+    const verifiedPasskey = Effect.fnUntraced(function* (input: PasskeyLoginInput) {
       const current = yield* active;
       const db = Context.get(current.services, Database);
       const credId = decodeAuthenticationCredentialId(input.credentialJson);
@@ -385,15 +390,9 @@ export class SpaceHost extends Context.Service<
 
       const storedPasskey = yield* attempt(() => findPasskeyByCredentialId(db, credId.value));
 
-      if (Option.isNone(storedPasskey)) {
-        return yield* new AppError({
-          status: 401,
-          code: "unknown_passkey",
-          message: "Passkey is not recognized for this workspace",
-        });
-      }
+      if (Option.isNone(storedPasskey)) return yield* unknownPasskey();
 
-      const verified = yield* verifyPasskeyAuthentication({
+      const { newCounter } = yield* verifyPasskeyAuthentication({
         credentialJson: input.credentialJson,
         expectedChallenge: input.challenge,
         expectedOrigin: input.expectedOrigin,
@@ -402,11 +401,41 @@ export class SpaceHost extends Context.Service<
         storedCredential: storedPasskey.value,
       });
 
-      const now = yield* Clock.currentTimeMillis;
+      return { rowId: storedPasskey.value.rowId, newCounter };
+    });
 
-      return yield* attempt(() =>
-        recordPasskeySignIn(db, now, storedPasskey.value.rowId, verified.newCounter),
+    const verifyPasskeyLogin = Effect.fn("Space.verifyPasskeyLogin")(function* (
+      input: PasskeyLoginInput,
+    ) {
+      const { newCounter, rowId } = yield* verifiedPasskey(input);
+
+      return yield* withDb((db, now) => recordPasskeySignIn(db, now, rowId, newCounter));
+    });
+
+    const beginNewRecoveryKey = Effect.fn("Space.beginNewRecoveryKey")(function* (
+      input: BeginNewRecoveryKeyInput,
+    ) {
+      const { challenge, challengeId } = yield* withDb((db, now) =>
+        startNewRecoveryKey(db, now, input.sessionSecret),
       );
+
+      const options = yield* buildAuthenticationOptions({ rpID: input.expectedRPID, challenge });
+
+      return { challengeId, options };
+    });
+
+    const completeNewRecoveryKey = Effect.fn("Space.completeNewRecoveryKey")(function* ({
+      challengeId,
+      sessionSecret,
+      ...answer
+    }: CompleteNewRecoveryKeyInput) {
+      const challenge = yield* withDb((db, now) =>
+        consumeNewRecoveryKeyChallenge(db, now, sessionSecret, challengeId),
+      );
+
+      const passkey = yield* verifiedPasskey({ ...answer, challenge });
+
+      return yield* withDb((db, now) => finishNewRecoveryKey(db, now, sessionSecret, passkey));
     });
 
     const beginRecovery = Effect.fn("Space.beginRecovery")(function* (input: BeginRecoveryInput) {
@@ -421,7 +450,8 @@ export class SpaceHost extends Context.Service<
         spaceId: current.stored.id,
         label: current.stored.settings.label,
         challenge: started.challenge,
-        excludeCredentialIds: started.excludeCredentialIds,
+        // A device that holds a passkey about to be removed must be able to replace it.
+        excludeCredentialIds: input.removeOthers ? [] : started.excludeCredentialIds,
       });
 
       return {
@@ -453,7 +483,11 @@ export class SpaceHost extends Context.Service<
       const finishNow = yield* Clock.currentTimeMillis;
 
       return yield* attempt(() =>
-        finalizeRecoveryPasskey(db, finishNow, input.recoveryKey, verified),
+        finalizeRecoveryPasskey(db, finishNow, {
+          recoveryKey: input.recoveryKey,
+          passkey: verified,
+          removeOthers: input.removeOthers,
+        }),
       );
     });
 
@@ -566,6 +600,8 @@ export class SpaceHost extends Context.Service<
       verifyPasskeyLogin,
       beginRecovery,
       completeRecovery,
+      beginNewRecoveryKey,
+      completeNewRecoveryKey,
       inspectSession,
       revokeSession,
       revokeGrantBySession: revokeGrantBySessionOp,

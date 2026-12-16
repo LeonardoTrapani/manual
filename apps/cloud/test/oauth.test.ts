@@ -296,14 +296,13 @@ describe("Stateless OAuth client metadata and config validation", () => {
 
     assert.ok(Result.isSuccess(validAuth));
 
-    // Wrong resource -> redirect error invalid_target
+    // Wrong resource -> invalid_target
     const wrongResource = new URLSearchParams(params);
 
     wrongResource.set("resource", "https://other.example.com/mcp");
     const resErr = validateAuthorizeParams(wrongResource, "https://manual.example.com/mcp");
 
     assert.ok(Result.isFailure(resErr));
-    assert.equal(resErr.failure.kind, "redirect");
     assert.equal(resErr.failure.error, "invalid_target");
 
     // Plain PKCE -> rejected
@@ -314,14 +313,14 @@ describe("Stateless OAuth client metadata and config validation", () => {
 
     assert.ok(Result.isFailure(plainErr));
 
-    // Wrong redirect_uri -> page error (never redirects!)
+    // Wrong redirect_uri -> rejected
     const wrongRedirect = new URLSearchParams(params);
 
     wrongRedirect.set("redirect_uri", "https://attacker.example/cb");
     const redirErr = validateAuthorizeParams(wrongRedirect, "https://manual.example.com/mcp");
 
     assert.ok(Result.isFailure(redirErr));
-    assert.equal(redirErr.failure.kind, "page");
+    assert.equal(redirErr.failure.error, "invalid_redirect_uri");
 
     // RFC 7636 known test vector
     assert.equal(

@@ -12,7 +12,7 @@ import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 
 import { Blobs, type StoredBlob } from "../core/blobs.ts";
-import { normalizeSource } from "../core/document.ts";
+import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { jsonText } from "../core/json.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { isThreadId, ThreadBinder } from "../core/host.ts";
@@ -77,6 +77,7 @@ const PublishArgs = Schema.Struct({
   threadId: Schema.optionalKey(Schema.Unknown),
   projectKey: Schema.optionalKey(Schema.Unknown),
   title: Schema.optionalKey(Schema.Unknown),
+  typeface: Schema.optionalKey(Schema.Unknown),
   sections: Schema.optionalKey(Schema.Unknown),
   resolves: Resolves,
   note: maybe(Text),
@@ -88,6 +89,7 @@ const UpdateArgs = Schema.Struct({
   documentId: Text,
   baseRevision: Revision,
   title: Schema.optionalKey(Schema.Unknown),
+  typeface: Schema.optionalKey(Schema.Unknown),
   sections: Schema.optionalKey(Schema.Unknown),
   resolves: Resolves,
   note: maybe(Text),
@@ -663,7 +665,7 @@ const makeTools = (
     }
 
     // Validate the source first: a malformed document never costs a host call.
-    yield* attempt(() => normalizeSource(input.title, input.sections));
+    yield* attempt(() => (parseTypeface(input), normalizeSource(input.title, input.sections)));
 
     const bound = Option.isSome(sessionId) ? undefined : yield* binding(input, agentId);
 
@@ -674,6 +676,7 @@ const makeTools = (
         actorId: agentId,
         title: input.title,
         sections: input.sections,
+        typeface: input.typeface,
         resolves: input.resolves ?? [],
         note: input.note ?? null,
       }),
@@ -694,6 +697,7 @@ const makeTools = (
         actorId: agentId,
         title: input.title,
         sections: input.sections,
+        typeface: input.typeface,
         resolves: input.resolves ?? [],
         note: input.note ?? null,
       }),

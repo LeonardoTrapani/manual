@@ -77,7 +77,8 @@ endpoint, the optional T3 host adapter, a container with its
 - macOS or Linux, Node.js ≥ 24 (runs the TypeScript sources directly), pnpm.
 - A monospace font for section rendering: Menlo (macOS, built in) or
   DejaVu Sans Mono on Linux (`fonts-dejavu-core` on Debian and Ubuntu, found even without
-  fontconfig), or set `render.fontFile`.
+  fontconfig), or set `render.fontFile`. Serif documents need none of this: see
+  [Typefaces](#typefaces).
 - Only for wake-ups through T3: T3 Code with its MCP endpoint reachable from this machine
   (`http://localhost:3773/mcp` by default; plain HTTP only on loopback,
   otherwise HTTPS), and a browser to approve Manual once (see
@@ -601,6 +602,19 @@ versions today, or add sessions that a restart loses.
 | `manual_publish`     | new document (revision 1) from sections `{id?, title, body, figure?}`, for a session (`sessionId`), in a project no host wakes (`projectKey` alone), or bound to the calling T3 thread (`threadId` + `projectKey`, verified with T3) |
 | `manual_update`      | next revision from the full section list + `baseRevision`; section-level three-way merge (figures included), conflicts returned without writing; `resolves` marks notes done; reports notes that arrived meanwhile                   |
 | `manual_list`        | host kind, allowlisted projects, sessions → documents → revisions, annotation status per section, editable source of any revision                                                                                                    |
+
+### Typefaces
+
+`manual_publish` takes an optional `typeface` for the whole document: `"mono"` (the default) or
+`"serif"`, for long prose. It is stored with the document's source, so revisions, archives and
+backups keep it, and an update that names another one is refused (`typeface_immutable`).
+
+A serif page is set in [Source Serif 4](src/render/fonts/source-serif-4/SOURCE.md), with a text
+column beside a margin to write in. Code, and any character the serif lacks, is in DejaVu Sans Mono.
+Both fonts are bundled and `render.fontFile` and `render.fontFamily` do not apply, so a local and a
+hosted Manual break the lines in the same places. The measurements are in `src/render/serif.ts`. The
+glyph widths in `src/render/serifMetrics.json` come from the fonts: run `pnpm fonts:widths` after
+changing one.
 
 ### Figures
 

@@ -28,6 +28,12 @@ COPY package.json ./
 COPY bin ./bin
 COPY skills ./skills
 COPY src ./src
+# Serif documents use the fonts in src and, for code, the npm package: src/render/fontFiles.ts.
+RUN test -f src/render/fonts/source-serif-4/SourceSerif4-Regular.ttf \
+  && test -f src/render/fonts/source-serif-4/SourceSerif4-Bold.ttf \
+  && test -f src/render/fonts/source-serif-4/LICENSE.md \
+  && test -f node_modules/dejavu-fonts-ttf/ttf/DejaVuSansMono.ttf \
+  && test -f node_modules/dejavu-fonts-ttf/ttf/DejaVuSansMono-Bold.ttf
 ENV NODE_ENV=production MANUAL_CONFIG=/config/config.json
 USER node
 EXPOSE 8787

@@ -1,6 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import type { DurableObjectStorageLike } from "manual/src/cloudflare/durableObjectSql.ts";
+import type { Db } from "manual/src/core/db.ts";
 import { attempt } from "manual/src/core/errors.ts";
 
 import { SpaceSettings } from "../settings.ts";
@@ -31,18 +32,36 @@ export const readSpace = (storage: DurableObjectStorageLike) =>
     );
   });
 
+const encodeSpace = Schema.encodeEffect(StoredSpace);
+
+const putSpace = (
+  { sql }: DurableObjectStorageLike,
+  { id, settings }: typeof StoredSpace.Encoded,
+) => {
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS space (one INTEGER PRIMARY KEY CHECK (one = 1), id TEXT NOT NULL, settings TEXT NOT NULL)",
+  );
+  sql.exec("INSERT OR REPLACE INTO space (one, id, settings) VALUES (1, ?, ?)", id, settings);
+};
+
 export const writeSpace = (storage: DurableObjectStorageLike, space: StoredSpace) =>
-  Effect.flatMap(Schema.encodeEffect(StoredSpace)(space), ({ id, settings }) =>
+  Effect.flatMap(encodeSpace(space), (row) =>
+    attempt(() => storage.transactionSync(() => putSpace(storage, row))),
+  );
+
+/** Writes the space and what `also` writes in `db`, the same storage: both, or neither. */
+export const writeSpaceWith = <A>(
+  storage: DurableObjectStorageLike,
+  db: Db,
+  space: StoredSpace,
+  also: () => A,
+) =>
+  Effect.flatMap(encodeSpace(space), (row) =>
     attempt(() =>
-      storage.transactionSync(() => {
-        storage.sql.exec(
-          "CREATE TABLE IF NOT EXISTS space (one INTEGER PRIMARY KEY CHECK (one = 1), id TEXT NOT NULL, settings TEXT NOT NULL)",
-        );
-        storage.sql.exec(
-          "INSERT OR REPLACE INTO space (one, id, settings) VALUES (1, ?, ?)",
-          id,
-          settings,
-        );
+      db.tx(() => {
+        putSpace(storage, row);
+
+        return also();
       }),
     ),
   );

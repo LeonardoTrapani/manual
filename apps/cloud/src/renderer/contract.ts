@@ -4,6 +4,7 @@
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { type Effect, Schema } from "effect";
+import type { Typeface } from "manual/src/core/document.ts";
 
 /** An image the drawing refers to by `href`, never fetched. */
 export interface RenderImage {
@@ -18,6 +19,8 @@ interface RenderBand {
 }
 
 export interface RenderJob {
+  /** Which fonts the drawing may use. */
+  readonly typeface: Typeface;
   readonly width: number;
   /** From top to bottom, with nothing between them. */
   readonly bands: ReadonlyArray<RenderBand>;

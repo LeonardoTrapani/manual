@@ -3,7 +3,8 @@
 // with /Predictor 15 (or lossless re-encode + /SMask when alpha is present), writes Nomad-sized
 // pages (336.96 pt wide at 300 PPI), UTF-16BE metadata, and an optional invisible Unicode search
 // layer (`3 Tr`) using Standard-14 /Courier fonts with per-page ToUnicode CMaps (no embedded font
-// binary needed, exact 0.6 em monospace advance matching layoutSection, full Unicode extraction).
+// binary needed, full Unicode extraction). Text sits where the layout put it: 0.6 em per character for
+// mono, measured words for serif.
 
 import { DateTime, Match, Option, Result } from "effect";
 import * as Arr from "effect/Array";
@@ -72,6 +73,10 @@ const fmt = (value: number): string => {
 
   return Object.is(rounded, -0) ? "0" : rounded.toString();
 };
+
+/** A horizontal stretch: finer than a length, and never zero, which a text matrix can not be. */
+const fmtStretch = (value: number): string =>
+  Math.max(0.0001, Math.round(value * 10_000) / 10_000).toString();
 
 const hexByte = (value: number): string =>
   Str.padStart(2, "0")(Str.toUpperCase(value.toString(16)));
@@ -320,17 +325,7 @@ const invisibleTextOps = (
   const ops: Array<string> = ["BT", "3 Tr"];
   const used = new Set<number>();
 
-  for (const run of runs) {
-    if (run.text.length === 0) continue;
-
-    const sizePt = run.size * scale;
-    const chars = [...run.text];
-    const advance = chars.length * CHAR_EM * sizePt;
-    const pdfX = anchoredX(run.anchor, run.x * scale, advance);
-    const pdfY = pageHeightPt - run.y * scale;
-
-    ops.push(`1 0 0 1 ${fmt(pdfX)} ${fmt(pdfY)} Tm`);
-
+  const emitChars = (chars: ReadonlyArray<string>, sizePt: number) => {
     let currentSlot = -1;
     let hexRun: Array<string> = [];
 
@@ -361,6 +356,26 @@ const invisibleTextOps = (
     }
 
     flush();
+  };
+
+  for (const run of runs) {
+    if (run.text.length === 0) continue;
+
+    const sizePt = run.size * scale;
+    const courier = (text: string) => [...text].length * CHAR_EM * sizePt;
+    const width = run.width === undefined ? courier(run.text) : run.width * scale;
+    const pdfX = anchoredX(run.anchor, run.x * scale, width);
+    const pdfY = pageHeightPt - run.y * scale;
+
+    // A measured run goes word by word, each stretched to the width it has on the page.
+    const segments = run.segments ?? [{ dx: 0, width: width / scale, text: run.text }];
+
+    for (const segment of segments) {
+      const stretch = (segment.width * scale) / courier(segment.text);
+
+      ops.push(`${fmtStretch(stretch)} 0 0 1 ${fmt(pdfX + segment.dx * scale)} ${fmt(pdfY)} Tm`);
+      emitChars([...segment.text], sizePt);
+    }
   }
 
   ops.push("ET");

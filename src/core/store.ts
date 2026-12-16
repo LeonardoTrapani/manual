@@ -6,9 +6,13 @@ import { Database, type Db, type SqlNull } from "./db.ts";
 import {
   merge3,
   normalizeSource,
+  parseTypeface,
+  typefaceOf,
+  withTypeface,
   type Conflict,
   type DocSource,
   type Section,
+  type Typeface,
 } from "./document.ts";
 import { AppError, forbidden, notFound, unprocessable } from "./errors.ts";
 import { purgePrincipalSubscriptions, recordEvent } from "./eventLog.ts";
@@ -1002,11 +1006,15 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     readonly actorId?: string;
     readonly title: unknown;
     readonly sections: unknown;
+    readonly typeface?: unknown;
     readonly resolves: readonly string[];
     readonly note: string | null;
   }) =>
     db.tx(() => {
-      const source = normalizeSource(input.title, input.sections);
+      const source = withTypeface(
+        normalizeSource(input.title, input.sections),
+        parseTypeface(input),
+      );
 
       const session = input.sessionId
         ? (getSessionRow(input.sessionId) ?? notFound("Session"))
@@ -1054,6 +1062,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         sessionId: session.id,
         documentId: id,
         revision: 1,
+        typeface: typefaceOf(source),
         sections: source.sections.map((s) => ({ id: s.id, title: s.title })),
         viewPath: viewPath(id, 1),
         pendingAnnotations: pendingIn(session.id),
@@ -1065,6 +1074,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         readonly status: "updated";
         readonly documentId: string;
         readonly revision: number;
+        readonly typeface: Typeface;
         readonly merged: boolean;
         readonly sections: readonly { id: string; title: string }[];
         readonly viewPath: string;
@@ -1084,6 +1094,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     readonly actorId?: string;
     readonly title: unknown;
     readonly sections: unknown;
+    readonly typeface?: unknown;
     readonly resolves: readonly string[];
     readonly note: string | null;
   }): UpdateResult =>
@@ -1091,7 +1102,21 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       const doc = getDocumentRow(input.documentId) ?? notFound("Document");
       const baseRow = getRevisionRow(doc.id, input.baseRevision) ?? notFound("Base revision");
       const base = sourceOf(baseRow);
-      const ours = normalizeSource(input.title ?? base.title, input.sections);
+      const requestedTypeface = parseTypeface(input);
+      const fixedTypeface = typefaceOf(base);
+
+      if (Option.isSome(requestedTypeface) && requestedTypeface.value !== fixedTypeface) {
+        unprocessable(
+          "typeface_immutable",
+          `Document typeface is fixed at "${fixedTypeface}" and cannot be changed to "${requestedTypeface.value}"`,
+        );
+      }
+
+      const ours = withTypeface(
+        normalizeSource(input.title ?? base.title, input.sections),
+        Option.fromUndefinedOr(base.typeface),
+      );
+
       let next: DocSource = ours;
       let merged = false;
 
@@ -1150,6 +1175,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         status: "updated",
         documentId: doc.id,
         revision,
+        typeface: typefaceOf(next),
         merged,
         sections: next.sections.map((s) => ({ id: s.id, title: s.title })),
         viewPath: viewPath(doc.id, revision),
@@ -1196,6 +1222,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId: doc.id,
       sessionId: doc.session_id,
       title: source.title,
+      typeface: typefaceOf(source),
       revision: row.revision,
       latestRevision: doc.latest_revision,
       source,
@@ -1214,6 +1241,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId: doc.id,
       sessionId: doc.session_id,
       title: source.title,
+      typeface: typefaceOf(source),
       revision: row.revision,
       latestRevision: doc.latest_revision,
       createdAt: iso(row.created_at),

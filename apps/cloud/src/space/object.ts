@@ -68,6 +68,8 @@ export default Space.make(
         verifyPasskeyLogin: host.verifyPasskeyLogin,
         beginRecovery: host.beginRecovery,
         completeRecovery: host.completeRecovery,
+        beginNewRecoveryKey: host.beginNewRecoveryKey,
+        completeNewRecoveryKey: host.completeNewRecoveryKey,
         inspectSession: host.inspectSession,
         revokeSession: host.revokeSession,
         revokeGrantBySession: host.revokeGrantBySession,

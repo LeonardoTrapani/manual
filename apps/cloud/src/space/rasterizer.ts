@@ -1,5 +1,6 @@
 import { Effect, Layer } from "effect";
 import * as Arr from "effect/Array";
+import { DEFAULT_TYPEFACE } from "manual/src/core/document.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 import { layoutSection, type SectionRenderInput } from "manual/src/render/render.ts";
@@ -38,6 +39,7 @@ const jobOf = (input: SectionRenderInput): RenderJob => {
   });
 
   return {
+    typeface: input.typeface ?? DEFAULT_TYPEFACE,
     width,
     bands,
     images: Arr.map(Arr.fromIterable(used), ([name, png]) => ({ href: name, png })),

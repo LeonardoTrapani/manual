@@ -16,6 +16,7 @@ import {
   validateScope,
   verifyPkceS256,
 } from "../oauth/client.ts";
+import { pruneExpired } from "./expiry.ts";
 import type { VerifiedPasskeyRegistration } from "./webauthn.ts";
 
 const AUTH_CODE_TTL_MS = 60_000;
@@ -30,11 +31,7 @@ export const SESSION_TTL_SECONDS = 15 * 60;
 
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 
-const RECOVERY_CHALLENGE_TTL_MS = 5 * 60_000;
-
-const RECOVERY_WINDOW_MS = 15 * 60_000;
-
-const RECOVERY_MAX_FAILURES = 5;
+const CHALLENGE_TTL_MS = 5 * 60_000;
 
 const TransportsSchema = Schema.String.pipe(Schema.Array, Schema.fromJsonString);
 
@@ -68,13 +65,6 @@ interface StoredPasskeyRow {
   readonly transports: string;
 }
 
-interface RecoveryRow {
-  readonly key_hash: string;
-  readonly failed_attempts: number;
-  readonly window_started_at: number;
-  readonly locked_until: number;
-}
-
 interface OAuthCodeRow {
   readonly client_id: string;
   readonly client_name: string;
@@ -99,20 +89,18 @@ interface OAuthRefreshRow {
 
 const oauthError = (code: string, message: string) => new AppError({ status: 400, code, message });
 
-const invalidRecovery = () =>
+/** Also the answer for a workspace that does not exist: its id must not be probed. */
+export const invalidRecovery = () =>
   new AppError({ status: 401, code: "invalid_recovery_key", message: "Recovery key is invalid" });
 
-const recoveryLocked = () =>
-  new AppError({
-    status: 429,
-    code: "recovery_locked",
-    message: "Too many failed recovery attempts. Try again later.",
-  });
+/** Also the answer for a workspace that does not exist: its id must not be probed. */
+export const unknownPasskey = () =>
+  new AppError({ status: 401, code: "unknown_passkey", message: "Passkey is not recognized" });
 
 const createBrowserSession = (db: Db, now: number): string => {
   const session = newToken("ses");
 
-  db.run("DELETE FROM browser_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL", now);
+  pruneExpired(db, now);
   db.run(
     "INSERT INTO browser_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
     sha256(session),
@@ -123,6 +111,42 @@ const createBrowserSession = (db: Db, now: number): string => {
   return session;
 };
 
+const insertPasskey = (
+  db: Db,
+  now: number,
+  passkey: VerifiedPasskeyRegistration,
+  label: string,
+): void => {
+  db.run(
+    `INSERT INTO passkeys
+       (id, credential_id, public_key, counter, transports, device_type, backed_up, label, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    newId("pky"),
+    passkey.credentialId,
+    passkey.publicKey,
+    passkey.counter,
+    encodeTransports(passkey.transports),
+    passkey.deviceType,
+    passkey.backedUp ? 1 : 0,
+    label,
+    now,
+  );
+};
+
+/** Makes the workspace's one recovery key; the previous one, if any, stops working. */
+export const replaceRecoveryKey = (db: Db, now: number): string => {
+  const recoveryKey = newToken("rec");
+
+  db.run(
+    `INSERT INTO recovery_keys (one, key_hash, created_at) VALUES (1, ?, ?)
+     ON CONFLICT (one) DO UPDATE SET key_hash = excluded.key_hash, rotated_at = excluded.created_at`,
+    sha256(recoveryKey),
+    now,
+  );
+
+  return recoveryKey;
+};
+
 /** Stores the workspace's first passkey, one-time recovery key digest, and initial browser session. */
 export const storeInitialIdentity = (
   db: Db,
@@ -130,31 +154,9 @@ export const storeInitialIdentity = (
   passkey: VerifiedPasskeyRegistration,
 ): { readonly recoveryKey: string; readonly session: string } =>
   db.tx(() => {
-    const recoveryKey = newToken("rec");
+    insertPasskey(db, now, passkey, "Passkey");
 
-    db.run(
-      `INSERT INTO passkeys
-         (id, credential_id, public_key, counter, transports, device_type, backed_up, label, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      newId("pky"),
-      passkey.credentialId,
-      passkey.publicKey,
-      passkey.counter,
-      encodeTransports(passkey.transports),
-      passkey.deviceType,
-      passkey.backedUp ? 1 : 0,
-      "Passkey",
-      now,
-    );
-
-    db.run(
-      `INSERT OR REPLACE INTO recovery_keys
-         (one, key_hash, created_at, rotated_at, failed_attempts, window_started_at, locked_until)
-       VALUES (1, ?, ?, NULL, 0, 0, 0)`,
-      sha256(recoveryKey),
-      now,
-    );
-
+    const recoveryKey = replaceRecoveryKey(db, now);
     const session = createBrowserSession(db, now);
 
     return { recoveryKey, session };
@@ -191,6 +193,18 @@ export const findPasskeyByCredentialId = (
   });
 };
 
+/** The passkey may have been removed while its answer was being verified: then it opens nothing. */
+export const recordPasskeyUse = (db: Db, now: number, rowId: string, newCounter: number): void => {
+  const used = db.run(
+    "UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?",
+    newCounter,
+    now,
+    rowId,
+  );
+
+  if (Number(used.changes) === 0) throw unknownPasskey();
+};
+
 export const recordPasskeySignIn = (
   db: Db,
   now: number,
@@ -198,52 +212,60 @@ export const recordPasskeySignIn = (
   newCounter: number,
 ): { readonly session: string } =>
   db.tx(() => {
-    db.run(
-      "UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?",
-      newCounter,
-      now,
-      rowId,
-    );
+    recordPasskeyUse(db, now, rowId, newCounter);
 
     return { session: createBrowserSession(db, now) };
   });
 
 /**
- * Checks the recovery key against its stored digest and persists failed-attempt rate limiting in
- * its own committed transaction so a rejected attempt never rolls back its failure count.
+ * Wrong keys are not counted: 256 random bits can not be guessed, and a lock would let anyone who
+ * knows the workspace's id keep its owner out.
  */
-const checkRecoveryKey = (db: Db, now: number, recoveryKey: string): Option.Option<AppError> =>
-  db.tx(() => {
-    const row = db.get<RecoveryRow>(
-      "SELECT key_hash, failed_attempts, window_started_at, locked_until FROM recovery_keys WHERE one = 1",
-    );
+const requireRecoveryKey = (db: Db, recoveryKey: string): void => {
+  const row = db.get<{ key_hash: string }>("SELECT key_hash FROM recovery_keys WHERE one = 1");
 
-    if (row === undefined) return Option.some(invalidRecovery());
+  if (row === undefined || !Mac.timingSafeEqual(utf8(sha256(recoveryKey)), utf8(row.key_hash))) {
+    throw invalidRecovery();
+  }
+};
 
-    if (row.locked_until > now) return Option.some(recoveryLocked());
+/** Every challenge of the recovery key, whichever way it is replaced, is of the one kind stored. */
+export const issueChallenge = (db: Db, now: number) => {
+  const challengeId = newId("chg");
+  const challenge = randomBase64Url(32);
 
-    const matches = Mac.timingSafeEqual(utf8(sha256(recoveryKey)), utf8(row.key_hash));
+  pruneExpired(db, now);
+  db.run(
+    `INSERT INTO passkey_challenges (id, kind, challenge, expires_at, created_at)
+     VALUES (?, 'recover', ?, ?, ?)`,
+    challengeId,
+    challenge,
+    now + CHALLENGE_TTL_MS,
+    now,
+  );
 
-    if (matches) return Option.none();
+  return { challengeId, challenge };
+};
 
-    const sameWindow =
-      row.window_started_at > 0 && now - row.window_started_at < RECOVERY_WINDOW_MS;
+export const consumeChallenge = (db: Db, now: number, challengeId: string): string => {
+  const row = db.get<{ challenge: string }>(
+    "SELECT challenge FROM passkey_challenges WHERE id = ? AND used_at IS NULL AND expires_at > ?",
+    challengeId,
+    now,
+  );
 
-    const attempts = sameWindow ? row.failed_attempts + 1 : 1;
-    const windowStart = sameWindow ? row.window_started_at : now;
-    const lockedUntil = attempts >= RECOVERY_MAX_FAILURES ? now + RECOVERY_WINDOW_MS : 0;
+  if (row === undefined) {
+    throw new AppError({
+      status: 400,
+      code: "invalid_challenge",
+      message: "Passkey challenge is invalid, used or expired",
+    });
+  }
 
-    db.run(
-      `UPDATE recovery_keys
-          SET failed_attempts = ?, window_started_at = ?, locked_until = ?
-        WHERE one = 1`,
-      attempts,
-      windowStart,
-      lockedUntil,
-    );
+  db.run("UPDATE passkey_challenges SET used_at = ? WHERE id = ?", now, challengeId);
 
-    return Option.some(lockedUntil > 0 ? recoveryLocked() : invalidRecovery());
-  });
+  return row.challenge;
+};
 
 const activeCounts = (db: Db) => {
   const passkeys = db.get<{ count: number }>("SELECT count(*) AS count FROM passkeys");
@@ -258,7 +280,7 @@ const activeCounts = (db: Db) => {
   };
 };
 
-/** Verifies the recovery key (rate-limited) and mints a single-use challenge to add a passkey. */
+/** Verifies the recovery key and mints a single-use challenge to add a passkey. */
 export const startRecoveryChallenge = (
   db: Db,
   now: number,
@@ -269,36 +291,20 @@ export const startRecoveryChallenge = (
   readonly excludeCredentialIds: ReadonlyArray<string>;
   readonly existingPasskeys: number;
   readonly activeGrants: number;
-} => {
-  const rejected = checkRecoveryKey(db, now, recoveryKey);
+} =>
+  db.tx(() => {
+    requireRecoveryKey(db, recoveryKey);
 
-  if (Option.isSome(rejected)) throw rejected.value;
-
-  return db.tx(() => {
-    const challengeId = newId("chg");
-    const challenge = randomBase64Url(32);
-
-    db.run("DELETE FROM passkey_challenges WHERE expires_at <= ? OR used_at IS NOT NULL", now);
-    db.run(
-      `INSERT INTO passkey_challenges (id, kind, challenge, expires_at, created_at)
-       VALUES (?, 'recover', ?, ?, ?)`,
-      challengeId,
-      challenge,
-      now + RECOVERY_CHALLENGE_TTL_MS,
-      now,
-    );
-
+    const issued = issueChallenge(db, now);
     const existing = db.all<{ credential_id: string }>("SELECT credential_id FROM passkeys");
     const counts = activeCounts(db);
 
     return {
-      challengeId,
-      challenge,
+      ...issued,
       excludeCredentialIds: Arr.map(existing, (item) => item.credential_id),
       ...counts,
     };
   });
-};
 
 /** Atomically consumes the single-use recovery challenge after verifying the recovery key. */
 export const consumeRecoveryChallenge = (
@@ -306,56 +312,49 @@ export const consumeRecoveryChallenge = (
   now: number,
   challengeId: string,
   recoveryKey: string,
-): string => {
-  const rejected = checkRecoveryKey(db, now, recoveryKey);
+): string =>
+  db.tx(() => {
+    requireRecoveryKey(db, recoveryKey);
 
-  if (Option.isSome(rejected)) throw rejected.value;
-
-  return db.tx(() => {
-    const row = db.get<{ challenge: string }>(
-      `SELECT challenge FROM passkey_challenges
-        WHERE id = ? AND kind = 'recover' AND used_at IS NULL AND expires_at > ?`,
-      challengeId,
-      now,
-    );
-
-    if (row === undefined) {
-      throw new AppError({
-        status: 400,
-        code: "invalid_challenge",
-        message: "Recovery passkey challenge is invalid, used or expired",
-      });
-    }
-
-    db.run("UPDATE passkey_challenges SET used_at = ? WHERE id = ?", now, challengeId);
-
-    return row.challenge;
+    return consumeChallenge(db, now, challengeId);
   });
+
+/**
+ * What a lost or stolen device could still use to get in: its passkey, its browser session, and an
+ * approval it gave that no client has redeemed. Agents already connected are left alone.
+ */
+const removeAccess = (db: Db): void => {
+  db.run("DELETE FROM passkeys");
+  db.run("DELETE FROM browser_sessions");
+  db.run("DELETE FROM passkey_challenges");
+  db.run("DELETE FROM oauth_codes WHERE used_at IS NULL");
 };
 
 /**
- * Adds the newly verified passkey and rotates the recovery key in one transaction.
- * Does NOT revoke any existing passkeys or OAuth grants.
+ * Adds the newly verified passkey and rotates the recovery key in one transaction. With
+ * `removeOthers`, the other passkeys and every browser session go in that transaction too. Never
+ * revokes an OAuth grant.
  */
 export const finalizeRecoveryPasskey = (
   db: Db,
   now: number,
-  recoveryKey: string,
-  passkey: VerifiedPasskeyRegistration,
+  input: {
+    readonly recoveryKey: string;
+    readonly passkey: VerifiedPasskeyRegistration;
+    readonly removeOthers: boolean;
+  },
 ): {
   readonly recoveryKey: string;
   readonly session: string;
   readonly existingPasskeys: number;
   readonly activeGrants: number;
-} => {
-  const rejected = checkRecoveryKey(db, now, recoveryKey);
+} =>
+  db.tx(() => {
+    requireRecoveryKey(db, input.recoveryKey);
 
-  if (Option.isSome(rejected)) throw rejected.value;
-
-  return db.tx(() => {
     const duplicate = db.get<{ id: string }>(
       "SELECT id FROM passkeys WHERE credential_id = ?",
-      passkey.credentialId,
+      input.passkey.credentialId,
     );
 
     if (duplicate !== undefined) {
@@ -367,41 +366,21 @@ export const finalizeRecoveryPasskey = (
     }
 
     const before = activeCounts(db);
-    const nextRecoveryKey = newToken("rec");
 
-    db.run(
-      `INSERT INTO passkeys
-         (id, credential_id, public_key, counter, transports, device_type, backed_up, label, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      newId("pky"),
-      passkey.credentialId,
-      passkey.publicKey,
-      passkey.counter,
-      encodeTransports(passkey.transports),
-      passkey.deviceType,
-      passkey.backedUp ? 1 : 0,
-      `Passkey ${before.existingPasskeys + 1}`,
+    if (input.removeOthers) removeAccess(db);
+
+    insertPasskey(
+      db,
       now,
+      input.passkey,
+      input.removeOthers ? "Passkey" : `Passkey ${before.existingPasskeys + 1}`,
     );
 
-    db.run(
-      `UPDATE recovery_keys
-          SET key_hash = ?, rotated_at = ?, failed_attempts = 0, window_started_at = 0, locked_until = 0
-        WHERE one = 1`,
-      sha256(nextRecoveryKey),
-      now,
-    );
-
+    const recoveryKey = replaceRecoveryKey(db, now);
     const session = createBrowserSession(db, now);
 
-    return {
-      recoveryKey: nextRecoveryKey,
-      session,
-      existingPasskeys: before.existingPasskeys,
-      activeGrants: before.activeGrants,
-    };
+    return { recoveryKey, session, ...before };
   });
-};
 
 const isSessionActive = (db: Db, now: number, sessionSecret: string): boolean => {
   const row = db.get<{ token_hash: string }>(
@@ -412,6 +391,12 @@ const isSessionActive = (db: Db, now: number, sessionSecret: string): boolean =>
   );
 
   return row !== undefined;
+};
+
+export const requireSession = (db: Db, now: number, sessionSecret: string): void => {
+  if (!isSessionActive(db, now, sessionSecret)) {
+    throw new AppError({ status: 401, code: "unauthorized", message: "Sign in required" });
+  }
 };
 
 export const readSessionInfo = (
@@ -477,9 +462,7 @@ export const revokeGrantBySession = (
   grantId: string,
 ): boolean =>
   db.tx(() => {
-    if (!isSessionActive(db, now, sessionSecret)) {
-      throw new AppError({ status: 401, code: "unauthorized", message: "Sign in required" });
-    }
+    requireSession(db, now, sessionSecret);
 
     return revokeGrantAndSubscriptions(db, now, grantId);
   });
@@ -498,9 +481,7 @@ export const issueOAuthCode = (
   },
 ): { readonly code: string } =>
   db.tx(() => {
-    if (!isSessionActive(db, now, input.sessionSecret)) {
-      throw new AppError({ status: 401, code: "unauthorized", message: "Sign in required" });
-    }
+    requireSession(db, now, input.sessionSecret);
 
     const client = decodeClientId(input.clientId);
 
@@ -517,6 +498,7 @@ export const issueOAuthCode = (
 
     const code = newToken("cod");
 
+    pruneExpired(db, now);
     db.run(
       `INSERT INTO oauth_codes
          (code_hash, client_id, client_name, redirect_uri, code_challenge, scope, resource, expires_at, created_at)
@@ -659,6 +641,7 @@ export const exchangeOAuthCode = (
       now + REFRESH_TOKEN_TTL_MS,
       now,
     );
+    pruneExpired(db, now);
 
     return {
       kind: "issued",
@@ -750,6 +733,7 @@ export const exchangeOAuthRefresh = (
     );
 
     db.run("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?", now, row.grant_id);
+    pruneExpired(db, now);
 
     return {
       kind: "issued",
