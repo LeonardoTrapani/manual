@@ -424,7 +424,7 @@ const measureNdjson = <A extends Schema.Json>(
     if (page.length < PAGE_SIZE) break;
   }
 
-  return { path, sha256: hash.digest(), crc32: runningCrc, bytes, rows };
+  return { path, sha256: hash.digest("hex"), crc32: runningCrc, bytes, rows };
 };
 
 const ndjsonStream = <A extends Schema.Json>(

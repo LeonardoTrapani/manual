@@ -508,10 +508,12 @@ export const recordEvent = (
   const active = db.all<SubscriptionMatchRow>(
     `SELECT s.id, s.arguments_json
      FROM event_subscriptions s
-     JOIN credentials c ON c.id = s.principal_id
      WHERE s.name = ?
-       AND c.revoked_at IS NULL
        AND (s.expires_at IS NULL OR s.expires_at > ?)
+       AND (
+         EXISTS (SELECT 1 FROM credentials c WHERE c.id = s.principal_id AND c.revoked_at IS NULL)
+         OR EXISTS (SELECT 1 FROM oauth_grants g WHERE g.id = s.principal_id AND g.revoked_at IS NULL)
+       )
      ORDER BY s.created_at, s.id`,
     entry.name,
     now,

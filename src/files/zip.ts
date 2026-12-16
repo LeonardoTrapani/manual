@@ -326,7 +326,7 @@ export const streamZip = (
             uncompressedSize,
             localHeaderOffset,
           });
-          written.push({ path: entry.path, sha256: hash.digest(), bytes: uncompressedSize });
+          written.push({ path: entry.path, sha256: hash.digest("hex"), bytes: uncompressedSize });
         };
 
         if (method === METHOD_STORE) {
@@ -710,7 +710,7 @@ const inflateEntry = (
 
         return {
           bytes: concatBytes(chunks),
-          sha256: hash.digest(),
+          sha256: hash.digest("hex"),
           crc32: entryCrc,
           size: total,
         };
@@ -967,7 +967,7 @@ export const zipEntriesStream = (
 
                             return {
                               bytes,
-                              sha256: hash.digest(),
+                              sha256: hash.digest("hex"),
                               crc32: runningCrc,
                               size: bytes.byteLength,
                             };

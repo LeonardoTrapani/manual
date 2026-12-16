@@ -26,6 +26,8 @@ catalog:
   "@resvg/resvg-js": 2.6.2
   # The same resvg for Workers, which cannot load the native binding: keep both on one version.
   "@resvg/resvg-wasm": 2.6.2
+  # WebAuthn passkey verification in workerd (WebCrypto, no native bindings).
+  "@simplewebauthn/server": 14.2.0
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
   "@typescript-eslint/parser": 8.74.0

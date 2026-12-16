@@ -1,7 +1,8 @@
 // Test-only Gateway Worker using events.space.ts so local workerd can reach the test's loopback
 // HTTP receiver without weakening production COMPATIBILITY (global_fetch_strictly_public).
 
-import { Context, Effect, Layer } from "effect";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { Context, Effect, Layer, Option } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { GatewayWorker } from "../../src/gateway/contract.ts";
@@ -22,18 +23,25 @@ export default GatewayWorker.make(
     compatibility: { date: "2026-11-01" },
     observability: OBSERVABILITY,
     workersDev: { enabled: true, previewsEnabled: false },
-    dev: { host: "127.0.0.1" },
+    dev: { host: "localhost" },
   },
   Effect.gen(function* () {
+    const selfUrl = yield* Cloudflare.Worker.URL;
     const context = yield* Layer.build(services);
     const gateway = Context.get(context, Gateway);
 
     return {
-      fetch: HttpServerRequest.HttpServerRequest.pipe(
-        Effect.flatMap(HttpServerRequest.toWeb),
-        Effect.flatMap(gateway.handle),
-        Effect.map((response) => HttpServerResponse.fromWeb(response)),
-      ),
+      fetch: Effect.gen(function* () {
+        const request = yield* Effect.flatMap(
+          HttpServerRequest.HttpServerRequest,
+          HttpServerRequest.toWeb,
+        );
+
+        const workerUrl = yield* selfUrl;
+        const response = yield* gateway.handle(request, Option.some(workerUrl));
+
+        return HttpServerResponse.fromWeb(response);
+      }),
     };
   }),
 );

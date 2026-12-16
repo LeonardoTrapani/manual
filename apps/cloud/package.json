@@ -14,6 +14,7 @@
     "@alchemy.run/cloudflare": "catalog:",
     "@effect/platform-node": "catalog:",
     "@resvg/resvg-wasm": "catalog:",
+    "@simplewebauthn/server": "catalog:",
     "alchemy": "catalog:",
     "dejavu-fonts-ttf": "catalog:",
     "effect": "catalog:",

@@ -1,5 +1,5 @@
-// The operator's command line (docs/CLOUD.md): spaces, pairing codes, tokens, revocation. It is
-// the only client of the admin routes, and reads its token from the environment, never a flag.
+// The operator's command line (docs/CLOUD.md): invites, spaces, pairing codes, tokens, revocation.
+// It is the only client of the admin routes, and reads its token from the environment, never a flag.
 
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Config, Console, Context, Effect, Layer, Schema } from "effect";
@@ -10,7 +10,7 @@ import * as Rec from "effect/Record";
 import * as Str from "effect/String";
 import { newToken, sha256 } from "manual/src/core/ids.ts";
 
-import { CredentialName, SpaceSettings } from "../src/settings.ts";
+import { CredentialName, DEFAULT_PROJECTS, SpaceSettings } from "../src/settings.ts";
 import { SpaceId } from "../src/spaceId.ts";
 
 /** Why a command did not do what it was asked. */
@@ -29,6 +29,26 @@ const Space = Schema.Struct({ id: SpaceId, label: Schema.String });
 const SavedSpace = Schema.Struct({ space: Space });
 
 const SpaceList = Schema.Struct({ spaces: Schema.Array(Space) });
+
+const IssuedInvite = Schema.Struct({
+  invite: Schema.Struct({
+    id: Schema.String,
+    code: Schema.String,
+    label: Schema.String,
+    expiresAt: Schema.String,
+  }),
+});
+
+const InviteList = Schema.Struct({
+  invites: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      label: Schema.String,
+      createdAt: Schema.String,
+      expiresAt: Schema.String,
+    }),
+  ),
+});
 
 const PairingCode = Schema.Struct({ code: Schema.String, expiresAt: Schema.String });
 
@@ -98,6 +118,16 @@ class Admin extends Context.Service<Admin>()("@manual/cloud/scripts/operator/Adm
       );
 
     return {
+      createInvite: Effect.fn("Admin.createInvite")((label: string, ttlHours: number) =>
+        answer(
+          HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/invites"), { label, ttlHours }),
+          IssuedInvite,
+        ),
+      ),
+      invites: answer(HttpClientRequest.get("/invites"), InviteList),
+      revokeInvite: Effect.fn("Admin.revokeInvite")((id: string) =>
+        send(HttpClientRequest.delete(`/invites/${encodeURIComponent(id)}`)),
+      ),
       createSpace: Effect.fn("Admin.createSpace")((settings: SpaceSettings) =>
         answer(
           HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/spaces"), settings),
@@ -166,11 +196,22 @@ const settings = {
   ),
 };
 
-const settingsOf = (label: string, projects: Readonly<Record<string, string>>) =>
-  Schema.decodeEffect(SpaceSettings)({
-    label,
-    projects: Arr.map(Rec.toEntries(projects), ([key, name]) => ({ key, label: name })),
-  }).pipe(Effect.mapError((cause) => OperatorError.make({ message: cause.message, cause })));
+const settingsOf = (
+  label: string,
+  projects: Readonly<Record<string, string>>,
+  useDefaultProjects: boolean,
+) => {
+  const entries = Rec.toEntries(projects);
+
+  const list =
+    entries.length === 0 && useDefaultProjects
+      ? [...DEFAULT_PROJECTS]
+      : Arr.map(entries, ([key, name]) => ({ key, label: name }));
+
+  return Schema.decodeEffect(SpaceSettings)({ label, projects: list }).pipe(
+    Effect.mapError((cause) => OperatorError.make({ message: cause.message, cause })),
+  );
+};
 
 const lines = (rows: ReadonlyArray<ReadonlyArray<string>>) =>
   Effect.forEach(rows, (row) => Console.log(Arr.join(row, "  ")), {
@@ -191,10 +232,53 @@ const makeToken = Command.make("new-token", {}, () =>
   ),
 );
 
+const invite = Command.make(
+  "invite",
+  {
+    label: Argument.String("label").pipe(
+      Argument.withDescription("Optional label for who this invite is for"),
+      Argument.withDefault(""),
+    ),
+    ttlHours: Flag.Int("ttl-hours").pipe(
+      Flag.withDescription("How many hours the single-use invite stays valid (1..720)"),
+      Flag.withDefault(168),
+    ),
+  },
+  ({ label, ttlHours }) =>
+    Effect.gen(function* () {
+      const { invite: created } = yield* (yield* Admin).createInvite(label, ttlHours);
+
+      yield* Console.log(
+        `${created.code}  (${created.id}, single use, until ${created.expiresAt})`,
+      );
+    }),
+).pipe(
+  Command.withDescription("Create a single-use invite code for a new private workspace"),
+  Command.provide(Admin.layer),
+);
+
+const listInvites = Command.make("invites", {}, () =>
+  Effect.gen(function* () {
+    const { invites } = yield* (yield* Admin).invites;
+
+    yield* lines(Arr.map(invites, ({ expiresAt, id, label }) => [id, label || "-", expiresAt]));
+  }),
+).pipe(Command.withDescription("List active invites"), Command.provide(Admin.layer));
+
+const revokeInvite = Command.make(
+  "revoke-invite",
+  { id: Argument.String("invite").pipe(Argument.withDescription("An invite id from `invites`")) },
+  ({ id }) =>
+    Effect.gen(function* () {
+      yield* (yield* Admin).revokeInvite(id);
+      yield* Console.log(`Revoked ${id}`);
+    }),
+).pipe(Command.withDescription("Revoke an unused invite"), Command.provide(Admin.layer));
+
 const createSpace = Command.make("create-space", settings, ({ label, projects }) =>
   Effect.gen(function* () {
     const admin = yield* Admin;
-    const wanted = yield* settingsOf(label, projects);
+    const wanted = yield* settingsOf(label, projects, true);
     const created = yield* admin.createSpace(wanted);
 
     yield* Console.log(created.space.id);
@@ -204,7 +288,7 @@ const createSpace = Command.make("create-space", settings, ({ label, projects })
 const updateSpace = Command.make("update-space", { space, ...settings }, (input) =>
   Effect.gen(function* () {
     const admin = yield* Admin;
-    const wanted = yield* settingsOf(input.label, input.projects);
+    const wanted = yield* settingsOf(input.label, input.projects, false);
 
     yield* admin.replaceSettings(input.space, wanted);
     yield* Console.log(`Updated ${input.space}`);
@@ -282,7 +366,7 @@ const credentials = Command.make("credentials", { space }, (input) =>
     yield* lines(Arr.map(found.credentials, ({ id, kind, name }) => [id, kind, name]));
   }),
 ).pipe(
-  Command.withDescription("List a space's tablets, agents and connector"),
+  Command.withDescription("List a space's tablets, agents, OAuth clients and connector"),
   Command.provide(Admin.layer),
 );
 
@@ -298,7 +382,7 @@ const revoke = Command.make(
       yield* Console.log(`Revoked ${input.id}`);
     }),
 ).pipe(
-  Command.withDescription("Revoke a tablet, an agent or the connector, at once"),
+  Command.withDescription("Revoke a tablet, an agent, an OAuth client or the connector, at once"),
   Command.provide(Admin.layer),
 );
 
@@ -308,6 +392,9 @@ const operator = Command.make("operator").pipe(
   ),
   Command.withSubcommands([
     makeToken,
+    invite,
+    listInvites,
+    revokeInvite,
     createSpace,
     updateSpace,
     listSpaces,
