@@ -1,51 +1,87 @@
-# Set up Manual on a Supernote Nomad
+# Set up Manual
 
-You'll need a Mac with a local coding agent, a Nomad, and [Tailscale on both devices](SETUP.md#4-connect-the-nomad-privately).
-The first run uses a private connection to your Mac. You can add T3 later.
+You need a Supernote Nomad with **Settings → Apps → Plugins**, an invite, and an AI agent that can add a remote MCP
+server and read images. No Mac, Tailscale or build is needed.
 
-> **Preview.** The plugin still needs a test on a physical Nomad. Start with a blank notebook.
+> **Private alpha, invite only.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
+> Start with a test notebook.
 
-## 1. Ask your agent to set up the Mac
+## 1. Connect your agent
 
-Paste this into a coding agent that can run commands on your Mac. It will need to build the plugin from source.
-
-```text
-Set up Manual for my Supernote Nomad on this Mac.
-Clone https://github.com/LeonardoTrapani/manual and follow docs/SETUP.md.
-If main lacks that guide, use the docs/english-nomad-guide branch.
-Use the Demo project without T3. Keep existing settings and secrets private.
-Build and verify Manual.snplg, open its folder, and start the local server.
-Use Tailscale Serve on a free private port. Never use Funnel.
-Connect this agent to Manual over MCP and check manual_list.
-Give me the HTTPS address. Wait for me before generating a pairing code.
-```
-
-Prefer the terminal? Follow the [Mac setup and build commands](SETUP.md#1-get-ready).
-If the agent needs help registering its tools, see [Connect your agent](SETUP.md#6-connect-your-agent).
-
-## 2. Install and pair
-
-1. Copy **Manual.snplg** to **MyStyle** on the Nomad using USB or one cloud sync.
-2. Open **Settings → Apps → Plugins → Select Plugin Package**. Choose the file and tap **Install**.
-3. Open a notebook. Tap **Plugins → Manual → Settings**. Enter the HTTPS address and tap **Check HTTPS**.
-4. Once it connects, ask your agent to run `pnpm cli pair` in the Manual folder. Enter the one-time **Device code** and tap **Pair** within ten minutes.
-
-Allow network access when connecting, file access when sending and write access when opening a plan.
-If the connection fails, [check the private network](SETUP.md#troubleshooting) before making another code.
-
-## 3. Try a pen edit
-
-Give your agent this prompt.
+Add Manual to your agent as a remote MCP server (Streamable HTTP):
 
 ```text
-Use Manual to publish a plan called "Ship offline drafts" in Demo.
-Start with a rollout to 100% of users on day one. Include a short timeline.
+https://manual.ciao-d0a.workers.dev/mcp
 ```
 
-Open **Manual → Plans → Refresh → Ship offline drafts → Open & annotate**.
-Circle **100%**, write **5% first**, and tap **Send**.
+Or add the [agent plugin](../agent-plugin/README.md) folder, which brings the skill too. To use your own server, see
+[Optional: run Manual yourself](#optional-run-manual-yourself).
 
-Ask the agent to **read my notes in Manual and update the same plan**.
-Refresh **Plans** and open **v2**. Your writing stays on v1.
+## 2. Sign in and ask for setup
 
-[See the example](OVERVIEW.md#catch-a-risky-rollout) · [Wake a T3 thread automatically](SETUP.md#optional-wake-an-agent-with-t3) · [Troubleshooting](SETUP.md#troubleshooting)
+Ask your agent:
+
+```text
+Help me set up Manual.
+```
+
+A browser opens on **Sign in to Manual**. If you already have a workspace, sign in with your passkey. If you are new:
+
+1. Tap **Create with an invite**, not the passkey button: you have no passkey yet.
+2. On **Create your workspace**, enter the **Invite code** and tap **Create workspace with passkey**.
+3. **Save your recovery key.** It is shown once, and it is how you get back in if you lose the passkey.
+4. On **Approve access**, approve your agent.
+
+Keep the invite code and the recovery key in the browser or a password manager. Never paste them into the agent chat.
+
+The agent then tells you the next step, and gives you a short **Device code** for the tablet. Ask again after each step,
+or whenever you need a new code.
+
+## 3. Install the plugin
+
+1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg)
+   from the v0.1.0-alpha.1 prerelease.
+2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
+3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg` and tap
+   **Install**.
+
+You copy the file only once. After that, reviews need no Drive or cloud sync. Supernote does not review plugins from
+outside its InkHub: install only this file.
+
+## 4. Pair
+
+1. Open a notebook and tap **Plugins → Manual → Settings**.
+2. **Server HTTPS URL** already shows `https://manual.ciao-d0a.workers.dev`, under **Manual Cloud · private alpha**.
+3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
+
+Allow network access when Manual asks.
+
+<!-- BEGIN first review: rewrite this whole section when the native-PDF controls land. -->
+
+## 5. Your first review
+
+Every new workspace starts with the sample document **Welcome to Manual**. On the Supernote:
+
+1. Open **Plugins → Manual → Plans**, tap **Refresh** and tap **Welcome to Manual**.
+2. Tap **Open & annotate**. Manual opens the page in a new note.
+3. On the card, cross out **3** and write **5**.
+4. Tap **Plugins → Send**. Nothing is sent before you do.
+
+Then tell your agent:
+
+```text
+I sent my note in Manual. Read it and update the same document.
+```
+
+Back on the Supernote, open **Plans**, tap **Refresh** and open **Welcome to Manual**: it is now version 2. Your
+original ink stays on version 1.
+
+<!-- END first review -->
+
+## Optional: run Manual yourself
+
+To run Manual on your own Mac over Tailscale, or to build the plugin from source, follow
+[Self-hosted on a Mac](SETUP.md#self-hosted-on-a-mac). To run it on your own Cloudflare account, deploy
+[Manual Cloud](CLOUD.md), then follow this guide with your own address.
+
+[Troubleshooting](SETUP.md#troubleshooting) · [Everyday use](SETUP.md#everyday-use) · [Examples](OVERVIEW.md)

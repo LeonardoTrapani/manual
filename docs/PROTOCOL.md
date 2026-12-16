@@ -3,7 +3,7 @@
 This is the contract between the Supernote plugin (React Native, `sn-plugin-lib`)
 and the Manual server. The plugin is the only device client. Agents use the MCP
 endpoint instead (see the [technical reference](OVERVIEW.md)). To set up a tablet, follow the
-[Nomad quick start](NOMAD.md); the plugin itself is described in [plugin/README.md](../plugin/README.md).
+[setup guide](NOMAD.md); the plugin itself is described in [plugin/README.md](../plugin/README.md).
 Manual Cloud's connector has a protocol of its own (`src/protocol/connector.ts`, [CONNECTOR.md](CONNECTOR.md)).
 
 - Base URL: the Tailscale Serve origin, e.g. `https://<machine>.<tailnet>.ts.net:8443`.
