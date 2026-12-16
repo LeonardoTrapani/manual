@@ -129,12 +129,25 @@ export const bearerToken = (request: Request) =>
     Option.flatMap((match) => Arr.get(match, 1)),
   );
 
+/** Where file links live: everything after it in a path is a live secret. */
+export const FILES_PATH = "/v1/files/";
+
+/**
+ * What a log may say about a request's URL: its path, without the query, and with a file link's
+ * token hidden. Credentials travel in headers and bodies, which are never logged.
+ */
+const loggedPath = (url: string) => {
+  const { pathname } = new URL(url);
+
+  return Str.startsWith(FILES_PATH)(pathname) ? `${FILES_PATH}[token]` : pathname;
+};
+
 export const errorResponse = (cause: Cause.Cause<AppError>, request: Request) => {
   const error = cause.pipe(Cause.squash, toAppError);
   const internal = error.status >= 500;
 
   const logged = internal
-    ? Effect.logError("manual: request failed", request.method, request.url, cause)
+    ? Effect.logError("manual: request failed", request.method, loggedPath(request.url), cause)
     : Effect.void;
 
   const body = {
