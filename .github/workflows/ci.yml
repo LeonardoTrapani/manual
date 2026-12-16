@@ -133,3 +133,37 @@ jobs:
 
       - run: pnpm check
         working-directory: plugin
+
+  simulator:
+    name: Simulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Monospace font for section rendering
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+
+      - name: Run simulator unit and JVM conformance tests
+        run: vp run --no-cache --filter @manual/supernote-simulator test
+
+      - name: Run end-to-end simulation against workerd
+        run: vp run --no-cache simulate
+
+      - name: Upload simulator proof artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: simulator-proof
+          path: output/simulator/
+          if-no-files-found: error

@@ -28,6 +28,8 @@ catalog:
   "@resvg/resvg-wasm": 2.6.2
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
+  "@types/react": 19.3.3
+  "@types/react-test-renderer": 19.3.1
   "@typescript-eslint/parser": 8.74.0
   alchemy: 2.0.0-beta.88
   # DejaVu Sans Mono for the cloud renderer (Bitstream Vera licence, apps/cloud/LICENSES.md).
@@ -36,6 +38,9 @@ catalog:
   eslint-plugin-ai-guard: 1.4.7
   knip: 6.48.0
   oxlint-plugin-effect: 0.32.4
+  # Matches plugin/package.json (React 19.0.0) for the headless simulator renderer.
+  react: 19.0.0
+  react-test-renderer: 19.0.0
   tsrs: 7.1.0-beta.tsrs4
   # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.
   typescript: 6.0.3
