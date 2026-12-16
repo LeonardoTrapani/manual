@@ -15,8 +15,8 @@ into dedicated, annotatable `.note` files without ever overwriting user original
 
 - **Entry & SDK wiring** (`index.js`, `src/runtime/supernoteBridge.ts`, `src/bridge/eventBus.ts`):
   - Registers component `Manual` via `AppRegistry.registerComponent`, initializes `PluginManager.init()`,
-    and registers `Manual` (sidebar), `Send` (sidebar), `Send` (lasso toolbar on `NOTE` and `DOC`
-    with `editDataTypes: [0, 1, 2, 3, 4, 5]`, including geometric shapes), and the plugin config button.
+    and registers sidebar actions `Manual`, `Send` (notebooks), `Send review` and `Send page` (PDFs),
+    `Lasso › Send` (on `NOTE` and `DOC` with `editDataTypes: [0, 1, 2, 3, 4, 5]`, including geometric shapes), and the plugin config button.
   - Attaches button, config-button, and lifecycle listeners at module load via `HostActionQueue` so
     both cold-start and warm-start button presses are delivered reliably without duplicates.
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
@@ -145,10 +145,12 @@ following Supernote firmware behaviors must be verified directly on physical Nom
 2. **Permissions flow**: verify the Supernote host prompts for `INTERNET`, `FILE:READ`, and
    `FILE:WRITE` when declared under `uses-permissions`, including "Allow once", "Always allow", and
    recovery after "Don't allow".
-3. **Cold-start & warm-start triggers**: tap sidebar **Manual**, sidebar **Send**, and Lasso
-   **Send** from both a cold plugin process and an already-warm session in `NOTE` and `DOC`.
+3. **Cold-start & warm-start triggers**: test **Manual** and **Lasso › Send** in notebooks and PDFs,
+   **Send** in notebooks, and **Send review** and **Send page** in PDFs. Test each action from both
+   a cold plugin process and an already-warm session.
 4. **Custom PNG templates in `createNote` / `insertNotePage`**: open a published section (including
-   a tall section > 1872 px) via **Open & annotate** and confirm Supernote renders the tiled PNGs from
+   a tall section > 1872 px) via **Plans › Sections › Open section note**. Confirm Supernote renders
+   the tiled PNGs from
    `MyStyle/Manual/` cleanly inside `Note/Manual/<docId>/<sectionId>_r<rev>.note` without error
    `802`, and that drawing on it and tapping **Send** sends the combined template + ink.
 5. **Real DOC ink alignment**: open an annotated PDF/EPUB, test whether `generateCurrentDocImage`
@@ -159,6 +161,7 @@ following Supernote firmware behaviors must be verified directly on physical Nom
    from `pnpm cli pair`, confirm TLS certificate verification succeeds on Nomad Android, and test
    offline send -> reconnect retry -> revocation (`pnpm cli revoke <id>`).
 7. **Whole-plan PDF review (firmware behaviors requiring physical device verification)**:
+   - In **Plans**, tap **Open plan PDF**, write on several pages, then tap **Send review**.
    - Real PDF ink coordinates when zoomed, cropped, or in landscape (plugin fails closed if the page
      shape deviates from 3:4 by more than 1 % or coordinates fall outside the page).
    - Erased stroke representation on PDF pages (`eraseLineTrailNums` / `flagDraw`), the `.mark`
