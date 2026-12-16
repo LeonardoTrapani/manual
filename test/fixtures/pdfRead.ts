@@ -27,10 +27,20 @@ export interface RenderedBitmap {
   readonly data: Uint8ClampedArray;
 }
 
+export interface ExtractedPdfTextItem {
+  readonly str: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly hasEOL: boolean;
+}
+
 export interface ParsedPdfPage {
   readonly widthPt: number;
   readonly heightPt: number;
   readonly text: string;
+  readonly textItems: ReadonlyArray<ExtractedPdfTextItem>;
   readonly images: ReadonlyArray<ExtractedPdfImage>;
   readonly renderRgba: (scale: number) => Effect.Effect<RenderedBitmap>;
 }
@@ -94,10 +104,26 @@ export const readPdfIndependent = (bytes: Uint8Array): Effect.Effect<ParsedPdf> 
           const viewport = page.getViewport({ scale: 1 });
           const textContent = yield* Effect.promise(() => page.getTextContent());
 
+          const textItems: ReadonlyArray<ExtractedPdfTextItem> = Arr.filterMap(
+            textContent.items,
+            (item) => {
+              if (!("str" in item)) return Result.failVoid;
+
+              const round2 = (value: number) => Math.round(value * 100) / 100;
+
+              return Result.succeed({
+                str: item.str,
+                x: round2(item.transform[4] ?? 0),
+                y: round2(item.transform[5] ?? 0),
+                width: round2(item.width),
+                height: round2(item.height),
+                hasEOL: item.hasEOL,
+              });
+            },
+          );
+
           const text = Arr.join(
-            Arr.map(textContent.items, (item) =>
-              "str" in item ? `${item.str}${item.hasEOL ? "\n" : ""}` : "",
-            ),
+            Arr.map(textItems, (item) => `${item.str}${item.hasEOL ? "\n" : ""}`),
             "",
           );
 
@@ -189,6 +215,7 @@ export const readPdfIndependent = (bytes: Uint8Array): Effect.Effect<ParsedPdf> 
             widthPt: viewport.width,
             heightPt: viewport.height,
             text,
+            textItems,
             images,
             renderRgba,
           } satisfies ParsedPdfPage;

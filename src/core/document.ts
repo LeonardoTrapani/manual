@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { Option, Result } from "effect";
+import * as Arr from "effect/Array";
 import { unprocessable } from "./errors.ts";
 import { canonicalJson } from "./ids.ts";
 
@@ -9,6 +11,7 @@ export type Paint = "black" | "gray" | "white" | "none";
  * A small editable vector drawing attached to a section. Only these validated
  * primitives exist: no raw SVG, no styles, no hrefs, no files or URLs.
  * Coordinates are figure pixels with the origin at the top-left corner.
+ * @public named by the source a caller publishes, though nothing here imports it by name.
  */
 export type Shape =
   | {
@@ -77,10 +80,40 @@ export interface Section {
   readonly figure?: Figure;
 }
 
+/** Document-level typography, fixed when a document is first published. */
+export const TYPEFACES = ["mono", "serif"] as const;
+
+export type Typeface = (typeof TYPEFACES)[number];
+
+export const DEFAULT_TYPEFACE: Typeface = "mono";
+
 export interface DocSource {
   readonly title: string;
   readonly sections: readonly Section[];
+  readonly typeface?: Typeface;
 }
+
+export const typefaceOf = (source: Pick<DocSource, "typeface">): Typeface =>
+  source.typeface ?? DEFAULT_TYPEFACE;
+
+export const parseTypeface = (
+  input: { readonly typeface?: unknown },
+  field = "typeface",
+): Option.Option<Typeface> => {
+  const raw = input.typeface;
+
+  if (raw === undefined || raw === null) return Option.none();
+
+  if (raw === "mono" || raw === "serif") return Option.some(raw);
+
+  return unprocessable("invalid_source", `${field} must be "mono" or "serif"`);
+};
+
+export const withTypeface = (source: DocSource, typeface: Option.Option<Typeface>): DocSource =>
+  Option.match(typeface, {
+    onNone: () => source,
+    onSome: (value) => ({ ...source, typeface: value }),
+  });
 
 export type Block =
   | { readonly type: "heading"; readonly level: 1 | 2 | 3; readonly text: string }
@@ -545,6 +578,14 @@ export const merge3 = (
   if (order.length > MAX_SECTIONS)
     return { ok: false, conflicts: [{ sectionId: "*", reason: "merge_too_many_sections" }] };
   const title = ours.title !== base.title ? ours.title : current.title;
+  const typeface = Option.fromUndefinedOr(current.typeface ?? base.typeface ?? ours.typeface);
 
-  return { ok: true, source: { title, sections: order.map((id) => result.get(id)!) } };
+  const mergedSections = Arr.filterMap(order, (id) =>
+    Option.match(Option.fromUndefinedOr(result.get(id)), {
+      onNone: () => Result.failVoid,
+      onSome: Result.succeed,
+    }),
+  );
+
+  return { ok: true, source: withTypeface({ title, sections: mergedSections }, typeface) };
 };

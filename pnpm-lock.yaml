@@ -293,6 +293,9 @@ importers:
       '@resvg/resvg-js':
         specifier: 'catalog:'
         version: 2.6.2
+      dejavu-fonts-ttf:
+        specifier: 'catalog:'
+        version: 2.37.3
       effect:
         specifier: 'catalog:'
         version: 4.2.1
