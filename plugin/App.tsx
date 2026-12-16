@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
@@ -78,6 +78,13 @@ function App(): React.JSX.Element {
         return;
       }
 
+      if (action.type === "send_review") {
+        setTab("sheet");
+        await controller.sendReview();
+
+        return;
+      }
+
       if (action.type === "send_page") {
         setTab("sheet");
         const res = await controller.sendGesture("page");
@@ -140,6 +147,15 @@ function App(): React.JSX.Element {
 
     return () => clearInterval(timer);
   }, [controller, isForeground, authToken, authRevoked]);
+
+  // The controller also emits the result as a banner. Consume it when Sheet shows the receipt.
+  const bannerText = snap.banner?.text;
+
+  useLayoutEffect(() => {
+    if (tab === "sheet" && bannerText && bannerText === snap.reviewNotice?.message) {
+      controller.clearBanner();
+    }
+  }, [controller, tab, bannerText, snap.reviewNotice?.message]);
 
   const dismissReview = () => {
     if (snap.reviewPrompt) controller.cancelReview();

@@ -10,7 +10,10 @@ import {
   BUTTON_ID_SEND_REVIEW,
   HostActionQueue,
 } from "../build/test-dist/bridge/eventBus.js";
+import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
+import { ManualController } from "../build/test-dist/core/controller.js";
 import type { PersistedState } from "../src/core/types";
+import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
 import { decodePng } from "./pngCodec.ts";
 import {
   makeErasedPageElements,
@@ -793,6 +796,37 @@ describe("review: one pairing never sends for another", () => {
 });
 
 describe("review: what the screens rely on", () => {
+  it("accepts a review before initialization and keeps its progress on a second press", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(0);
+      plan.host.docElementsByPage[7] = makeErasedPageElements("gone");
+
+      const api = new ManualApiClient({
+        allowLoopbackHttp: true,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+      });
+
+      const cold = new ManualController(plan.host, plan.storage, api);
+
+      const first = cold.sendReview();
+      const startup = cold.init();
+      const second = await cold.sendReview();
+      assert.equal(second.outcome, "already_queued");
+      assert.equal(cold.getSnapshot().reviewProgress?.step, "checking");
+      assert.equal(cold.getSnapshot().reviewNotice, null);
+
+      await startup;
+      assert.equal((await first).outcome, "sent");
+
+      const { reviewNotice, reviewProgress } = cold.getSnapshot();
+      assert.equal(reviewProgress, null);
+      assert.equal(reviewNotice?.outcome, "sent");
+      assert.deepEqual(reviewNotice?.pages, [0]);
+      assert.deepEqual(reviewNotice?.skippedPages, [7]);
+      assert.equal(plan.server.submittedReviews.length, 1);
+    });
+  });
+
   it("clears the old prompt at the tap and never shows a result together with progress", async () => {
     await withPlan(async (plan) => {
       plan.draw(2);

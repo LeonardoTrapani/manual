@@ -1,17 +1,36 @@
 import React, { useMemo, useState } from "react";
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
+  basenameOf,
   describePromptStatus,
   selectSectionInkPath,
   selectSectionPrompts,
   selectSheetSection,
   type ControllerSnapshot,
 } from "../core/controller";
+import type { RecentNoteEntry } from "../core/types";
 import { ReviewView, type ReviewActions } from "./ReviewView";
 import { reviewStatus } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
 
 type PreviewTab = "latest" | "previous" | "ink" | "history";
+
+function recentNoteLabel(snap: ControllerSnapshot, note: RecentNoteEntry): string {
+  if (note.fileKind !== "DOC") return note.label;
+
+  // An unrelated PDF can replace a download. Use the verified identity for the open file.
+  const plan =
+    snap.activePage?.filePath === note.notePath
+      ? snap.reviewFile
+      : snap.localPlans.find((local) => local.path === note.notePath);
+
+  if (plan?.path !== note.notePath || !plan.title?.trim()) return note.label;
+
+  const filename = basenameOf(note.notePath);
+  const suffix = note.label.startsWith(filename) ? note.label.slice(filename.length) : "";
+
+  return `${plan.title} · v${plan.revision}${suffix}`;
+}
 
 interface SheetViewProps extends ReviewActions {
   snap: ControllerSnapshot;
@@ -521,7 +540,7 @@ export function SheetView({
               onPress={() => onOpenRecentNote(note.notePath)}
             >
               <View style={styles.flex1}>
-                <Text style={sharedStyles.bodyText}>{note.label}</Text>
+                <Text style={sharedStyles.bodyText}>{recentNoteLabel(snap, note)}</Text>
                 <Text style={sharedStyles.mutedText}>
                   {note.fileKind}
                   {note.revision ? ` · v${note.revision}` : ""}

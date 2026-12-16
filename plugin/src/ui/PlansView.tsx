@@ -43,6 +43,7 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
 
   for (const local of snap.localPlans) {
     const { documentId, revision, path } = local;
+    const title = local.title?.trim() || basenameOf(path);
     const plan = plans.get(documentId);
 
     if (plan) {
@@ -50,12 +51,12 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
 
       if (revision > plan.revision) {
         plan.revision = revision;
-        plan.title = basenameOf(path);
+        plan.title = title;
       }
     } else {
       plans.set(documentId, {
         documentId,
-        title: basenameOf(path),
+        title,
         revision,
         saved: new Set([revision]),
       });

@@ -234,7 +234,7 @@ function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.El
         <Text style={sharedStyles.bodyText}>{detail}</Text>
       </View>
       {pages ? <Pages label={pages} pages={notice.pages} /> : null}
-      {"skippedPages" in notice && Array.isArray(notice.skippedPages) ? (
+      {notice.skippedPages ? (
         <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
       ) : null}
       <View style={sharedStyles.row}>
