@@ -6,7 +6,17 @@
 // has one, works that queue from next to the agent's host (docs/CONNECTOR.md). MCP clients read the
 // notes with or without it.
 
-import { Clock, Context, Duration, Effect, Layer, Option, ScopedRef, Semaphore } from "effect";
+import {
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  Layer,
+  Option,
+  Result,
+  ScopedRef,
+  Semaphore,
+} from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { ConnectorApi } from "manual/src/api/connector.ts";
@@ -26,6 +36,8 @@ import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
+import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
+import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
@@ -74,6 +86,8 @@ export interface SpacePorts {
   readonly alarm: AlarmLike;
   readonly bucket: R2BucketLike;
   readonly render: (job: RenderJob) => Promise<Uint8Array>;
+  readonly eventOrigins?: ReadonlySet<string>;
+  readonly webhookFetch?: WebhookFetch;
 }
 
 /** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
@@ -103,6 +117,12 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     })),
   };
 
+  const events = WebhookEvents.layer({
+    allowedOrigins: ports.eventOrigins ?? new Set<string>(),
+    alarm: ports.alarm,
+    webhookFetch: Option.fromUndefinedOr(ports.webhookFetch),
+  }).pipe(Layer.provide(blobs));
+
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
     Layer.succeed(DispatchSettings, PULL_ONLY),
@@ -110,6 +130,7 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     Layer.succeed(ThreadBinder, NoHost),
     remoteRasterizerLayer(ports.render),
     blobs,
+    events,
   );
 
   return ConnectorApi.layer(id).pipe(
@@ -138,7 +159,14 @@ type Handle = (typeof ManualApi)["Service"]["handle"];
 type RunningSpace = {
   readonly stored: StoredSpace;
   readonly services: Context.Context<
-    ConnectorApi | ConnectorFeed | ManualApi | Repository | Inbox | R2Blobs | Database
+    | ConnectorApi
+    | ConnectorFeed
+    | ManualApi
+    | Repository
+    | Inbox
+    | WebhookEvents
+    | R2Blobs
+    | Database
   >;
 };
 
@@ -504,7 +532,16 @@ export class SpaceHost extends Context.Service<
       ScopedRef.get(running),
       Option.match({
         onNone: () => Effect.void,
-        onSome: ({ services }) => Context.get(services, R2Blobs).sweep,
+        onSome: ({ services }) =>
+          Effect.gen(function* () {
+            // Both jobs share the Durable Object alarm; neither may starve or block the other.
+            const blobsResult = yield* Effect.result(Context.get(services, R2Blobs).sweep);
+            const eventsResult = yield* Effect.result(Context.get(services, WebhookEvents).onAlarm);
+
+            if (Result.isFailure(blobsResult)) return yield* blobsResult.failure;
+
+            if (Result.isFailure(eventsResult)) return yield* eventsResult.failure;
+          }),
       }),
     );
 

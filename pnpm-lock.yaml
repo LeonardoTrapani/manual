@@ -243,6 +243,9 @@ catalogs:
     oxlint-plugin-effect:
       specifier: 0.32.4
       version: 0.32.4
+    standardwebhooks:
+      specifier: 1.4.2
+      version: 1.4.2
     tsrs:
       specifier: 7.1.0-beta.tsrs4
       version: 7.1.0-beta.tsrs4
@@ -315,6 +318,9 @@ importers:
       oxlint-plugin-effect:
         specifier: 'catalog:'
         version: 0.32.4(effect@4.2.1)
+      standardwebhooks:
+        specifier: 'catalog:'
+        version: 1.4.2
       tsrs:
         specifier: 'catalog:'
         version: 7.1.0-beta.tsrs4
@@ -367,6 +373,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      standardwebhooks:
+        specifier: 'catalog:'
+        version: 1.4.2
       tsrs:
         specifier: 'catalog:'
         version: 7.1.0-beta.tsrs4
@@ -3030,6 +3039,9 @@ packages:
     resolution: {integrity: sha512-pdUVfIWcK0kCgK831ibqkZDcL7I9zljjOu0TQFnA+fiQ6y1CYqYB7RkTOHHO45FGMg5P/Mvk/+4ToQ7gAYAL5Q==}
     engines: {node: '>=6.0.0'}
 
+  standardwebhooks@1.4.2:
+    resolution: {integrity: sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==}
+
   statuses@2.0.2:
     resolution: {integrity: sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw==}
     engines: {node: '>= 0.8'}
@@ -5544,6 +5556,8 @@ snapshots:
   smol-toml@1.9.1: {}
 
   source-map-js@1.3.0: {}
+
+  standardwebhooks@1.4.2: {}
 
   statuses@2.0.2: {}
 

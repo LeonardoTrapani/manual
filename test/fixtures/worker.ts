@@ -10,6 +10,7 @@ import { DispatchSettings } from "../../src/core/dispatcher.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "../../src/core/host.ts";
 import { jsonText } from "../../src/core/json.ts";
 import { Repository } from "../../src/core/store.ts";
+import { WebhookEvents, type WebhookEventsOptions } from "../../src/mcp/events.ts";
 import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
 import { durableObjectStorage, pngOfSize } from "./memory.ts";
@@ -40,10 +41,11 @@ const BlankRasterizer = Layer.succeed(Rasterizer, {
 });
 
 /** The bindings of one Durable Object: its SQLite and alarm, and the bucket it shares. */
-export const workerHost = () => ({
+export const workerHost = (events?: Omit<WebhookEventsOptions, "alarm">) => ({
   storage: durableObjectStorage(),
   bucket: memoryBucket(),
   alarm: memoryAlarm(),
+  events,
 });
 
 type WorkerHost = ReturnType<typeof workerHost>;
@@ -62,9 +64,14 @@ const workerLayer = (host: WorkerHost) => {
     Layer.provideMerge(durableObjectDatabaseLayer(host.storage)),
   );
 
+  const events =
+    host.events === undefined
+      ? WebhookEvents.disabledLayer
+      : WebhookEvents.layer({ ...host.events, alarm: host.alarm }).pipe(Layer.provide(blobs));
+
   return ServiceLayer.pipe(
     Layer.provideMerge(BlankRasterizer),
-    Layer.provideMerge(Layer.merge(platform, blobs)),
+    Layer.provideMerge(Layer.mergeAll(platform, blobs, events)),
   );
 };
 

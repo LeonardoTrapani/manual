@@ -11,6 +11,7 @@ import {
   type Section,
 } from "./document.ts";
 import { AppError, forbidden, notFound, unprocessable } from "./errors.ts";
+import { purgePrincipalSubscriptions, recordEvent } from "./eventLog.ts";
 import {
   canonicalJson,
   newId,
@@ -224,6 +225,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         t,
       );
 
+      const pairedDeviceCount =
+        db.get<{ n: number }>(
+          "SELECT count(*) AS n FROM credentials WHERE kind = 'device' AND revoked_at IS NULL",
+        )?.n ?? 1;
+
+      recordEvent(db, t, {
+        name: "device.paired",
+        sessionId: Option.none(),
+        documentId: Option.none(),
+        data: { deviceId: id, pairedDeviceCount },
+      });
+
       return { deviceId: id, token };
     });
 
@@ -322,25 +335,29 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return [...staticCreds, ...oauthGrants];
   };
 
-  const revokeCredential = (id: string) => {
-    const t = now();
+  const revokeCredential = (id: string) =>
+    db.tx(() => {
+      const t = now();
 
-    const r = db.run(
-      "UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      t,
-      id,
-    );
+      const r = db.run(
+        "UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        t,
+        id,
+      );
 
-    if (Number(r.changes) > 0) return true;
+      const g =
+        Number(r.changes) > 0
+          ? { changes: 0 }
+          : db.run(
+              "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+              t,
+              id,
+            );
 
-    const g = db.run(
-      "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      t,
-      id,
-    );
+      purgePrincipalSubscriptions(db, id);
 
-    return Number(g.changes) > 0;
-  };
+      return Number(r.changes) > 0 || Number(g.changes) > 0;
+    });
 
   // ---------------------------------------------------------------- blobs
 
@@ -627,6 +644,23 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
       const wakeScheduled = scheduleWake(target.sessionId, true);
+
+      recordEvent(db, ts, {
+        name: "annotation.created",
+        sessionId: Option.some(target.sessionId),
+        documentId: Option.fromNullOr(target.documentId),
+        data: {
+          annotationId: id,
+          sessionId: target.sessionId,
+          deviceId,
+          kind: meta.kind,
+          documentId: target.documentId,
+          revision: target.revision,
+          sectionId: meta.target.sectionId ?? null,
+          pendingAnnotations: unreadCount(target.sessionId),
+        },
+      });
+
       const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
 
       return { prompt: promptView(row), replayed: false, wakeScheduled };
@@ -965,6 +999,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const publish = (input: {
     readonly sessionId?: string | undefined;
     readonly binding?: AgentBinding | undefined;
+    readonly actorId?: string;
     readonly title: unknown;
     readonly sections: unknown;
     readonly resolves: readonly string[];
@@ -1000,6 +1035,21 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       });
       applyResolves(session.id, input.resolves, id, 1);
 
+      recordEvent(db, t, {
+        name: "document.updated",
+        sessionId: Option.some(session.id),
+        documentId: Option.some(id),
+        data: {
+          documentId: id,
+          sessionId: session.id,
+          revision: 1,
+          sectionCount: source.sections.length,
+          resolvedCount: input.resolves.length,
+          merged: false,
+          updatedByCredentialId: input.actorId ?? input.binding?.agentId ?? null,
+        },
+      });
+
       return {
         sessionId: session.id,
         documentId: id,
@@ -1031,6 +1081,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const update = (input: {
     readonly documentId: string;
     readonly baseRevision: number;
+    readonly actorId?: string;
     readonly title: unknown;
     readonly sections: unknown;
     readonly resolves: readonly string[];
@@ -1063,6 +1114,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       }
 
       const revision = doc.latest_revision + 1;
+      const ts = now();
+
       insertRevision(doc.id, revision, next, {
         base: input.baseRevision,
         note: input.note,
@@ -1073,10 +1126,25 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",
         revision,
         next.title,
-        now(),
+        ts,
         doc.id,
       );
       applyResolves(doc.session_id, input.resolves, doc.id, revision);
+
+      recordEvent(db, ts, {
+        name: "document.updated",
+        sessionId: Option.some(doc.session_id),
+        documentId: Option.some(doc.id),
+        data: {
+          documentId: doc.id,
+          sessionId: doc.session_id,
+          revision,
+          sectionCount: next.sections.length,
+          resolvedCount: input.resolves.length,
+          merged,
+          updatedByCredentialId: input.actorId ?? null,
+        },
+      });
 
       return {
         status: "updated",

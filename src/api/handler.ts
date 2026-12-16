@@ -25,6 +25,7 @@ import { parseBody } from "../core/document.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { parseJson } from "../core/json.ts";
 import { Repository, type Store } from "../core/store.ts";
+import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
@@ -171,6 +172,7 @@ interface Services {
   readonly dispatcher: (typeof Dispatcher)["Service"];
   readonly mcp: (typeof McpEndpoint)["Service"];
   readonly inbox: (typeof Inbox)["Service"];
+  readonly events: (typeof WebhookEvents)["Service"];
   readonly rasterizer: (typeof Rasterizer)["Service"];
   readonly config: (typeof ManualConfig)["Service"];
 }
@@ -232,7 +234,10 @@ const createPrompt = (services: Services, request: Request, deviceId: string) =>
       page,
     });
 
-    if (!result.replayed) yield* services.inbox.changed;
+    if (!result.replayed) {
+      yield* services.inbox.changed;
+      yield* services.events.wake;
+    }
 
     if (result.wakeScheduled) yield* services.dispatcher.kick;
 
@@ -353,8 +358,10 @@ const makePairingGuard = Effect.gen(function* () {
 
 type PairingGuard = Effect.Success<typeof makePairingGuard>;
 
-const pair = (store: Store, guard: PairingGuard, request: Request) =>
+const pair = (services: Services, guard: PairingGuard, request: Request) =>
   Effect.gen(function* () {
+    const { store } = services;
+
     if (yield* guard.locked) {
       return yield* failWith(
         429,
@@ -384,6 +391,8 @@ const pair = (store: Store, guard: PairingGuard, request: Request) =>
         ),
       ),
     );
+
+    yield* services.events.wake;
 
     return yield* jsonResponse(
       { deviceId: paired.deviceId, token: paired.token, tokenType: "Bearer" },
@@ -633,6 +642,7 @@ export class ManualApi extends Context.Service<
       dispatcher: yield* Dispatcher,
       mcp: yield* McpEndpoint,
       inbox: yield* Inbox,
+      events: yield* WebhookEvents,
       rasterizer: yield* Rasterizer,
       config: yield* ManualConfig,
     };
@@ -647,8 +657,7 @@ export class ManualApi extends Context.Service<
         return jsonResponse({ ok: true, name: "manual", version: SERVER_VERSION });
       }
 
-      if (path === "/v1/pair" && request.method === "POST")
-        return pair(services.store, guard, request);
+      if (path === "/v1/pair" && request.method === "POST") return pair(services, guard, request);
 
       if (path === "/mcp") return mcp(services, request);
 

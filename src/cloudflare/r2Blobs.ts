@@ -89,12 +89,12 @@ export class R2Blobs extends Context.Service<
     const removeObjects = (ids: ReadonlyArray<string>) =>
       Effect.andThen(objects.remove(Arr.map(ids, keyOf)), forget(ids));
 
-    /** Makes sure an alarm will look for orphans, without moving one already set. */
+    /** Makes sure an alarm will look for orphans, without delaying an earlier alarm. */
     const armSweep = Effect.gen(function* () {
       const pending = yield* Effect.tryPromise({ try: () => alarm.getAlarm(), catch: alarmFailed });
-
-      if (Option.isSome(Option.fromNullOr(pending))) return;
       const at = (yield* Clock.currentTimeMillis) + Duration.toMillis(ORPHAN_AGE);
+
+      if (Option.exists(Option.fromNullOr(pending), (existing) => existing <= at)) return;
 
       yield* Effect.tryPromise({ try: () => alarm.setAlarm(at), catch: alarmFailed });
     });

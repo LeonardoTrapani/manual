@@ -12,6 +12,7 @@ import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { newId, newToken, sha256 } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
+import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
@@ -367,7 +368,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
     );
   });
 
-  it("migrates a v5 database to v6 while keeping existing mnl_agt_ tokens working", () => {
+  it("migrates a v5 database to v7 while keeping existing mnl_agt_ tokens working", () => {
     const { legacyToken, raw } = createV5Database();
 
     const platform = Layer.mergeAll(
@@ -379,6 +380,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
       Layer.succeed(ThreadWaker, NoHost),
       Layer.succeed(ThreadBinder, NoHost),
+      WebhookEvents.disabledLayer,
       Layer.succeed(Blobs, {
         stage: () => Effect.die("unused"),
         load: () => Effect.succeedNone,
@@ -397,7 +399,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
         "SELECT max(version) AS version FROM schema_version",
       );
 
-      assert.equal(Number(version?.version), 6);
+      assert.equal(Number(version?.version), 7);
 
       const rpcBody = yield* jsonText({
         jsonrpc: "2.0",

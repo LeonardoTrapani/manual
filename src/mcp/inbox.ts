@@ -90,8 +90,12 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
       attempt(() =>
         Option.fromUndefinedOr(
           db.get<SessionRow>(
-            `SELECT m.subscribed FROM mcp_sessions m JOIN credentials c ON c.id = m.agent_id
-             WHERE m.id = ? AND m.agent_id = ? AND c.revoked_at IS NULL`,
+            `SELECT m.subscribed FROM mcp_sessions m
+             WHERE m.id = ? AND m.agent_id = ?
+               AND (
+                 EXISTS (SELECT 1 FROM credentials c WHERE c.id = m.agent_id AND c.revoked_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM oauth_grants g WHERE g.id = m.agent_id AND g.revoked_at IS NULL)
+               )`,
             id,
             agentId,
           ),

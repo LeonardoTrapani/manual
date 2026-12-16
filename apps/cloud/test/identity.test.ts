@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { NodeServices } from "@effect/platform-node";
+import { NodeHttpServer, NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -11,23 +11,31 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   Config,
+  Context,
+  type Duration,
   Effect,
   Exit,
   Layer,
+  Match,
   Option,
   pipe,
   Predicate,
+  Queue,
   Ref,
   Schema,
   Scope,
   Stream,
 } from "effect";
 import * as Arr from "effect/Array";
+import { Base64 } from "effect/encoding";
 import {
   Cookies,
   FetchHttpClient,
   HttpClient,
   HttpClientRequest,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
   type HttpMethod,
 } from "effect/http";
 import { ChildProcess } from "effect/process";
@@ -35,9 +43,19 @@ import * as Rec from "effect/Record";
 import * as Str from "effect/String";
 import { randomBase64Url, sha256Base64Url } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
+import { pngOfSize } from "manual/test/fixtures/memory.ts";
+import { Webhook } from "standardwebhooks";
 
 import { parseToken } from "../src/spaceId.ts";
-import { call, decoded, operator } from "./fixtures/clients.ts";
+import {
+  call,
+  decoded,
+  operator,
+  pair,
+  Paired,
+  pairingCode,
+  sendNote,
+} from "./fixtures/clients.ts";
 import {
   createSoftwareAuthenticator,
   type SoftwareAuthenticator,
@@ -1317,6 +1335,379 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         );
 
         assert.equal(spoofedLogin.status, 401);
+      }),
+    ));
+});
+
+const EVENTS_ORIGIN = "https://oauth-hooks.receiver.example";
+
+const webhookSecret = (fill: number) => `whsec_${Base64.encode(new Uint8Array(32).fill(fill))}`;
+
+const VerificationChallenge = Schema.Struct({
+  type: Schema.Literal("verification"),
+  challenge: Schema.String,
+});
+
+const decodeVerificationChallenge = Schema.decodeOption(
+  Schema.fromJsonString(VerificationChallenge),
+);
+
+const SubscribeRpcEnvelope = Schema.Struct({
+  result: Schema.Struct({
+    id: Schema.String,
+    refreshBefore: Schema.String,
+    cursor: Schema.String,
+  }),
+});
+
+const DeliveredEventPayload = Schema.Struct({
+  eventId: Schema.String,
+  name: Schema.String,
+  data: Schema.Struct({
+    annotationId: Schema.String,
+  }),
+});
+
+const CredentialsEnvelope = Schema.Struct({
+  credentials: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      kind: Schema.String,
+      name: Schema.String,
+    }),
+  ),
+});
+
+interface ReceivedWebhook {
+  readonly path: string;
+  readonly body: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+const startWebhookReceiver = () =>
+  Effect.gen(function* () {
+    const received = yield* Queue.unbounded<ReceivedWebhook>();
+    const serverContext = yield* Layer.build(NodeHttpServer.layerTest);
+    const server = Context.get(serverContext, HttpServer.HttpServer);
+
+    const app = Effect.interruptible(
+      Effect.gen(function* () {
+        const req = yield* HttpServerRequest.HttpServerRequest;
+        const body = yield* Effect.orElseSucceed(req.text, () => "");
+        const entry: ReceivedWebhook = { path: req.url, body, headers: req.headers };
+
+        yield* Queue.offer(received, entry);
+
+        return yield* Option.match(decodeVerificationChallenge(body), {
+          onSome: ({ challenge }) =>
+            Effect.map(jsonText({ challenge }), (text) =>
+              HttpServerResponse.text(text, { status: 200, contentType: "application/json" }),
+            ),
+          onNone: () =>
+            Effect.succeed(
+              HttpServerResponse.text('{"ok":true}', {
+                status: 200,
+                contentType: "application/json",
+              }),
+            ),
+        }).pipe(Effect.orDie);
+      }),
+    );
+
+    yield* server.serve(app);
+
+    const port = Match.value(server.address).pipe(
+      Match.tag("InetAddressV4", (addr) => addr.port),
+      Match.tag("InetAddressV6", (addr) => addr.port),
+      Match.orElse(() => 0),
+    );
+
+    const next = (timeout: Duration.Input = "15 seconds") =>
+      Queue.take(received).pipe(Effect.timeoutOption(timeout));
+
+    const takeNext = (timeout: Duration.Input = "15 seconds") =>
+      Effect.map(next(timeout), Option.getOrThrow);
+
+    const expectQuiet = (timeout: Duration.Input) =>
+      Effect.map(next(timeout), (item) => {
+        assert.ok(Option.isNone(item), "expected no further webhook deliveries");
+      });
+
+    return { url: `http://127.0.0.1:${port}`, next, takeNext, expectQuiet };
+  });
+
+const subscribeWebhook = (url: string, accessToken: string, callbackPath: string, secret: string) =>
+  Effect.gen(function* () {
+    const body = yield* jsonText({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "annotation.created",
+        delivery: { mode: "webhook", url: `${EVENTS_ORIGIN}${callbackPath}`, secret },
+      },
+    });
+
+    const response = yield* HttpClient.execute(
+      HttpClientRequest.post(`${url}/mcp`).pipe(
+        HttpClientRequest.setHeader("authorization", `Bearer ${accessToken}`),
+        HttpClientRequest.setHeader("content-type", "application/json"),
+        HttpClientRequest.bodyText(body),
+      ),
+    );
+
+    const text = yield* response.text;
+
+    assert.equal(response.status, 200, text);
+    const parsed = yield* Schema.decodeEffect(Schema.fromJsonString(SubscribeRpcEnvelope))(text);
+
+    return parsed.result;
+  });
+
+const notesPageNote = (clientId: string) => ({
+  clientId,
+  kind: "page" as const,
+  target: { pageKey: `pk_${clientId}`, projectKey: "notes" },
+  page: { fileKind: "NOTE" as const, page: 0 },
+});
+
+const authorizeGrant = (url: string, jar: BrowserJar, clientId: string, redirectUri: string) =>
+  Effect.gen(function* () {
+    const pkce = makePkce();
+    const authUrl = new URL(`${url}/authorize`);
+
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", clientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("code_challenge", pkce.challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${url}/mcp`);
+
+    const cb = yield* approveConsentInBrowser(url, jar, authUrl);
+
+    const tokRes = yield* postTokenForm(
+      url,
+      new URLSearchParams({
+        grant_type: "authorization_code",
+        code: cb.searchParams.get("code") ?? "",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: pkce.verifier,
+        resource: `${url}/mcp`,
+      }),
+    );
+
+    assert.equal(tokRes.status, 200);
+
+    return yield* decodeAnswer(tokRes, TokenPayload);
+  });
+
+describe("OAuth grants and MCP webhook events on workerd", () => {
+  it("keeps an OAuth grant's event subscription across token rotation and stops deliveries on revoke, reuse, or operator revoke", () =>
+    runManual(
+      Effect.gen(function* () {
+        const receiver = yield* startWebhookReceiver();
+        const dir = yield* stateDirectory;
+
+        const url = yield* runningStack(dir, {
+          config: "test/fixtures/events.stack.ts",
+          env: {
+            MANUAL_EVENT_ORIGINS: EVENTS_ORIGIN,
+            TEST_RECEIVER_URL: receiver.url,
+          },
+        });
+
+        const invite = yield* issueInvite(url, "Events Owner");
+        const jar = yield* makeBrowserJar;
+        const authenticator = createSoftwareAuthenticator();
+
+        const created = yield* createWorkspaceInBrowser(
+          url,
+          jar,
+          authenticator,
+          invite.code,
+          "Events Space",
+        );
+
+        const code = yield* pairingCode(url, created.spaceId);
+        const paired = yield* Effect.flatMap(pair(url, code), (answer) => decoded(answer, Paired));
+        const deviceToken = paired.token;
+
+        // Grant 1: subscribe -> refresh token -> still owns same subscription & receives event -> /revoke stops it
+        const client1 = yield* registerClientDirect(
+          url,
+          ["http://127.0.0.1:44101/cb"],
+          "Events Client 1",
+        );
+
+        const grant1 = yield* authorizeGrant(
+          url,
+          jar,
+          client1.client_id,
+          "http://127.0.0.1:44101/cb",
+        );
+
+        const secret1 = webhookSecret(11);
+        const sub1 = yield* subscribeWebhook(url, grant1.access_token, "/grant1", secret1);
+        const challenge1 = yield* receiver.takeNext();
+
+        assert.equal(challenge1.path, "/grant1");
+
+        // Rotate access + refresh token for grant 1
+        const rotated1Res = yield* postTokenForm(
+          url,
+          new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: grant1.refresh_token ?? "",
+            client_id: client1.client_id,
+            resource: `${url}/mcp`,
+          }),
+        );
+
+        assert.equal(rotated1Res.status, 200);
+        const rotated1 = yield* decodeAnswer(rotated1Res, TokenPayload);
+
+        assert.notEqual(rotated1.access_token, grant1.access_token);
+
+        // Renewing with the rotated access token proves the principal is the stable grant ID
+        const renewed1 = yield* subscribeWebhook(url, rotated1.access_token, "/grant1", secret1);
+
+        assert.equal(
+          renewed1.id,
+          sub1.id,
+          "subscription principal must be the grant, not the token",
+        );
+
+        // Upload note -> grant 1 still receives the signed webhook after token rotation
+        yield* sendNote(url, deviceToken, {
+          meta: notesPageNote("oauth-evt-1"),
+          image: pngOfSize(64),
+        });
+
+        const delivered1 = yield* receiver.takeNext();
+
+        assert.equal(delivered1.path, "/grant1");
+        const verified1 = new Webhook(secret1).verify(delivered1.body, delivered1.headers);
+        const event1 = yield* Schema.decodeUnknownEffect(DeliveredEventPayload)(verified1);
+
+        assert.equal(event1.name, "annotation.created");
+
+        // Revoke grant 1 via POST /revoke -> future notes must NOT be delivered
+        const revoke1 = yield* HttpClient.execute(
+          HttpClientRequest.post(`${url}/revoke`).pipe(
+            HttpClientRequest.bodyUrlParams(
+              new URLSearchParams({
+                token: rotated1.access_token,
+                client_id: client1.client_id,
+              }),
+            ),
+          ),
+        );
+
+        assert.equal(revoke1.status, 200);
+        assert.equal((yield* pingMcp(url, rotated1.access_token)).status, 401);
+
+        yield* sendNote(url, deviceToken, {
+          meta: notesPageNote("oauth-evt-2"),
+          image: pngOfSize(64),
+        });
+        yield* receiver.expectQuiet("1500 millis");
+
+        // Grant 2: subscribe -> refresh token -> replay old refresh token (reuse detection) -> purged
+        const client2 = yield* registerClientDirect(
+          url,
+          ["http://127.0.0.1:44102/cb"],
+          "Events Client 2",
+        );
+
+        const grant2 = yield* authorizeGrant(
+          url,
+          jar,
+          client2.client_id,
+          "http://127.0.0.1:44102/cb",
+        );
+
+        const secret2 = webhookSecret(22);
+
+        yield* subscribeWebhook(url, grant2.access_token, "/grant2", secret2);
+        assert.equal((yield* receiver.takeNext()).path, "/grant2");
+
+        const rotated2Res = yield* postTokenForm(
+          url,
+          new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: grant2.refresh_token ?? "",
+            client_id: client2.client_id,
+            resource: `${url}/mcp`,
+          }),
+        );
+
+        assert.equal(rotated2Res.status, 200);
+        const rotated2 = yield* decodeAnswer(rotated2Res, TokenPayload);
+
+        // Replay old refresh token -> triggers reuse detection and revokes grant + purges subscription
+        const reuse2Res = yield* postTokenForm(
+          url,
+          new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: grant2.refresh_token ?? "",
+            client_id: client2.client_id,
+            resource: `${url}/mcp`,
+          }),
+        );
+
+        assert.equal(reuse2Res.status, 400);
+        assert.equal((yield* pingMcp(url, rotated2.access_token)).status, 401);
+
+        yield* sendNote(url, deviceToken, {
+          meta: notesPageNote("oauth-evt-3"),
+          image: pngOfSize(64),
+        });
+        yield* receiver.expectQuiet("1500 millis");
+
+        // Grant 3: subscribe -> revoked by operator DELETE /credentials/:grantId -> purged
+        const client3 = yield* registerClientDirect(
+          url,
+          ["http://127.0.0.1:44103/cb"],
+          "Events Client 3",
+        );
+
+        const grant3 = yield* authorizeGrant(
+          url,
+          jar,
+          client3.client_id,
+          "http://127.0.0.1:44103/cb",
+        );
+
+        const secret3 = webhookSecret(33);
+
+        yield* subscribeWebhook(url, grant3.access_token, "/grant3", secret3);
+        assert.equal((yield* receiver.takeNext()).path, "/grant3");
+
+        const credsRes = yield* operator(url, "GET", `/spaces/${created.spaceId}/credentials`);
+        const { credentials } = yield* decoded(credsRes, CredentialsEnvelope);
+
+        const grant3Cred = Option.getOrThrow(
+          Arr.findFirst(
+            credentials,
+            (cred) => cred.kind === "oauth" && cred.name === "Events Client 3",
+          ),
+        );
+
+        const opRevoke = yield* operator(
+          url,
+          "DELETE",
+          `/spaces/${created.spaceId}/credentials/${grant3Cred.id}`,
+        );
+
+        assert.equal(opRevoke.status, 204);
+        assert.equal((yield* pingMcp(url, grant3.access_token)).status, 401);
+
+        yield* sendNote(url, deviceToken, {
+          meta: notesPageNote("oauth-evt-4"),
+          image: pngOfSize(64),
+        });
+        yield* receiver.expectQuiet("1500 millis");
       }),
     ));
 });

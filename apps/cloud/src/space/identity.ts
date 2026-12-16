@@ -6,6 +6,7 @@ import * as Arr from "effect/Array";
 import { Mac } from "effect/crypto";
 import type { Db, SqlNull } from "manual/src/core/db.ts";
 import { AppError } from "manual/src/core/errors.ts";
+import { purgePrincipalSubscriptions } from "manual/src/core/eventLog.ts";
 import { newId, newToken, randomBase64Url, sha256 } from "manual/src/core/ids.ts";
 
 import {
@@ -457,24 +458,31 @@ export const revokeBrowserSession = (db: Db, now: number, sessionSecret: string)
   );
 };
 
-export const revokeGrantBySession = (
-  db: Db,
-  now: number,
-  sessionSecret: string,
-  grantId: string,
-): boolean => {
-  if (!isSessionActive(db, now, sessionSecret)) {
-    throw new AppError({ status: 401, code: "unauthorized", message: "Sign in required" });
-  }
-
-  const res = db.run(
+const revokeGrantAndSubscriptions = (db: Db, now: number, grantId: string): boolean => {
+  const updated = db.run(
     "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
     now,
     grantId,
   );
 
-  return Number(res.changes) > 0;
+  purgePrincipalSubscriptions(db, grantId);
+
+  return Number(updated.changes) > 0;
 };
+
+export const revokeGrantBySession = (
+  db: Db,
+  now: number,
+  sessionSecret: string,
+  grantId: string,
+): boolean =>
+  db.tx(() => {
+    if (!isSessionActive(db, now, sessionSecret)) {
+      throw new AppError({ status: 401, code: "unauthorized", message: "Sign in required" });
+    }
+
+    return revokeGrantAndSubscriptions(db, now, grantId);
+  });
 
 /** Issues a single-use 60-second OAuth authorization code after verifying the browser session. */
 export const issueOAuthCode = (
@@ -570,11 +578,7 @@ export const exchangeOAuthCode = (
 
     if (row.used_at !== null) {
       if (row.grant_id !== null) {
-        db.run(
-          "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-          now,
-          row.grant_id,
-        );
+        revokeGrantAndSubscriptions(db, now, row.grant_id);
       }
 
       return {
@@ -712,11 +716,7 @@ export const exchangeOAuthRefresh = (
     }
 
     if (row.rotated_at !== null) {
-      db.run(
-        "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-        now,
-        row.grant_id,
-      );
+      revokeGrantAndSubscriptions(db, now, row.grant_id);
 
       return {
         kind: "revoked_and_failed",
@@ -793,11 +793,5 @@ export const revokeOAuthToken = (
 
     if (Option.exists(input.clientId, (cid) => cid !== match.client_id)) return false;
 
-    const updated = db.run(
-      "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      now,
-      match.grant_id,
-    );
-
-    return Number(updated.changes) > 0;
+    return revokeGrantAndSubscriptions(db, now, match.grant_id);
   });

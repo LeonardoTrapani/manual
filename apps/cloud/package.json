@@ -25,6 +25,7 @@
     "@effect/tsgo": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "@types/node": "catalog:",
+    "standardwebhooks": "catalog:",
     "tsrs": "catalog:"
   },
   "engines": {
