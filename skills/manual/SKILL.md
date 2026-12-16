@@ -5,8 +5,8 @@ description: "Set up Manual, publish documents to a Supernote tablet, and read t
 
 # Manual: documents on a Supernote, handwritten notes back
 
-Manual shows your answer on a Supernote tablet as a document they can write on
-(a plan PDF, or a note for one section), and relays their handwriting back to
+Manual shows your answer on a Supernote tablet as a document the user can write
+on (a plan PDF, or a note for one section), and relays their handwriting back to
 you. You use it only through the MCP tools of the `manual` server.
 
 ## When this skill applies

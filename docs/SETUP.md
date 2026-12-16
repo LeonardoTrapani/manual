@@ -385,8 +385,10 @@ That is the whole loop.
 - **Start from a blank page.** Draw in a notebook, tap **Send** and choose a project. On your own notebooks Manual
   asks where the page should go each time, because pages can move.
 - **Offline.** Unsent reviews and pages wait in **Outbox** and are retried while Manual is open. Tap **Retry now** to
-  send them at once. Do not send a page again: that makes a second note.
-- **Status.** **Outbox** lists what you sent: **Delivered**, **Seen by agent**, then **Resolved in v2**.
+  send them at once. If a newer version of the plan has arrived, Manual asks you to confirm the review first. Do not
+  send a page again: that makes a second note.
+- **Status.** In **Outbox**, a plan review shows **Sent**, then **Read by agent**; **Plans** tells you when your agent
+  has answered it. A page or selection shows **Delivered**, **Seen by agent**, then **Resolved in v2**.
 - **Handwriting only edits documents.** The skill tells the agent not to run commands or change project
   files because of a drawing. Ask for those in typed text.
 - **Keep the Mac awake** with `pnpm start` running. After a restart, start it again; the Tailscale
@@ -411,7 +413,7 @@ That is the whole loop.
 | Plans is empty                                 | Tap **Refresh**. Then ask the agent to run `manual_list` and check that the document was published.                                                             |
 | Claude Code has no Manual tools                | Start it in `~/manual-demo` with the server running. `claude mcp list` there should show `manual` connected.                                                    |
 | Agent says there are no unread notes           | Reading marks notes as seen. Ask it to use `manual_annotations` with status `unresolved`.                                                                       |
-| **Delivered** but nothing happens              | Expected without MCP Events or T3: ask your agent to read Manual.                                                                                               |
+| **Sent** or **Delivered**, but nothing happens | Expected without MCP Events or T3: ask your agent to read Manual.                                                                                               |
 | Outbox item is **blocked** after pairing again | Old items never move to a new pairing. Tap **Remove from outbox** and send from the original page.                                                              |
 
 ## Stop or remove

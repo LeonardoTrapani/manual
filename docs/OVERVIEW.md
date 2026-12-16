@@ -292,7 +292,7 @@ Nothing wakes the client, so you do: "read my notes on Manual and answer there".
 
 The session lives in Manual, not in the client: any later conversation, or another client, can pick
 it up. On the Nomad such a note shows **Delivered** once it waits for a client, and **Seen by agent**
-once read.
+once read. A plan review shows **Sent**, then **Read by agent**.
 To start from the computer, call `manual_publish` with `projectKey` alone.
 
 ## VPS (Docker)
