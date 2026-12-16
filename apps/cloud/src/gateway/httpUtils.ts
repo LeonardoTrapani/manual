@@ -14,7 +14,7 @@ import type { PublicOriginInfo } from "../config.ts";
 const MAX_FORM_BYTES = 32 * 1024;
 
 /** Covers the longest valid `/authorize?...` (1024 client_id + 512 redirect_uri + 512 state + PKCE + resource, even worst-case percent-encoded). */
-const RETURN_TO = /^\/authorize\?[^\r\n\\]{1,8192}$/u;
+const RETURN_TO = /^\/authorize\?[^\r\n\\#]{1,8192}$/u;
 
 const utf8 = (value: string) => new TextEncoder().encode(value);
 

@@ -41,7 +41,11 @@ import { FileLinkRouter } from "manual/src/files/links.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
-import { SetupEnvironment } from "manual/src/onboarding/mcp.ts";
+import {
+  SetupEnvironment,
+  tabletReachableOrigin,
+  tabletReachableUrl,
+} from "manual/src/onboarding/mcp.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
@@ -149,9 +153,12 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
     SetupEnvironment.layer({
       workspaceName: Option.some(settings.label),
-      pluginUrl: ports.pluginUrl ?? Option.none(),
+      pluginUrl: Option.flatMap(ports.pluginUrl ?? Option.none(), tabletReachableUrl),
       tabletOrigin: (requestOrigin) =>
-        Option.orElse(ports.publicOrigin ?? Option.none(), () => Option.some(requestOrigin)),
+        Option.flatMap(
+          Option.orElse(ports.publicOrigin ?? Option.none(), () => Option.some(requestOrigin)),
+          tabletReachableOrigin,
+        ),
       formatPairingCode: (code) => routedPairingCode(code, id),
     }),
     remoteRasterizerLayer(ports.render),

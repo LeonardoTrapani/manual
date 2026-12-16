@@ -12,11 +12,13 @@ import { sha256 } from "manual/src/core/ids.ts";
 
 import { GatewayConfig, LOOPBACK_HOSTS, type PublicOriginInfo } from "../config.ts";
 import {
+  canonicalAuthorizeReturnTo,
   decodeClientId,
   OAUTH_SCOPE,
   registerDynamicClient,
   validateAuthorizeParams,
   type OAuthFailure,
+  type ValidatedAuthorizeRequest,
 } from "../oauth/client.ts";
 import type {
   ExchangeCodeInput,
@@ -86,6 +88,30 @@ interface ActiveSession {
 
 const optionalParam = (params: URLSearchParams, name: string): Option.Option<string> =>
   Option.filter(Option.fromNullOr(params.get(name)), (value) => value.length > 0);
+
+const authorizeReturnTo = (req: ValidatedAuthorizeRequest) =>
+  canonicalAuthorizeReturnTo({
+    clientId: req.client.clientId,
+    redirectUri: req.redirectUri,
+    codeChallenge: req.codeChallenge,
+    scope: req.scope,
+    resource: req.resource,
+    state: req.state,
+  });
+
+/** Accepts only a canonical same-origin `/authorize?...` whose OAuth parameters validate in full. */
+const validateReturnTo = (
+  raw: Option.Option<string>,
+  expectedResource: string,
+): Option.Option<string> =>
+  Option.flatMap(sanitizeReturnTo(raw), (value) => {
+    const params = new URLSearchParams(Str.slice("/authorize?".length)(value));
+    const validated = validateAuthorizeParams(params, expectedResource);
+
+    return Result.isSuccess(validated)
+      ? Option.some(authorizeReturnTo(validated.success))
+      : Option.none();
+  });
 
 const readHeaderCsrf = (request: Request) => request.headers.get("x-csrf-token") ?? "";
 
@@ -297,19 +323,7 @@ export class OAuth extends Context.Service<
       const req = validated.success;
 
       if (Option.isNone(session)) {
-        const canonical = new URLSearchParams({
-          response_type: "code",
-          client_id: req.client.clientId,
-          redirect_uri: req.redirectUri,
-          code_challenge: req.codeChallenge,
-          code_challenge_method: "S256",
-          scope: req.scope,
-          resource: req.resource,
-        });
-
-        if (Option.isSome(req.state)) canonical.set("state", req.state.value);
-
-        const returnTo = `/authorize?${canonical.toString()}`;
+        const returnTo = authorizeReturnTo(req);
 
         return redirectResponse(
           `/signin?returnTo=${encodeURIComponent(returnTo)}`,
@@ -543,7 +557,7 @@ export class OAuth extends Context.Service<
 
       yield* verifyCsrf(request, info, form.get("csrf") ?? "");
 
-      const returnTo = sanitizeReturnTo(Option.fromNullOr(form.get("returnTo")));
+      const returnTo = validateReturnTo(Option.fromNullOr(form.get("returnTo")), info.resourceUrl);
       const csrf = ensureCsrf(request, info);
       const challengeId = form.get("challengeId") ?? "";
       const credentialJson = form.get("credential") ?? "";
@@ -646,7 +660,7 @@ export class OAuth extends Context.Service<
 
       yield* verifyCsrf(request, info, form.get("csrf") ?? "");
 
-      const returnTo = sanitizeReturnTo(Option.fromNullOr(form.get("returnTo")));
+      const returnTo = validateReturnTo(Option.fromNullOr(form.get("returnTo")), info.resourceUrl);
       const csrf = ensureCsrf(request, info);
       const inviteCode = Str.trim(form.get("invite") ?? "");
       const challengeId = form.get("challengeId") ?? "";
@@ -753,7 +767,7 @@ export class OAuth extends Context.Service<
 
       yield* verifyCsrf(request, info, form.get("csrf") ?? "");
 
-      const returnTo = sanitizeReturnTo(Option.fromNullOr(form.get("returnTo")));
+      const returnTo = validateReturnTo(Option.fromNullOr(form.get("returnTo")), info.resourceUrl);
       const csrf = ensureCsrf(request, info);
       const rawKey = Str.trim(form.get("recoveryKey") ?? "");
       const challengeId = form.get("challengeId") ?? "";
@@ -935,7 +949,14 @@ export class OAuth extends Context.Service<
           .pipe(Effect.catchIf(isSpaceMissing, () => Effect.void));
       }
 
-      return redirectResponse("/signin", [clearCookie(sessionCookieName(info), info)]);
+      const returnTo = validateReturnTo(Option.fromNullOr(form.get("returnTo")), info.resourceUrl);
+
+      const location = Option.match(returnTo, {
+        onNone: () => "/signin",
+        onSome: (target) => `/signin?returnTo=${encodeURIComponent(target)}`,
+      });
+
+      return redirectResponse(location, [clearCookie(sessionCookieName(info), info)]);
     });
 
     const revokeGrant = Effect.fn("OAuth.revokeGrant")(function* (
@@ -968,7 +989,12 @@ export class OAuth extends Context.Service<
       info: PublicOriginInfo,
     ): Option.Option<Effect.Effect<Response, AppError>> => {
       const url = new URL(request.url);
-      const returnTo = sanitizeReturnTo(Option.fromNullOr(url.searchParams.get("returnTo")));
+
+      const returnTo = validateReturnTo(
+        Option.fromNullOr(url.searchParams.get("returnTo")),
+        info.resourceUrl,
+      );
+
       const key = `${method} ${pathname}`;
 
       switch (key) {

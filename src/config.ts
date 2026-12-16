@@ -5,6 +5,7 @@ import { Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import type { ServiceConfig } from "./core/config.ts";
+import { tabletReachableUrl } from "./onboarding/mcp.ts";
 import { ProjectKey } from "./protocol/device.ts";
 
 const ProjectEntry = Schema.Struct({
@@ -31,8 +32,8 @@ const NoHost = Schema.Struct({ kind: Schema.Literal("none") });
 
 /** Where `manual_setup` sends people for Manual.snplg. */
 const PluginUrl = Schema.String.check(
-  Schema.makeFilter((raw: string) => URL.parse(raw)?.protocol === "https:", {
-    message: "pluginUrl must be an https:// URL",
+  Schema.makeFilter((raw: string) => Option.isSome(tabletReachableUrl(raw)), {
+    message: "pluginUrl must be an https:// URL on a non-local host",
   }),
 );
 

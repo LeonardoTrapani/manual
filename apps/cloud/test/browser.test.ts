@@ -1044,4 +1044,339 @@ describe("Real Chromium walkthrough against workerd", () => {
         `unexpected browser console errors: ${Arr.join(consoleErrors, " | ")}`,
       );
     }).pipe(Effect.scoped, Effect.provide(platform), Effect.runPromise));
+
+  it("continues an OAuth authorize request across workspace switch via invite creation, sign-in, and recovery in Chromium", () =>
+    Effect.gen(function* () {
+      const dir = yield* stateDirectory;
+      const url = yield* runningStack(dir);
+      const loopbackCb = yield* startHttpCallback();
+
+      const inviteA = yield* Effect.flatMap(
+        operator(url, "POST", "/invites", { label: "Switch Alpha" }),
+        (res) => decoded(res, InviteCreated),
+      );
+
+      const inviteB = yield* Effect.flatMap(
+        operator(url, "POST", "/invites", { label: "Switch Beta" }),
+        (res) => decoded(res, InviteCreated),
+      );
+
+      const client = yield* registerClient(url, ["http://127.0.0.1:1/cb"], "Switch Chromium Agent");
+
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+
+      const context = yield* Effect.acquireRelease(
+        Effect.promise(() => browser.newContext()),
+        (ctx) => Effect.promise(() => ctx.close()),
+      );
+
+      yield* Effect.promise(() => context.addInitScript(browserSoftwareAuthenticatorInitScript()));
+
+      const page = yield* Effect.promise(() => context.newPage());
+      const consoleErrors: Array<string> = [];
+
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      // Create Workspace A first
+      yield* Effect.promise(() => page.goto(`${url}/create`));
+      yield* Effect.promise(() => page.fill("#invite-code", inviteA.invite.code));
+      yield* Effect.promise(() => page.fill("#workspace-label", "Alpha Workspace"));
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-create-btn"),
+        ]),
+      );
+
+      const spaceA = Str.trim(
+        (yield* Effect.promise(() => page.locator("#workspace-id").textContent())) ?? "",
+      );
+
+      yield* Effect.promise(() => page.check("#recovery-saved-checkbox"));
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#continue-btn")]),
+      );
+
+      // 1. Switch from consent (Workspace A) -> create Workspace B with invite -> approve -> code for B
+      const pkceCreate = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: client.client_id,
+            redirectUri: loopbackCb.url,
+            challenge: pkceCreate.challenge,
+            state: "chromium-switch-create",
+          }),
+        ),
+      );
+
+      const consentA = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      assert.equal(consentA, `Alpha Workspace (${spaceA})`);
+
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#signout-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/signin");
+      assert.ok(
+        Str.startsWith("/authorize?")(new URL(page.url()).searchParams.get("returnTo") ?? ""),
+      );
+
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#link-create")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/create");
+
+      yield* Effect.promise(() => page.fill("#invite-code", inviteB.invite.code));
+      yield* Effect.promise(() => page.fill("#workspace-label", "Beta Workspace"));
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-create-btn"),
+        ]),
+      );
+
+      const spaceB = Str.trim(
+        (yield* Effect.promise(() => page.locator("#workspace-id").textContent())) ?? "",
+      );
+
+      const recoveryKeyB =
+        (yield* Effect.promise(() => page.locator("#recovery-key").textContent())) ?? "";
+
+      yield* Effect.promise(() => page.check("#recovery-saved-checkbox"));
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#continue-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/authorize");
+
+      const consentBWorkspace = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      const consentBClient = yield* Effect.promise(() =>
+        page.locator("#consent-client-name").textContent(),
+      );
+
+      assert.equal(consentBWorkspace, `Beta Workspace (${spaceB})`);
+      assert.equal(consentBClient, "Switch Chromium Agent");
+
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const createHit = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.equal(createHit.url.searchParams.get("iss"), url);
+      assert.equal(createHit.url.searchParams.get("state"), "chromium-switch-create");
+      const createCode = createHit.url.searchParams.get("code") ?? "";
+
+      assert.ok(Str.endsWith(`.${spaceB}`)(createCode));
+
+      const createTokens = yield* exchangeCode(url, {
+        code: createCode,
+        clientId: client.client_id,
+        redirectUri: loopbackCb.url,
+        verifier: pkceCreate.verifier,
+      });
+
+      const createMcpStatus = yield* pingMcp(url, createTokens.access_token);
+
+      assert.equal(createMcpStatus, 200);
+
+      // 2. Switch from consent (Workspace B) -> sign in to Workspace A -> approve -> code for A
+      const pkceSignIn = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: client.client_id,
+            redirectUri: loopbackCb.url,
+            challenge: pkceSignIn.challenge,
+            state: "chromium-switch-signin",
+          }),
+        ),
+      );
+
+      const consentBeforeSignIn = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      assert.equal(consentBeforeSignIn, `Beta Workspace (${spaceB})`);
+
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#signout-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/signin");
+      assert.ok(
+        Str.startsWith("/authorize?")(new URL(page.url()).searchParams.get("returnTo") ?? ""),
+      );
+
+      // Pick Workspace A's passkey in the test software authenticator (newest-first lookup).
+      const spaceAB64u = Buffer.from(spaceA, "utf8").toString("base64url");
+
+      const StoredCreds = Schema.Array(
+        Schema.StructWithRest(Schema.Struct({ userHandle: Schema.String }), [
+          Schema.Record(Schema.String, Schema.Json),
+        ]),
+      );
+
+      const rawCredsValue = yield* Effect.promise(() =>
+        page.evaluate('window.localStorage.getItem("__manual_sw_authenticator_creds__")'),
+      );
+
+      const rawCreds = yield* Schema.decodeUnknownEffect(Schema.NullOr(Schema.String))(
+        rawCredsValue,
+      );
+
+      const decodedCreds = yield* Schema.decodeEffect(Schema.fromJsonString(StoredCreds))(
+        rawCreds ?? "[]",
+      );
+
+      const reordered = [
+        ...Arr.filter(decodedCreds, (item) => item.userHandle !== spaceAB64u),
+        ...Arr.filter(decodedCreds, (item) => item.userHandle === spaceAB64u),
+      ];
+
+      const encodedCreds = yield* jsonText(reordered);
+      const encodedLiteral = yield* jsonText(encodedCreds);
+
+      yield* Effect.promise(() =>
+        page.evaluate(
+          `window.localStorage.setItem("__manual_sw_authenticator_creds__", ${encodedLiteral})`,
+        ),
+      );
+
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-signin-btn"),
+        ]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/authorize");
+
+      const consentAWorkspace = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      const consentAClient = yield* Effect.promise(() =>
+        page.locator("#consent-client-name").textContent(),
+      );
+
+      assert.equal(consentAWorkspace, `Alpha Workspace (${spaceA})`);
+      assert.equal(consentAClient, "Switch Chromium Agent");
+
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const signInHit = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.equal(signInHit.url.searchParams.get("iss"), url);
+      assert.equal(signInHit.url.searchParams.get("state"), "chromium-switch-signin");
+      const signInCode = signInHit.url.searchParams.get("code") ?? "";
+
+      assert.ok(Str.endsWith(`.${spaceA}`)(signInCode));
+
+      const signInTokens = yield* exchangeCode(url, {
+        code: signInCode,
+        clientId: client.client_id,
+        redirectUri: loopbackCb.url,
+        verifier: pkceSignIn.verifier,
+      });
+
+      const signInMcpStatus = yield* pingMcp(url, signInTokens.access_token);
+
+      assert.equal(signInMcpStatus, 200);
+
+      // 3. Switch from consent (Workspace A) -> recover Workspace B -> approve -> code for B
+      const pkceRecover = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: client.client_id,
+            redirectUri: loopbackCb.url,
+            challenge: pkceRecover.challenge,
+            state: "chromium-switch-recover",
+          }),
+        ),
+      );
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#signout-btn")]),
+      );
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#link-recover")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/recover");
+
+      yield* Effect.promise(() => page.fill("#recovery-key-input", recoveryKeyB));
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-recover-btn"),
+        ]),
+      );
+      yield* Effect.promise(() => page.check("#recovery-saved-checkbox"));
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#continue-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/authorize");
+
+      const consentRecoverWorkspace = yield* Effect.promise(() =>
+        page.locator("#consent-workspace").textContent(),
+      );
+
+      const consentRecoverClient = yield* Effect.promise(() =>
+        page.locator("#consent-client-name").textContent(),
+      );
+
+      assert.equal(consentRecoverWorkspace, `Beta Workspace (${spaceB})`);
+      assert.equal(consentRecoverClient, "Switch Chromium Agent");
+
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const recoverHit = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.equal(recoverHit.url.searchParams.get("iss"), url);
+      assert.equal(recoverHit.url.searchParams.get("state"), "chromium-switch-recover");
+      const recoverCode = recoverHit.url.searchParams.get("code") ?? "";
+
+      assert.ok(Str.endsWith(`.${spaceB}`)(recoverCode));
+
+      const recoverTokens = yield* exchangeCode(url, {
+        code: recoverCode,
+        clientId: client.client_id,
+        redirectUri: loopbackCb.url,
+        verifier: pkceRecover.verifier,
+      });
+
+      const recoverMcpStatus = yield* pingMcp(url, recoverTokens.access_token);
+
+      assert.equal(recoverMcpStatus, 200);
+
+      assert.deepEqual(
+        consoleErrors,
+        [],
+        `unexpected browser console errors: ${Arr.join(consoleErrors, " | ")}`,
+      );
+    }).pipe(Effect.scoped, Effect.provide(platform), Effect.runPromise));
 });
