@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { DateTime, Effect, FileSystem, Path, Schema, type Scope } from "effect";
+import { DateTime, Effect, FileSystem, Option, Path, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import type { HttpClient } from "effect/http";
 import type { ChildProcessSpawner } from "effect/process";
@@ -528,7 +528,14 @@ export const runSimulationStory = (
 
     netA.setOffline(false);
     yield* tablet1.tap(/^Outbox/u);
-    yield* tablet1.waitForText("Retry now");
+    yield* tablet1.waitFor(
+      () => {
+        const retryBtn = tablet1.ui.findPressable("Retry now");
+
+        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+      },
+      { label: "Retry now button enabled" },
+    );
     yield* tablet1.tap("Retry now");
     yield* tablet1.waitForText("No pending sends");
 
@@ -886,7 +893,14 @@ export const runSimulationStory = (
     yield* tablet1.waitForText("Outbox (1)");
 
     yield* tablet1.tap(/^Outbox/u);
-    yield* tablet1.waitForText("Retry now");
+    yield* tablet1.waitFor(
+      () => {
+        const retryBtn = tablet1.ui.findPressable("Retry now");
+
+        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+      },
+      { label: "Retry now button enabled" },
+    );
     yield* tablet1.tap("Retry now");
 
     yield* tablet1.waitFor(
@@ -894,7 +908,14 @@ export const runSimulationStory = (
       { label: "drop_after_commit fault hit" },
     );
 
-    yield* tablet1.waitForText("Retry now");
+    yield* tablet1.waitFor(
+      () => {
+        const retryBtn = tablet1.ui.findPressable("Retry now");
+
+        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+      },
+      { label: "Retry now re-enabled after drop_after_commit" },
+    );
     yield* tablet1.tap("Retry now");
     yield* tablet1.waitForText("No pending sends");
 

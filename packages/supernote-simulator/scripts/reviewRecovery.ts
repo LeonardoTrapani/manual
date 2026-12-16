@@ -5,7 +5,7 @@
  * agent has not read in full must say so.
  */
 
-import { Effect, type FileSystem, type Path } from "effect";
+import { Effect, type FileSystem, Option, type Path } from "effect";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 import type { HttpClient } from "effect/http";
@@ -147,7 +147,14 @@ export const runInterruptedReview = (params: {
       "After process kill and cold start, plugin restores persisted Outbox (1) badge from disk",
     );
     yield* device.tap(/^Outbox/u);
-    yield* device.waitForText("Retry now");
+    yield* device.waitFor(
+      () => {
+        const retryBtn = device.ui.findPressable("Retry now");
+
+        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+      },
+      { label: "Retry now button enabled" },
+    );
     yield* evidence.ui(
       device,
       "outbox",
@@ -161,7 +168,14 @@ export const runInterruptedReview = (params: {
       { label: "submit committed and its answer lost", timeoutMs: 60_000 },
     );
 
-    yield* device.waitForText("Retry now");
+    yield* device.waitFor(
+      () => {
+        const retryBtn = device.ui.findPressable("Retry now");
+
+        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+      },
+      { label: "Retry now re-enabled after drop_after_commit" },
+    );
     yield* evidence.ui(
       device,
       "retry",
