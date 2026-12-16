@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Order, Queue, Result, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Order, Queue, Result, Schema, type Scope } from "effect";
 import * as Rec from "effect/Record";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
@@ -41,6 +42,13 @@ const MARKED = [1, 5, 10];
 const ONE = { concurrency: 1 } as const;
 
 const Published = Schema.Struct({ documentId: Schema.String, revision: Schema.Int });
+
+const Updated = Schema.Struct({
+  status: Schema.Literal("updated"),
+  documentId: Schema.String,
+  revision: Schema.Int,
+  merged: Schema.Boolean,
+});
 
 const Sent = Schema.Struct({
   prompt: Schema.Struct({ id: Schema.String, sessionId: Schema.String }),
@@ -860,4 +868,365 @@ describe("a whole-plan review", () => {
         assert.deepEqual(none.reviews, []);
       }),
     ));
+
+  it("is idempotent on identical manual_update replay and refuses re-resolving a review in another revision", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan();
+        const { review } = yield* reviewed(file, "review-replay-update", [1, 5]);
+
+        yield* notes();
+
+        const revisedSections = Arr.map(LONG_PLAN.sections, (section, index) =>
+          index === 1 ? { ...section, body: `${section.body}\n\nUpdated from review.` } : section,
+        );
+
+        const updateArgs = {
+          documentId: file.documentId,
+          baseRevision: 1,
+          sections: revisedSections,
+          resolves: [review.id],
+          note: "Address review",
+        };
+
+        const first = yield* called("manual_update", updateArgs, Updated);
+
+        assert.deepEqual([first.revision, first.merged], [2, false]);
+
+        const replayed = yield* called("manual_update", updateArgs, Updated);
+
+        assert.deepEqual([replayed.revision, replayed.merged], [2, false]);
+
+        const afterReplay = yield* Effect.flatMap(tablet().get(review.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(afterReplay.review.resolvedRevision, 2);
+
+        const docAfterReplay = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${file.documentId}`),
+        );
+
+        assert.equal(docAfterReplay.body.document.revisions.length, 2);
+
+        const differentFromBase2 = yield* called(
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 2,
+            sections: Arr.map(revisedSections, (section, index) =>
+              index === 5 ? { ...section, body: `${section.body}\n\nAnother edit.` } : section,
+            ),
+            resolves: [review.id],
+            note: "Second revision trying to re-resolve",
+          },
+          ToolError,
+        );
+
+        assert.equal(differentFromBase2.error, "review_already_resolved");
+
+        const differentFromBase1 = yield* called(
+          "manual_update",
+          {
+            ...updateArgs,
+            note: "Different note",
+          },
+          ToolError,
+        );
+
+        assert.equal(differentFromBase1.error, "review_already_resolved");
+
+        const afterRefusal = yield* Effect.flatMap(tablet().get(review.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(afterRefusal.review.resolvedRevision, 2);
+
+        const docAfterRefusal = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${file.documentId}`),
+        );
+
+        assert.equal(docAfterRefusal.body.document.revisions.length, 2);
+      }),
+    ));
+
+  it("refuses resolving a review while updating or publishing another document in the same session", () =>
+    run(
+      Effect.gen(function* () {
+        const fileA = yield* launchPlan();
+
+        const docB = yield* called(
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Second document",
+            sections: [{ id: "intro", title: "Intro", body: "Body of B." }],
+          },
+          Published,
+        );
+
+        const { review: reviewA } = yield* reviewed(fileA, "review-cross-doc", [1, 5]);
+
+        yield* notes();
+
+        const wrongDocUpdate = yield* called(
+          "manual_update",
+          {
+            documentId: docB.documentId,
+            baseRevision: 1,
+            sections: [{ id: "intro", title: "Intro", body: "Updated B." }],
+            resolves: [reviewA.id],
+          },
+          ToolError,
+        );
+
+        assert.equal(wrongDocUpdate.error, "invalid_resolves");
+
+        const wrongDocPublish = yield* called(
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Third document",
+            sections: [{ id: "only", title: "Only", body: "Body of C." }],
+            resolves: [reviewA.id],
+          },
+          ToolError,
+        );
+
+        assert.equal(wrongDocPublish.error, "invalid_resolves");
+
+        const docBAfter = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${docB.documentId}`),
+        );
+
+        assert.equal(docBAfter.body.document.revisions.length, 1);
+
+        const reviewStillOpen = yield* Effect.flatMap(tablet().get(reviewA.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(reviewStillOpen.review.resolvedRevision, null);
+
+        const ownDocUpdate = yield* called(
+          "manual_update",
+          {
+            documentId: fileA.documentId,
+            baseRevision: 1,
+            sections: LONG_PLAN.sections,
+            resolves: [reviewA.id],
+          },
+          Updated,
+        );
+
+        assert.equal(ownDocUpdate.revision, 2);
+
+        const reviewResolved = yield* Effect.flatMap(tablet().get(reviewA.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(reviewResolved.review.resolvedRevision, 2);
+      }),
+    ));
+
+  it("applies review rules when plain annotation ids of a review are passed in resolves", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan();
+
+        const docB = yield* called(
+          "manual_publish",
+          {
+            sessionId: file.sessionId,
+            title: "Other document",
+            sections: [{ id: "other", title: "Other", body: "Other body." }],
+          },
+          Published,
+        );
+
+        const { review } = yield* reviewed(file, "review-plain-ids", [1, 5]);
+        const ids = Arr.map(review.prompts, ({ id }) => id);
+        const [firstId = "", secondId = ""] = ids;
+
+        const firstRead = yield* notes({ limit: 1 });
+
+        assert.deepEqual([firstRead.annotations.length, firstRead.reviews[0]?.unread], [1, 1]);
+
+        const bypassAll = yield* called(
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 1,
+            sections: LONG_PLAN.sections,
+            resolves: ids,
+          },
+          ToolError,
+        );
+
+        assert.equal(bypassAll.error, "review_unread");
+
+        const bypassOne = yield* called(
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 1,
+            sections: LONG_PLAN.sections,
+            resolves: [firstId],
+          },
+          ToolError,
+        );
+
+        assert.equal(bypassOne.error, "review_unread");
+
+        const plainSent = yield* Effect.promise(() =>
+          sendPrompt(
+            h,
+            {
+              clientId: "plain-note-0001",
+              kind: "page",
+              target: {
+                pageKey: "pk_plain_1",
+                documentId: docB.documentId,
+                revision: 1,
+                sectionId: "other",
+              },
+              page: { fileKind: "DOC", page: 0 },
+            },
+            marked(0),
+          ),
+        );
+
+        const plainPrompt = yield* Schema.decodeUnknownEffect(Sent)(plainSent.body);
+
+        const plainResolved = yield* called(
+          "manual_update",
+          {
+            documentId: docB.documentId,
+            baseRevision: 1,
+            sections: [{ id: "other", title: "Other", body: "Plain note addressed." }],
+            resolves: [plainPrompt.prompt.id],
+          },
+          Updated,
+        );
+
+        assert.equal(plainResolved.revision, 2);
+
+        const secondRead = yield* notes({ documentId: file.documentId });
+
+        assert.deepEqual([secondRead.annotations.length, secondRead.reviews[0]?.unread], [1, 0]);
+
+        const crossDocByAnn = yield* called(
+          "manual_update",
+          {
+            documentId: docB.documentId,
+            baseRevision: 2,
+            sections: [{ id: "other", title: "Other", body: "Cross doc attempt." }],
+            resolves: [firstId],
+          },
+          ToolError,
+        );
+
+        assert.equal(crossDocByAnn.error, "invalid_resolves");
+
+        const revisedSections = Arr.map(LONG_PLAN.sections, (section, index) =>
+          index === 1
+            ? { ...section, body: `${section.body}\n\nResolved via one ann id.` }
+            : section,
+        );
+
+        const resolveOneArgs = {
+          documentId: file.documentId,
+          baseRevision: 1,
+          sections: revisedSections,
+          resolves: [firstId],
+          note: "Resolve via first annotation id",
+        };
+
+        const resolvedWhole = yield* called("manual_update", resolveOneArgs, Updated);
+
+        assert.deepEqual([resolvedWhole.revision, resolvedWhole.merged], [2, false]);
+
+        const replayedWhole = yield* called("manual_update", resolveOneArgs, Updated);
+
+        assert.deepEqual([replayedWhole.revision, replayedWhole.merged], [2, false]);
+
+        const done = yield* Effect.flatMap(tablet().get(review.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(done.review.resolvedRevision, 2);
+        assert.deepEqual(
+          Arr.map(done.review.prompts, ({ resolvedRevision, status }) => [
+            status,
+            resolvedRevision,
+          ]),
+          [
+            ["resolved", 2],
+            ["resolved", 2],
+          ],
+        );
+
+        const reResolveBySecond = yield* called(
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 2,
+            sections: LONG_PLAN.sections,
+            resolves: [secondId],
+          },
+          ToolError,
+        );
+
+        assert.equal(reResolveBySecond.error, "review_already_resolved");
+      }),
+    ));
+
+  it("documents every error code raised in src/core/reviews.ts in docs/PROTOCOL.md", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+
+      const reviewsSource = yield* fs.readFileString(
+        `${import.meta.dirname}/../src/core/reviews.ts`,
+      );
+
+      const protocolDoc = yield* fs.readFileString(`${import.meta.dirname}/../docs/PROTOCOL.md`);
+      const errorsSectionStart = Str.indexOf("## 8. Errors")(protocolDoc);
+
+      assert.equal(
+        Option.isSome(errorsSectionStart),
+        true,
+        "docs/PROTOCOL.md must contain a '## 8. Errors' section",
+      );
+
+      const errorsSection = Str.slice(Option.getOrElse(errorsSectionStart, () => 0))(protocolDoc);
+      const codes = new Set<string>();
+
+      for (const match of Str.matchAll(
+        /\b(?:unprocessable|conflict|forbidden)\(\s*"([a-z0-9_]+)"/gu,
+      )(reviewsSource)) {
+        const code = match[1];
+
+        if (code !== undefined) codes.add(code);
+      }
+
+      for (const match of Str.matchAll(/\bcode:\s*"([a-z0-9_]+)"/gu)(reviewsSource)) {
+        const code = match[1];
+
+        if (code !== undefined) codes.add(code);
+      }
+
+      if (/\bnotFound\(/u.test(reviewsSource)) codes.add("not_found");
+
+      assert.ok(codes.size > 0, "expected to extract error codes from src/core/reviews.ts");
+
+      const missing = Arr.filter(
+        Arr.fromIterable(codes),
+        (code) => !Str.includes(`\`${code}\``)(errorsSection),
+      );
+
+      assert.deepEqual(
+        missing,
+        [],
+        `error codes raised in src/core/reviews.ts missing from docs/PROTOCOL.md ## 8. Errors: ${Arr.join(missing, ", ")}`,
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
 });

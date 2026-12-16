@@ -9,6 +9,7 @@ import { generateClientId, normalizeDevicePath } from "./crypto";
 import { buildReviewInkJson, inspectDocPageInk, isThreeByFourPage } from "./docInk";
 import { getErrorMessage } from "./errors";
 import type { SentPages } from "./reviewFile";
+import type { QueuedPageFingerprint } from "./reviewOutbox";
 
 export interface ScannedReviewPage {
   page: number;
@@ -124,7 +125,7 @@ export async function scanReviewPages(params: {
   initialPage: number;
   pageCount: number;
   sentFingerprints: SentPages;
-  queuedFingerprints: Map<number, string>;
+  queuedFingerprints: Map<number, QueuedPageFingerprint>;
   onProgress?: (done: number, total: number) => void;
 }): Promise<ReviewScanResult> {
   const expectedFilePath = normalizeDevicePath(params.filePath);
@@ -148,6 +149,7 @@ export async function scanReviewPages(params: {
   );
 
   const readyPages: ScannedReviewPage[] = [];
+  const queuedUnsentPages: ScannedReviewPage[] = [];
   const skippedPages: number[] = [];
   const unreadablePages: ReviewUnreadableDetail[] = [];
   const alreadySentPages: number[] = [];
@@ -201,18 +203,31 @@ export async function scanReviewPages(params: {
       continue;
     }
 
-    // A queued review is newer than anything sent: ink changed back to what was sent before it must
-    // go out again, or the agent would keep the queued version.
-    const queued = params.queuedFingerprints.get(page);
+    // A queued review newer than what was sent takes precedence; an older queued entry never hides
+    // a newer delivered review.
+    const sent = params.sentFingerprints[String(page)];
+    const rawQueued = params.queuedFingerprints.get(page);
 
-    if (queued === inspection.fingerprint) {
+    const queued =
+      rawQueued && (!sent || rawQueued.createdAt >= sent.reviewedAt) ? rawQueued : undefined;
+
+    if (queued && queued.fingerprint === inspection.fingerprint) {
       alreadyQueuedPages.push(page);
+
+      if (sent?.fingerprint !== inspection.fingerprint && pageSize) {
+        queuedUnsentPages.push({
+          page,
+          strokes: inspection.strokes,
+          fingerprint: inspection.fingerprint,
+          pageWidth: pageSize.width,
+          pageHeight: pageSize.height,
+        });
+      }
+
       continue;
     }
 
-    const sent = params.sentFingerprints[String(page)]?.fingerprint;
-
-    if (queued === undefined && sent === inspection.fingerprint) {
+    if (!queued && sent?.fingerprint === inspection.fingerprint) {
       alreadySentPages.push(page);
       continue;
     }
@@ -238,6 +253,14 @@ export async function scanReviewPages(params: {
       status: "file_changed",
       message: "The open file or page changed while checking annotations. Nothing was sent.",
     };
+  }
+
+  // A newer capture supersedes any still-queued review for this file, so carry over unsent pages
+  // from the queued review into the new capture rather than losing them.
+  if (readyPages.length > 0 && queuedUnsentPages.length > 0) {
+    readyPages.push(...queuedUnsentPages);
+    readyPages.sort((a, b) => a.page - b.page);
+    alreadyQueuedPages.length = 0;
   }
 
   return {

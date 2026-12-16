@@ -42,7 +42,11 @@ export class ManualApiError extends Error {
     this.isNetworkError = Boolean(params.isNetworkError);
     this.isAuthRevoked = params.status === 401;
     this.isRetryable =
-      this.isNetworkError || params.status === 429 || params.status >= 500 || params.status === 408;
+      this.isNetworkError ||
+      params.status === 429 ||
+      params.status >= 500 ||
+      params.status === 408 ||
+      (params.status >= 200 && params.status < 300);
     this.missingPages = params.missingPages;
   }
 }
@@ -227,8 +231,25 @@ function parseNativeHttpJson<T>(
       status: res.status,
       code: "invalid_json",
       message: "Invalid JSON response from server",
+      isNetworkError: true,
     });
   }
+}
+
+function requireReviewFromBody(
+  status: number,
+  data: { review?: Review } | null | undefined,
+): Review {
+  if (!data?.review?.id) {
+    throw new ManualApiError({
+      status,
+      code: "invalid_json",
+      message: "Incomplete review response from server",
+      isNetworkError: true,
+    });
+  }
+
+  return data.review;
 }
 
 export class ManualApiClient {
@@ -671,12 +692,12 @@ export class ManualApiClient {
   ): Promise<{ review: Review; status: number; replayed: boolean }> {
     const url = resolvePinnedUrl(auth.origin, "/v1/device/reviews", this.originOpts);
 
-    const { status, data } = await this.requestJson<{ review: Review }>(auth.origin, url, "POST", {
+    const { status, data } = await this.requestJson<{ review?: Review }>(auth.origin, url, "POST", {
       token: auth.token,
       body: JSON.stringify(request),
     });
 
-    return { review: data.review, status, replayed: status === 200 };
+    return { review: requireReviewFromBody(status, data), status, replayed: status === 200 };
   }
 
   async uploadReviewPage(
@@ -710,10 +731,10 @@ export class ManualApiClient {
           Math.max(this.timeoutMs, 30_000),
         );
 
-        const parsed = parseNativeHttpJson<{ review: Review }>(res, auth.token);
+        const parsed = parseNativeHttpJson<{ review?: Review }>(res, auth.token);
 
         return {
-          review: parsed.data.review,
+          review: requireReviewFromBody(parsed.status, parsed.data),
           status: parsed.status,
           replayed: parsed.status === 200,
         };
@@ -732,7 +753,7 @@ export class ManualApiClient {
       form.append("ink", payload.inkJson);
     }
 
-    const { status, data } = await this.fetchJson<{ review: Review }>(
+    const { status, data } = await this.fetchJson<{ review?: Review }>(
       url,
       {
         method: "POST",
@@ -742,7 +763,7 @@ export class ManualApiClient {
       auth.token,
     );
 
-    return { review: data.review, status, replayed: status === 200 };
+    return { review: requireReviewFromBody(status, data), status, replayed: status === 200 };
   }
 
   async submitReview(
@@ -755,14 +776,18 @@ export class ManualApiClient {
       this.originOpts,
     );
 
-    const { status, data } = await this.requestJson<{ review: Review; replayed: boolean }>(
+    const { status, data } = await this.requestJson<{ review?: Review; replayed?: boolean }>(
       auth.origin,
       url,
       "POST",
       { token: auth.token },
     );
 
-    return { review: data.review, replayed: Boolean(data.replayed), status };
+    return {
+      review: requireReviewFromBody(status, data),
+      replayed: Boolean(data?.replayed),
+      status,
+    };
   }
 
   async getReview(auth: AuthState, reviewId: string): Promise<Review> {
@@ -772,11 +797,11 @@ export class ManualApiClient {
       this.originOpts,
     );
 
-    const { data } = await this.requestJson<{ review: Review }>(auth.origin, url, "GET", {
+    const { status, data } = await this.requestJson<{ review?: Review }>(auth.origin, url, "GET", {
       token: auth.token,
     });
 
-    return data.review;
+    return requireReviewFromBody(status, data);
   }
 
   async listReviews(auth: AuthState, documentId: string): Promise<Review[]> {

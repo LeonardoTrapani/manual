@@ -19,6 +19,7 @@ const reviewState = {
   error: "Couldn’t send this review. Check your connection and try again.",
   blocked_origin_mismatch: "This review belongs to a different pairing. Manual can’t send it here.",
   auth_required: "Pair again in Settings, then send your review from the PDF.",
+  needs_confirmation: "A newer revision is available. Confirm before sending.",
 };
 
 interface QueuedReviewProps extends Pick<OutboxViewProps, "onRemoveReview"> {
@@ -90,7 +91,12 @@ export function OutboxView({
 
   const canRetry =
     snap.outbox.length > 0 ||
-    snap.reviewOutbox.some((review) => review.state === "pending" || review.state === "error");
+    snap.reviewOutbox.some(
+      (review) =>
+        review.state === "pending" ||
+        review.state === "error" ||
+        review.state === "needs_confirmation",
+    );
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>

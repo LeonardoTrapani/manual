@@ -341,9 +341,16 @@ function App(): React.JSX.Element {
           <OutboxView
             snap={snap}
             onRetryAll={() => {
-              controller.flushOutbox(true).catch((err) => {
-                controller.setErrorBanner(getErrorMessage(err, "Could not retry outbox."));
-              });
+              controller
+                .flushOutbox(true)
+                .then(() => {
+                  if (controller.getSnapshot().reviewPrompt) {
+                    setTab("sheet");
+                  }
+                })
+                .catch((err) => {
+                  controller.setErrorBanner(getErrorMessage(err, "Could not retry outbox."));
+                });
             }}
             onRemoveReview={(clientId) => {
               controller.dismissReviewOutboxItem(clientId).catch(() => {

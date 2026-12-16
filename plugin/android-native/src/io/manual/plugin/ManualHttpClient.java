@@ -14,6 +14,8 @@ import java.nio.charset.Charset;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -42,7 +44,10 @@ public final class ManualHttpClient {
     public static final int DEFAULT_JSON_TIMEOUT_MS = 20_000;
     public static final int DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
     public static final int DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+    public static final long STALE_DOWNLOAD_TEMP_AGE_MS = 60L * 60L * 1000L;
 
+    private static final String DOWNLOAD_TEMP_PREFIX = ".manual_dl_";
+    private static final String DOWNLOAD_TEMP_SUFFIX = ".tmp";
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] CRLF = "\r\n".getBytes(UTF8);
@@ -461,6 +466,8 @@ public final class ManualHttpClient {
             throw new FileAlreadyExistsException(targetFile.getAbsolutePath());
         }
 
+        cleanupStaleDownloadTemps(parent);
+
         int clampedTimeout = clampTimeout(timeoutMs, DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS);
         ConnectionFactory effectiveFactory = factory != null ? factory : DEFAULT_CONNECTION_FACTORY;
         HttpURLConnection conn = null;
@@ -501,7 +508,7 @@ public final class ManualHttpClient {
 
             tmp = new File(
                 parent,
-                ".manual_dl_" + System.nanoTime() + "_" + Thread.currentThread().getId() + ".tmp"
+                DOWNLOAD_TEMP_PREFIX + System.nanoTime() + "_" + Thread.currentThread().getId() + DOWNLOAD_TEMP_SUFFIX
             );
             if (!tmp.createNewFile()) {
                 throw new IOException("Unable to create temporary download file");
@@ -580,6 +587,62 @@ public final class ManualHttpClient {
             }
             if (tmp != null && tmp.exists()) {
                 tmp.delete();
+            }
+        }
+    }
+
+    /**
+     * Deletes orphaned .manual_dl_*.tmp files older than 1 hour left behind by killed downloads.
+     * Guarded by PathGuard and never follows symlinks.
+     */
+    public static void cleanupStaleDownloadTemps(File parentDir) {
+        if (parentDir == null) {
+            return;
+        }
+        Path parentPath = parentDir.toPath();
+        if (Files.isSymbolicLink(parentPath)) {
+            return;
+        }
+        File canonicalParent;
+        try {
+            canonicalParent = parentDir.getCanonicalFile();
+        } catch (IOException ignored) {
+            return;
+        }
+        File[] entries = parentDir.listFiles();
+        if (entries == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        for (File entry : entries) {
+            if (entry == null) {
+                continue;
+            }
+            String name = entry.getName();
+            if (!name.startsWith(DOWNLOAD_TEMP_PREFIX) || !name.endsWith(DOWNLOAD_TEMP_SUFFIX)) {
+                continue;
+            }
+            try {
+                PathGuard.validateRelativePath(name);
+                Path entryPath = entry.toPath();
+                BasicFileAttributes attrs = Files.readAttributes(
+                    entryPath,
+                    BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS
+                );
+                if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+                    continue;
+                }
+                File canonicalEntry = entry.getCanonicalFile();
+                if (!PathGuard.isInside(canonicalParent, canonicalEntry)) {
+                    continue;
+                }
+                long ageMs = nowMs - attrs.lastModifiedTime().toMillis();
+                if (ageMs > STALE_DOWNLOAD_TEMP_AGE_MS) {
+                    Files.deleteIfExists(entryPath);
+                }
+            } catch (IOException | SecurityException ignored) {
+                // Best-effort cleanup: never fail an active download or touch unsafe entries.
             }
         }
     }

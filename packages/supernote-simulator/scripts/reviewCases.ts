@@ -5,7 +5,7 @@
  * that the PDF and its `.mark` ink file are byte for byte what they were (the user's draft stays).
  */
 
-import { Effect, FileSystem, Option, type Path, type Scope } from "effect";
+import { Clock, Effect, FileSystem, Option, type Path, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import type { HttpClient } from "effect/http";
 import * as Str from "effect/String";
@@ -24,10 +24,13 @@ import {
   checkReceivedPage,
   countRequests,
   decodeJson,
+  openPlanPdf,
   publishPlan,
   readTabletFile,
   reviewPlan,
   reviewRequests,
+  sectionJson,
+  Updated,
   type TabletAuth,
   type Workspace,
 } from "./pdfReview.ts";
@@ -109,6 +112,33 @@ interface Refusal {
 }
 
 /**
+ * `HostActionQueue` deduplicates repeated presses of the same toolbar button id within 350 ms
+ * (`Date.now()`). Wait explicitly past that window before pressing `Send review` (button 103)
+ * again on the same device so back-to-back cases like `emptyCase` -> `repeatCase` never flake.
+ */
+const HOST_ACTION_DEBOUNCE_CLEAR_MS = 400;
+
+const lastSendReviewPressByDevice = new WeakMap<SupernoteDevice, number>();
+
+const pressSendReview = (device: SupernoteDevice) =>
+  Effect.gen(function* () {
+    const previous = lastSendReviewPressByDevice.get(device);
+
+    if (previous !== undefined) {
+      const now = yield* Clock.currentTimeMillis;
+      const remainingMs = HOST_ACTION_DEBOUNCE_CLEAR_MS - (now - previous);
+
+      if (remainingMs > 0) {
+        yield* Effect.sleep(`${remainingMs} millis`);
+      }
+    }
+
+    const pressedAt = yield* Clock.currentTimeMillis;
+    lastSendReviewPressByDevice.set(device, pressedAt);
+    yield* device.pressToolbarButton(103);
+  });
+
+/**
  * Presses Send review on an open file and expects the plugin to stop with `title`: nothing begun,
  * uploaded or submitted, and the PDF and its ink unchanged.
  */
@@ -122,9 +152,14 @@ const expectRefused = (params: Refusal) =>
     const before = yield* draftOf(device, pdfPath);
     const logStart = network.getLog().length;
 
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText(params.title, 60_000);
-    yield* ws.evidence.ui(device, params.name, params.caption);
+    yield* ws.evidence.ui(
+      device,
+      params.name,
+      params.caption,
+      `Plugin refuses Send review with "${params.title}" and leaves the PDF and ink untouched`,
+    );
 
     const begun = countRequests(network, logStart, reviewRequests.isBegin);
     const uploaded = countRequests(network, logStart, reviewRequests.isPageUpload);
@@ -214,10 +249,15 @@ export const runReviewCases = (params: {
     const askStart = network.getLog().length;
 
     device.open(main.v1Path);
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.waitForText("v2 is available. Your notes apply to v1.");
-    yield* evidence.ui(device, "stale-confirm", "New ink on v1 after v2: confirmation");
+    yield* evidence.ui(
+      device,
+      "stale-confirm",
+      "New ink on v1 after v2: confirmation",
+      "Plugin asks for confirmation before sending 1 newly marked page on stale v1 while v2 exists",
+    );
 
     yield* check(
       Str.includes("Ready to send · 1 page")(device.text()),
@@ -237,11 +277,16 @@ export const runReviewCases = (params: {
 
     results.push({ name: "stale-cancel", title: "Send this review of v1?", lookups: 0 });
 
-    yield* device.pressToolbarButton(103);
+    yield* pressSendReview(device);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.tap("Send review");
     yield* device.waitForText("Review sent", 60_000);
-    yield* evidence.ui(device, "changed-sent", "Confirmed: only the changed page is sent");
+    yield* evidence.ui(
+      device,
+      "changed-sent",
+      "Confirmed: only the changed page is sent",
+      "After confirmation, plugin sends only the 1 newly marked page (7) and shows 'Review sent'",
+    );
 
     yield* check(
       countRequests(network, askStart, reviewRequests.isBegin) === 1 &&
@@ -301,7 +346,7 @@ export const runReviewCases = (params: {
       ws,
       device,
       pdfPath: params.retriedPdfPath,
-      title: "The file changed",
+      title: "Review stopped",
       name: "edited",
       caption: "Send review on a plan PDF edited after download",
       lookups: 0,
@@ -315,7 +360,7 @@ export const runReviewCases = (params: {
       ws,
       device,
       pdfPath: params.retriedPdfPath,
-      title: "The file changed",
+      title: "Review stopped",
       name: "replaced",
       caption: "Send review on a plan PDF replaced by another file",
       lookups: 0,
@@ -413,13 +458,120 @@ export const runReviewCases = (params: {
       ws,
       device: unpaired,
       pdfPath: copyPath,
-      title: "Pair this device again",
+      title: "Pair this device in Settings",
       name: "unpaired",
       caption: "Send review on a tablet that was never paired",
       lookups: 0,
     });
 
     results.push(unpairedCase);
+
+    // Offline queued review held as stale when v2 arrives before reconnect: confirm path via poll
+    // and Outbox Retry now.
+    const staleTitle = "STALE QUEUE / LAUNCH PLAN";
+    const stalePlan1 = yield* reviewPlan(1, staleTitle);
+    const stalePublished = yield* publishPlan(ws, stalePlan1);
+
+    const staleV1Path = yield* openPlanPdf({
+      device,
+      evidence,
+      planTitleMatch: staleTitle,
+      versionLabel: "v1",
+      button: "Open plan PDF",
+    });
+
+    yield* device.writeFixtureOn(1, "plan-02", staleV1Path);
+
+    network.setOffline(true);
+    yield* pressSendReview(device);
+    yield* device.waitForText("Review saved on this device", 60_000);
+
+    const stalePlan2 = yield* reviewPlan(2, staleTitle);
+
+    const staleUpdated = yield* evidence.call(ws.agent, "manual_update", {
+      documentId: stalePublished.documentId,
+      baseRevision: 1,
+      sections: Arr.map(stalePlan2.sections, sectionJson),
+      note: "Updated while the tablet was offline.",
+    });
+
+    const staleV2 = yield* decodeJson(staleUpdated.text, Updated);
+
+    yield* check(staleV2.revision === 2, `stale queue revision ${staleV2.revision}`);
+
+    network.setOffline(false);
+    yield* device.waitForText("Send this review of v1?", 30_000);
+    yield* device.waitForText("v2 is available. Your notes apply to v1.");
+    yield* evidence.ui(
+      device,
+      "stale-queued-confirm",
+      "Held stale queued review: confirmation prompt",
+      "Reconnect holds an offline queued v1 review when v2 exists and surfaces the confirmation prompt",
+    );
+
+    yield* device.tap("Cancel");
+
+    const beforeConfirm = yield* Effect.flatMap(routes.list(stalePublished.documentId), (answer) =>
+      parsed(answer, ReviewsAnswer),
+    );
+
+    yield* check(
+      beforeConfirm.reviews.length === 0,
+      "held stale queued review is not submitted before confirmation",
+    );
+
+    yield* device.tap(/^Outbox/u);
+    yield* device.waitForText("A newer revision is available. Confirm before sending.", 10_000);
+
+    const heldOutboxText = device.text();
+
+    yield* check(
+      Str.includes("Confirm")(heldOutboxText) && Str.includes("Retry now")(heldOutboxText),
+      "Outbox shows Confirm pill and Retry now for the held stale queued review",
+    );
+    yield* evidence.ui(
+      device,
+      "stale-queued-outbox",
+      "Held stale queued review in Outbox",
+      "Outbox displays the held stale review with Confirm state and Retry now",
+    );
+
+    yield* device.tap("Retry now");
+    yield* device.waitForText("Send this review of v1?", 30_000);
+    yield* device.waitForText("v2 is available. Your notes apply to v1.");
+    yield* device.tap("Send review");
+    yield* device.waitForText("Review sent", 60_000);
+
+    const staleSentText = device.text();
+
+    yield* check(
+      Str.includes("Ask your agent, “Read my notes and revise the plan.”")(staleSentText),
+      "confirmed held stale review ends with the ask-your-agent line",
+    );
+    yield* check(
+      !Str.includes("Waiting to send")(staleSentText),
+      "confirmed held stale review clears 'Waiting to send'",
+    );
+    yield* evidence.ui(
+      device,
+      "stale-queued-sent",
+      "Held stale queued review confirmed and sent",
+      "Confirming the held stale review from Outbox delivers it and shows 'Review sent'",
+    );
+
+    const afterConfirm = yield* Effect.flatMap(routes.list(stalePublished.documentId), (answer) =>
+      parsed(answer, ReviewsAnswer),
+    );
+
+    yield* check(
+      afterConfirm.reviews.length === 1 &&
+        afterConfirm.reviews[0]?.state === "submitted" &&
+        afterConfirm.reviews[0]?.revision === 1,
+      "confirmed held stale review submitted once on revision 1",
+    );
+    yield* device.tap("Done");
+
+    results.push({ name: "stale-queued", title: "Send this review of v1?", lookups: 0 });
 
     // Last: the operator revokes this tablet. New ink must stay on the tablet.
     yield* params.revokeTablet;

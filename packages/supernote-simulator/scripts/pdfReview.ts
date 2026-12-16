@@ -10,7 +10,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { Effect, FileSystem, Option, Path, Schema } from "effect";
+import { Effect, FileSystem, Option, Path, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Rec from "effect/Record";
 import type { HttpClient } from "effect/http";
@@ -166,6 +166,22 @@ export const publishPlan = (ws: Workspace, plan: ReviewPlan) =>
     return yield* decodeJson(answer.text, Published);
   });
 
+/** Opens the plugin view via the Manual toolbar button (or config button) if it is closed. */
+const ensurePluginVisible = (device: SupernoteDevice) =>
+  Effect.gen(function* () {
+    if (device.core.isPluginViewVisible()) return;
+
+    if (device.currentFile().filePath !== "") {
+      yield* device.pressToolbarButton(101);
+    } else {
+      device.core.emitConfigButtonPress();
+    }
+
+    yield* device.waitFor(() => device.core.isPluginViewVisible(), {
+      label: "plugin view visible before Plans capture",
+    });
+  });
+
 /** Presses the plan card's PDF button in Plans and waits until Supernote shows the PDF. */
 export const openPlanPdf = (params: {
   readonly device: SupernoteDevice;
@@ -178,8 +194,14 @@ export const openPlanPdf = (params: {
     const { device, evidence } = params;
     const before = device.currentFile().filePath;
 
+    yield* ensurePluginVisible(device);
     yield* showPlanCard(params);
-    yield* evidence.ui(device, `plans-${params.versionLabel}`, `Plans tab with "${params.button}"`);
+    yield* evidence.ui(
+      device,
+      `plans-${params.versionLabel}`,
+      `Plans tab with "${params.button}"`,
+      `Plans tab is open and visible with "${params.button}" ready for ${params.versionLabel}`,
+    );
     yield* device.tapWithin(params.planTitleMatch, params.button);
 
     yield* device.waitFor(
@@ -421,6 +443,10 @@ export const runMainPath = (params: {
             `pdf-page-${Str.padStart(2, "0")(String(page + 1))}-clean`,
             png,
             `Review PDF page ${page + 1} as opened`,
+            {
+              kind: "device-render",
+              proves: `v1 review PDF display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered cleanly by pdf.js as opened`,
+            },
           ),
         ),
       { concurrency: 1 },
@@ -453,13 +479,23 @@ export const runMainPath = (params: {
     yield* Effect.forEach(
       Arr.range(0, verified.pageCount - 1),
       (page) =>
-        Effect.flatMap(device.renderPagePng(v1Path, page, true), (png) =>
-          evidence.png(
+        Effect.flatMap(device.renderPagePng(v1Path, page, true), (png) => {
+          const isMarked = Arr.contains(MARKED_PAGES, page);
+          const isErased = page === ERASED_PAGE;
+
+          const proves = isMarked
+            ? `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js with handwritten review ink`
+            : isErased
+              ? `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js after erasing all marks: no visible ink remains`
+              : `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js untouched without ink`;
+
+          return evidence.png(
             `pdf-page-${Str.padStart(2, "0")(String(page + 1))}-marked`,
             png,
             `Page ${page + 1} with the user's ink`,
-          ),
-        ),
+            { kind: "device-render", proves },
+          );
+        }),
       { concurrency: 1 },
     );
 
@@ -475,14 +511,18 @@ export const runMainPath = (params: {
       "the DOC toolbar shows Send review (103)",
     );
 
-    yield* evidence.ui(
+    yield* evidence.toolbarSchematic({
       device,
-      "toolbar",
-      `DOC toolbar: ${Arr.join(
+      name: "toolbar",
+      caption: `DOC toolbar: ${Arr.join(
         Arr.map(device.visibleButtons(1), (b) => `${b.name} (${b.id})`),
         ", ",
       )}`,
-    );
+      proves:
+        "DOC toolbar lists Manual (101), Send review (103) and Send page (104) while the PDF is open; Send review (103) is pressed",
+      pressedButtonId: 103,
+      totalPages: verified.pageCount,
+    });
 
     const logStart = network.getLog().length;
 
@@ -493,11 +533,17 @@ export const runMainPath = (params: {
       pathMatch: "/submit",
       name: "sending",
       caption: "Send review pressed: sending in progress",
+      proves: "Plugin shows active sending progress while the review submit request is in flight",
       action: device.pressToolbarButton(103),
     });
 
     yield* device.waitForText("Review sent", 60_000);
-    yield* evidence.ui(device, "receipt", "Receipt after one Send review");
+    yield* evidence.ui(
+      device,
+      "receipt",
+      "Receipt after one Send review",
+      "Receipt shows 'Review sent', agent revision prompt, 3 sent pages (2, 6, 11) and 1 skipped erased page (4)",
+    );
 
     yield* check(countRequests(network, logStart, isBegin) === 1, "one review begun");
     yield* check(countRequests(network, logStart, isPageUpload) === 3, "three page uploads");
@@ -617,7 +663,8 @@ export const runMainPath = (params: {
 
     yield* check(v2.revision === 2, `revision ${v2.revision}`);
 
-    // The tablet opens v2 as a new file; v1 and its ink stay as they were.
+    // The tablet opens v2 as a new file; capture the revised v2 pages rendered by pdf.js, then
+    // reopen v1 to prove v1 and its original ink survived unchanged.
     evidence.setScene("v2");
 
     const v2Path = yield* openPlanPdf({
@@ -628,8 +675,75 @@ export const runMainPath = (params: {
       button: "Open v2 PDF",
     });
 
-    yield* evidence.ui(device, "v2-opened", "v2 opened as a new file");
     yield* check(v2Path !== v1Path, "v2 is a new file");
+
+    const file2Answer = yield* routes.file(published.documentId, 2);
+    const { reviewFile: file2 } = yield* parsed(file2Answer, FileAnswer);
+
+    const revisedSectionIds = Arr.filterMap(MARKED_PAGES, (page) => {
+      const sectionId = file.pages[page]?.sectionId;
+
+      return sectionId === undefined ? Result.failVoid : Result.succeed(sectionId);
+    });
+
+    yield* Effect.forEach(
+      revisedSectionIds,
+      (sectionId) =>
+        Effect.gen(function* () {
+          const entry = Arr.findFirst(
+            file2.pages,
+            (candidate) => candidate.sectionId === sectionId,
+          );
+
+          if (Option.isNone(entry)) {
+            return yield* fail(`v2 page map missing revised section ${sectionId}`);
+          }
+
+          const page = entry.value.page;
+          const displayPage = Str.padStart(2, "0")(String(page + 1));
+          const png = yield* device.renderPagePng(v2Path, page, false);
+
+          yield* evidence.png(
+            `pdf-page-${displayPage}-${sectionId}`,
+            png,
+            `v2 PDF page ${page + 1} (${sectionId}) as opened`,
+            {
+              kind: "device-render",
+              proves: `Opened v2 PDF display page ${page + 1} (${sectionId}) shows the agent's revision rendered by pdf.js`,
+            },
+          );
+        }),
+      { concurrency: 1 },
+    );
+
+    // Reopen v1 via Plans and render page 2 with its original ink to prove v1 and its .mark survived.
+    yield* ensurePluginVisible(device);
+    yield* showPlanCard({
+      device,
+      planTitleMatch: params.planTitleMatch,
+      versionLabel: "v2",
+    });
+    yield* device.tapWithin(params.planTitleMatch, "Open v1");
+
+    yield* device.waitFor(
+      () => !device.core.isPluginViewVisible() && device.currentFile().filePath === v1Path,
+      { label: "Open v1 reopens the original v1 PDF", timeoutMs: 30_000 },
+    );
+
+    const reopenedV1Page = MARKED_PAGES[0];
+    const reopenedV1Section = file.pages[reopenedV1Page]?.sectionId ?? "rollout";
+    const reopenedV1Png = yield* device.renderPagePng(v1Path, reopenedV1Page, true);
+
+    yield* evidence.png(
+      `v1-reopened-page-${Str.padStart(2, "0")(String(reopenedV1Page + 1))}-${reopenedV1Section}-marked`,
+      reopenedV1Png,
+      `Reopened v1 PDF page ${reopenedV1Page + 1} (${reopenedV1Section}) with original ink`,
+      {
+        kind: "device-render",
+        proves: `Reopened v1 PDF display page ${reopenedV1Page + 1} (${reopenedV1Section}) keeps its original handwritten marks intact after opening v2`,
+      },
+    );
+
     yield* check((yield* device.sha256(v1Path)) === pdfBefore, "v1 PDF bytes unchanged");
 
     const markAfter = yield* readTabletFile(device, markSidecarPathFor(v1Path));
