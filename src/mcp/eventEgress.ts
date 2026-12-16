@@ -316,9 +316,12 @@ export const postWebhook = Effect.fn("EventEgress.postWebhook")(function* (
     });
   }
 
+  // Called on its own: workerd's fetch refuses to run as a method of another object.
+  const { fetchImpl } = input;
+
   const run = Effect.tryPromise({
     try: (signal) =>
-      input.fetchImpl(validated.success, {
+      fetchImpl(validated.success, {
         method: "POST",
         redirect: "manual",
         headers: input.headers,

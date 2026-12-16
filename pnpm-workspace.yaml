@@ -53,6 +53,8 @@ catalog:
   typescript: 6.0.3
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
   vite-plus: 1.8.0
+  # The workerd that Alchemy runs, started directly by one test: keep it on Alchemy's version.
+  workerd: 1.20261117.1
   zod: 4.6.7
 
 overrides:
