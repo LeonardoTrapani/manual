@@ -93,6 +93,7 @@ const FIGURE_SCHEMA = {
                 type: "number",
                 minimum: FIGURE_LIMITS.minFontSize,
                 maximum: FIGURE_LIMITS.maxFontSize,
+                description: "Default 28, or 32 in a serif document.",
               },
               weight: { type: "string", enum: ["normal", "bold"] },
               anchor: { type: "string", enum: ["start", "middle", "end"] },
@@ -135,7 +136,7 @@ const TYPEFACE_SCHEMA = {
   type: "string",
   enum: TYPEFACES,
   description:
-    'Page typography, fixed on publish (default "mono"). Choose "serif" for long prose meant for slow reading; choose "mono" (or omit) for short notes, plans or code-heavy pages.',
+    'How the pages are typeset, fixed at publish. "serif" for long prose a person sits down to read: a memo, an essay, a report, a design review. It sets a text column beside a margin to write in; about 300 words fill a page. "mono", the default, for short notes, checklists and code-heavy pages.',
 } as const;
 
 export const TOOLS = [
@@ -216,7 +217,7 @@ export const TOOLS = [
           type: "string",
           enum: TYPEFACES,
           description:
-            "Optional; must match the document's fixed typeface. Omitting it inherits the existing typeface; passing a different value is rejected.",
+            "Omit it: a document keeps the typeface it was published with, and a different one is refused.",
         },
         sections: SECTIONS_SCHEMA,
         resolves: RESOLVES_SCHEMA,

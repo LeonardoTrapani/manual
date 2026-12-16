@@ -23,11 +23,13 @@
     "plugin:check": "pnpm --dir plugin check",
     "docker:build": "docker build --tag manual:smoke .",
     "docker:smoke": "node --test test/docker.smoke.ts",
-    "proof": "node scripts/export-proof.ts"
+    "proof": "node scripts/export-proof.ts",
+    "fonts:widths": "node scripts/generate-serif-widths.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "catalog:",
     "@resvg/resvg-js": "catalog:",
+    "dejavu-fonts-ttf": "catalog:",
     "effect": "catalog:",
     "zod": "catalog:"
   },

@@ -57,7 +57,9 @@ Only after an explicit request for Manual.
 
 1. Call `manual_list` with `{}`. Choose the allowlisted project by its
    `key` and `label`. If none matches the user's request, stop and tell them.
-2. Call `manual_publish` with `projectKey`, `title` and `sections`.
+2. Call `manual_publish` with `projectKey`, `title` and `sections`. Add
+   `typeface: "serif"` for long prose to read (memo, essay, report); leave it
+   out for short notes, checklists and code. It can not be changed later.
    - With `host: "none"`, on a polling-only project, or outside T3, omit
      `threadId`. If the server requires a thread, report that requirement.
      Never invent a thread id or borrow another thread's id.
@@ -116,7 +118,7 @@ changing anything.
 Each section is one e-ink page: one screen, one topic, short lines. Give
 sections meaningful stable ids (`"total"`, `"api-errors"`).
 
-- `body`: a small Markdown subset rendered in monospace: `#`/`##`/`###`
+- `body`: a small Markdown subset: `#`/`##`/`###`
   headings, paragraphs, `- item` and `1. item` lists, fenced code blocks, and
   `![caption](annotation:<annotationId>)` to show one of the user's drawings
   (at most 4 per section). No tables, links or HTML.

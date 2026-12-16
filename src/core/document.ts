@@ -11,6 +11,7 @@ export type Paint = "black" | "gray" | "white" | "none";
  * A small editable vector drawing attached to a section. Only these validated
  * primitives exist: no raw SVG, no styles, no hrefs, no files or URLs.
  * Coordinates are figure pixels with the origin at the top-left corner.
+ * @public named by the source a caller publishes, though nothing here imports it by name.
  */
 export type Shape =
   | {

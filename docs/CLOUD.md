@@ -11,7 +11,7 @@ been deployed to a Cloudflare account: do the [first deploy](#first-deploy) with
 ```
 MCP client   ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per workspace
 Nomad plugin ──HTTPS──▶    /mcp, /v1/device      ├─▶ Images (private R2 bucket), under spaces/<id>/
-Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, DejaVu)
+Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, fonts)
 connector    ──HTTPS──▶    /v1/connector
 operator     ──HTTPS──▶    /v1/admin
                              └─▶ Registry (Durable Object: workspace ids, single-use invites, pre-routing challenges)
