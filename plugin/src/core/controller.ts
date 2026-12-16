@@ -1,9 +1,13 @@
 import type {
+  ActiveReviewFile,
   AuthState,
   DocumentDetail,
   DocumentSummary,
   FileKind,
+  LocalPlanEntry,
   NativeStorageBridge,
+  OpenPlanForReviewParams,
+  OpenPlanForReviewResult,
   OutboxItem,
   PageBinding,
   PersistedState,
@@ -13,6 +17,12 @@ import type {
   PromptRecord,
   PromptRect,
   RecentNoteEntry,
+  Review,
+  ReviewActionResult,
+  ReviewNotice,
+  ReviewOutboxItem,
+  ReviewProgress,
+  ReviewPrompt,
   RevisionView,
   SectionView,
   SessionView,
@@ -142,8 +152,27 @@ export interface ControllerSnapshot {
   cachedPromptImages: PersistedState["cachedPromptImages"];
   pendingProjectPick: PendingProjectPick | null;
   blockedDocNotice: DocInkExtractionBlocked | null;
+  reviewFile: ActiveReviewFile | null;
+  reviewProgress: ReviewProgress | null;
+  reviewPrompt: ReviewPrompt | null;
+  reviewNotice: ReviewNotice | null;
+  reviewOutbox: ReviewOutboxItem[];
+  reviews: Review[];
+  localPlans: LocalPlanEntry[];
   banner: { kind: "info" | "warn" | "error" | "ok"; text: string } | null;
   busy: boolean;
+}
+
+function asRecordOrEmpty<T>(value: Record<string, T> | undefined): Record<string, T> {
+  if (
+    value !== null &&
+    value !== undefined &&
+    Object.prototype.toString.call(value) === "[object Object]"
+  ) {
+    return value;
+  }
+
+  return {};
 }
 
 function emptyState(): PersistedState {
@@ -157,6 +186,9 @@ function emptyState(): PersistedState {
     activePrompts: {},
     cachedSectionPngs: {},
     cachedPromptImages: {},
+    reviewFiles: {},
+    reviewCreatedPaths: {},
+    reviewOutbox: [],
   };
 }
 
@@ -608,6 +640,11 @@ export class ManualController {
   private activeSession: SessionView | null = null;
   private pendingProjectPick: PendingProjectPick | null = null;
   private blockedDocNotice: DocInkExtractionBlocked | null = null;
+  private reviewFile: ActiveReviewFile | null = null;
+  private reviewProgress: ReviewProgress | null = null;
+  private reviewPrompt: ReviewPrompt | null = null;
+  private reviewNotice: ReviewNotice | null = null;
+  private reviews: Review[] = [];
   private banner: ControllerSnapshot["banner"] = null;
   private busy = false;
 
@@ -666,9 +703,43 @@ export class ManualController {
       cachedPromptImages: { ...this.state.cachedPromptImages },
       pendingProjectPick: this.pendingProjectPick,
       blockedDocNotice: this.blockedDocNotice,
+      reviewFile: this.reviewFile ? { ...this.reviewFile } : null,
+      reviewProgress: this.reviewProgress ? { ...this.reviewProgress } : null,
+      reviewPrompt: this.reviewPrompt ? { ...this.reviewPrompt } : null,
+      reviewNotice: this.reviewNotice ? { ...this.reviewNotice } : null,
+      reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
+        ...item,
+        pages: item.pages.map((p) => ({ ...p })),
+        unreadable: item.unreadable.map((u) => ({ ...u })),
+      })),
+      reviews: [...this.reviews],
+      localPlans: this.getLocalPlans(),
       banner: this.banner,
       busy: this.busy,
     };
+  }
+
+  private getLocalPlans(): LocalPlanEntry[] {
+    const auth = this.state.auth;
+
+    if (!auth) {
+      return [];
+    }
+
+    const entries = Object.values(this.state.reviewFiles ?? {});
+    const out: LocalPlanEntry[] = [];
+
+    for (const entry of entries) {
+      if (isSameOriginAndDevice(entry, auth) && entry.localPath) {
+        out.push({
+          documentId: entry.documentId,
+          revision: entry.revision,
+          path: entry.localPath,
+        });
+      }
+    }
+
+    return out;
   }
 
   private emit(): void {
@@ -695,6 +766,16 @@ export class ManualController {
 
   clearBlockedDocNotice(): void {
     this.blockedDocNotice = null;
+    this.emit();
+  }
+
+  clearReviewNotice(): void {
+    this.reviewNotice = null;
+    this.emit();
+  }
+
+  cancelReview(): void {
+    this.reviewPrompt = null;
     this.emit();
   }
 
@@ -1002,6 +1083,9 @@ export class ManualController {
           parsed.cachedPromptImages && typeof parsed.cachedPromptImages === "object"
             ? parsed.cachedPromptImages
             : {},
+        reviewFiles: asRecordOrEmpty(parsed.reviewFiles),
+        reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
+        reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
       };
     }
 
@@ -2746,6 +2830,68 @@ export class ManualController {
       }
 
       await this.host.closePluginView().catch(() => {});
+    });
+  }
+
+  async openPlanForReview(params: OpenPlanForReviewParams): Promise<OpenPlanForReviewResult> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      if (!this.state.auth || this.state.auth.revoked) {
+        throw new Error("Pair this device before opening a plan.");
+      }
+
+      throw new Error(`Plan review PDF ${params.documentId} is not yet downloaded.`);
+    });
+  }
+
+  async sendReview(): Promise<ReviewActionResult> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      if (!this.state.auth || this.state.auth.revoked) {
+        const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
+        this.reviewNotice = { outcome: "auth_required", message: msg, pages: [] };
+        this.emit();
+
+        return { outcome: "auth_required", message: msg, pages: [] };
+      }
+
+      const msg = "Open a plan PDF before sending a review.";
+      this.reviewNotice = { outcome: "not_a_plan", message: msg, pages: [] };
+      this.emit();
+
+      return { outcome: "not_a_plan", message: msg, pages: [] };
+    });
+  }
+
+  async confirmReview(): Promise<ReviewActionResult> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      const msg = "No review is waiting for confirmation.";
+      this.reviewNotice = { outcome: "error", message: msg, pages: [] };
+      this.emit();
+
+      return { outcome: "error", message: msg, pages: [] };
+    });
+  }
+
+  async dismissReviewOutboxItem(clientId: string): Promise<void> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      const items = this.state.reviewOutbox ?? [];
+      const idx = items.findIndex((item) => item.clientId === clientId);
+
+      if (idx === -1) {
+        return;
+      }
+
+      items.splice(idx, 1);
+      this.state.reviewOutbox = items;
+      await this.persist();
+      this.emit();
     });
   }
 }

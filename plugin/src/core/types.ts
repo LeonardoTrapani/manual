@@ -228,6 +228,225 @@ export interface CachedImageInfo {
   height: number;
 }
 
+export interface ReviewPage {
+  page: number;
+  sectionId: string;
+  sectionTitle: string;
+  sectionPage: number;
+  sectionPages: number;
+  sourceTop: number;
+  sourceHeight: number;
+  pageTop: number;
+}
+
+export interface ReviewFile {
+  documentId: string;
+  sessionId: string;
+  title: string;
+  revision: number;
+  latestRevision: number;
+  createdAt: string;
+  sha256: string;
+  byteLength: number;
+  pageCount: number;
+  pageWidth: number;
+  pageHeight: number;
+  pages: ReviewPage[];
+  pdf: string;
+}
+
+export type ReviewState = "uploading" | "submitted" | "expired";
+
+export interface ReviewUnreadablePage {
+  page: number;
+  reason: string;
+}
+
+export interface Review {
+  id: string;
+  clientId: string;
+  state: ReviewState;
+  documentId: string;
+  sessionId: string;
+  revision: number;
+  fileSha256: string;
+  pageCount: number;
+  expected: number[];
+  received: number[];
+  missing: number[];
+  unreadable: ReviewUnreadablePage[];
+  prompts: PromptRecord[];
+  resolvedRevision: number | null;
+  createdAt: string;
+  submittedAt: string | null;
+}
+
+export interface CreateReviewRequest {
+  clientId: string;
+  createdAt?: string;
+  documentId: string;
+  revision: number;
+  fileSha256: string;
+  pages: Array<{ page: number; clientId: string }>;
+  unreadable?: ReviewUnreadablePage[];
+}
+
+export interface ReviewPageUploadMeta {
+  clientId: string;
+  page: {
+    width: number;
+    height: number;
+  };
+}
+
+export type ReviewOutcome =
+  | "sent"
+  | "queued_offline"
+  | "needs_confirmation"
+  | "nothing_to_send"
+  | "already_sent"
+  | "already_queued"
+  | "file_changed"
+  | "not_a_plan"
+  | "cannot_identify_offline"
+  | "auth_required"
+  | "permission_denied"
+  | "error";
+
+export interface ActiveReviewFile {
+  path: string;
+  title: string;
+  documentId: string;
+  revision: number;
+  latestRevision: number;
+  pageCount: number;
+}
+
+export type ReviewProgressStep = "checking" | "capturing" | "saving" | "sending";
+
+export interface ReviewProgress {
+  step: ReviewProgressStep;
+  done: number;
+  total: number;
+}
+
+export type ReviewPromptReason = "stale_revision" | "unreadable_pages";
+
+export interface ReviewUnreadableDetail {
+  page: number;
+  reason: string;
+  message: string;
+}
+
+export interface ReviewPrompt {
+  reason: ReviewPromptReason[];
+  title: string;
+  revision: number;
+  latestRevision: number;
+  readyPages: number[];
+  skippedPages: number[];
+  unreadablePages: ReviewUnreadableDetail[];
+}
+
+export interface ReviewNotice {
+  outcome: ReviewOutcome;
+  message: string;
+  pages: number[];
+}
+
+export interface LocalPlanEntry {
+  documentId: string;
+  revision: number;
+  path: string;
+}
+
+export interface ReviewOutboxPageItem {
+  page: number;
+  clientId: string;
+  imageRelPath: string;
+  imageAbsPath: string;
+  inkRelPath?: string;
+  width: number;
+  height: number;
+  fingerprint: string;
+  uploaded: boolean;
+}
+
+export interface ReviewOutboxItem {
+  clientId: string;
+  reviewId: string | null;
+  origin: string;
+  deviceId: string;
+  documentId: string;
+  title: string;
+  revision: number;
+  fileSha256: string;
+  pageCount: number;
+  pages: ReviewOutboxPageItem[];
+  unreadable: ReviewUnreadablePage[];
+  createdAt: string;
+  attempts: number;
+  nextRetryAt: number;
+  state: OutboxState;
+  lastError?: string;
+  lastHttpStatus?: number;
+}
+
+export interface ReviewFileBinding {
+  sha256: string;
+  origin: string;
+  deviceId: string;
+  documentId: string;
+  sessionId: string;
+  title: string;
+  revision: number;
+  latestRevision: number;
+  byteLength: number;
+  pageCount: number;
+  pageWidth: number;
+  pageHeight: number;
+  localPath: string;
+  metaRelPath: string;
+  fingerprintsRelPath: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatedReviewPathRecord {
+  sha256: string;
+  origin: string;
+  deviceId: string;
+  documentId: string;
+  revision: number;
+  updatedAt: string;
+}
+
+export interface OpenPlanForReviewParams {
+  documentId: string;
+  revision?: number | "latest";
+  forceFreshCopy?: boolean;
+}
+
+export interface OpenPlanForReviewResult {
+  path: string;
+  documentId: string;
+  revision: number;
+  latestRevision: number;
+  pageCount: number;
+  sha256: string;
+  reusedExisting: boolean;
+  offline: boolean;
+}
+
+export interface ReviewActionResult {
+  outcome: ReviewOutcome;
+  message: string;
+  pages: number[];
+  review?: Review;
+  outboxItem?: ReviewOutboxItem;
+  prompt?: ReviewPrompt;
+}
+
 export interface PersistedState {
   version: 1;
   auth: AuthState | null;
@@ -238,6 +457,9 @@ export interface PersistedState {
   activePrompts: Record<string, PromptRecord>;
   cachedSectionPngs: Record<string, CachedImageInfo>;
   cachedPromptImages: Record<string, string>;
+  reviewFiles?: Record<string, ReviewFileBinding>;
+  reviewCreatedPaths?: Record<string, CreatedReviewPathRecord>;
+  reviewOutbox?: ReviewOutboxItem[];
 }
 
 export interface StorageRoots {
