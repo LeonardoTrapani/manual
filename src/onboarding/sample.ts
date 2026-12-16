@@ -12,7 +12,7 @@ const SAMPLE_AUTHOR = "sample";
 const SAMPLE_BODY = `This page is ready for your pen. Try the whole loop once:
 
 1. Change the card above by hand: cross out 3 and write 5.
-2. Tap Send review in the toolbar. Nothing is sent before you do.
+2. Tap Plugins > Send review. Nothing is sent before you do.
 3. Ask your agent, "Read my notes and revise the plan."
 4. Open Plugins > Manual > Plans, tap Refresh and tap Open v2 PDF. Your handwriting stays on version 1.`;
 

@@ -60,14 +60,13 @@ Allow network access when Manual asks.
 
 Every new workspace starts with the sample document **Welcome to Manual**. On the Supernote:
 
-1. Open **Plugins → Manual → Plans**, tap **Refresh** and tap **Welcome to Manual**.
-2. Tap **Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
+1. Open **Plugins → Manual → Plans** and tap **Refresh**.
+2. Under **Welcome to Manual**, tap **Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
 3. On the card, cross out **3** and write **5**.
-4. Tap **Send review** in the toolbar. Nothing is sent before you do.
+4. Tap **Plugins → Send review**. Nothing is sent before you do.
 
-Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead and retries from
-**Outbox** when you reconnect. If any pages cannot be read reliably, Manual lists them before sending so you can
-confirm sending the remaining pages; send the skipped pages with **Lasso › Send**.
+Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead. Open Manual again
+once you are online and it sends the review.
 
 Then tell your agent:
 
@@ -75,11 +74,11 @@ Then tell your agent:
 Read my notes and revise the plan.
 ```
 
-Back on the Supernote, open **Plans**, tap **Refresh**, tap **Welcome to Manual**, and tap **Open v2 PDF**. Your old
-ink stays on v1.
+Back on the Supernote, open **Plans**, tap **Refresh**, then **Open v2 PDF** under **Welcome to Manual**. Your old ink
+stays on v1.
 
-In **Plans**, **Open section note** opens a single section in a note. Outside plans, notebooks have **Send**, PDFs have
-**Send page**, and both have **Lasso › Send** for a selection.
+To write on one section in a note, tap **Sections** in **Plans**, then **Open section note**. Outside plans, notebooks
+have **Send**, PDFs have **Send page**, and both have **Lasso › Send** for a selection.
 
 ## Optional: run Manual yourself
 

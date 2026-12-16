@@ -227,16 +227,16 @@ const numbered = (steps: ReadonlyArray<string>) =>
 type Sample = Option.Option.Value<ReturnType<typeof findSample>>;
 
 const answerNote = (sample: Sample) =>
-  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "documentId": "${sample.documentId}", "status": "unresolved", "includePageImages": true}, apply what they wrote, and publish it with manual_update on documentId "${sample.documentId}" (manual_list with that documentId returns the current source). Then ask them to tap Refresh under Plugins > Manual > Plans and tap Open v${sample.latestRevision + 1} PDF.`;
+  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "documentId": "${sample.documentId}", "status": "unresolved", "includePageImages": true}, apply what they wrote, and publish it with manual_update on documentId "${sample.documentId}", passing the ids of the annotations you addressed as "resolves" (manual_list with that documentId returns the current source). Then ask them to tap Refresh under Plugins > Manual > Plans and open version ${sample.latestRevision + 1} of "${sample.title}": tap Open v${sample.latestRevision + 1} PDF, or Open plan PDF if that is what its button says.`;
 
 const tryPen = (sample: Sample) =>
-  `A Supernote is paired. Ask the user to open Plugins > Manual > Plans, tap Refresh, open "${sample.title}", tap Open plan PDF, write on it by hand and tap Send review. When they say it is sent, call manual_setup again.`;
+  `A Supernote is paired. Ask the user to open Plugins > Manual > Plans, tap Refresh, tap Open plan PDF under "${sample.title}", write on it by hand and tap Plugins > Send review. When they say it is sent, call manual_setup again.`;
 
 const publishFirst = (projectKey: string) =>
   `Manual is ready. Ask the user what they want to read on the Supernote and publish it with manual_publish (projectKey "${projectKey}"; manual_list returns every project). When they say they sent notes, read them with manual_annotations.`;
 
 const seeAnswer = (sample: Sample) =>
-  `The answer to the user's note is version ${sample.latestRevision} of "${sample.title}": ask them to tap Refresh under Plugins > Manual > Plans and tap Open v${sample.latestRevision} PDF, if they have not yet. `;
+  `The answer to the user's note is version ${sample.latestRevision} of "${sample.title}": ask them to tap Refresh under Plugins > Manual > Plans and tap Open v${sample.latestRevision} PDF (or Open plan PDF, if that is what its button says), if they have not yet. `;
 
 /** What to do once a tablet is paired. The sample leads only while it is the only document. */
 const afterPairing = (sample: Option.Option<Sample>, documents: number, projectKey: string) => {

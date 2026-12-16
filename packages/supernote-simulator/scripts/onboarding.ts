@@ -208,10 +208,10 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const sample = yield* Effect.mapError(Effect.fromNullishOr(paired.sampleDocument), failed);
 
     yield* check(
-      Str.includes("Open plan PDF")(paired.nextStep) &&
-        Str.includes("Send review")(paired.nextStep) &&
-        !Str.includes("Plugins > Send")(paired.nextStep),
-      `Expected needs_sample_note nextStep to name Open plan PDF and Send review, got: ${paired.nextStep}`,
+      Str.includes(`tap Open plan PDF under "${sample.title}"`)(paired.nextStep) &&
+        Str.includes("Plugins > Send review")(paired.nextStep) &&
+        !/Plugins > Send(?! review)/u.test(paired.nextStep),
+      `Expected needs_sample_note nextStep to name Open plan PDF and Plugins > Send review, got: ${paired.nextStep}`,
     );
     const firstNote = yield* openSample(tablet, "v1");
     const blank = yield* tablet.renderPagePng(firstNote, 0, true);
@@ -234,7 +234,14 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     yield* tablet.waitFor(() => Arr.some(network.getLog(), isDelivered), {
       label: "deliver the note on the sample",
     });
-    yield* setupAt(agent, "sample_note_waiting");
+    const waiting = yield* setupAt(agent, "sample_note_waiting");
+
+    yield* check(
+      Str.includes('"resolves"')(waiting.nextStep) &&
+        Str.includes("Open v2 PDF")(waiting.nextStep) &&
+        Str.includes("Open plan PDF")(waiting.nextStep),
+      `Expected sample_note_waiting nextStep to name resolves, Open v2 PDF and Open plan PDF, got: ${waiting.nextStep}`,
+    );
 
     recorder.record({
       id: "mark-sample",
@@ -296,8 +303,8 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const ready = yield* setupAt(agent, "ready");
 
     yield* check(
-      Str.includes("Open v2 PDF")(ready.nextStep),
-      `Expected ready nextStep to name Open v2 PDF, got: ${ready.nextStep}`,
+      Str.includes("Open v2 PDF")(ready.nextStep) && Str.includes("Open plan PDF")(ready.nextStep),
+      `Expected ready nextStep to name Open v2 PDF and Open plan PDF, got: ${ready.nextStep}`,
     );
 
     recorder.record({

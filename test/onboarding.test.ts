@@ -88,10 +88,10 @@ describe("manual_setup", () => {
         assert.equal(paired.pairedTablets[0]?.name, "Nomad");
         assert.match(paired.plugin.installed, /^unknown/u);
         assert.ok(Str.includes(sample.title)(paired.nextStep));
-        assert.ok(Str.includes("Open plan PDF")(paired.nextStep));
-        assert.ok(Str.includes("Send review")(paired.nextStep));
+        assert.ok(Str.includes(`tap Open plan PDF under "${sample.title}"`)(paired.nextStep));
+        assert.ok(Str.includes("Plugins > Send review")(paired.nextStep));
         assert.doesNotMatch(paired.nextStep, /\bannotate\b/iu);
-        assert.ok(!Str.includes("Plugins > Send")(paired.nextStep));
+        assert.doesNotMatch(paired.nextStep, /Plugins > Send(?! review)/u);
 
         const form = new FormData();
 
@@ -121,7 +121,9 @@ describe("manual_setup", () => {
 
         assert.equal(waiting.status, "sample_note_waiting");
         assert.ok(Str.includes(sample.sessionId)(waiting.nextStep));
+        assert.ok(Str.includes('"resolves"')(waiting.nextStep));
         assert.ok(Str.includes("Open v2 PDF")(waiting.nextStep));
+        assert.ok(Str.includes("Open plan PDF")(waiting.nextStep));
 
         // Read but not answered yet, as after an interrupted turn: it still waits.
         const read = yield* rpc(agent, "manual_annotations", { sessionId: sample.sessionId });
@@ -151,6 +153,7 @@ describe("manual_setup", () => {
         assert.equal(answered.status, "ready");
         assert.match(answered.nextStep, /version 2 of "Welcome to Manual"/u);
         assert.ok(Str.includes("Open v2 PDF")(answered.nextStep));
+        assert.ok(Str.includes("Open plan PDF")(answered.nextStep));
 
         // A second tablet, or the same one after a reinstall, pairs without an operator.
         yield* pairedToken(answered.pairingCode.code);
@@ -254,6 +257,31 @@ describe("manual_setup", () => {
           found.result.structuredContent.annotations[0]?.target.documentId,
           sample.documentId,
         );
+        // Updating without passing resolves leaves the sample note open (and bumps the version).
+        yield* rpc(agent, "manual_update", {
+          documentId: sample.documentId,
+          baseRevision: 1,
+          sections: [{ id: "try-it", title: "Try a pen edit", body: "Remind me in 5 days" }],
+        });
+
+        const stillWaiting = yield* setup(agent);
+
+        assert.equal(stillWaiting.status, "sample_note_waiting");
+        assert.ok(Str.includes('"resolves"')(stillWaiting.nextStep));
+        assert.ok(Str.includes("Open v3 PDF")(stillWaiting.nextStep));
+        assert.ok(Str.includes("Open plan PDF")(stillWaiting.nextStep));
+
+        // Passing resolves clears sample_note_waiting and moves setup to ready.
+        yield* rpc(agent, "manual_update", {
+          documentId: sample.documentId,
+          baseRevision: 2,
+          resolves: Arr.map(found.result.structuredContent.annotations, ({ id }) => id),
+          sections: [{ id: "try-it", title: "Try a pen edit", body: "Remind me in 5 days." }],
+        });
+
+        const resolved = yield* setup(agent);
+
+        assert.equal(resolved.status, "ready");
       }),
     ));
 
@@ -476,10 +504,10 @@ describe("The sample document", () => {
 
         assert.equal(sample?.title, SAMPLE_DOCUMENT.title);
         assert.ok(section !== undefined);
-        assert.ok(Str.includes("Send review")(section.body));
+        assert.ok(Str.includes("Plugins > Send review")(section.body));
         assert.ok(Str.includes("Open v2 PDF")(section.body));
         assert.ok(Str.includes("Read my notes and revise the plan.")(section.body));
-        assert.ok(!Str.includes("Plugins > Send")(section.body));
+        assert.doesNotMatch(section.body, /Plugins > Send(?! review)/u);
         assert.doesNotMatch(section.body, /\bannotate\b/iu);
         assert.ok(Str.includes("Send review")(section.figure?.caption ?? ""));
 
