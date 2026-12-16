@@ -55,7 +55,7 @@ Additional device actions for real PDF documents, erasing, non-stroke elements, 
 const pdfPath = yield * device.writeExternalFile("Document/Manual/plan v1.pdf", pdfBytes);
 device.open(pdfPath, 0);
 yield * device.goToPage(2);
-yield * device.writeFixtureOn(0, "plan-02");
+yield * device.writeFixtureOn(0, "plan-02"); // scaled from its own size to the page
 yield * device.eraseStroke(0, 1, { mode: "eraser_trail" });
 yield * device.eraseStrokePart(0, 2, { startPoint: 1, endPoint: 4 });
 yield * device.erasePage(1, { mode: "remove" });
@@ -69,9 +69,10 @@ const moved = yield * device.moveFile("Document/Manual/plan v1.pdf", "Document/A
 yield * device.replaceFile(moved, newPdfBytes);
 const digest = yield * device.sha256(moved);
 
+// Faults stay active until `remaining` is used up; without it, until network.clearFaults().
 network.dropBeforeSend({ pathMatch: "/v1/device/reviews", method: "POST", remaining: 1 });
 network.dropAfterCommit({ pathMatch: "/submit", method: "POST", remaining: 1 });
-network.cutAfter(2, { pathMatch: "/pages/", method: "POST" });
+network.cutAfter(2, { pathMatch: "/pages/", method: "POST" }); // then offline until setOffline(false)
 ```
 
 ## Fidelity & Verification Matrix
@@ -81,11 +82,13 @@ Every simulated behavior below is classified by how it is verified:
 ### Verified against `sn-plugin-lib@0.2.5` types & JS implementation
 
 - `PluginManager.init`, `registerButtonListener`, `registerConfigButtonListener`, `registerLifeStateListener`, `registerButton` (type `1` sidebar, type `2` lasso, type `3` text; `appTypes` validated against `NOTE`/`DOC` and filtered by the open file type when visible/pressed), `unregisterButton`, `getPluginDirPath`, `showPluginView`, `closePluginView`, `hasPermission`, `requestPermission` (`0` = not granted, `1` = granted once for session, `2` = always granted).
-- `PluginCommAPI.getCurrentFilePath`, `getCurrentPageNum`, `getDeviceType` (`4` = Nomad `1404×1872`, `5` = Manta `1920×2560`), `getLassoRect`, `generateLassoPreview` (writes cropped PNG, returns `{ imagePath, rect, rotateDegree }`), `recycleElement`.
+- `PluginCommAPI.getCurrentFilePath`, `getCurrentPageNum`, `getDeviceType` (`4` = Nomad `1404×1872`, `5` = Manta `1920×2560`), `getLassoRect`, `generateLassoPreview` (writes cropped PNG, returns `{ imagePath, rect, rotateDegree }`), `recycleElement(uuid)`.
 - `PluginNoteAPI.saveCurrentNote` (requires `FILE:WRITE`; flushes unsaved canvas strokes so `generateNotePng` sees them).
-- `PluginDocAPI.getCurrentTotalPages()` (returns `{ success, result: number }` for the open document) and `PluginDocAPI.generateCurrentDocImage(page, pngPath, size, type)` parameter validation (`page >= 0`, integer `1 <= width,height <= 5120`, `type in {0, 1}`).
-- `PluginFileAPI.getNoteTotalPageNum`, `getPageSize`, `generateNotePng` (validates `.png` suffix, `times` 1×/2× scaling), `getElementCounts(notePath, page)` (exact `(notePath, page)` parameter order, non-empty path and `page >= 0` integer validation, `{ success, result: number }`), `getElements(page, notePath)` (stroke elements have `type: 0` with `stroke` accessors; non-stroke elements `100`/`200`/`500`/`501`/`502`/`600`/`700`/`800` omit `stroke` and set their type-specific field), `getMarkPages`, `createNote` (validates template exists, error `802`), `insertNotePage`, `openFile(filePath, page)` (`page >= 0` jumps to page, `page === -1` keeps the last viewed page).
-- `ElementDataAccessor.size()` returning **`-1` when empty** (confirmed directly in `sn-plugin-lib@0.2.5/src/model/Element.ts`), `getRange(startIndex, count)`, and `element.recycle()` tracking.
+- `PluginDocAPI.getCurrentTotalPages()` and `generateCurrentDocImage(page, pngPath, size, type)`: signature, 0-based `page`, integer `width` and `height` from 1 to 5120, `type` 0 or 1.
+- `PluginFileAPI.getNoteTotalPageNum`, `generateNotePng` (validates `.png` suffix, `times` 1×/2× scaling), `createNote` (validates template exists, error `802`), `insertNotePage`.
+- `PluginFileAPI.getPageSize(notePath, page)`, `getElements(page, notePath)`, `getElementCounts(notePath, page)`, `getMarkPages(filePath)` and `openFile(filePath, page)`: parameter order, and for a rejected parameter the library's own answer (`{ success: false, error: { code: 107, message } }`). `openFile` with `page` `-1` keeps the last viewed page.
+- Element shapes from `src/model/Element.ts`: the field of the element's own type is set and the others are `null` (`stroke`, `title`, `picture`, `textBox`, `link`, `geometry`, `fiveStar`). Elements have no `recycle()` method: the library adds accessors to the plain objects of the native bridge and nothing else, although its website also shows `element.recycle()`. Fields that Manual does not read (`pressures`, `angles`, `contoursSrc`, …) are left out, so using one fails.
+- `ElementDataAccessor.size()` returning **`-1` when empty** (confirmed directly in `sn-plugin-lib@0.2.5/src/model/Element.ts`) and `getRange(startIndex, count)`. After `recycleElement(uuid)` the native data is gone and both read as empty.
 - `NativeFileUtils.mkdir`, `fileExists`, `deleteFile`, `listFiles`.
 
 ### Verified against our Android Java code (`test/conformance.test.ts`)
@@ -101,12 +104,22 @@ Every simulated behavior below is classified by how it is verified:
 
 The following behaviors cannot be verified without a physical Supernote tablet and are explicitly **assumptions** about Supernote OS / Chauvet firmware:
 
-- **Assumption — `.note` / `.mark` persistence format & sidecar naming**: Real Supernote firmware stores proprietary binary `.note` and `.mark` files, and the exact `.mark` sidecar naming convention for PDFs is undocumented. The simulator stores structured JSON representations on disk under `external/`, keeping PDF annotations in a `<pdfPath>.mark` sidecar (`{ kind: "MARK", version: 1, pages: [...] }`) completely separate from the PDF so annotating or erasing never modifies the PDF's bytes, while honoring the SDK contract (`saveCurrentNote` flushing unsaved `.note` strokes, `getElements`, `getElementCounts`, `getMarkPages`, `generateNotePng`).
-- **Assumption — `getMarkPages` on fully-erased DOC pages**: Whether real Supernote firmware still lists a page in `PluginFileAPI.getMarkPages` after all strokes on that page have been erased (via eraser trails, `flagDraw`, or element removal) is undocumented. The simulator exposes this as an explicit setting (`markPagesListsErasedPages`, default `false`, configurable via `SupernoteDevice.make({ markPagesListsErasedPages })` or `device.setMarkPagesListsErasedPages(boolean)`).
-- **Assumption — Erasing representations on DOC pages**: Real firmware's exact choice between eraser-trail elements (`eraseLineTrailNums`), per-point `flagDraw` masking, and removing erased elements from `getElements` is undocumented and may vary by eraser tool (region vs stroke vs clear-page). The simulator supports all three representations (`"eraser_trail"`, `"flag_draw"`, `"remove"`) for whole-stroke and full-page erasing, and `flagDraw` masking for partial-stroke erasing.
-- **Assumption — Real PDF `getPageSize` fit-to-screen & rasterization**: Real firmware's exact PDF page pixel dimensions (especially under zoom, trim, or landscape rotation) are undocumented. The simulator parses real `%PDF-` files with `pdfjs-dist` (`stopAtErrors: true`), fits each page's point dimensions to the device screen preserving aspect ratio (so a 3:4 page is full `1404×1872` on Nomad and `1920×2560` on Manta), and renders real PDF content via `pdfjs-dist` for `generateCurrentDocImage` and `renderPagePng` (failing loudly rather than drawing placeholders when a PDF cannot be parsed or drawn).
-- **Assumption — Moving a PDF with its sidecar & replacing PDF bytes**: Real Supernote OS file manager moves/renames a PDF together with its `.mark` sidecar; external file replacement (e.g. USB/sync overwrite) replaces the PDF bytes without removing the sidecar. `device.moveFile` and `device.replaceFile` model these behaviors.
-- **Assumption — Multi-button DOC sidebar presentation**: Real Supernote's exact visual ordering/overflow of multiple sidebar (`type: 1`) buttons registered for `DOC` is undocumented; the simulator filters registered buttons by `appTypes` matching the open file type (`NOTE` vs `DOC`) and allows pressing any visible button by id or label.
+- **Assumption — `.note` file format**: Real firmware stores proprietary binary `.note` files. The simulator stores JSON under `external/` and keeps strokes and erasures on the canvas until `saveCurrentNote`.
+- **Assumption — `.mark` sidecar name, format and timing**: How the tablet names and formats the file with a PDF's ink is undocumented. The simulator writes `<pdfPath>.mark` as JSON (`{ kind: "MARK", version: 1, pages: [...] }`), immediately on every change because the SDK has no save call for DOC, and reads it again for every SDK call.
+- **Assumption — annotating never rewrites the PDF**: The simulator never touches the PDF's bytes. Whether the tablet ever does (for example on export or sync) is unknown.
+- **Assumption — `getMarkPages`**: The page index base is undocumented; the simulator answers 0-based, sorted, without needing a save. Whether fully erased pages are still listed is undocumented too and is a setting: `markPagesListsErasedPages` (default `false`) in `SupernoteDevice.make`, or `device.setMarkPagesListsErasedPages(boolean)`. A page that never had ink is never listed.
+- **Assumption — `getElementCounts` on a DOC page**: The library documents it for note pages. The simulator counts every element that `getElements` would return, including eraser trails, erased strokes and non-stroke elements.
+- **Assumption — `getCurrentPageNum` is 0-based on a DOC**, like the documented indexes of the other calls.
+- **Assumption — erased strokes**: Which form firmware uses is undocumented. The simulator supports an eraser trail (`"eraser_trail"`: a stroke element with `eraseLineTrailNums` and points across what it erased), masked points (`"flag_draw"`) and removal from `getElements` (`"remove"`) for a stroke or a page, and masked points for part of a stroke.
+- **Assumption — element uuids**: Whether an element keeps its `uuid` between reads is undocumented, so the simulator hands out a new one on every read. `numInPage` is stable.
+- **Assumption — PDF page size and ink coordinates**: `getPageSize` is the page fitted to the screen with its proportions kept, so a 3:4 page is the full `1404×1872` on Nomad and `1920×2560` on Manta. Ink uses that space, without rounding. Zoom, crop, trim and landscape are not simulated.
+- **Assumption — `generateCurrentDocImage` draws the page without ink**: The documentation does not say whether handwriting is included.
+- **Assumption — PDF drawing**: Pages are drawn by `pdfjs-dist` with its bundled fonts, so pixels differ from the tablet's renderer. Content that pdf.js reports as unreadable (damaged image or stream, missing image or font, unknown filter or operator, and unsupported JPEG 2000 or JBIG2) is an error and never a blank area, also where the tablet would show the rest of the page. Damage that pdf.js does not notice, such as a changed byte that only a checksum would reveal, is drawn as it is.
+- **Assumption — host error codes**: For a missing file the simulator answers `404`, for an unreadable file or a page out of range `500`. The codes of the real host are unknown.
+- **Assumption — other file formats**: The tablet also opens `epub`, `cbz`, `xps` and `fb2`. Here only PDFs and the stand-in of `createDocument` open.
+- **Assumption — files changed outside the plugin**: Moving or renaming a PDF takes its sidecar along and never overwrites; replacing its bytes (USB, sync) leaves the sidecar. A file moved while open stays open under its old path. The last viewed page is forgotten on a reboot.
+- **Assumption — `showType`**: The package contains only the name of this button option. Supernote's online documentation says `0` does not show the plugin UI and `1`, the default, does; the simulator follows it.
+- **Assumption — several toolbar buttons**: The order and overflow of several sidebar buttons for one file type is undocumented. The simulator shows every button registered for the type of the open file and presses it by id or label.
 - **Assumption — Stroke rasterization & e-ink brush rendering**: Real firmware renders proprietary pen engines (needle-point, ink pen, calligraphy, highlighter) with hardware pressure curves and 16-level e-ink dithering. The simulator renders smooth anti-aliased pressure-weighted strokes (`radius = 1.1 + 3.65 * pressure` scaled uniformly by width) onto an RGBA PNG canvas.
 - **Assumption — Template placement & multi-page tiling**: `ManualStorageModule.prepareTemplateTiles` (Android `Bitmap`) cannot run on a plain JVM without Android jars; the simulator mirrors its top-left `(0, 0)` placement and 120 px vertical tile overlap in pure TypeScript (`src/png.ts`). Real firmware template alignment on Nomad/Manta hardware is assumed to match `1404×1872` / `1920×2560` pixel-for-pixel.
 - **Assumption — `PluginCommAPI.generateLassoPreview` crop geometry**: Assumed to crop the active rendered page to the lasso bounding box (`left, top, right, bottom`) with `rotateDegree: 0`. Real firmware may also mask out strokes outside a freehand lasso polygon or add slight padding around stroke caps.
