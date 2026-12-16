@@ -61,7 +61,7 @@ export const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
 const ALLOWED_PUBLIC_SUBDIRS = new Set(["Note/Manual", "MyStyle/Manual", "Document/Manual"]);
 
 /** ManualHttpClient.MAX_PDF_DOWNLOAD_BYTES. */
-export const MAX_PDF_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_PDF_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 
 /** ManualHttpClient.DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS. */
 const DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
