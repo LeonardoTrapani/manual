@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "manual": {
+      "type": "streamable-http",
+      "url": "https://manual.ciao-d0a.workers.dev/mcp"
+    }
+  }
+}

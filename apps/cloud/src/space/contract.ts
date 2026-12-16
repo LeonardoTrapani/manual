@@ -2,7 +2,10 @@
 // workspace identity / OAuth 2.1 authority. None of these returns a note, a document or an image.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
+import type {
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+} from "@simplewebauthn/server";
 import { type Effect, Schema } from "effect";
 import type { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
 import type { SqlNull } from "manual/src/core/db.ts";
@@ -46,6 +49,7 @@ export interface PasskeyLoginInput {
 export interface BeginRecoveryInput {
   readonly recoveryKey: string;
   readonly expectedRPID: string;
+  readonly removeOthers: boolean;
 }
 
 interface BeginRecoveryResult {
@@ -61,6 +65,8 @@ export interface CompleteRecoveryInput {
   readonly expectedOrigin: string;
   readonly expectedRPID: string;
   readonly credentialJson: string;
+  /** A device was lost or stolen: remove the other passkeys and end every browser session. */
+  readonly removeOthers: boolean;
 }
 
 interface CompleteRecoveryResult {
@@ -68,6 +74,19 @@ interface CompleteRecoveryResult {
   readonly session: string;
   readonly existingPasskeys: number;
   readonly activeGrants: number;
+}
+
+export interface BeginNewRecoveryKeyInput {
+  readonly sessionSecret: string;
+  readonly expectedRPID: string;
+}
+
+export interface CompleteNewRecoveryKeyInput {
+  readonly sessionSecret: string;
+  readonly challengeId: string;
+  readonly expectedOrigin: string;
+  readonly expectedRPID: string;
+  readonly credentialJson: string;
 }
 
 export interface IssueAuthCodeInput {
@@ -117,6 +136,17 @@ export type SpaceOperations = {
   readonly completeRecovery: (
     input: CompleteRecoveryInput,
   ) => Effect.Effect<CompleteRecoveryResult, Failure>;
+  readonly beginNewRecoveryKey: (input: BeginNewRecoveryKeyInput) => Effect.Effect<
+    {
+      readonly challengeId: string;
+      readonly options: PublicKeyCredentialRequestOptionsJSON;
+    },
+    Failure
+  >;
+  /** Replaces the recovery key: takes a session and a passkey's answer to the challenge. */
+  readonly completeNewRecoveryKey: (
+    input: CompleteNewRecoveryKeyInput,
+  ) => Effect.Effect<{ readonly recoveryKey: string }, Failure>;
   readonly inspectSession: (sessionSecret: string) => Effect.Effect<SessionInfo | SqlNull, Failure>;
   readonly revokeSession: (sessionSecret: string) => Effect.Effect<void, Failure>;
   readonly revokeGrantBySession: (

@@ -9,6 +9,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { randomBase64 } from "manual/src/core/ids.ts";
 
+import { canonicalAuthorizeReturnTo } from "../oauth/client.ts";
 import type { WorkspaceGrantSummary } from "../space/identity.ts";
 import type { SpaceId } from "../spaceId.ts";
 
@@ -22,35 +23,118 @@ const escapeHtml = (value: string): string =>
     Str.replaceAll("'", "&#39;"),
   );
 
-const BARE_CSS = Str.trim(`
-:root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-body { margin: 0; padding: 2rem 1rem; line-height: 1.5; }
-.manual-page { max-width: 30rem; margin: 0 auto; }
-.manual-card { border: 1px solid currentColor; border-radius: 0.5rem; padding: 1.5rem; }
-.manual-header { margin-bottom: 1.25rem; }
-.manual-title { margin: 0 0 0.25rem; font-size: 1.35rem; }
-.manual-lead { margin: 0; opacity: 0.8; font-size: 0.95rem; }
-.manual-form { display: grid; gap: 1rem; }
-.manual-field { display: grid; gap: 0.35rem; }
-.manual-field label { font-weight: 600; font-size: 0.9rem; }
-.manual-field input { padding: 0.55rem 0.65rem; font: inherit; border: 1px solid currentColor; border-radius: 0.35rem; background: transparent; color: inherit; }
-.manual-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-top: 0.5rem; }
-.manual-btn { display: inline-block; padding: 0.6rem 1rem; font: inherit; font-weight: 600; border: 1px solid currentColor; border-radius: 0.35rem; cursor: pointer; text-decoration: none; color: inherit; background: transparent; }
-.manual-btn-primary { background: currentColor; }
-.manual-btn-primary span, .manual-btn-primary { color: Canvas; background: CanvasText; border-color: CanvasText; }
-.manual-btn-danger { color: #b42318; border-color: #b42318; }
-.manual-alert { padding: 0.75rem; border: 1px solid currentColor; border-radius: 0.35rem; font-size: 0.9rem; margin-bottom: 1rem; }
-.manual-alert-error { border-color: #b42318; color: #b42318; }
-.manual-code { display: block; padding: 0.75rem; border: 1px dashed currentColor; border-radius: 0.35rem; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9rem; word-break: break-all; user-select: all; }
-.manual-meta { display: grid; gap: 0.5rem; margin: 1rem 0; }
-.manual-meta dt { font-size: 0.8rem; opacity: 0.75; }
-.manual-meta dd { margin: 0; font-weight: 600; word-break: break-all; }
-.manual-list { margin: 0.5rem 0 1rem; padding-left: 1.25rem; }
-.manual-grants { list-style: none; padding: 0; margin: 0.75rem 0 1rem; display: grid; gap: 0.5rem; }
-.manual-grant-item { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.6rem; border: 1px solid currentColor; border-radius: 0.35rem; }
-.manual-nav { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid currentColor; display: flex; flex-wrap: wrap; gap: 1rem; font-size: 0.9rem; }
-.manual-nav a { color: inherit; }
-.manual-check { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.9rem; }
+const PAGE_CSS = Str.trim(`
+:root {
+  color-scheme: light dark;
+  --paper: #f3eee3;
+  --ink: #1b1916;
+  --quiet: #5e5850;
+  --line: #c9c1b2;
+  --field: #fffaf1;
+  --edge: #82796c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b1916;
+    --ink: #f3eee3;
+    --quiet: #c1baad;
+    --line: #4b463d;
+    --field: #26231f;
+    --edge: #938b7c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: clamp(2rem, 8vw, 5rem) 1.375rem;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.5 system-ui, sans-serif;
+  accent-color: var(--ink);
+}
+.manual-page { max-width: 29rem; margin: auto; overflow-wrap: anywhere; }
+.manual-brand {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  font: bold 1.625rem/1 Georgia, serif;
+  letter-spacing: -.05em;
+  border-bottom: 1px solid;
+  padding-bottom: 1.125rem;
+  margin-bottom: 2rem;
+}
+.manual-brand svg { margin-left: -.125rem; }
+h1, h2 { margin: 0 0 .5rem; text-wrap: balance; letter-spacing: -.035em; line-height: 1.15; }
+h1 { font: 500 clamp(2rem, 6vw, 2.5rem)/1.08 Georgia, serif; }
+h2 { font-size: 1.1875rem; font-weight: 600; }
+.manual-header { margin-bottom: 1.5rem; }
+.manual-lead { margin: 0; color: var(--quiet); text-wrap: pretty; }
+a { color: inherit; text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.manual-form, .manual-field { display: grid; gap: 1.25rem; grid-template-columns: minmax(0, 1fr); }
+.manual-field { gap: .4rem; }
+.manual-field label { font-weight: 600; font-size: .9375rem; }
+.manual-field input:not([type=checkbox]), .manual-code {
+  width: 100%;
+  padding: .75rem;
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--edge);
+  border-radius: .375rem;
+  background: var(--field);
+}
+input::placeholder { color: var(--quiet); }
+.manual-actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: .375rem; }
+.manual-btn {
+  display: inline-block;
+  text-align: center;
+  padding: .75rem 1rem;
+  font: 600 .9375rem/1.4 system-ui, sans-serif;
+  border: 1px solid var(--edge);
+  border-radius: .375rem;
+  cursor: pointer;
+  text-decoration: none;
+  color: inherit;
+  background: transparent;
+}
+.manual-actions .manual-btn { flex: auto; }
+.manual-btn-primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.manual-btn:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.manual-btn:disabled, .manual-btn[aria-disabled=true] { opacity: .6; cursor: default; }
+.manual-alert {
+  padding: .75rem 1rem;
+  background: var(--field);
+  border-left: 2px solid var(--edge);
+  font-size: .9375rem;
+  margin-bottom: 1.25rem;
+}
+.manual-alert-error { border-color: var(--ink); font-weight: 600; }
+.manual-code { display: block; font: .9375rem/1.55 ui-monospace, monospace; user-select: all; border-color: var(--line); }
+.manual-meta { margin: 0 0 1.25rem; }
+.manual-meta dt { margin: .875rem 0 .125rem; color: var(--quiet); font-size: .875rem; }
+.manual-meta dd { margin: 0; font-weight: 550; }
+.manual-meta code { margin-top: .375rem; }
+.manual-list { margin: .5rem 0 1.25rem; padding-left: 1.25rem; }
+.manual-list li + li { margin-top: .375rem; }
+.manual-grants { list-style: none; padding: 0; margin: 0; }
+.manual-grant-item { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .375rem 0; }
+.manual-grant-item > span { min-width: 0; }
+.manual-grant-item > form { flex: none; }
+.manual-grant-item .manual-btn { padding: .625rem .875rem; white-space: nowrap; }
+.manual-nav, #connected-clients, #workspace-recovery, #consent-permissions {
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+#consent-permissions p { margin: 0; font-weight: 600; }
+#workspace-recovery .manual-actions, .manual-actions + .manual-form { margin-top: 1.25rem; }
+.manual-nav { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; font-size: .9375rem; }
+.manual-nav .manual-btn { border: 0; padding: .5rem 0; text-decoration: underline; text-underline-offset: .2em; box-shadow: none; }
+.manual-check { display: flex; gap: .75rem; align-items: flex-start; font-size: .9375rem; cursor: pointer; }
+.manual-check input { flex: none; width: 1.25rem; height: 1.25rem; margin: .125rem 0 0; cursor: pointer; }
+.manual-check label { cursor: pointer; }
+#recover-remove-others-hint { margin-left: 2rem; font-size: .875rem; }
 .manual-hidden { display: none; }
 `);
 
@@ -152,10 +236,16 @@ const renderDocument = (
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)} — Manual</title>
-  <style nonce="${nonce}">${BARE_CSS}</style>
+  <style nonce="${nonce}">${PAGE_CSS}</style>
 </head>
 <body>
   <main class="manual-page">
+    <div class="manual-brand">
+      <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
+        <path fill-rule="evenodd" d="M2 5Q2 2 5 2H18C8 6 14 18 2 22Z M22 19Q22 22 19 22H6C16 18 10 6 22 2Z"/>
+      </svg>
+      Manual
+    </div>
     <section class="manual-card">
       ${body}
     </section>
@@ -222,7 +312,7 @@ export const renderSignInPage = (input: {
       <input type="hidden" name="credential" id="signin-credential" value="">
     </form>
     <nav class="manual-nav" aria-label="Account options">
-      <a id="link-create" href="/create${escapeHtml(qs)}">Create workspace with an invite</a>
+      <a id="link-create" href="/create${escapeHtml(qs)}">Create with an invite</a>
       <a id="link-recover" href="/recover${escapeHtml(qs)}">Use a recovery key</a>
     </nav>
   `;
@@ -282,7 +372,7 @@ export const renderCreatePage = (input: {
   const body = `
     <header class="manual-header">
       <h1 id="create-title" class="manual-title">Create your workspace</h1>
-      <p class="manual-lead">Private alpha: enter your single-use invite code and create a passkey.</p>
+      <p class="manual-lead">Manual is in private alpha. Use your single-use invite code to create a passkey.</p>
     </header>
     ${errorBanner("create-status", input.error)}
     <form id="create-form" class="manual-form" novalidate>
@@ -376,16 +466,23 @@ export const renderRecoveryPage = (input: {
   const body = `
     <header class="manual-header">
       <h1 id="recover-title" class="manual-title">Recover workspace access</h1>
-      <p class="manual-lead">Enter your recovery key to add a new passkey and receive a replacement recovery key.</p>
+      <p class="manual-lead">Use your recovery key to add a passkey. You’ll get a new recovery key to save.</p>
     </header>
     <div id="recover-notice" class="manual-alert">
-      Signing in with a recovery key rotates the recovery key and adds a new passkey. Existing passkeys and connected MCP clients are not revoked automatically.
+      Existing passkeys and connected agents are not revoked automatically.
     </div>
     ${errorBanner("recover-status", input.error)}
     <form id="recover-form" class="manual-form" novalidate>
       <div class="manual-field">
         <label for="recovery-key-input">Recovery key</label>
         <input id="recovery-key-input" name="recoveryKey" type="password" autocomplete="off" spellcheck="false" required placeholder="mnl_rec_....SPACE">
+      </div>
+      <div class="manual-field">
+        <div class="manual-check">
+          <input id="recover-remove-others" type="checkbox" aria-describedby="recover-remove-others-hint">
+          <label for="recover-remove-others">A device was lost or stolen. Remove all other passkeys and sign out every browser.</label>
+        </div>
+        <p id="recover-remove-others-hint" class="manual-lead">Only your new passkey will work. Agents and paired tablets will stay connected.</p>
       </div>
       <div class="manual-actions">
         <button id="passkey-recover-btn" type="submit" class="manual-btn manual-btn-primary">Verify key and add passkey</button>
@@ -395,6 +492,7 @@ export const renderRecoveryPage = (input: {
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
       <input type="hidden" name="returnTo" value="${escapeHtml(ret)}">
       <input type="hidden" name="recoveryKey" id="recover-hidden-key" value="">
+      <input type="hidden" name="removeOthers" id="recover-hidden-remove-others" value="">
       <input type="hidden" name="challengeId" id="recover-challenge-id" value="">
       <input type="hidden" name="credential" id="recover-credential" value="">
     </form>
@@ -414,6 +512,7 @@ ${WEBAUTHN_CLIENT_JS}
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const recoveryKey = document.getElementById("recovery-key-input").value.trim();
+    const removeOthers = document.getElementById("recover-remove-others").checked;
     if (!recoveryKey) {
       setStatus(status, "Enter your recovery key.", true);
       return;
@@ -428,13 +527,14 @@ ${WEBAUTHN_CLIENT_JS}
       const res = await fetch("/auth/recover/options", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-        body: JSON.stringify({ recoveryKey }),
+        body: JSON.stringify({ recoveryKey, removeOthers }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || "Recovery key could not be verified.");
       const cred = await navigator.credentials.create({ publicKey: prepareCreation(data.options) });
       if (!cred) throw new Error("Passkey creation was cancelled.");
       document.getElementById("recover-hidden-key").value = recoveryKey;
+      document.getElementById("recover-hidden-remove-others").value = removeOthers ? "yes" : "";
       document.getElementById("recover-challenge-id").value = data.challengeId;
       document.getElementById("recover-credential").value = serializeRegistration(cred);
       complete.submit();
@@ -453,33 +553,129 @@ ${WEBAUTHN_CLIENT_JS}
   });
 };
 
+export const renderNewRecoveryKeyPage = (input: {
+  readonly csrf: string;
+  readonly error: Option.Option<string>;
+  readonly cookies?: ReadonlyArray<string>;
+  readonly status?: number;
+}): Response => {
+  const body = `
+    <header class="manual-header">
+      <h1 id="new-recovery-key-title" class="manual-title">Create a new recovery key</h1>
+      <p class="manual-lead">Use this if you lost your recovery key, never saw it, or think someone else has it.</p>
+    </header>
+    <div id="new-recovery-key-notice" class="manual-alert">
+      Your current recovery key stops working. The new one is shown once. Confirm with your passkey to continue.
+    </div>
+    ${errorBanner("new-recovery-key-status", input.error)}
+    <div class="manual-actions">
+      <button id="new-recovery-key-btn" type="button" class="manual-btn manual-btn-primary">Confirm with passkey</button>
+    </div>
+    <form id="new-recovery-key-form" class="manual-hidden" method="POST" action="/recovery-key/complete">
+      <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
+      <input type="hidden" name="challengeId" id="new-recovery-key-challenge-id" value="">
+      <input type="hidden" name="credential" id="new-recovery-key-credential" value="">
+    </form>
+    <nav class="manual-nav" aria-label="Workspace">
+      <a id="link-workspace" href="/">Back to your workspace</a>
+    </nav>
+  `;
+
+  const script = Str.trim(`
+${WEBAUTHN_CLIENT_JS}
+(() => {
+  const btn = document.getElementById("new-recovery-key-btn");
+  const status = document.getElementById("new-recovery-key-status");
+  const form = document.getElementById("new-recovery-key-form");
+  const csrf = form.elements.csrf.value;
+  btn.addEventListener("click", async () => {
+    if (!navigator.credentials || typeof navigator.credentials.get !== "function") {
+      setStatus(status, "Passkeys are not supported in this browser.", true);
+      return;
+    }
+    btn.disabled = true;
+    setStatus(status, "Waiting for your passkey...", false);
+    try {
+      const res = await fetch("/auth/recovery-key/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: "{}",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || "Could not start the confirmation.");
+      const cred = await navigator.credentials.get({ publicKey: prepareRequest(data.options) });
+      if (!cred) throw new Error("Passkey confirmation was cancelled.");
+      document.getElementById("new-recovery-key-challenge-id").value = data.challengeId;
+      document.getElementById("new-recovery-key-credential").value = serializeAssertion(cred);
+      form.submit();
+    } catch (err) {
+      btn.disabled = false;
+      setStatus(status, err instanceof Error ? err.message : "Passkey confirmation failed.", true);
+    }
+  });
+})();
+  `);
+
+  return renderDocument("New recovery key", body, script, {
+    status: input.status ?? 200,
+    cookies: input.cookies ?? [],
+    connectSelf: true,
+  });
+};
+
+/** What happened to the recovery key this one replaces, and to everything else. */
+type Replaced =
+  | { readonly kind: "key_only" }
+  | {
+      readonly kind: "recovered" | "others_removed";
+      readonly existingPasskeys: number;
+      readonly activeGrants: number;
+    };
+
+const counted = (count: number, singular: string, plural: string) =>
+  `<strong>${count}</strong> ${count === 1 ? singular : plural}`;
+
+const replacedText = (replaced: Replaced): string => {
+  switch (replaced.kind) {
+    case "key_only":
+      return `Your previous recovery key is now invalid. Your passkeys, signed-in browsers and
+          connected agents have not changed.`;
+    case "others_removed":
+      // A new tab: leaving this page would lose the key.
+      return `Your previous recovery key is now invalid.
+          ${counted(replaced.existingPasskeys, "other passkey was", "other passkeys were")} removed and every other browser was signed out.
+          ${counted(replaced.activeGrants, "agent remains", "agents remain")} connected. You can disconnect agents on
+          <a id="recovery-agents-link" href="/#connected-clients" target="_blank" rel="noopener">your workspace page (opens in a new tab)</a>.
+          Paired tablets stay connected. Ask whoever runs this Manual to remove a lost one.`;
+    case "recovered":
+      return `Your previous recovery key is now invalid. Nothing else was revoked automatically.
+          ${counted(replaced.existingPasskeys, "previous passkey", "previous passkeys")} and
+          ${counted(replaced.activeGrants, "client grant", "client grants")} remain active.
+          You can revoke client grants from your workspace page if a device was lost.`;
+  }
+};
+
 export const renderShowRecoveryKeyPage = (input: {
   readonly spaceId: SpaceId;
   readonly recoveryKey: string;
   readonly returnTo: Option.Option<string>;
-  readonly recovered?: {
-    readonly existingPasskeys: number;
-    readonly activeGrants: number;
-  };
+  readonly replaced?: Replaced;
   readonly cookies?: ReadonlyArray<string>;
 }): Response => {
   const nextHref = returnValue(input.returnTo);
   const nextLabel = Option.isSome(input.returnTo) ? "Continue to approve client" : "Open workspace";
 
   const impact =
-    input.recovered === undefined
+    input.replaced === undefined
       ? ""
       : `<div id="recovery-impact" class="manual-alert">
-          Your previous recovery key is now invalid. Nothing else was revoked automatically:
-          <strong>${input.recovered.existingPasskeys}</strong> previous passkey(s) and
-          <strong>${input.recovered.activeGrants}</strong> active client grant(s) remain active.
-          You can revoke client grants from your workspace page if a device was lost.
+          ${replacedText(input.replaced)}
         </div>`;
 
   const body = `
     <header class="manual-header">
       <h1 id="recovery-key-title" class="manual-title">Save your recovery key</h1>
-      <p id="recovery-key-warning" class="manual-lead">Shown once. Store it in a password manager before continuing — it cannot be recovered later.</p>
+      <p id="recovery-key-warning" class="manual-lead">You’ll only see this key once. Save it in a password manager before you continue.</p>
     </header>
     ${impact}
     <dl class="manual-meta">
@@ -560,10 +756,12 @@ export const renderConsentPage = (input: {
     onSome: (value) => `<input type="hidden" name="state" value="${escapeHtml(value)}">`,
   });
 
+  const switchReturnTo = canonicalAuthorizeReturnTo(input);
+
   const body = `
     <header class="manual-header">
       <h1 id="consent-title" class="manual-title">Approve access</h1>
-      <p class="manual-lead">An MCP client is requesting access to your Manual workspace.</p>
+      <p class="manual-lead">Check the client and where it will send you before approving access to your workspace.</p>
     </header>
     <dl class="manual-meta">
       <dt>Workspace</dt>
@@ -578,11 +776,17 @@ export const renderConsentPage = (input: {
       <dd id="consent-scope">${escapeHtml(input.scope)}</dd>
     </dl>
     <section id="consent-permissions" aria-label="Permissions">
-      <p>This client will be able to:</p>
+      <p>This client can</p>
       <ul class="manual-list">
-        <li>Read handwritten notes and annotations from your Supernote</li>
-        <li>Publish and update documents in this workspace</li>
-        <li>List workspace projects, sessions and documents</li>
+        <li>View projects, sessions, documents and revision history</li>
+        <li>Read handwritten notes and view ink and full-page images</li>
+        <li>Publish and update documents and mark notes as seen or resolved</li>
+        <li>Export documents as PDFs or full archives</li>
+        <li>Download a backup of the entire workspace</li>
+        <li>Use a one-time upload link to restore a backup only if this workspace is empty</li>
+        <li>Check workspace status, see paired tablets and create one-time codes to pair new tablets</li>
+        <li>Subscribe to inbox updates for unread notes</li>
+        <li>Subscribe to activity notifications at approved sites if webhooks are enabled</li>
       </ul>
     </section>
     <form id="consent-form" class="manual-form" method="POST" action="/authorize">
@@ -602,7 +806,8 @@ export const renderConsentPage = (input: {
     </form>
     <form id="signout-form" class="manual-nav" method="POST" action="/signout">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
-      <button id="signout-btn" type="submit" class="manual-btn">Sign out / switch workspace</button>
+      <input type="hidden" name="returnTo" value="${escapeHtml(switchReturnTo)}">
+      <button id="signout-btn" type="submit" class="manual-btn">Sign out or switch workspace</button>
     </form>
   `;
 
@@ -630,7 +835,7 @@ export const renderWorkspacePage = (input: {
   const pluginRow = Option.match(input.pluginUrl, {
     onNone: () => "",
     onSome: (url) =>
-      `<dt>Supernote plugin</dt><dd><a id="workspace-plugin-link" href="${escapeHtml(url)}">${escapeHtml(url)}</a></dd>`,
+      `<dt>Supernote plugin</dt><dd><a id="workspace-plugin-link" href="${escapeHtml(url)}">Download Manual.snplg</a></dd>`,
   });
 
   const grantsHtml =
@@ -644,7 +849,7 @@ export const renderWorkspacePage = (input: {
               <form method="POST" action="/grants/revoke">
                 <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
                 <input type="hidden" name="grantId" value="${escapeHtml(grant.id)}">
-                <button type="submit" class="manual-btn manual-btn-danger">Revoke</button>
+                <button type="submit" class="manual-btn manual-btn-danger" aria-label="Revoke ${escapeHtml(grant.clientName)}">Revoke</button>
               </form>
             </li>`,
           ),
@@ -661,13 +866,20 @@ export const renderWorkspacePage = (input: {
       <dd id="workspace-id">${escapeHtml(input.spaceId)}</dd>
       <dt>MCP server URL</dt>
       <dd><code id="workspace-mcp-url" class="manual-code">${escapeHtml(input.mcpUrl)}</code></dd>
-      <dt>Passkeys</dt>
+      <dt>${input.passkeyCount === 1 ? "Passkey" : "Passkeys"}</dt>
       <dd id="workspace-passkeys">${input.passkeyCount}</dd>
       ${pluginRow}
     </dl>
-    <section aria-label="Connected clients">
+    <section id="connected-clients" aria-label="Connected clients">
       <h2>Connected clients</h2>
       ${grantsHtml}
+    </section>
+    <section id="workspace-recovery" aria-label="Recovery key">
+      <h2>Recovery key</h2>
+      <p class="manual-lead">If you lost your key or never saw it, create a new one. The old key will stop working.</p>
+      <div class="manual-actions">
+        <a id="link-new-recovery-key" class="manual-btn" href="/recovery-key">Create a new recovery key</a>
+      </div>
     </section>
     <form id="signout-form" class="manual-nav" method="POST" action="/signout">
       <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">

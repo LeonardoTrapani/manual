@@ -17,7 +17,9 @@ import {
 import type { SpaceSettings } from "../settings.ts";
 import {
   Space,
+  type BeginNewRecoveryKeyInput,
   type BeginRecoveryInput,
+  type CompleteNewRecoveryKeyInput,
   type CompleteRecoveryInput,
   type ExchangeCodeInput,
   type ExchangeRefreshInput,
@@ -132,6 +134,14 @@ export class Spaces extends Context.Service<
       space: SpaceId,
       input: CompleteRecoveryInput,
     ) => Effect.Effect<Answer<"completeRecovery">, AppError>;
+    readonly beginNewRecoveryKey: (
+      space: SpaceId,
+      input: BeginNewRecoveryKeyInput,
+    ) => Effect.Effect<Answer<"beginNewRecoveryKey">, AppError>;
+    readonly completeNewRecoveryKey: (
+      space: SpaceId,
+      input: CompleteNewRecoveryKeyInput,
+    ) => Effect.Effect<Answer<"completeNewRecoveryKey">, AppError>;
     readonly inspectSession: (
       space: SpaceId,
       sessionSecret: string,
@@ -243,6 +253,9 @@ export class Spaces extends Context.Service<
       verifyPasskeyLogin: (space, input) => reached(object(space).verifyPasskeyLogin(input)),
       beginRecovery: (space, input) => reached(object(space).beginRecovery(input)),
       completeRecovery: (space, input) => reached(object(space).completeRecovery(input)),
+      beginNewRecoveryKey: (space, input) => reached(object(space).beginNewRecoveryKey(input)),
+      completeNewRecoveryKey: (space, input) =>
+        reached(object(space).completeNewRecoveryKey(input)),
       inspectSession: Effect.fn("Spaces.inspectSession")((space: SpaceId, sessionSecret: string) =>
         Effect.map(reached(object(space).inspectSession(sessionSecret)), Option.fromNullOr),
       ),

@@ -1,23 +1,83 @@
-# Manual setup, step by step
+# Set up Manual
 
-[Prefer the short guide?](NOMAD.md)
-
-Use your pen to change “Remind me in 3 days” to “Remind me in 5 days”.
-Your agent will return a second version of the same document. The original page keeps your handwriting.
-
-This guide uses a Mac, a Supernote Nomad and Claude Code as an example MCP client.
-Once you install the plugin, you can send pages directly to the Mac without syncing a cloud folder.
+Connect your agent to Manual over MCP, then tell it:
 
 ```text
-Nomad plugin  ── private HTTPS ──▶  Manual on your Mac  ◀── MCP ──  Your agent
+Help me set up Manual.
 ```
 
-By default, you ask the agent to read the page after you tap **Send**.
-[Optional T3 integration](#optional-wake-an-agent-with-t3) can wake a thread automatically.
+The agent calls `manual_setup`, which looks at your workspace and says what to do next: install the plugin, pair the
+Supernote with a one-time code, and try your pen on the sample document **Welcome to Manual**. Ask again after each
+step, or whenever you need a new code.
+
+| You want                                             | Follow                                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------------- |
+| The hosted Manual, with an invite                    | [Hosted Manual](#hosted-manual-private-alpha)                             |
+| To self-host on a Mac, over your own private network | [Self-hosted on a Mac](#self-hosted-on-a-mac) ([short version](NOMAD.md)) |
+| To self-host on your own Cloudflare account          | [Manual Cloud](CLOUD.md), then the hosted steps with your own address     |
+
+Already set up? [Everyday use](#everyday-use), [troubleshooting](#troubleshooting), [stopping](#stop-or-remove),
+[T3](#optional-wake-an-agent-with-t3).
 
 > **Hardware testing is still pending.** Start with a test notebook. The server and plugin have
 > automated tests, but installation, Tailscale connectivity and pen capture still need a
 > [check on a physical Nomad](../plugin/README.md#on-device-hardware-verification-checklist).
+
+## Hosted Manual (private alpha)
+
+The alpha address is `https://manual.ciao-d0a.workers.dev/mcp`. Creating a workspace takes a single-use invite; there is
+no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` everywhere instead.
+
+1. **Connect your agent.** Add the address as a Streamable HTTP MCP server, or add the
+   [`agent-plugin`](../agent-plugin/README.md) folder, which also brings the skill.
+2. **Sign in** when the browser opens: create your workspace with the invite and a passkey, save the recovery key, and
+   approve the agent.
+3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
+   code that lasts 10 minutes.
+4. **[Install the plugin](#install-the-supernote-plugin).**
+5. **Pair.** Open **Settings** in the plugin. A new tablet defaults to Manual Cloud. If you self-host, edit **Server
+   HTTPS URL** to match your server. Enter the **Device code** from your agent and tap **Pair**.
+6. **[Try your pen](#7-try-it-pen-test)** on the sample document.
+
+## Install the Supernote plugin
+
+On the Supernote, check that **Settings > Apps > Plugins** is available. If it is missing, check for a firmware update
+([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
+
+You need the file `Manual.snplg`. **There is no released download yet.** The link that `manual_setup` shows is the one its
+server was configured with, and it works only once that release is published. Until then, get the file from whoever runs
+your Manual, or [build it](#3-build-and-install-the-plugin). Plugins from outside Supernote's InkHub are not reviewed by
+Supernote, so do not install one from an unknown source.
+
+Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and-manage-plugins)):
+
+1. Copy `Manual.snplg` into the Supernote's **MyStyle** folder, by USB or your usual Supernote sync.
+2. Go to **Settings > Apps > Plugins** and tap **Select Plugin Package**.
+3. Select `Manual.snplg`, then tap **Install**.
+4. In the plugin list, make sure **Manual** is enabled.
+5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
+
+The Plugins menu now has two entries: **Manual** opens the panel, and **Send** sends the current page.
+The panel has four tabs: **Sheet**, **Plans**, **Outbox** and **Settings**.
+
+Manual asks for permissions when it first needs them:
+
+| Permission         | Why                                                               |
+| ------------------ | ----------------------------------------------------------------- |
+| Network (INTERNET) | Talk to your server                                               |
+| FILE:READ          | Read the page you send                                            |
+| FILE:WRITE         | Save the note before sending, and create new notes in Note/Manual |
+
+Manual opens each published revision in a dedicated note. Keep the notes and templates if you want to revisit earlier revisions.
+
+## Self-hosted on a Mac
+
+This guide uses a Mac, a Supernote Nomad and Claude Code as an example MCP client. Pages go directly to the Mac, without
+syncing a cloud folder.
+
+```text
+Nomad plugin  ── private HTTPS ──▶  Manual on your Mac  ◀── MCP ──  Your agent
+```
 
 1. [Get ready](#1-get-ready)
 2. [Start Manual](#2-start-manual)
@@ -27,15 +87,9 @@ By default, you ask the agent to read the page after you tap **Send**.
 6. [Connect your agent](#6-connect-your-agent)
 7. [Try it: Pen test](#7-try-it-pen-test)
 
-Then: [everyday use](#everyday-use), [troubleshooting](#troubleshooting), [stopping](#stop-or-remove),
-[T3](#optional-wake-an-agent-with-t3).
+### 1. Get ready
 
-## 1. Get ready
-
-**On the Nomad**, check that **Settings > Apps > Plugins** is available. If it is missing, check for a firmware update
-([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
-
-**On the Mac:**
+On the Mac:
 
 | Tool                                                            | Check                          | Needed for       |
 | --------------------------------------------------------------- | ------------------------------ | ---------------- |
@@ -58,15 +112,13 @@ Get the code:
 ```sh
 git clone https://github.com/LeonardoTrapani/manual.git ~/manual
 cd ~/manual
-# Use the preview branch until the guide ships on main.
-test -f docs/SETUP.md || git switch docs/english-nomad-guide
 pnpm install --frozen-lockfile
 ```
 
 Run every `pnpm` command below from `~/manual`. Where the plugin says `manual pair`, type
 `pnpm cli pair`.
 
-## 2. Start Manual
+### 2. Start Manual
 
 Create the config file, then open it:
 
@@ -104,10 +156,9 @@ curl http://127.0.0.1:8787/v1/health
 You should see `{"ok":true,"name":"manual",…}`. The server listens only on your Mac, so nothing else
 can reach it yet.
 
-## 3. Build and install the plugin
+### 3. Build and install the plugin
 
-If you already have a trusted `Manual.snplg`, skip the build. Plugins from outside Supernote's
-InkHub are not reviewed by Supernote, so do not install one from an unknown source.
+If you already have a trusted `Manual.snplg`, skip the build.
 
 ```sh
 cd ~/manual
@@ -120,32 +171,13 @@ pnpm --dir plugin run verify:package
 The first build downloads its Android build files; you do not need the Android SDK. The result is
 `plugin/build/outputs/Manual.snplg`.
 
-Install it ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and-manage-plugins)):
+[Install it](#install-the-supernote-plugin) on the Nomad.
 
-1. Copy `Manual.snplg` into the Nomad's **MyStyle** folder, by USB or your usual Supernote sync.
-2. On the Nomad, go to **Settings > Apps > Plugins** and tap **Select Plugin Package**.
-3. Select `Manual.snplg`, then tap **Install**.
-4. In the plugin list, make sure **Manual** is enabled.
-5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
-
-The Plugins menu now has two entries: **Manual** opens the panel, and **Send** sends the current page.
-The panel has four tabs: **Sheet**, **Plans**, **Outbox** and **Settings**.
-
-Manual asks for permissions when it first needs them:
-
-| Permission         | Why                                                               |
-| ------------------ | ----------------------------------------------------------------- |
-| Network (INTERNET) | Talk to your server                                               |
-| FILE:READ          | Read the page you send                                            |
-| FILE:WRITE         | Save the note before sending, and create new notes in Note/Manual |
-
-Manual opens each published revision in a dedicated note. Keep the notes and templates if you want to revisit earlier revisions.
-
-## 4. Connect the Nomad privately
+### 4. Connect the Nomad privately
 
 The Nomad must reach your Mac over HTTPS. Tailscale does that without opening anything to the internet.
 
-### On the Mac
+#### On the Mac
 
 First look at what Tailscale already serves:
 
@@ -171,10 +203,19 @@ address:
 curl "https://<machine>.<tailnet>.ts.net:8443/v1/health"
 ```
 
+Add that address to `~/.config/manual/config.json`, so that `manual_setup` can tell you what to type on the Nomad, then
+restart `pnpm start`:
+
+```json
+"publicBaseUrl": "https://<machine>.<tailnet>.ts.net:8443"
+```
+
+If you host `Manual.snplg` somewhere, add its https link as `"pluginUrl"` too.
+
 > Do not use `tailscale serve reset`: it removes every entry, not just this one. Do not use Tailscale
 > Funnel: it would put Manual on the public internet.
 
-### On the Nomad
+#### On the Nomad
 
 Skip this if Tailscale already runs on the Nomad. The APK needs Android 8 or later. This route has
 not been checked on a Nomad by this project.
@@ -200,7 +241,7 @@ not been checked on a Nomad by this project.
 This APK does not update itself: repeat the install for new versions. Android runs one VPN at a time,
 so Tailscale replaces any other.
 
-### Check from the Nomad
+#### Check from the Nomad
 
 Do this **before** creating a pairing code, which lasts only 10 minutes.
 
@@ -211,7 +252,7 @@ Do this **before** creating a pairing code, which lasts only 10 minutes.
 Continue once you see **Manual server reachable over HTTPS.** If not, see
 [troubleshooting](#troubleshooting).
 
-## 5. Pair
+### 5. Pair
 
 On the Mac:
 
@@ -219,10 +260,13 @@ On the Mac:
 pnpm cli pair
 ```
 
+Once your agent is [connected](#6-connect-your-agent), it can also give you a code: ask it to set up Manual. A new code
+never cancels one you already have.
+
 On the Nomad, still in **Settings**, type the code in **Device code** and tap **Pair**. The code works
 once. The panel shows **Paired with** your address.
 
-## 6. Connect your agent
+### 6. Connect your agent
 
 The commands below use Claude Code and the default macOS shell, zsh. For another MCP client, configure an HTTP server at `http://127.0.0.1:8787/mcp` with the same bearer header. Choose a client that can show images to the model.
 
@@ -275,16 +319,19 @@ claude
 ```
 
 ```text
-Use Manual: call manual_list and tell me which projects you see. Change nothing.
+Help me set up Manual.
 ```
 
-The answer should name **Demo**. Allow the tool when Claude Code asks.
+Allow the tool when Claude Code asks. The answer should name your paired Nomad and the sample document. To see your
+projects, ask it to call `manual_list`.
 
-## 7. Try it: Pen test
+### 7. Try it: Pen test
 
-Manual starts empty, so publish a page first. The text is only a sample: it sets no real reminder.
+Use your pen to change "Remind me in 3 days" to "Remind me in 5 days". Your agent returns a second version of the same
+document, and the first keeps your handwriting. It sets no real reminder.
 
-**1. Publish.** Ask Claude Code:
+**1. Find the sample.** A new Manual starts with one document, **Welcome to Manual**. If you had documents before this
+version, or removed the sample, there is none. Ask your agent to publish a page to practise on:
 
 ```text
 Use Manual to publish a new document in the Demo project. Title: "Pen test". One section, titled
@@ -292,7 +339,7 @@ Use Manual to publish a new document in the Demo project. Title: "Pen test". One
 a reminder.
 ```
 
-**2. Open it.** On the Nomad, go to **Plugins > Manual > Plans** and tap **Refresh**. Tap **Pen test**,
+**2. Open it.** On the Nomad, go to **Plugins > Manual > Plans** and tap **Refresh**. Tap **Welcome to Manual**,
 then **Open & annotate**. Manual creates a new note with the page on it and opens it.
 
 **3. Write.** Cross out the **3** and write **5** above it.
@@ -300,17 +347,18 @@ then **Open & annotate**. Manual creates a new note with the page on it and open
 **4. Send once.** Tap **Plugins > Send**. Or open **Plugins > Manual** and, on **Sheet**, tap
 **Send page**. Wait for **Drawing sent. Waiting for agent…**
 
-Nothing is sent while you write. The agent does not start by itself either: without T3, **Delivered**
-means the note is ready for an agent to read.
+Nothing is sent while you write. Most agents do not start by themselves either: **Delivered** means the note is ready
+for an agent to read. Only an agent that subscribed to [MCP Events](EVENTS.md), or one that
+[T3 wakes](#optional-wake-an-agent-with-t3), hears about it.
 
-**5. Ask for the revision.** In Claude Code:
+**5. Ask for the revision.** Tell your agent:
 
 ```text
 Use Manual to read my unread notes, including the images and the full-page images. Apply what I wrote
 to the same document as a new revision. Do not create a new document.
 ```
 
-**6. Check.** On the Nomad, open **Manual > Plans**, tap **Refresh**, then **Pen test**. It now shows
+**6. Check.** On the Nomad, open **Manual > Plans**, tap **Refresh**, then the document. It now shows
 **v2**, and the text should read "Remind me in 5 days." Tap **Open & annotate** to open v2 as its own note.
 
 Version 1 stays as it was, with your ink: open it from **Recent notes** on **Sheet**, or in the
@@ -336,27 +384,32 @@ That is the whole loop.
 
 ## Troubleshooting
 
-| What you see                                   | What to do                                                                                                                                  |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Invalid config` or a JSON error               | Compare your config with the [example](#2-start-manual). Remove comments and trailing commas.                                               |
-| `EADDRINUSE` on start                          | Port 8787 is taken, perhaps by another Manual. `lsof -nP -iTCP:8787 -sTCP:LISTEN` shows which program. Stop it only if you know what it is. |
-| Build cannot find Java                         | Run the `export JAVA_HOME` line from [step 3](#3-build-and-install-the-plugin) again in the same terminal.                                  |
-| Plugin missing from the list                   | Check the Nomad's version and that `Manual.snplg` is directly in **MyStyle**.                                                               |
-| **Native module … is not loaded**              | Build again, run `verify:package`, then uninstall and reinstall the plugin.                                                                 |
-| HTTPS fails on the Nomad                       | Connect the Nomad to the same tailnet as your Mac. Check that the Mac is awake and the address has `https://` and `:8443`.                  |
-| Worked before, fails after sleep               | Wake Wi-Fi and reopen Tailscale on the Nomad, then tap **Check HTTPS**.                                                                     |
-| Tailscale does not install or sign in          | This step is unverified on the Nomad. Use another private network route you trust. Do not switch to Funnel or open a port on your router.   |
-| Pairing code refused                           | It expired or was used. Run `pnpm cli pair` again. After 10 failed tries, wait 10 minutes and create a new code.                            |
-| **Permission** messages                        | In the plugin, **Settings** lists each permission with a **Request** button. "Allowed this time" expires.                                   |
-| Plans is empty                                 | Tap **Refresh**. Then ask the agent to run `manual_list` and check that the document was published.                                         |
-| Claude Code has no Manual tools                | Start it in `~/manual-demo` with the server running. `claude mcp list` there should show `manual` connected.                                |
-| Agent says there are no unread notes           | Reading marks notes as seen. Ask it to use `manual_annotations` with status `unresolved`.                                                   |
-| **Delivered** but nothing happens              | Expected without T3: ask your agent to read Manual.                                                                                         |
-| Outbox item is **blocked** after pairing again | Old items never move to a new pairing. Tap **Remove from outbox** and send from the original page.                                          |
+| What you see                                   | What to do                                                                                                                                                      |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Invalid config` or a JSON error               | Compare your config with the [example](#2-start-manual). Remove comments and trailing commas.                                                                   |
+| `EADDRINUSE` on start                          | Port 8787 is taken, perhaps by another Manual. `lsof -nP -iTCP:8787 -sTCP:LISTEN` shows which program. Stop it only if you know what it is.                     |
+| Build cannot find Java                         | Run the `export JAVA_HOME` line from [step 3](#3-build-and-install-the-plugin) again in the same terminal.                                                      |
+| Plugin missing from the list                   | Check the Nomad's version and that `Manual.snplg` is directly in **MyStyle**.                                                                                   |
+| **Native module … is not loaded**              | Build again, run `verify:package`, then uninstall and reinstall the plugin.                                                                                     |
+| HTTPS fails on the Nomad                       | Hosted: check the address. On a Mac: connect the Nomad to the same tailnet as your Mac. Check that the Mac is awake and the address has `https://` and `:8443`. |
+| Worked before, fails after sleep               | Wake Wi-Fi and reopen Tailscale on the Nomad, then tap **Check HTTPS**.                                                                                         |
+| Tailscale does not install or sign in          | This step is unverified on the Nomad. Use another private network route you trust. Do not switch to Funnel or open a port on your router.                       |
+| Pairing code refused                           | It expired or was used. Ask your agent to set up Manual, or run `pnpm cli pair`, for a new one. After 10 failed tries, wait 10 minutes first.                   |
+| `manual_setup` shows no plugin link            | None is configured. [Build the plugin](#3-build-and-install-the-plugin), or ask whoever runs your Manual.                                                       |
+| There is no **Welcome to Manual**              | Only new workspaces get it, once. Publish a [page to practise on](#7-try-it-pen-test).                                                                          |
+| **Permission** messages                        | In the plugin, **Settings** lists each permission with a **Request** button. "Allowed this time" expires.                                                       |
+| Plans is empty                                 | Tap **Refresh**. Then ask the agent to run `manual_list` and check that the document was published.                                                             |
+| Claude Code has no Manual tools                | Start it in `~/manual-demo` with the server running. `claude mcp list` there should show `manual` connected.                                                    |
+| Agent says there are no unread notes           | Reading marks notes as seen. Ask it to use `manual_annotations` with status `unresolved`.                                                                       |
+| **Delivered** but nothing happens              | Expected without MCP Events or T3: ask your agent to read Manual.                                                                                               |
+| Outbox item is **blocked** after pairing again | Old items never move to a new pairing. Tap **Remove from outbox** and send from the original page.                                                              |
 
 ## Stop or remove
 
-Press Ctrl-C in the server's terminal to stop Manual. To also close the private address:
+**Hosted:** disconnect an agent on your workspace page, the alpha address without `/mcp`. To revoke a tablet, ask whoever
+runs your Manual. Then uninstall the plugin in **Settings > Apps > Plugins**.
+
+**On a Mac:** press Ctrl-C in the server's terminal to stop Manual. To also close the private address:
 
 ```sh
 tailscale serve --https=8443 off
@@ -374,6 +427,8 @@ Then run `claude mcp remove --scope local manual` in `~/manual-demo`, and uninst
 `Note/Manual` and `MyStyle/Manual` on the Nomad.
 
 ## Optional: wake an agent with T3
+
+This is for a Manual on your Mac. For Manual Cloud, see [the connector](CONNECTOR.md).
 
 | Without T3                                      | With T3                                                    |
 | ----------------------------------------------- | ---------------------------------------------------------- |
@@ -417,15 +472,16 @@ Follow [step 6](#6-connect-your-agent) using the actual project directory in pla
 
 Open a new **Supervised** thread in the mapped T3 project. Ask it to publish a new page in Demo
 with Manual. Open it under **Plans**, mark it up and tap **Send**. That same thread should receive
-your note. Refresh **Plans** to open the revision. The earlier unbound pen test stays separate.
+your note. Refresh **Plans** to open the revision. The sample and other earlier documents stay separate.
 
 Manual never answers questions or approves anything in T3; a note waits until you do. The sign-in lasts
 30 days. Projects without a `t3Project` keep working as before. Details:
-[Sign in to T3](../README.md#sign-in-to-t3).
+[Sign in to T3](OVERVIEW.md#sign-in-to-t3).
 
 ## More
 
-- [README](../README.md): every setting, running on a VPS, MCP tools, backups
+- [Technical reference](OVERVIEW.md): every setting, running on a VPS, MCP tools, backups
+- [Manual Cloud](CLOUD.md), [MCP Events](EVENTS.md), [export and backup](EXPORT.md)
 - [Plugin README](../plugin/README.md): how the plugin works and how to test it
 - [Device protocol](PROTOCOL.md): the HTTP API between the plugin and the server
 - Sources: [Supernote plugins](https://support.supernote.com/en_US/how-to-install-and-manage-plugins),

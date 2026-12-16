@@ -135,7 +135,14 @@ describe("Manual Cloud with several spaces", () => {
           Schema.Struct({ error: Schema.String }),
         );
 
-        assert.deepEqual([listed.data.sessions, refused.data.error], [[], "not_found"]);
+        // Their own sample is the only session they see.
+        assert.deepEqual(
+          [
+            Arr.map(listed.data.sessions, (session) => session.sessionId === sessionId),
+            refused.data.error,
+          ],
+          [[false], "not_found"],
+        );
 
         const moved = yield* Effect.all(
           [

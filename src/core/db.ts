@@ -449,6 +449,8 @@ const migrate = (db: Db): void => {
     if (applied.has(version)) return;
 
     db.tx(() => {
+      if (db.get("SELECT 1 FROM schema_version WHERE version = ?", version) !== undefined) return;
+
       db.exec(statements);
       db.run("INSERT INTO schema_version (version) VALUES (?)", version);
     });

@@ -16,18 +16,28 @@ import * as Str from "effect/String";
 
 import {
   call,
-  createSpace,
-  decoded,
   deviceGet,
-  mcpClient,
   operator,
+  pair,
   pairingCode,
-  PROJECT,
+  request,
 } from "../../../apps/cloud/test/fixtures/clients.ts";
+import {
+  connectClient,
+  connectNewWorkspace,
+} from "../../../apps/cloud/test/fixtures/oauthClient.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { cropReferences, proveInkReceived } from "./inkProof.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
 import { pressOpenSectionNote } from "./planNavigation.ts";
+import {
+  manualSetup,
+  type OnboardingError,
+  PLUGIN_URL,
+  runExpiredCode,
+  runFirstUse,
+} from "./onboarding.ts";
+import type { SetupResult } from "../../../test/fixtures/setup.ts";
 import { SupernoteDevice, type DeviceError } from "../src/device.ts";
 import {
   buildPlayerFixture,
@@ -39,7 +49,8 @@ import {
 } from "../src/fixtures.ts";
 import type { NativeModuleError } from "../src/nativeStorage.ts";
 import { NetworkController } from "../src/network.ts";
-import { decodePng } from "../src/png.ts";
+import { compareInk } from "../src/inkProof.ts";
+import { cropRgba, decodePng } from "../src/png.ts";
 import { ProofRecorder, type ProofError, type ProofTimeline } from "../src/proof.ts";
 import type { UiError } from "../src/reactHost.ts";
 import type { RuntimeError } from "../src/runtime.ts";
@@ -52,8 +63,6 @@ export class StoryError extends Schema.TaggedError<StoryError, { readonly brand:
     message: Schema.String,
   },
 ) {}
-
-const IssuedToken = Schema.Struct({ id: Schema.String, token: Schema.String });
 
 const Published = Schema.Struct({
   documentId: Schema.String,
@@ -143,8 +152,12 @@ function countDarkInkPixels(pngBytes: Uint8Array): number {
 export interface ConnectedWorkspace {
   readonly spaceId: string;
   readonly pinnedOrigin: string;
-  readonly initialPairingCode: string;
+  readonly projectKey: string;
+  /** The answer to the workspace's first `manual_setup`, with its first pairing code. */
+  readonly setup: SetupResult;
   readonly agent: Client;
+  /** The first agent's bearer token, as OAuth issued it. */
+  readonly agentToken: string;
   readonly createPairingCode: Effect.Effect<string, StoryError, HttpClient.HttpClient>;
   readonly createAgent: (
     name: string,
@@ -161,9 +174,8 @@ export interface ConnectedWorkspace {
 }
 
 /**
- * Single connection seam for provisioning a workspace, pairing codes, and MCP agents.
- * Today this uses the admin/pairing-code + agent-token fixtures; OAuth sign-in and
- * `manual_setup` (built in parallel) will plug in right here without touching the story.
+ * Single connection seam for provisioning a workspace, pairing codes, and MCP agents: an invite,
+ * OAuth sign-in with a passkey, and `manual_setup`, as a person's own agent does it.
  */
 export const connect = (params: {
   readonly stackUrl: string;
@@ -175,34 +187,31 @@ export const connect = (params: {
     const pinnedOrigin = params.pinnedOrigin ?? DEFAULT_PINNED_ORIGIN;
     params.network.mapOrigin(pinnedOrigin, params.stackUrl);
 
-    const spaceId = yield* createSpace(params.stackUrl, params.label);
-    const initialPairingCode = yield* pairingCode(params.stackUrl, spaceId);
+    const {
+      accessToken,
+      authenticator,
+      client: agent,
+      space: spaceId,
+    } = yield* connectNewWorkspace(params.stackUrl, params.label);
 
-    const issued = yield* operator(params.stackUrl, "POST", `/spaces/${spaceId}/agent-tokens`, {
-      name: `${params.label}-agent-1`,
-    });
+    const setup = yield* manualSetup(agent);
 
-    const firstToken = yield* decoded(issued, IssuedToken);
-    const agent = yield* mcpClient(params.stackUrl, firstToken.token);
+    const project = yield* Effect.fromOption(Arr.head(setup.workspace.projects));
 
     return {
       spaceId,
       pinnedOrigin,
-      initialPairingCode,
+      projectKey: project.key,
+      setup,
       agent,
+      agentToken: accessToken,
       createPairingCode: pairingCode(params.stackUrl, spaceId).pipe(
         Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
       ),
       createAgent: (name: string) =>
-        Effect.gen(function* () {
-          const res = yield* operator(params.stackUrl, "POST", `/spaces/${spaceId}/agent-tokens`, {
-            name,
-          });
-
-          const tok = yield* decoded(res, IssuedToken);
-
-          return yield* mcpClient(params.stackUrl, tok.token);
-        }).pipe(Effect.mapError((cause) => StoryError.make({ message: String(cause) }))),
+        connectClient(params.stackUrl, name, authenticator).pipe(
+          Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
+        ),
       revokeCredential: (credentialId: string) =>
         Effect.gen(function* () {
           const res = yield* operator(
@@ -330,6 +339,44 @@ function callMcp<S extends Schema.Top & Schema.Decoder<unknown>>(
   );
 }
 
+/** An HTTP call of the story, its failure reported as the story's. */
+const http = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.mapError(effect, (cause) => StoryError.make({ message: String(cause) }));
+
+const ToolReply = Schema.Struct({
+  isError: Schema.optional(Schema.Boolean),
+  content: Schema.Array(
+    Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) }),
+  ),
+});
+
+/** A tool call the server must refuse: whether it did, and how many images it gave anyway. */
+const refusedMcp = (client: Client, name: string, args: JsonRecord) =>
+  Effect.tryPromise({
+    try: () => client.callTool({ name, arguments: args }),
+    catch: (cause) => StoryError.make({ message: `MCP ${name} failed: ${String(cause)}` }),
+  }).pipe(
+    Effect.flatMap((raw) => http(Schema.decodeUnknownEffect(ToolReply)(raw))),
+    Effect.map((reply) => ({
+      refused: reply.isError === true,
+      images: Arr.filter(reply.content, (item) => item.type === "image").length,
+      text: Arr.join(
+        Arr.map(reply.content, (item) => item.text ?? `[${item.type}]`),
+        " ",
+      ),
+    })),
+  );
+
+/** The same credential with another space after its last separator: routed there instead. */
+const reroute = (credential: string, from: string, to: string, separator: "." | "-") =>
+  separator === "."
+    ? Str.endsWith(`.${from}`)(credential)
+      ? `${Str.slice(0, -from.length)(credential)}${to}`
+      : ""
+    : Str.startsWith(`${from}-`)(credential)
+      ? `${to}${Str.slice(from.length)(credential)}`
+      : "";
+
 export interface SimulationOptions {
   readonly outputDir?: string;
 }
@@ -359,6 +406,7 @@ export const runSimulationStory = (
 ): Effect.Effect<
   SimulationResult,
   | StoryError
+  | OnboardingError
   | LongPlanError
   | DeviceError
   | UiError
@@ -382,35 +430,30 @@ export const runSimulationStory = (
       Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
     );
 
-    const stackUrl = yield* runningStack(dir).pipe(
-      Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
-    );
+    const stackUrl = yield* runningStack(dir, {
+      env: { MANUAL_PLUGIN_URL: PLUGIN_URL },
+    }).pipe(Effect.mapError((cause) => StoryError.make({ message: String(cause) })));
 
     const netA = new NetworkController();
     const wsA = yield* connect({ stackUrl, network: netA, label: "Workspace A" });
 
-    // ---- Scene 1: Pair Tablet 1 via real Settings UI ----
+    // ---- Scene 1: manual_setup, pairing via real Settings UI, and the sample's full round ----
     const tablet1 = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4, network: netA });
     yield* tablet1.start();
 
-    const auth1 = yield* pairDeviceViaUi({
-      device: tablet1,
+    yield* runFirstUse({
+      space: wsA.spaceId,
       origin: wsA.pinnedOrigin,
-      code: wsA.initialPairingCode,
-      deviceName: "Nomad",
+      first: wsA.setup,
+      agent: wsA.agent,
+      tablet: tablet1,
+      network: netA,
+      recorder,
     });
 
-    recorder.record({
-      id: "pair-tablet-1",
-      title: "Pair Nomad via Settings UI",
-      actor: "tablet",
-      summary:
-        "Booted real plugin/index.js + App.tsx, entered pinned HTTPS origin and one-time pairing code, paired with workerd.",
-      assertions: [
-        "Real App.tsx Settings screen paired over pinned HTTPS origin",
-        `Registered toolbar & lasso buttons: ${tablet1.registeredButtons().length}`,
-      ],
-    });
+    const auth1 = yield* readPairedAuth(tablet1);
+
+    yield* runExpiredCode(recorder);
 
     // ---- Scene 2: Agent publishes Rollout Plan v1; tablet opens & annotates ----
     const rolloutV1 = buildRolloutFixture(1);
@@ -419,7 +462,7 @@ export const runSimulationStory = (
       wsA.agent,
       "manual_publish",
       {
-        projectKey: PROJECT.key,
+        projectKey: wsA.projectKey,
         title: rolloutV1.docTitle,
         sections: [sectionToJson(rolloutV1.section)],
       },
@@ -525,6 +568,19 @@ export const runSimulationStory = (
       otherPages: [],
     });
 
+    // The page the agent got must be the inked one: a page sent before its strokes were saved is a
+    // valid PNG of the blank template.
+    const rolloutInkCheck = compareInk(
+      receivedRolloutImg ?? step01Png,
+      decodePng(step01Png),
+      decodePng(step02Png),
+    );
+
+    yield* assertStory(
+      rolloutInkCheck.reached,
+      `Agent's rollout page lacks the handwriting: ${rolloutInkCheck.detail}`,
+    );
+
     const rolloutV2 = buildRolloutFixture(2);
 
     const updRollout = yield* callMcp(
@@ -555,7 +611,7 @@ export const runSimulationStory = (
       pngBytes: receivedRolloutImg ?? step02Png,
       assertions: [
         "Note arrived exactly once (annotations.length === 1)",
-        "Agent received non-empty PNG containing handwritten ink",
+        `Agent's page matches the inked page, not the blank one: ${rolloutInkCheck.detail}`,
         "manual_update advanced document to revision v2",
       ],
     });
@@ -627,7 +683,7 @@ export const runSimulationStory = (
       wsA.agent,
       "manual_publish",
       {
-        projectKey: PROJECT.key,
+        projectKey: wsA.projectKey,
         title: playerV1.docTitle,
         sections: [sectionToJson(playerV1.section)],
       },
@@ -728,6 +784,27 @@ export const runSimulationStory = (
       otherPages: [playerRefs],
     });
 
+    const playerBlank = decodePng(step06Png);
+    const playerInked = decodePng(step07Png);
+
+    const lassoInkCheck = compareInk(
+      lassoCropImg ?? step06Png,
+      cropRgba(playerBlank, PLAYER_LASSO_RECT),
+      cropRgba(playerInked, PLAYER_LASSO_RECT),
+    );
+
+    yield* assertStory(
+      lassoInkCheck.reached,
+      `Agent's lasso crop lacks the handwriting: ${lassoInkCheck.detail}`,
+    );
+
+    const contextInkCheck = compareInk(playerAnns.images[1] ?? step06Png, playerBlank, playerInked);
+
+    yield* assertStory(
+      contextInkCheck.reached,
+      `Agent's lasso page context lacks the handwriting: ${contextInkCheck.detail}`,
+    );
+
     recorder.record({
       id: "agent-receives-lasso-crop",
       title: "Agent receives lasso crop + full-page context",
@@ -739,6 +816,8 @@ export const runSimulationStory = (
       assertions: [
         'Annotation kind === "lasso"',
         `Received ${playerAnns.images.length} images (lasso crop + full page context)`,
+        `Lasso crop matches the inked crop, not the blank one: ${lassoInkCheck.detail}`,
+        `Page context matches the inked page, not the blank one: ${contextInkCheck.detail}`,
       ],
     });
 
@@ -897,22 +976,115 @@ export const runSimulationStory = (
     const tabletB = yield* SupernoteDevice.make({ name: "Nomad B", deviceType: 4, network: netB });
     yield* tabletB.start();
 
-    yield* pairDeviceViaUi({
+    const authB = yield* pairDeviceViaUi({
       device: tabletB,
       origin: wsB.pinnedOrigin,
-      code: wsB.initialPairingCode,
+      code: wsB.setup.pairingCode.code,
       deviceName: "Nomad B",
     });
 
     yield* tabletB.tap("Refresh");
     yield* tabletB.tap(/^Plans/u);
-    yield* tabletB.waitForText("No plans yet");
+    yield* tabletB.waitForText("Welcome to Manual");
 
     const wsBSessions = yield* callMcp(wsB.agent, "manual_list", {}, SessionsList);
 
     yield* assertStory(
-      wsBSessions.data.sessions.length === 0,
-      `Expected Workspace B to see 0 sessions, got ${wsBSessions.data.sessions.length}`,
+      wsBSessions.data.sessions.length === 1 &&
+        wsBSessions.data.sessions[0]?.sessionId === wsB.setup.sampleDocument?.sessionId &&
+        !Str.includes("RELEASE PLAN")(tabletB.text()),
+      "Expected Workspace B to see no session but its own sample's",
+    );
+
+    // Workspace A's ids, tried with Workspace B's own credentials.
+    const foreignNotes = yield* refusedMcp(wsB.agent, "manual_annotations", {
+      sessionId: pubRollout.data.sessionId,
+      includePageImages: true,
+    });
+
+    yield* assertStory(
+      foreignNotes.refused && foreignNotes.images === 0,
+      `Workspace B's agent read Workspace A's session: ${foreignNotes.text}`,
+    );
+
+    const foreignUpdate = yield* refusedMcp(wsB.agent, "manual_update", {
+      documentId: pubRollout.data.documentId,
+      baseRevision: 2,
+      sections: [{ id: "rollout", title: "Ship offline drafts", body: "Written from B." }],
+      note: "Workspace B writing to Workspace A's document",
+    });
+
+    yield* assertStory(
+      foreignUpdate.refused,
+      `Workspace B's agent updated Workspace A's document: ${foreignUpdate.text}`,
+    );
+
+    const rolloutSectionPath = `/documents/${pubRollout.data.documentId}/revisions/1/sections/rollout.png`;
+    const foreignSection = yield* http(deviceGet(stackUrl, authB.token, rolloutSectionPath));
+
+    yield* assertStory(
+      foreignSection.status === 404,
+      `Workspace B's tablet asked for Workspace A's section: HTTP ${foreignSection.status}`,
+    );
+
+    const foreignRevoke = yield* http(
+      operator(
+        stackUrl,
+        "DELETE",
+        `/spaces/${wsB.spaceId}/credentials/${encodeURIComponent(auth1.deviceId)}`,
+      ),
+    );
+
+    yield* assertStory(
+      foreignRevoke.status === 404,
+      `Revoking Workspace A's tablet in Workspace B answered HTTP ${foreignRevoke.status}`,
+    );
+
+    // Workspace A's tokens and pairing code, routed to Workspace B: each is unknown there, and
+    // still works in Workspace A.
+    const tabletTokenInB = reroute(auth1.token, wsA.spaceId, wsB.spaceId, ".");
+    const agentTokenInB = reroute(wsA.agentToken, wsA.spaceId, wsB.spaceId, ".");
+    const codeInA = yield* wsA.createPairingCode;
+    const codeInB = reroute(codeInA, wsA.spaceId, wsB.spaceId, "-");
+
+    yield* assertStory(
+      tabletTokenInB !== "" && agentTokenInB !== "" && codeInB !== "",
+      "Workspace A's credentials do not name their space as expected",
+    );
+
+    const tabletInB = yield* http(deviceGet(stackUrl, tabletTokenInB, rolloutSectionPath));
+    const tabletInA = yield* http(deviceGet(stackUrl, auth1.token, rolloutSectionPath));
+
+    yield* assertStory(
+      tabletInB.status === 401 && tabletInA.status === 200,
+      `Workspace A's tablet token in B: HTTP ${tabletInB.status}; in A: HTTP ${tabletInA.status}`,
+    );
+
+    const mcpInB = yield* http(
+      request(`${stackUrl}/mcp`, {
+        method: "POST",
+        token: agentTokenInB,
+        body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+      }),
+    );
+
+    yield* assertStory(
+      mcpInB.status === 401,
+      `Workspace A's agent token in B: HTTP ${mcpInB.status}`,
+    );
+
+    const pairedInB = yield* http(pair(stackUrl, codeInB));
+
+    yield* assertStory(
+      pairedInB.status >= 400 && pairedInB.status < 500,
+      `Workspace A's pairing code in B: HTTP ${pairedInB.status}`,
+    );
+
+    const pairedInA = yield* http(pair(stackUrl, codeInA));
+
+    yield* assertStory(
+      pairedInA.status >= 200 && pairedInA.status < 300,
+      `Workspace A's pairing code in A: HTTP ${pairedInA.status}`,
     );
 
     recorder.record({
@@ -920,10 +1092,14 @@ export const runSimulationStory = (
       title: "Second workspace sees nothing from Workspace A",
       actor: "workspace-b",
       summary:
-        "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions.",
+        "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions, and none of Workspace A's ids or credentials worked from Workspace B.",
       assertions: [
-        'Workspace B tablet shows "No plans yet"',
-        "Workspace B MCP agent sees 0 sessions",
+        "Workspace B tablet shows its own sample document",
+        "Workspace B MCP agent sees no session but its own sample's",
+        "Workspace B's agent is refused Workspace A's session and document, with no images",
+        "Workspace B's tablet gets 404 for Workspace A's section",
+        "Revoking Workspace A's tablet from Workspace B answers 404; the tablet keeps working",
+        "Workspace A's tablet token, agent token and pairing code are refused when routed to Workspace B",
       ],
     });
 
@@ -1024,6 +1200,7 @@ export const runSimulationStory = (
     // ---- Scene 13: Long plan (12 sections, 3 far-apart marks, drop before Send #3, coherent v2) ----
     yield* runLongPlanScenario({
       stackUrl,
+      projectKey: wsA.projectKey,
       device: tablet1,
       deviceToken: auth1.token,
       network: netA,

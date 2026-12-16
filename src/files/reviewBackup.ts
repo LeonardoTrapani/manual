@@ -9,8 +9,6 @@ import type { Db } from "../core/db.ts";
 import { AppError } from "../core/errors.ts";
 import { ReviewPageSchema } from "../protocol/device.ts";
 
-export const REVIEWS_PATH = "data/reviews.ndjson";
-
 const Id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u));
 
 const PageIndex = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -61,32 +59,6 @@ export const reviewRecords = (db: Db, offset: number, limit: number): ReadonlyAr
     offset,
   );
 
-export const insertReview = (db: Db, row: ReviewRecord) =>
-  db.run(
-    `INSERT INTO reviews
-       (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
-        file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-        device_created_at, created_at, updated_at, submitted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    row.id,
-    row.device_id,
-    row.client_id,
-    row.request_hash,
-    row.state,
-    row.document_id,
-    row.session_id,
-    row.revision,
-    row.file_sha256,
-    row.page_count,
-    row.pages_map_json,
-    row.expected_json,
-    row.unreadable_json,
-    row.device_created_at,
-    row.created_at,
-    row.updated_at,
-    row.submitted_at,
-  );
-
 const invalid = (message: string, cause?: unknown) =>
   new AppError({ status: 422, code: "invalid_backup", message, cause });
 
@@ -122,19 +94,15 @@ const pagesOf = (row: ReviewRecord) =>
   });
 
 /**
- * Refuses a backup whose reviews are not whole: each is of a revision in the backup, and has exactly
- * one annotation for each of its pages, in its own session.
+ * Validates restored reviews one row at a time: each is of a revision in the backup, and has
+ * exactly one annotation for each of its pages, in its own session.
  */
-export const checkReviews = (
-  reviews: ReadonlyArray<ReviewRecord>,
-  prompts: ReadonlyArray<ReviewedPrompt>,
-  revisionKeys: ReadonlySet<string>,
-) =>
-  Effect.gen(function* () {
-    /** The pages no annotation was seen for yet, by review. */
-    const waiting = new Map<string, { readonly session: string; readonly pages: Set<number> }>();
+export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
+  /** The pages no annotation was seen for yet, by review. */
+  const waiting = new Map<string, { readonly session: string; readonly pages: Set<number> }>();
 
-    for (const row of reviews) {
+  const addReview = (row: ReviewRecord) =>
+    Effect.gen(function* () {
       if (waiting.has(row.id)) return yield* invalid(`Duplicate review id ${row.id}`);
 
       if (!revisionKeys.has(`${row.document_id}#${row.revision}`)) {
@@ -144,22 +112,32 @@ export const checkReviews = (
       const expected = yield* pagesOf(row);
 
       waiting.set(row.id, { session: row.session_id, pages: new Set(expected) });
+    });
+
+  const checkPrompt = (row: ReviewedPrompt) => {
+    const reviewId = row.review_id ?? null;
+    const page = row.review_page ?? null;
+
+    if (reviewId === null && page === null) return Effect.void;
+
+    const review = waiting.get(reviewId ?? "");
+
+    if (review?.session !== row.session_id || !review.pages.delete(page ?? -1)) {
+      return Effect.fail(invalid(`Prompt ${row.id} is not a page its review still needs`));
     }
 
-    for (const row of prompts) {
-      const reviewId = row.review_id ?? null;
-      const page = row.review_page ?? null;
+    return Effect.void;
+  };
 
-      if (reviewId === null && page === null) continue;
-
-      const review = waiting.get(reviewId ?? "");
-
-      if (review?.session !== row.session_id || !review.pages.delete(page ?? -1)) {
-        return yield* invalid(`Prompt ${row.id} is not a page its review still needs`);
+  const finish = () => {
+    for (const [id, { pages }] of waiting) {
+      if (pages.size > 0) {
+        return Effect.fail(invalid(`Review ${id} has fewer annotations than pages`));
       }
     }
 
-    for (const [id, { pages }] of waiting) {
-      if (pages.size > 0) return yield* invalid(`Review ${id} has fewer annotations than pages`);
-    }
-  });
+    return Effect.void;
+  };
+
+  return { addReview, checkPrompt, finish };
+};

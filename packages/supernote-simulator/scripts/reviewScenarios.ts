@@ -45,7 +45,7 @@ export const runReviewScenarios = (opts: ReviewScenarioOptions = {}) =>
 
     yield* device.start();
 
-    const tablet = yield* pairTablet(device, space.pinnedOrigin, space.initialPairingCode);
+    const tablet = yield* pairTablet(device, space.pinnedOrigin, space.setup.pairingCode.code);
     const main = yield* runMainPath({ ws, device, tablet, planTitleMatch: PLAN_TITLE_MATCH });
 
     const recovery = yield* runInterruptedReview({ ws, device, tablet });

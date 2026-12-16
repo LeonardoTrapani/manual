@@ -57,6 +57,8 @@ describe("publishing from an existing T3 thread", () => {
   });
 
   it("rejects every binding it cannot prove, before or without writing anything", async () => {
+    const before = await tool(h, "manual_list", {});
+
     const expectError = async (args: Record<string, unknown>, code: string) => {
       const r = await publish(args);
       assert.equal(r.result.isError, true, JSON.stringify(args));
@@ -113,8 +115,8 @@ describe("publishing from an existing T3 thread", () => {
       "device tokens cannot use MCP",
     );
     const { data } = await tool(h, "manual_list", {});
-    assert.deepEqual(data.sessions, [], "no session was created");
-    assert.equal(h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM documents")!.n, 0);
+    assert.deepEqual(data.sessions, before.data.sessions, "no session or document was created");
+    assert.equal(h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM documents")?.n, 0);
     assert.equal(calls(h, "start").length + calls(h, "send").length, 0);
   });
 

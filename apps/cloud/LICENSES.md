@@ -11,6 +11,15 @@ Mozilla Public License 2.0, as its `package.json` declares; the npm package carr
 <https://www.mozilla.org/MPL/2.0/>. Source: <https://github.com/yisibl/resvg-js>. The MPL covers those files only. Whoever
 distributes the bundle must say where their source is, as here.
 
+## Source Serif 4, regular and bold (version 4.005)
+
+SIL Open Font License 1.1: the unmodified static TTFs (`SourceSerif4-Regular.ttf` and
+`SourceSerif4-Bold.ttf`) may be bundled, embedded and redistributed with any software as long as
+they are not sold by themselves and the licence accompanies them. Full licence text and pinned
+source URLs / SHA-256 checksums: `src/render/fonts/source-serif-4/LICENSE.md` and
+`src/render/fonts/source-serif-4/SOURCE.md`. Source:
+<https://github.com/adobe-fonts/source-serif/tree/80d3f8894c09c937bebfa9011247d2e1c79fd6f4>.
+
 ## DejaVu Sans Mono, regular and bold (`dejavu-fonts-ttf` 2.37.3)
 
 The Bitstream Vera and Arev licences: the fonts may be used, embedded and redistributed, also inside a

@@ -13,7 +13,10 @@
     },
     "apps/cloud": {
       // The Cloudflare stack, loaded by Alchemy's CLI (and by the tests through it).
-      "entry": ["alchemy.run.ts", "scripts/*.ts"]
+      "entry": ["alchemy.run.ts", "scripts/*.ts"],
+      // Loaded by name: test/fixtures/workerd.ts reads the binary's path through createRequire,
+      // because the package ships no types.
+      "ignoreDependencies": ["workerd"]
     },
     "apps/connector": {
       "entry": ["test/**/*.test.ts"]

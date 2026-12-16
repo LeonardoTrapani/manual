@@ -7,6 +7,14 @@ import { Base64Url } from "effect/encoding";
 import * as Str from "effect/String";
 import { jsonText } from "manual/src/core/json.ts";
 
+/** The runtime's key, under whichever global types the importing package has. */
+type Key = Parameters<typeof crypto.subtle.sign>[1];
+
+interface KeyPair {
+  readonly publicKey: Key;
+  readonly privateKey: Key;
+}
+
 const encodeJson = (value: Schema.Json) => Effect.orDie(jsonText(value));
 
 const decodeJwk = Schema.decodeUnknownOption(Schema.Struct({ x: Schema.String, y: Schema.String }));
@@ -124,7 +132,7 @@ export interface StoredSoftwareCredential {
   readonly id: string;
   readonly rpId: string;
   readonly userHandle: string;
-  readonly privateKey: CryptoKey;
+  readonly privateKey: Key;
   counter: number;
 }
 
@@ -152,7 +160,7 @@ export interface SoftwareAuthenticator {
   ) => Effect.Effect<string>;
 }
 
-const isKeyPair = (value: CryptoKey | CryptoKeyPair): value is CryptoKeyPair =>
+const isKeyPair = (value: Key | KeyPair): value is KeyPair =>
   Predicate.hasProperty(value, "publicKey") && Predicate.hasProperty(value, "privateKey");
 
 /** Creates an in-memory ES256 discoverable WebAuthn software authenticator. */

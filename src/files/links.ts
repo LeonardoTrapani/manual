@@ -6,7 +6,7 @@
 import { Clock, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect";
 import * as Str from "effect/String";
 
-import { failWith, jsonResponse, NOSNIFF } from "../api/web.ts";
+import { failWith, FILES_PATH, jsonResponse, NOSNIFF } from "../api/web.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { newToken, sha256 } from "../core/ids.ts";
@@ -14,7 +14,7 @@ import { jsonText } from "../core/json.ts";
 import { DEFAULT_RESTORE_LIMITS, WorkspaceBackup } from "./backup.ts";
 import { DocumentExporter } from "./export.ts";
 
-export const FILES_PATH = "/v1/files/";
+export { FILES_PATH };
 
 const FILE_LINK_TTL = Duration.minutes(10);
 

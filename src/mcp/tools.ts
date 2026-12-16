@@ -2,8 +2,9 @@
 // arguments for clients; the server validates every argument again (src/mcp/server.ts and the
 // document normalizer), so a client that ignores them is still refused.
 
-import { FIGURE_LIMITS } from "../core/document.ts";
+import { FIGURE_LIMITS, TYPEFACES } from "../core/document.ts";
 import { FILE_TOOLS } from "../files/mcp.ts";
+import { SETUP_TOOLS } from "../onboarding/mcp.ts";
 
 /** The wire name of a figure's drawing items (the `figure.shapes` argument). */
 const FIGURE_ITEMS = "shapes";
@@ -93,6 +94,7 @@ const FIGURE_SCHEMA = {
                 type: "number",
                 minimum: FIGURE_LIMITS.minFontSize,
                 maximum: FIGURE_LIMITS.maxFontSize,
+                description: "Default 28, or 32 in a serif document.",
               },
               weight: { type: "string", enum: ["normal", "bold"] },
               anchor: { type: "string", enum: ["start", "middle", "end"] },
@@ -130,6 +132,13 @@ const RESOLVES_SCHEMA = {
   items: { type: "string" },
   description:
     "Annotation ids this revision addresses; the Nomad shows them as resolved. A review id (`rvw_…`) stands for all the pages of that review, once every one of them was read.",
+} as const;
+
+const TYPEFACE_SCHEMA = {
+  type: "string",
+  enum: TYPEFACES,
+  description:
+    'How the pages are typeset, fixed at publish. "serif" for long prose a person sits down to read: a memo, an essay, a report, a design review. It sets a text column beside a margin to write in; about 300 words fill a page. "mono", the default, for short notes, checklists and code-heavy pages.',
 } as const;
 
 export const TOOLS = [
@@ -181,6 +190,7 @@ export const TOOLS = [
             "Allowlisted project key (manual_list), when there is no sessionId. Enough on its own for a project no agent host wakes.",
         },
         title: { type: "string", maxLength: 200 },
+        typeface: TYPEFACE_SCHEMA,
         sections: SECTIONS_SCHEMA,
         resolves: RESOLVES_SCHEMA,
         note: {
@@ -205,6 +215,12 @@ export const TOOLS = [
         documentId: { type: "string" },
         baseRevision: { type: "integer", minimum: 1 },
         title: { type: "string", maxLength: 200 },
+        typeface: {
+          type: "string",
+          enum: TYPEFACES,
+          description:
+            "Omit it: a document keeps the typeface it was published with, and a different one is refused.",
+        },
         sections: SECTIONS_SCHEMA,
         resolves: RESOLVES_SCHEMA,
         note: { type: "string", maxLength: 2000 },
@@ -230,4 +246,5 @@ export const TOOLS = [
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   ...FILE_TOOLS,
+  ...SETUP_TOOLS,
 ] as const;

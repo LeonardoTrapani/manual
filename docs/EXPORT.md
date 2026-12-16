@@ -29,7 +29,8 @@ not the reason.)
   metadata.
 - **Searchable text layer**: clean section pages (and full-page captures provably aligned to page 0)
   carry an invisible text layer (`3 Tr`) positioned from `layoutSection`'s exact coordinates using
-  Standard-14 `/Courier` fonts with generated `/ToUnicode` CMaps. Unicode extraction preserves
+  Standard-14 `/Courier` fonts with generated `/ToUnicode` CMaps. In a serif document each word is
+  stretched to the width it has on the page. Unicode extraction preserves
   accents and `€` while changing zero visible pixels.
 - **Annotated PDF**:
   - Sections without notes stay in the file as clean pages.

@@ -14,6 +14,7 @@ import { newId, newToken, sha256 } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
+import { SetupEnvironment } from "manual/src/onboarding/mcp.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
@@ -44,6 +45,8 @@ const memorySqlPort = (raw: DatabaseSync): SqlPort => ({
     raw.exec(sql);
   },
   tx: <T>(fn: () => T) => {
+    if (raw.isTransaction) return fn();
+
     raw.exec("BEGIN");
 
     try {
@@ -293,14 +296,13 @@ describe("Stateless OAuth client metadata and config validation", () => {
 
     assert.ok(Result.isSuccess(validAuth));
 
-    // Wrong resource -> redirect error invalid_target
+    // Wrong resource -> invalid_target
     const wrongResource = new URLSearchParams(params);
 
     wrongResource.set("resource", "https://other.example.com/mcp");
     const resErr = validateAuthorizeParams(wrongResource, "https://manual.example.com/mcp");
 
     assert.ok(Result.isFailure(resErr));
-    assert.equal(resErr.failure.kind, "redirect");
     assert.equal(resErr.failure.error, "invalid_target");
 
     // Plain PKCE -> rejected
@@ -311,14 +313,14 @@ describe("Stateless OAuth client metadata and config validation", () => {
 
     assert.ok(Result.isFailure(plainErr));
 
-    // Wrong redirect_uri -> page error (never redirects!)
+    // Wrong redirect_uri -> rejected
     const wrongRedirect = new URLSearchParams(params);
 
     wrongRedirect.set("redirect_uri", "https://attacker.example/cb");
     const redirErr = validateAuthorizeParams(wrongRedirect, "https://manual.example.com/mcp");
 
     assert.ok(Result.isFailure(redirErr));
-    assert.equal(redirErr.failure.kind, "page");
+    assert.equal(redirErr.failure.error, "invalid_redirect_uri");
 
     // RFC 7636 known test vector
     assert.equal(
@@ -337,6 +339,12 @@ describe("Stateless OAuth client metadata and config validation", () => {
     assert.equal(isDecoded(PublicUrl, "https://manual.ciao-d0a.workers.dev/"), false);
     assert.equal(isDecoded(PublicUrl, "https://manual.ciao-d0a.workers.dev/mcp"), false);
     assert.equal(isDecoded(PublicUrl, "http://localhost:1338"), false);
+    assert.equal(isDecoded(PublicUrl, "https://127.0.0.2"), false);
+    assert.equal(isDecoded(PublicUrl, "https://0.0.0.0"), false);
+    assert.equal(isDecoded(PublicUrl, "https://[::1]"), false);
+    assert.equal(isDecoded(PublicUrl, "https://my-mac.local"), false);
+    assert.equal(isDecoded(PublicUrl, "https://macbook"), false);
+    assert.equal(isDecoded(PublicUrl, "https://manual.internal"), false);
     assert.equal(isDecoded(DevPublicUrl, "http://localhost:1338"), true);
     assert.equal(isDecoded(DevPublicUrl, "http://127.0.0.1:1338"), true);
     assert.equal(isDecoded(WorkerName, "manual"), true);
@@ -349,6 +357,9 @@ describe("Stateless OAuth client metadata and config validation", () => {
       true,
     );
     assert.equal(isDecoded(PluginUrl, "http://example.com/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://localhost:8443/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://127.0.0.1/Manual.snplg"), false);
+    assert.equal(isDecoded(PluginUrl, "https://my-mac.local/Manual.snplg"), false);
 
     return Effect.gen(function* () {
       const cfg = yield* GatewayConfig;
@@ -372,6 +383,24 @@ describe("Stateless OAuth client metadata and config validation", () => {
     );
   });
 
+  it("refuses missing MANUAL_PUBLIC_URL outside alchemy dev", () =>
+    Effect.gen(function* () {
+      const cfg = yield* GatewayConfig;
+
+      const missingInProd = yield* cfg
+        .resolve(Option.some("https://manual.ciao-d0a.workers.dev"))
+        .pipe(Effect.result);
+
+      assert.ok(Result.isFailure(missingInProd));
+    }).pipe(
+      Effect.provide(
+        GatewayConfig.layer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+        ),
+      ),
+      Effect.runPromise,
+    ));
+
   it("migrates a v5 database to v8 while keeping existing mnl_agt_ tokens working", () => {
     const { legacyToken, raw } = createV5Database();
 
@@ -385,10 +414,12 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Layer.succeed(ThreadWaker, NoHost),
       Layer.succeed(ThreadBinder, NoHost),
       FileLinkRouter.localLayer,
+      SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
       WebhookEvents.disabledLayer,
       Layer.succeed(Blobs, {
         stage: () => Effect.die("unused"),
         stageWithId: () => Effect.die("unused"),
+        missing: () => Effect.die("unused"),
         load: () => Effect.succeedNone,
         storedSize: () => Option.none(),
         fitting: (items) => items.length,

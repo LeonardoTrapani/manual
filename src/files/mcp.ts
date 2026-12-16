@@ -75,12 +75,12 @@ const ExportArgs = Schema.Struct({
 
 const EmptyArgs = Schema.Struct({});
 
-interface ToolTextResult {
+export interface ToolTextResult {
   readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
   readonly structuredContent: Readonly<Record<string, Schema.Json>>;
 }
 
-const jsonToolResult = <A extends Readonly<Record<string, Schema.Json>>>(value: A) =>
+export const jsonToolResult = <A extends Readonly<Record<string, Schema.Json>>>(value: A) =>
   Effect.map(jsonText(value), (text): ToolTextResult => ({
     content: [{ type: "text", text }],
     structuredContent: value,
@@ -219,6 +219,7 @@ export class FileTools extends Context.Service<
         counts: summary.counts,
         blobBytes: summary.blobBytes,
         inkBytes: summary.inkBytes,
+        metadataBytes: summary.metadataBytes,
         estimatedBytes: summary.estimatedBytes,
         restoreUploadLimitBytes: HOSTED_RESTORE_UPLOAD_BYTES,
         exceedsRestoreUploadLimit,

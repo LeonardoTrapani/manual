@@ -15,11 +15,12 @@ import { FileTools } from "../files/mcp.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint } from "../mcp/server.ts";
+import { SetupTools } from "../onboarding/mcp.ts";
 import { ManualApi } from "./handler.ts";
 
 export const ServiceLayer = ManualApi.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(Dispatcher.layer, McpEndpoint.layer)),
-  Layer.provideMerge(FileTools.layer),
+  Layer.provideMerge(Layer.mergeAll(FileTools.layer, SetupTools.layer)),
   Layer.provideMerge(FileLinks.layer),
   Layer.provideMerge(
     Layer.mergeAll(DocumentExporter.layer, WorkspaceBackup.layer, ReviewPdf.layer),

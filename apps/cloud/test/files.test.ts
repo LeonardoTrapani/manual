@@ -752,8 +752,8 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
         // 5) Workspace backup from A -> failed/corrupted restore on B -> reused link check -> clean restore into B!
         const backupA = yield* call(clientA, "manual_backup", {}, BackupResult);
 
-        assert.equal(backupA.data.counts.documents, 1);
-        assert.equal(backupA.data.counts.revisions, 2);
+        assert.equal(backupA.data.counts.documents, 2);
+        assert.equal(backupA.data.counts.revisions, 3);
         assert.equal(backupA.data.counts.prompts, 3);
         assert.equal(backupA.data.counts.ink, 1);
         assert.equal(backupA.data.restoreUploadLimitBytes, HOSTED_RESTORE_UPLOAD_BYTES);

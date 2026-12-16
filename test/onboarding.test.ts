@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { NodeServices } from "@effect/platform-node";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Clock, Effect, FileSystem, Option, Result, Schema, Stream } from "effect";
+import * as Arr from "effect/Array";
+import { ChildProcess } from "effect/process";
+import * as Str from "effect/String";
+
+import { makeApp } from "../src/app.ts";
+import { resolveConfig } from "../src/config.ts";
+import { Database } from "../src/core/db.ts";
+import { normalizeSource } from "../src/core/document.ts";
+import { jsonText } from "../src/core/json.ts";
+import { Repository } from "../src/core/store.ts";
+import { SAMPLE_DOCUMENT } from "../src/onboarding/sample.ts";
+import { layoutSection } from "../src/render/render.ts";
+import { pngOfSize } from "./fixtures/memory.ts";
+import { SetupResult } from "./fixtures/setup.ts";
+import { bearer, bodyOf, inWorker, ORIGIN, rpc, send, workerHost } from "./fixtures/worker.ts";
+
+const PLUGIN_URL = "https://downloads.example/Manual.snplg";
+
+const ToolAnswer = Schema.Struct({ result: Schema.Struct({ structuredContent: SetupResult }) });
+
+const agentToken = Effect.map(Repository, (store) => store.createAgentToken("agent").token);
+
+const setup = (agent: string) =>
+  Effect.gen(function* () {
+    const response = yield* rpc(agent, "manual_setup", {});
+    const answer = yield* bodyOf(response, ToolAnswer);
+
+    return answer.result.structuredContent;
+  });
+
+const pairWith = (code: string) =>
+  Effect.gen(function* () {
+    const body = yield* jsonText({ code, deviceName: "Nomad" });
+
+    return yield* send("/v1/pair", { method: "POST", body });
+  });
+
+const pairedToken = (code: string) =>
+  Effect.gen(function* () {
+    const response = yield* pairWith(code);
+
+    assert.equal(response.status, 201);
+
+    return (yield* bodyOf(response, Schema.Struct({ token: Schema.String }))).token;
+  });
+
+const titles = Effect.map(Repository, (store) =>
+  Arr.map(store.listDocuments(), (document) => document.title),
+);
+
+const titlesIn = (host: ReturnType<typeof workerHost>) =>
+  Effect.promise(() => inWorker(titles, host));
+
+const removeEverything = Effect.map(Database, (db) =>
+  db.tx(() => {
+    db.run("DELETE FROM revisions");
+    db.run("DELETE FROM documents");
+    db.run("DELETE FROM sessions");
+  }),
+);
+
+describe("manual_setup", () => {
+  it("leads from an unpaired tablet to the answered sample, telling only what it can see", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const start = yield* setup(agent);
+
+        assert.equal(start.status, "needs_pairing");
+        assert.deepEqual(start.pairedTablets, []);
+        assert.match(start.plugin.installed, /^unknown/u);
+        assert.ok(Str.includes(start.pairingCode.code)(start.nextStep));
+        assert.ok(Str.includes(start.pairingCode.expiresAt)(start.nextStep));
+        assert.ok(Str.includes(ORIGIN)(start.nextStep));
+
+        const tablet = yield* pairedToken(start.pairingCode.code);
+        const paired = yield* setup(agent);
+        const sample = Option.getOrThrow(Option.fromNullOr(paired.sampleDocument));
+
+        assert.equal(paired.status, "needs_sample_note");
+        assert.equal(paired.pairedTablets[0]?.name, "Nomad");
+        assert.match(paired.plugin.installed, /^unknown/u);
+        assert.ok(Str.includes(sample.title)(paired.nextStep));
+
+        const form = new FormData();
+
+        const meta = yield* jsonText({
+          clientId: "sample-note-1",
+          kind: "page",
+          target: {
+            pageKey: "pk_sample",
+            documentId: sample.documentId,
+            revision: 1,
+            sectionId: "try-it",
+          },
+          page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
+        });
+
+        form.set("meta", meta);
+        form.set("image", new Blob([pngOfSize(64)], { type: "image/png" }), "page.png");
+
+        const sent = yield* send("/v1/device/prompts", {
+          method: "POST",
+          headers: bearer(tablet),
+          body: form,
+        });
+
+        assert.equal(sent.status, 202);
+        const waiting = yield* setup(agent);
+
+        assert.equal(waiting.status, "sample_note_waiting");
+        assert.ok(Str.includes(sample.sessionId)(waiting.nextStep));
+
+        // Read but not answered yet, as after an interrupted turn: it still waits.
+        const read = yield* rpc(agent, "manual_annotations", { sessionId: sample.sessionId });
+
+        const notes = yield* bodyOf(
+          read,
+          Schema.Struct({
+            result: Schema.Struct({
+              structuredContent: Schema.Struct({
+                annotations: Schema.Array(Schema.Struct({ id: Schema.String })),
+              }),
+            }),
+          }),
+        );
+
+        assert.equal((yield* setup(agent)).status, "sample_note_waiting");
+
+        yield* rpc(agent, "manual_update", {
+          documentId: sample.documentId,
+          baseRevision: 1,
+          resolves: Arr.map(notes.result.structuredContent.annotations, ({ id }) => id),
+          sections: [{ id: "try-it", title: "Try a pen edit", body: "Remind me in 5 days" }],
+        });
+
+        const answered = yield* setup(agent);
+
+        assert.equal(answered.status, "ready");
+        assert.match(answered.nextStep, /version 2 of "Welcome to Manual"/u);
+
+        // A second tablet, or the same one after a reinstall, pairs without an operator.
+        yield* pairedToken(answered.pairingCode.code);
+        assert.equal((yield* setup(agent)).pairedTablets.length, 2);
+      }),
+    ));
+
+  it("is safe to repeat: an earlier code still pairs once, and no code is stored readably", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const first = (yield* setup(agent)).pairingCode.code;
+        const second = (yield* setup(agent)).pairingCode.code;
+
+        assert.notEqual(first, second);
+
+        const stored = yield* Effect.flatMap(Database, (db) =>
+          jsonText(db.all("SELECT * FROM pairing_codes")),
+        );
+
+        assert.ok(
+          !Str.includes(first)(stored) && !Str.includes(Str.replace("-", "")(first))(stored),
+        );
+        assert.equal((yield* pairWith("AAAA-BBBB")).status, 401);
+
+        yield* pairedToken(first);
+        assert.equal((yield* pairWith(first)).status, 401);
+      }),
+    ));
+
+  it("refuses an expired code, forgets it, and hands out one that works", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const db = yield* Database;
+        const expired = (yield* setup(agent)).pairingCode.code;
+
+        db.run("UPDATE pairing_codes SET expires_at = 0");
+        assert.equal((yield* pairWith(expired)).status, 401);
+
+        const fresh = (yield* setup(agent)).pairingCode.code;
+
+        assert.equal(db.all("SELECT code_hash FROM pairing_codes").length, 1);
+        yield* pairedToken(fresh);
+      }),
+    ));
+
+  it("gives the configured plugin link without promising it, and says plainly when there is none", () =>
+    Effect.gen(function* () {
+      const [without, configured] = yield* Effect.all(
+        [
+          Effect.promise(() => inWorker(Effect.flatMap(agentToken, setup))),
+          Effect.promise(() =>
+            inWorker(
+              Effect.flatMap(agentToken, setup),
+              workerHost(undefined, { pluginUrl: Option.some(PLUGIN_URL) }),
+            ),
+          ),
+        ],
+        { concurrency: 2 },
+      );
+
+      assert.equal(without.plugin.downloadUrl, null);
+      assert.match(without.nextStep, /No download link is configured on this server/u);
+      assert.equal(configured.plugin.downloadUrl, PLUGIN_URL);
+      assert.ok(Str.includes(PLUGIN_URL)(configured.nextStep));
+      assert.match(configured.nextStep, /has not checked that it works/u);
+    }).pipe(Effect.runPromise));
+
+  it("works on a local Manual with its own settings", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-setup-" });
+      const settings = { port: 0, dataDir, projects: [{ key: "demo", label: "Demo" }] };
+
+      assert.throws(
+        () => resolveConfig({ ...settings, pluginUrl: "http://downloads.example/Manual.snplg" }),
+        /pluginUrl must be an https:\/\/ URL/u,
+      );
+
+      const app = yield* Effect.acquireRelease(
+        Effect.sync(() => makeApp(resolveConfig({ ...settings, pluginUrl: PLUGIN_URL }))),
+        (running) => Effect.promise(() => running.close()),
+      );
+
+      const { url } = yield* Effect.promise(() => app.listen());
+      const { token } = app.store.createAgentToken("agent");
+
+      const client = yield* Effect.acquireRelease(
+        Effect.sync(() => new Client({ name: "setup", version: "1.0.0" })),
+        (connected) => Effect.promise(() => connected.close()),
+      );
+
+      const answer = yield* Effect.promise(() =>
+        client
+          .connect(
+            new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+              requestInit: { headers: bearer(token) },
+            }),
+          )
+          .then(() => client.callTool({ name: "manual_setup" })),
+      );
+
+      const result = yield* Schema.decodeUnknownEffect(SetupResult)(answer.structuredContent);
+
+      assert.equal(result.status, "needs_pairing");
+      assert.equal(result.plugin.downloadUrl, PLUGIN_URL);
+      // No publicBaseUrl: loopback is no address for a tablet, so none is made up.
+      assert.equal(result.workspace.serverUrl, null);
+      assert.ok(!Str.includes("127.0.0.1")(result.nextStep));
+      assert.match(result.nextStep, /this server does not know it/u);
+      assert.match(result.nextStep, /not reachable from a tablet/u);
+      assert.match(result.pairingCode.code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
+
+  it("refuses loopback, local-name and http addresses as tablet URLs and plugin links on local Manual", () =>
+    Effect.gen(function* () {
+      const unreachableOrigins = [
+        "http://manual.example",
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
+        "https://localhost:8443",
+        "https://sub.localhost:8443",
+        "https://127.0.0.1:8443",
+        "https://127.0.0.2:8443",
+        "https://0.0.0.0:8443",
+        "https://[::1]:8443",
+        "https://my-mac.local:8443",
+        "https://macbook:8443",
+        "https://manual.internal:8443",
+        "https://manual.lan:8443",
+      ];
+
+      const callSetup = Effect.gen(function* () {
+        const agent = yield* agentToken;
+
+        const body = yield* jsonText({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "manual_setup", arguments: {} },
+        });
+
+        const response = yield* send("/mcp", {
+          method: "POST",
+          headers: { ...bearer(agent), "content-type": "application/json" },
+          body,
+        });
+
+        return (yield* bodyOf(response, ToolAnswer)).result.structuredContent;
+      });
+
+      for (const badOrigin of unreachableOrigins) {
+        const result = yield* Effect.promise(() =>
+          inWorker(callSetup, workerHost(undefined, { publicBaseUrl: Option.some(badOrigin) })),
+        );
+
+        assert.equal(result.workspace.serverUrl, null, `expected null serverUrl for ${badOrigin}`);
+        assert.ok(
+          !Str.includes(badOrigin)(result.nextStep),
+          `expected nextStep not to include ${badOrigin}`,
+        );
+        assert.match(result.nextStep, /not reachable from a tablet/u);
+        assert.match(result.nextStep, /docs\/SETUP\.md/u);
+        assert.match(result.pairingCode.code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
+      }
+
+      const reachable = yield* Effect.promise(() =>
+        inWorker(
+          callSetup,
+          workerHost(undefined, {
+            publicBaseUrl: Option.some("https://mac.tailnet.ts.net:8443"),
+          }),
+        ),
+      );
+
+      assert.equal(reachable.workspace.serverUrl, "https://mac.tailnet.ts.net:8443");
+      assert.ok(Str.includes("https://mac.tailnet.ts.net:8443")(reachable.nextStep));
+
+      const fs = yield* FileSystem.FileSystem;
+      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-plugin-url-" });
+      const base = { port: 0, dataDir, projects: [{ key: "demo", label: "Demo" }] };
+
+      for (const badPluginUrl of [
+        "https://localhost:8443/Manual.snplg",
+        "https://127.0.0.1/Manual.snplg",
+        "https://my-mac.local/Manual.snplg",
+      ]) {
+        assert.throws(
+          () => resolveConfig({ ...base, pluginUrl: badPluginUrl }),
+          /pluginUrl must be an https:\/\/ URL/u,
+          `expected ${badPluginUrl} to be rejected`,
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
+});
+
+describe("The sample document", () => {
+  it("is in a new workspace before anyone asks, and fits one page", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const store = yield* Repository;
+        const [sample] = store.listDocuments();
+        const [section] = normalizeSource(SAMPLE_DOCUMENT.title, SAMPLE_DOCUMENT.sections).sections;
+
+        assert.equal(sample?.title, SAMPLE_DOCUMENT.title);
+        assert.ok(section !== undefined);
+
+        const { height } = layoutSection(
+          {
+            documentId: sample.id,
+            docTitle: sample.title,
+            revision: 1,
+            section,
+            annotationImage: () => null,
+          },
+          "monospace",
+        );
+
+        assert.ok(height <= 1872, `${height} px is more than one Nomad page`);
+      }),
+    ));
+
+  it("never joins documents that were there before it", () =>
+    Effect.gen(function* () {
+      const host = workerHost();
+
+      // A workspace from before the sample, and from before the event log.
+      const older = Effect.gen(function* () {
+        const db = yield* Database;
+        const store = yield* Repository;
+
+        yield* removeEverything;
+        store.publish({
+          binding: { projectKey: "locus", threadId: null, agentId: "agt_old" },
+          title: "Rollout plan",
+          sections: [{ title: "Plan", body: "Start small" }],
+          resolves: [],
+          note: null,
+        });
+        db.run("DELETE FROM events");
+      });
+
+      yield* Effect.promise(() => inWorker(older, host));
+
+      const present = yield* titlesIn(host);
+
+      assert.deepEqual(present, ["Rollout plan"]);
+    }).pipe(Effect.runPromise));
+
+  it("stays away once removed, even after the event log forgot it", () =>
+    Effect.gen(function* () {
+      const host = workerHost();
+
+      yield* Effect.promise(() => inWorker(removeEverything, host));
+
+      const removed = yield* titlesIn(host);
+
+      assert.deepEqual(removed, []);
+
+      const forget = Effect.map(Database, (db) => {
+        db.run("UPDATE event_state SET pruned_through_seq = (SELECT max(seq) FROM events)");
+        db.run("DELETE FROM events");
+      });
+
+      yield* Effect.promise(() => inWorker(forget, host));
+
+      const later = Effect.gen(function* () {
+        const { sampleDocument, status } = yield* Effect.flatMap(agentToken, setup);
+
+        return { sampleDocument, status, titles: yield* titles };
+      });
+
+      const found = yield* Effect.promise(() => inWorker(later, host));
+
+      assert.deepEqual(found, {
+        sampleDocument: null,
+        status: "needs_pairing",
+        titles: [],
+      });
+    }).pipe(Effect.runPromise));
+
+  it("waits for a first project, which manual_setup asks for", () =>
+    Effect.gen(function* () {
+      const empty = workerHost(undefined, { projects: [] });
+
+      const asked = yield* Effect.promise(() => inWorker(Effect.flatMap(agentToken, setup), empty));
+
+      assert.equal(asked.status, "needs_project");
+      assert.equal(asked.workspace.ready, false);
+      assert.equal(asked.sampleDocument, null);
+
+      const present = yield* titlesIn({ ...workerHost(), storage: empty.storage });
+
+      assert.deepEqual(present, ["Welcome to Manual"]);
+    }).pipe(Effect.runPromise));
+
+  it("is published once when several processes start on a new workspace at the same moment", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-first-start-" });
+      const script = fileURLToPath(new URL("./fixtures/firstStart.ts", import.meta.url));
+
+      // The schema is there, the sample is not: no project yet.
+      const empty = makeApp(resolveConfig({ port: 0, dataDir, projects: [] }));
+
+      yield* Effect.promise(() => empty.close());
+
+      const startAt = (yield* Clock.currentTimeMillis) + 3000;
+
+      const results = yield* Effect.forEach(
+        Arr.range(1, 4),
+        (index) =>
+          Effect.gen(function* () {
+            const child = yield* ChildProcess.make(
+              process.execPath,
+              [script, dataDir, String(startAt)],
+              { forceKillAfter: "5 seconds" },
+            );
+
+            const { code, stderr } = yield* Effect.all(
+              {
+                stderr: child.stderr.pipe(Stream.decodeText, Stream.mkString),
+                code: child.exitCode,
+              },
+              { concurrency: 2 },
+            );
+
+            return { index, code: Number(code), stderr: Str.trim(stderr) };
+          }),
+        { concurrency: "unbounded" },
+      );
+
+      const failures = Arr.filterMap(results, ({ code, index, stderr }) =>
+        code === 0 ? Result.failVoid : Result.succeed(`child ${index} exited ${code}:\n${stderr}`),
+      );
+
+      assert.deepEqual(
+        Arr.map(results, ({ code }) => code),
+        [0, 0, 0, 0],
+        Arr.join(failures, "\n\n"),
+      );
+
+      const after = yield* Effect.acquireRelease(
+        Effect.sync(() => makeApp(resolveConfig({ port: 0, dataDir, projects: [] }))),
+        (app) => Effect.promise(() => app.close()),
+      );
+
+      assert.equal(after.store.listDocuments().length, 1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
+});

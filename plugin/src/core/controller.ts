@@ -45,6 +45,8 @@ import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } f
 import { ReviewOutboxManager } from "./reviewOutbox";
 import { ReviewSender } from "./reviewSend";
 
+export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+
 export const PERM_INTERNET = "plugin.permission.INTERNET";
 
 export const PERM_FILE_READ = "plugin.permission.FILE:READ";
@@ -145,6 +147,7 @@ export interface ControllerSnapshot {
   privateRoot: string;
   externalRoot: string;
   auth: AuthState | null;
+  pairingOrigin: string;
   activePage: ActivePageContext | null;
   projects: ProjectItem[];
   documents: DocumentSummary[];
@@ -721,6 +724,8 @@ export class ManualController {
       privateRoot: this.privateRoot,
       externalRoot: this.externalRoot,
       auth: this.state.auth ? { ...this.state.auth } : null,
+      pairingOrigin:
+        this.state.auth?.origin ?? this.state.lastAccount?.origin ?? MANUAL_CLOUD_ORIGIN,
       activePage: this.activePage ? { ...this.activePage } : null,
       projects: [...this.projects],
       documents: [...this.documents],

@@ -11,7 +11,7 @@ been deployed to a Cloudflare account: do the [first deploy](#first-deploy) with
 ```
 MCP client   ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per workspace
 Nomad plugin ──HTTPS──▶    /mcp, /v1/device      ├─▶ Images (private R2 bucket), under spaces/<id>/
-Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, DejaVu)
+Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, fonts)
 connector    ──HTTPS──▶    /v1/connector
 operator     ──HTTPS──▶    /v1/admin
                              └─▶ Registry (Durable Object: workspace ids, single-use invites, pre-routing challenges)
@@ -27,35 +27,41 @@ operator     ──HTTPS──▶    /v1/admin
 
 ## Who may do what
 
-| Credential      | Looks like         | Opens                                                     | Issued by                       |
-| --------------- | ------------------ | --------------------------------------------------------- | ------------------------------- |
-| Operator token  | `mnl_opr_…`        | `/v1/admin/*` only                                        | `new-token`, on your machine    |
-| Invite code     | `mnl_inv_…`        | Creates one private workspace at `/create` (single use)   | `pnpm operator invite`          |
-| Passkey         | WebAuthn (ES256+)  | Signs into the workspace (`/signin`, `/authorize`, `/`)   | Workspace creation / recovery   |
-| Recovery key    | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Shown once on create/recover    |
-| OAuth access    | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`              |
-| OAuth refresh   | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`              |
-| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | the operator (or workspace)     |
-| Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                         |
-| Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`     |
-| Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its workspace: the queue, no notes   | `pnpm operator connector-token` |
+| Credential      | Looks like         | Opens                                                     | Issued by                           |
+| --------------- | ------------------ | --------------------------------------------------------- | ----------------------------------- |
+| Operator token  | `mnl_opr_…`        | `/v1/admin/*` only                                        | `new-token`, on your machine        |
+| Invite code     | `mnl_inv_…`        | Creates one private workspace at `/create` (single use)   | `pnpm operator invite`              |
+| Passkey         | WebAuthn (ES256+)  | Signs into the workspace (`/signin`, `/authorize`, `/`)   | Workspace creation / recovery       |
+| Recovery key    | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Creation, recovery, `/recovery-key` |
+| OAuth access    | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`                  |
+| OAuth refresh   | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`                  |
+| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | `manual_setup`, or the operator     |
+| Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                             |
+| Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`         |
+| Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its workspace: the queue, no notes   | `pnpm operator connector-token`     |
 
 - **Private-alpha lock**: there is no public sign-up. Only an active, unexpired single-use invite from
   the operator can create a workspace. Consuming an invite binds a permanent workspace id before
   provisioning the Space Durable Object so a crash between the two objects neither loses the invite nor
-  creates two workspaces.
+  creates two workspaces. The workspace and its first passkey are written in one transaction, so a crash
+  never leaves a workspace that nobody can enter: the same invite creates it on the next try.
 - **Zero-directory routing**: the last six characters of tokens, authorization codes, browser sessions
   and recovery keys are the workspace id. Discoverable passkeys carry the workspace id in `userHandle`.
   The Gateway only routes; the Space Durable Object verifies every credential against its own SHA-256
-  digests. An unknown workspace answers the same error as a wrong credential.
+  digests. An unknown workspace answers the same status, code and message as a wrong credential. One
+  exception: after ten wrong pairing codes an existing workspace answers `429 pairing_locked`.
 - **Digests only**: the Worker stores the SHA-256 of the operator token, Registry stores SHA-256 digests
   of invite codes, and Spaces store SHA-256 digests of every device token, agent token, OAuth code,
   access token, refresh token, session cookie and recovery key.
 - **Inside a workspace**: every paired tablet and authorized MCP client sees that workspace's notes and
   documents, and never another workspace's.
 - **Brute-force guards**: ten wrong pairing codes within ten minutes revoke that workspace's outstanding
-  codes; five wrong recovery key attempts within fifteen minutes lock recovery for fifteen minutes
-  (persisted in SQLite).
+  codes. Wrong recovery keys are not counted: a key has 256 random bits, and a lock would let anyone who
+  knows a workspace id keep its owner out.
+- **Expiry**: expired authorization codes, access tokens, refresh tokens, passkey challenges and browser
+  sessions are deleted the next time the workspace issues one. Refresh tokens that were already
+  exchanged, and the code they came from, stay for as long as the agent can still refresh, so that
+  reusing one is always noticed.
 - A request over plain `http://` gets `403 https_required` (loopback is permitted only under `alchemy dev`).
 
 ## OAuth 2.1 and passkeys
@@ -76,10 +82,13 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
    workspace with an operator invite (`/create`, which initializes one default project `"Notes"` so
    nothing needs configuring), saves their one-time recovery key, and approves the consent screen
    (showing client name, exact redirect host and permissions).
+   An invalid request gets an error page. The browser goes back to the client only after a signed-in
+   person approves or denies: otherwise anyone could register a client and use this domain to redirect
+   people to their own site.
 6. `/authorize` redirects back with a single-use 60-second code and `iss` (RFC 9207). `/token` exchanges
    it for a 1-hour access token and a rotating refresh token. Replaying an authorization code or reusing
    an already-rotated refresh token revokes the entire grant immediately. `/revoke` (RFC 7009) revokes
-   the grant behind any access or refresh token.
+   the grant behind any refresh token or unexpired access token.
 
 ### Recovery key
 
@@ -88,13 +97,20 @@ once. Only its SHA-256 digest is stored in SQLite.
 
 Using the recovery key at `/recover`:
 
-- Verifies the key (rate-limited: 5 failures in 15 minutes locks recovery for 15 minutes).
+- Verifies the key.
 - Registers a new passkey (user verification required).
 - Rotates the recovery key immediately (the previous key stops working and the new key is shown once).
 - **Revokes nothing silently**: existing passkeys and active OAuth client grants remain active, and the
-  recovery confirmation page displays how many previous passkeys and active grants exist. If a device was
-  lost or compromised, revoke active client grants on the workspace page (`/`) or ask the operator to run
-  `pnpm operator revoke <space> <credential>`.
+  recovery confirmation page displays how many previous passkeys and active grants exist.
+- **For a lost or stolen device**, an option that is off by default removes every other passkey and signs
+  out every browser, in the same transaction as the new passkey and the new key. Approvals that no client
+  has redeemed yet are dropped too. Connected agents and paired tablets stay: revoke agents on the
+  workspace page (`/`), and ask the operator to run `pnpm operator revoke <space> <credential>` for a
+  tablet or a static agent token.
+
+A signed-in person can replace the recovery key at `/recovery-key`, linked from the workspace page: for a
+key that leaked, was lost, or was never seen because the page did not load. The browser session is not
+enough. It takes a passkey confirmation on a single-use challenge made for this action in this session.
 
 ## Deployment variables
 
@@ -158,7 +174,8 @@ pnpm operator revoke-invite <invite-id>      # revokes an unused invite
 
 Send the invite code through a trusted channel. The person adds `https://<origin>/mcp` to their MCP
 client, creates their workspace at `/create` with the invite and a passkey, saves their recovery key, and
-approves the client. Their workspace starts with one default project `"Notes"`.
+approves the client. Their workspace starts with one default project `"Notes"` and a sample document, and
+`manual_setup` guides them from there ([SETUP.md](SETUP.md#hosted-manual-private-alpha)).
 
 Static operator provisioning also still works (existing `mnl_agt_` tokens continue to work alongside OAuth):
 
@@ -230,7 +247,7 @@ these reads them:
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`
   says how many notes are left.
 - The wrong-pairing-code counter is in memory: it restarts when Cloudflare unloads an idle space. Codes have 40
-  random bits and live ten minutes. (Recovery key rate-limiting is persisted in SQLite.)
+  random bits and live ten minutes.
 - No command deletes a space. Documents can be exported (clean/annotated PDF or ZIP archive) and a
   whole workspace can be backed up and restored into an empty one (including between a local Manual
   and Manual Cloud); see [EXPORT.md](EXPORT.md). Backups are on demand, not scheduled automatically.

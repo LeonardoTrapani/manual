@@ -40,7 +40,12 @@ const nodeSql = (raw: DatabaseSync): SqlPort => {
   };
 };
 
-const SETUP = "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;";
+const BUSY_TIMEOUT_MS = 5000;
+
+// Set busy_timeout before journal_mode = WAL: opening a WAL file concurrently across processes
+// triggers WAL recovery on the first statement, which fails immediately with SQLITE_BUSY_RECOVERY
+// if busy_timeout is still 0.
+const SETUP = `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;`;
 
 /**
  * The SQL port over the database file in `dataDir` (created 0700 if needed), not yet migrated. A
@@ -50,7 +55,7 @@ const nodeSqlPort = (dataDir: string, file: string) =>
   Effect.sync(() => {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
-    return new DatabaseSync(join(dataDir, file));
+    return new DatabaseSync(join(dataDir, file), { timeout: BUSY_TIMEOUT_MS });
   }).pipe(
     Effect.tap((raw) =>
       Effect.sync(() => raw.exec(SETUP)).pipe(Effect.onError(() => Effect.sync(() => raw.close()))),

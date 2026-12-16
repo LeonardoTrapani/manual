@@ -29,7 +29,8 @@ import {
   decodeEventFilters,
   DEFAULT_EVENT_QUEUE_LIMITS,
   DEFAULT_EVENT_RETENTION,
-  enqueueDeliveryIfRoom,
+  requeueDelivery,
+  UNDELIVERED,
   EVENT_DEFINITIONS,
   EventName,
   formatCursor,
@@ -240,7 +241,7 @@ const deleteSubscription = (db: Db, subscriptionId: string): void => {
 const safeSubscriptionCursor = (db: Db, subscriptionId: string): string => {
   const minPending = db.get<MinRow>(
     `SELECT min(event_seq) AS value FROM event_deliveries
-     WHERE subscription_id = ? AND state IN ('pending', 'delivering')`,
+     WHERE subscription_id = ? AND ${UNDELIVERED}`,
     subscriptionId,
   )?.value;
 
@@ -252,7 +253,7 @@ const safeSubscriptionCursor = (db: Db, subscriptionId: string): string => {
 const safeDeliveryCursor = (db: Db, subscriptionId: string, eventSeq: number): string => {
   const minEarlier = db.get<MinRow>(
     `SELECT min(event_seq) AS value FROM event_deliveries
-     WHERE subscription_id = ? AND state IN ('pending', 'delivering') AND event_seq < ?`,
+     WHERE subscription_id = ? AND ${UNDELIVERED} AND event_seq < ?`,
     subscriptionId,
     eventSeq,
   )?.value;
@@ -394,27 +395,30 @@ const replayMatchingEvents = (
     readonly now: number;
   },
   limits: EventQueueLimits,
-): void => {
+): boolean => {
   const rows = db.all<EventRow>(
     "SELECT * FROM events WHERE name = ? AND seq > ? ORDER BY seq ASC",
     input.name,
     input.afterSeq,
   );
 
-  Arr.forEach(rows, (row) => {
-    const matches = matchesEventFilters(input.filters, {
+  const matching = Arr.filter(rows, (row) =>
+    matchesEventFilters(input.filters, {
       sessionId: Option.fromNullOr(row.session_id),
       documentId: Option.fromNullOr(row.document_id),
-    });
+    }),
+  );
 
-    if (!matches) return;
-
-    enqueueDeliveryIfRoom(
+  // Failed deliveries are sent again, delivered ones never; any a cap refused makes it incomplete.
+  const outcomes = Arr.map(matching, (row) =>
+    requeueDelivery(
       db,
       { subscriptionId: input.subscriptionId, eventSeq: row.seq, eventId: row.id, now: input.now },
       limits,
-    );
-  });
+    ),
+  );
+
+  return Arr.contains(outcomes, "full");
 };
 
 const encodeFilters = (filters: EventFilters): string => canonicalJson(filters);
@@ -529,9 +533,10 @@ const upsertSubscription = (
     }
 
     const pruned = prunedThroughSeq(db);
-    const truncated = Option.exists(input.cursorSeq, (seq) => seq < pruned);
+    const lost = Option.exists(input.cursorSeq, (seq) => seq < pruned);
 
-    if (Option.isSome(input.cursorSeq)) {
+    const refused =
+      Option.isSome(input.cursorSeq) &&
       replayMatchingEvents(
         db,
         {
@@ -543,13 +548,13 @@ const upsertSubscription = (
         },
         config.queueLimits,
       );
-    }
 
     return Result.succeed({
       id: input.id,
       refreshBefore: isoTime(expiresAt),
       cursor: safeSubscriptionCursor(db, input.id),
-      truncated,
+      // Also when a queue cap left events unsent: the cursor stays before them for a later replay.
+      truncated: lost || refused,
     });
   });
 

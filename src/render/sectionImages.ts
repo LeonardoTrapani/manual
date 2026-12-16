@@ -5,7 +5,7 @@ import { Effect, Option, Result } from "effect";
 import * as Arr from "effect/Array";
 
 import { type Blobs, uploadedImage } from "../core/blobs.ts";
-import { parseBody, type Section } from "../core/document.ts";
+import { parseBody, typefaceOf, type Section, type Typeface } from "../core/document.ts";
 import { attempt, notFound } from "../core/errors.ts";
 import type { Store } from "../core/store.ts";
 import { pngInfo } from "./png.ts";
@@ -24,6 +24,7 @@ interface SectionOfRevision {
   readonly documentId: string;
   readonly revision: number;
   readonly docTitle: string;
+  readonly typeface: Typeface;
   readonly sessionId: string;
   readonly section: Section;
 }
@@ -63,6 +64,7 @@ const inputOf = (services: Services, target: SectionOfRevision) =>
       docTitle: target.docTitle,
       documentId: target.documentId,
       revision: target.revision,
+      typeface: target.typeface,
       section: target.section,
       annotationImage: (id) =>
         Option.fromUndefinedOr(images.get(id)).pipe(Option.flatten, Option.getOrNull),
@@ -129,6 +131,7 @@ export const sectionPng = (services: Services, target: SectionTarget) =>
       documentId: doc.id,
       revision,
       docTitle: source.title,
+      typeface: typefaceOf(source),
       sessionId: doc.session_id,
       section,
     });

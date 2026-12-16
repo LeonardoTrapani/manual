@@ -7,6 +7,7 @@ import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppError } from "manual/src/core/errors.ts";
 import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
 
+import { DevPublicUrl, optionalConfig, PluginUrl } from "../config.ts";
 import { Images } from "../images.ts";
 import { Renderer, type RenderJob } from "../renderer/contract.ts";
 import { Space } from "./contract.ts";
@@ -34,12 +35,14 @@ const bindings = Effect.all(
     renderer: Cloudflare.Workers.bindWorker(Renderer),
     state: Cloudflare.DurableObjectState,
     origins: eventOrigins,
+    pluginUrl: Effect.orDie(optionalConfig(PluginUrl, "MANUAL_PLUGIN_URL")),
+    publicOrigin: Effect.orDie(optionalConfig(DevPublicUrl, "MANUAL_PUBLIC_URL")),
   },
   { concurrency: 1 },
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ images, origins, renderer, state }) =>
+  Effect.map(bindings, ({ images, origins, pluginUrl, publicOrigin, renderer, state }) =>
     Effect.gen(function* () {
       const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
       const bucket = yield* images.raw;
@@ -52,6 +55,8 @@ export default Space.make(
         bucket,
         render: (job: RenderJob) => runPromise(renderer.render(job)),
         eventOrigins: origins,
+        pluginUrl,
+        publicOrigin,
       }).pipe(Layer.buildWithScope(scope), Effect.orDie);
 
       const host = Context.get(services, SpaceHost);
@@ -63,6 +68,8 @@ export default Space.make(
         verifyPasskeyLogin: host.verifyPasskeyLogin,
         beginRecovery: host.beginRecovery,
         completeRecovery: host.completeRecovery,
+        beginNewRecoveryKey: host.beginNewRecoveryKey,
+        completeNewRecoveryKey: host.completeNewRecoveryKey,
         inspectSession: host.inspectSession,
         revokeSession: host.revokeSession,
         revokeGrantBySession: host.revokeGrantBySession,

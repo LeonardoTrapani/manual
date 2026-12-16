@@ -30,7 +30,7 @@ those.
 
 ## Set up
 
-You need the space's operator ([CLOUD.md](CLOUD.md#create-a-space-and-pair)), Node 24, this repository
+You need the space's operator ([CLOUD.md](CLOUD.md#invite-a-person-recommended-or-manage-spaces-manually)), Node 24, this repository
 (`pnpm install --frozen-lockfile`), and T3 Code with its MCP server on (Settings → Sharing & access).
 
 1. Write `~/.config/manual/connector.json`. If you do not know the T3 project's id yet, put any text: step
@@ -80,8 +80,8 @@ You need the space's operator ([CLOUD.md](CLOUD.md#create-a-space-and-pair)), No
    ```
 
 5. Give the agent in that T3 project the space's `/mcp` and an agent token
-   ([CLOUD.md](CLOUD.md#create-a-space-and-pair)), and the `manual` skill, as for
-   [any other Manual](../README.md#connect-the-agent). Without them a woken thread can not read the note.
+   ([CLOUD.md](CLOUD.md#invite-a-person-recommended-or-manage-spaces-manually)), and the `manual` skill, as for
+   [any other Manual](OVERVIEW.md#connect-the-agent). Without them a woken thread can not read the note.
 
 ### Keep it running
 

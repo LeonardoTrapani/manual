@@ -1,0 +1,122 @@
+// Plain workerd, without Alchemy: the only way to choose where a Worker's own `fetch` goes. Every
+// outbound request of workerd.space.ts reaches one local HTTP server, whatever host it names, and
+// the Worker's code and `fetch` stay as they are in production.
+
+import { createRequire } from "node:module";
+import { Effect, FileSystem, Option, Path, Schema, Stream } from "effect";
+import * as Arr from "effect/Array";
+import { ChildProcess } from "effect/process";
+import { rolldown } from "vite/rolldown";
+
+import { COMPATIBILITY } from "../../src/worker.ts";
+
+/** The package (which has no types) exports the path of this platform's binary. */
+const binary = Effect.map(
+  Effect.suspend(() =>
+    Schema.decodeUnknownEffect(Schema.Struct({ default: Schema.String }))(
+      createRequire(import.meta.url)("workerd"),
+    ),
+  ),
+  (workerd) => workerd.default,
+);
+
+/** The bundle's files: its entry, then the chunks it imports. */
+const bundled = (directory: string) =>
+  Effect.acquireUseRelease(
+    Effect.promise(() =>
+      rolldown({
+        input: `${import.meta.dirname}/workerd.space.ts`,
+        external: [/^node:/u, /^cloudflare:/u],
+        platform: "browser",
+        resolve: { conditionNames: ["workerd", "worker", "import", "default"] },
+        logLevel: "silent",
+      }),
+    ),
+    (bundle) =>
+      Effect.map(
+        Effect.promise(() => bundle.write({ dir: directory })),
+        ({ output }) => Arr.map(output, ({ fileName }) => fileName),
+      ),
+    (bundle) => Effect.promise(() => bundle.close()),
+  );
+
+/** A Cap'n Proto string; nothing written here holds a quote of its own. */
+const text = (value: string) => `"${value}"`;
+
+/** The entry also exports what its chunks share, which workerd takes for handlers. */
+const main = (entry: string) => text(`export { WorkerdSpace, default } from './${entry}';`);
+
+const module = (file: string) => `(name = ${text(file)}, esModule = embed ${text(file)})`;
+
+const config = (
+  directory: string,
+  files: Arr.NonEmptyReadonlyArray<string>,
+  eventOrigin: string,
+  receiver: string,
+) => `
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = .space),
+    (name = "receiver", external = (address = ${text(receiver)}, http = ())),
+    (name = "objects", disk = (path = ${text(directory)}, writable = true)),
+  ],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
+);
+
+const space :Workerd.Worker = (
+  modules = [
+    (name = "main.js", esModule = ${main(Arr.headNonEmpty(files))}),
+    ${Arr.join(Arr.map(files, module), ", ")}
+  ],
+  compatibilityDate = ${text(COMPATIBILITY.date)},
+  compatibilityFlags = [${Arr.join(Arr.map(COMPATIBILITY.flags, text), ", ")}],
+  globalOutbound = "receiver",
+  bindings = [
+    (name = "SPACE", durableObjectNamespace = "WorkerdSpace"),
+    (name = "EVENT_ORIGIN", text = ${text(eventOrigin)}),
+  ],
+  durableObjectNamespaces = [
+    (className = "WorkerdSpace", uniqueKey = "workerd-space", enableSql = true),
+  ],
+  durableObjectStorage = (localDisk = "objects"),
+);
+`;
+
+const Listening = Schema.fromJsonString(
+  Schema.Struct({ event: Schema.Literal("listen"), port: Schema.Int }),
+);
+
+/** Runs the space until the scope closes: its URL. Its webhooks for `eventOrigin` reach `receiver`. */
+export const workerdSpace = (eventOrigin: string, receiver: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "manual-workerd-" });
+    const file = path.join(directory, "config.capnp");
+
+    const files = yield* bundled(directory);
+
+    yield* fs.writeFileString(file, config(directory, files, eventOrigin, new URL(receiver).host));
+
+    const workerd = yield* binary;
+
+    const child = yield* ChildProcess.make(workerd, ["serve", "--control-fd=3", file], {
+      additionalFds: { fd3: { type: "output" } },
+      stdout: "inherit",
+      stderr: "inherit",
+      forceKillAfter: "5 seconds",
+    });
+
+    const { port } = yield* child.getOutputFd(3).pipe(
+      Stream.decodeText,
+      Stream.splitLines,
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+      Effect.flatMap((line) => Schema.decodeEffect(Listening)(line)),
+      Effect.timeout("30 seconds"),
+    );
+
+    return `http://127.0.0.1:${port}`;
+  });

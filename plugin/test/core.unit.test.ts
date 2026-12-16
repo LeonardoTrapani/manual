@@ -570,6 +570,54 @@ describe("DOC ink extraction & PNG pixel compositing", () => {
 });
 
 describe("state resilience, section ink isolation & service status mapping", () => {
+  it("defaults to Manual Cloud only until a server is saved, including after unpair and restart", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "manual-pairing-"));
+
+    try {
+      const storage = new NodeNativeStorage(join(tmp, "files"), join(tmp, "external"));
+      const host = new FakeSupernoteHost(storage.pluginDir);
+      const origin = "https://manual.example.org:8443";
+      const requests: string[] = [];
+
+      const api = new ManualApiClient({
+        fetchImpl: async (url) => {
+          requests.push(url);
+
+          return Response.json({
+            deviceId: "dev_test",
+            token: "synthetic",
+            projects: [],
+            documents: [],
+          });
+        },
+      });
+
+      const start = async () => {
+        const controller = new ManualController(host, storage, api);
+        await controller.init();
+
+        return controller;
+      };
+
+      const fresh = await start();
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
+      await assert.rejects(() => api.pair("http://manual.example.org", "TEST", "Nomad"), /HTTPS/);
+
+      assert.deepEqual(requests, []);
+      await fresh.pairDevice(origin, "TEST", "Nomad");
+      assert.equal(requests[0], `${origin}/v1/pair`);
+
+      const paired = await start();
+      assert.equal(paired.getSnapshot().pairingOrigin, origin);
+      await paired.unpairDevice();
+      const restarted = await start();
+      assert.equal(restarted.getSnapshot().auth, null);
+      assert.equal(restarted.getSnapshot().pairingOrigin, origin);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to wipe corrupted or oversized state on init and blocks writing >4MB state", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "manual-state-guard-"));
 

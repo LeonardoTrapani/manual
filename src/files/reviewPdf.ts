@@ -6,6 +6,7 @@ import { Context, Effect, Layer, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { Blobs } from "../core/blobs.ts";
+import { typefaceOf } from "../core/document.ts";
 import { type AppError, attempt, toAppError } from "../core/errors.ts";
 import { createSha256 } from "../core/ids.ts";
 import type { BuiltReviewFile } from "../core/reviews.ts";
@@ -109,6 +110,7 @@ export class ReviewPdf extends Context.Service<
               documentId: doc.id,
               revision: row.revision,
               docTitle: source.title,
+              typeface: typefaceOf(source),
               sessionId: doc.session_id,
               section,
             });
