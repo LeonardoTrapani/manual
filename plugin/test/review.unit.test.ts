@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -11,10 +10,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
@@ -27,950 +24,20 @@ import {
   BUTTON_ID_SEND_REVIEW,
   HostActionQueue,
 } from "../build/test-dist/bridge/eventBus.js";
-import type {
-  AuthState,
-  PromptRecord,
-  Review,
-  ReviewFile,
-  ReviewPage,
-  SdkElement,
-} from "../src/core/types";
 import { makeSyntheticSketchPng, makeUnmarkedDocPagePng } from "./pngCodec.ts";
+import { FakeSupernoteHost, makeNodeMultipartBuilder, NodeNativeStorage } from "./nodeAdapters.ts";
 import {
-  FakeSupernoteHost,
-  makeNodeMultipartBuilder,
-  makeSdkAccessor,
-  NodeNativeStorage,
-} from "./nodeAdapters.ts";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-const PLUGIN_ROOT = resolve(__dirname, "..");
-
-function sha256Buf(buf: Buffer | string): string {
-  return createHash("sha256").update(buf).digest("hex");
-}
-
-function makeFakePdfBytes(label: string): Buffer {
-  return Buffer.from(`%PDF-1.4\n% Manual synthetic review PDF: ${label}\n%%EOF\n`, "utf8");
-}
-
-function make12PageMap(): ReviewPage[] {
-  const sections = [
-    { id: "overview", title: "Overview", count: 4 },
-    { id: "architecture", title: "Architecture", count: 4 },
-    { id: "rollout", title: "Rollout", count: 4 },
-  ];
-
-  const pages: ReviewPage[] = [];
-  let page = 0;
-
-  for (const sec of sections) {
-    for (let sp = 0; sp < sec.count; sp++) {
-      pages.push({
-        page,
-        sectionId: sec.id,
-        sectionTitle: sec.title,
-        sectionPage: sp,
-        sectionPages: sec.count,
-        sourceTop: sp * 1872,
-        sourceHeight: 1872,
-        pageTop: sp === 0 ? 0 : 40,
-      });
-      page += 1;
-    }
-  }
-
-  return pages;
-}
-
-function makeVisibleStroke(uuid: string, numInPage: number, y: number): SdkElement {
-  return {
-    uuid,
-    type: 0,
-    numInPage,
-    thickness: 5,
-    stroke: {
-      penColor: 0x00,
-      penType: 10,
-      points: makeSdkAccessor([
-        { x: 100, y },
-        { x: 400, y },
-        { x: 700, y },
-      ]),
-      flagDraw: makeSdkAccessor([true, true, true]),
-      eraseLineTrailNums: makeSdkAccessor([]),
-    },
-  };
-}
-
-function makeErasedPageElements(prefix: string): SdkElement[] {
-  return [
-    {
-      uuid: `${prefix}-s1`,
-      type: 0,
-      numInPage: 1,
-      thickness: 5,
-      stroke: {
-        penColor: 0x00,
-        penType: 10,
-        points: makeSdkAccessor([
-          { x: 120, y: 200 },
-          { x: 420, y: 200 },
-        ]),
-        flagDraw: makeSdkAccessor([true, true]),
-        eraseLineTrailNums: makeSdkAccessor([]),
-      },
-    },
-    {
-      uuid: `${prefix}-e1`,
-      type: 0,
-      numInPage: 2,
-      thickness: 10,
-      stroke: {
-        penColor: 0x00,
-        penType: 10,
-        points: makeSdkAccessor([
-          { x: 120, y: 200 },
-          { x: 420, y: 200 },
-        ]),
-        flagDraw: makeSdkAccessor([true, true]),
-        eraseLineTrailNums: makeSdkAccessor([1]),
-      },
-    },
-    {
-      uuid: `${prefix}-s2`,
-      type: 0,
-      numInPage: 3,
-      thickness: 5,
-      stroke: {
-        penColor: 0x00,
-        penType: 10,
-        points: makeSdkAccessor([
-          { x: 120, y: 360 },
-          { x: 420, y: 360 },
-        ]),
-        flagDraw: makeSdkAccessor([false, false]),
-        eraseLineTrailNums: makeSdkAccessor([]),
-      },
-    },
-  ];
-}
-
-function makeUnsupportedStarElement(uuid: string): SdkElement {
-  return {
-    uuid,
-    type: 800,
-    numInPage: 1,
-    thickness: 5,
-    stroke: null,
-  };
-}
-
-interface StoredFakeReview {
-  review: Review;
-  deviceId: string;
-  requestHash: string;
-  pageClientIds: Map<number, string>;
-}
-
-interface RecordedPromptSubmission {
-  meta: {
-    clientId: string;
-    kind: string;
-    target: {
-      pageKey: string;
-      projectKey?: string;
-      documentId?: string;
-      revision?: number;
-      sectionId?: string;
-    };
-    page: { fileKind: string; page: number };
-  };
-}
-
-interface FakeErrorBody {
-  code: string;
-  message: string;
-  details?: { missing: number[] };
-}
-
-type FakeJsonBody =
-  | { error: FakeErrorBody }
-  | { deviceId: string; token: string; tokenType: string }
-  | { projects: Array<{ key: string; label: string }> }
-  | {
-      documents: Array<{
-        id: string;
-        sessionId: string;
-        title: string;
-        latestRevision: number;
-        createdAt: string;
-        updatedAt: string;
-      }>;
-    }
-  | { reviewFile: ReviewFile }
-  | { review: Review; replayed?: boolean }
-  | { reviews: Review[] }
-  | { prompt: PromptRecord; replayed: boolean };
-
-interface FakeContractServer {
-  origin: string;
-  token: string;
-  deviceId: string;
-  revokedTokens: Set<string>;
-  offline: boolean;
-  pdfResponseOverride:
-    | ((rev: number, reqCount: number) => Buffer | { status: number } | null)
-    | null;
-  reviewBeginFault:
-    | (() => { status: number; code: string; message: string } | "drop_after_commit" | null)
-    | null;
-  reviewUploadFault:
-    | ((
-        page: number,
-      ) => { status: number; code: string; message: string } | "drop_after_commit" | null)
-    | null;
-  reviewSubmitFault:
-    | (() => { status: number; code: string; message: string } | "drop_after_commit" | null)
-    | null;
-  requests: Array<{ method: string; path: string; hasBody: boolean }>;
-  submittedReviews: Review[];
-  recordedPrompts: RecordedPromptSubmission[];
-  registerRevision(params: {
-    documentId: string;
-    sessionId: string;
-    title: string;
-    revision: number;
-    latestRevision: number;
-    pdfBytes: Buffer;
-    pages?: ReviewPage[];
-  }): ReviewFile;
-  setLatestRevision(documentId: string, latestRevision: number): void;
-  setRefreshPdfBytes(documentId: string, revision: number, pdfBytes: Buffer): void;
-  pairCode(code: string): void;
-  revokeCurrentToken(): void;
-  close(): Promise<void>;
-}
-
-async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-
-  return Buffer.concat(chunks);
-}
-
-function extractMultipartMetaJson(rawBody: Buffer, contentType: string): string | null {
-  const match = /boundary=([^\s;]+)/i.exec(contentType);
-
-  if (!match) {
-    return null;
-  }
-
-  const boundary = match[1]?.replace(/^"|"$/g, "") ?? "";
-  const text = rawBody.toString("latin1");
-  const parts = text.split(`--${boundary}`);
-
-  for (const part of parts) {
-    if (part.includes('name="meta"')) {
-      const splitIdx = part.indexOf("\r\n\r\n");
-
-      if (splitIdx !== -1) {
-        return part.slice(splitIdx + 4).replace(/\r\n$/, "");
-      }
-    }
-  }
-
-  return null;
-}
-
-async function startContractFakeServer(): Promise<FakeContractServer> {
-  let pairSeq = 1;
-  let reviewSeq = 1;
-  let promptSeq = 1;
-  let pdfReqCount = 0;
-
-  const tokens = new Map<string, string>();
-  const validCodes = new Set<string>(["PAIR-1111", "PAIR-2222"]);
-  const revokedTokens = new Set<string>();
-  const reviewFilesByKey = new Map<string, { file: ReviewFile; bytes: Buffer }>();
-  const reviewFilesByHash = new Map<string, ReviewFile>();
-  const refreshBytesByKey = new Map<string, Buffer>();
-  const reviewsById = new Map<string, StoredFakeReview>();
-  const reviewIdByClientKey = new Map<string, string>();
-  const submittedReviews: Review[] = [];
-  const recordedPrompts: RecordedPromptSubmission[] = [];
-  const requests: Array<{ method: string; path: string; hasBody: boolean }> = [];
-
-  const initialDeviceId = "dev_initial_1";
-  const initialToken = "mnl_dev_initial_token";
-  tokens.set(initialToken, initialDeviceId);
-
-  const sendJson = (res: ServerResponse, status: number, body: FakeJsonBody) => {
-    const payload = Buffer.from(JSON.stringify(body), "utf8");
-    res.writeHead(status, {
-      "Content-Type": "application/json",
-      "Content-Length": payload.byteLength,
-    });
-    res.end(payload);
-  };
-
-  const sendError = (
-    res: ServerResponse,
-    status: number,
-    code: string,
-    message: string,
-    missing?: number[],
-  ) => {
-    const errObj: FakeErrorBody = {
-      code,
-      message,
-    };
-
-    if (missing) {
-      errObj.details = { missing };
-    }
-
-    sendJson(res, status, { error: errObj });
-  };
-
-  const stateObj: FakeContractServer = {
-    origin: "",
-    token: initialToken,
-    deviceId: initialDeviceId,
-    revokedTokens,
-    offline: false,
-    pdfResponseOverride: null,
-    reviewBeginFault: null,
-    reviewUploadFault: null,
-    reviewSubmitFault: null,
-    requests,
-    submittedReviews,
-    recordedPrompts,
-    registerRevision(params) {
-      const pages = params.pages ?? make12PageMap();
-      const sha256 = sha256Buf(params.pdfBytes);
-
-      const file: ReviewFile = {
-        documentId: params.documentId,
-        sessionId: params.sessionId,
-        title: params.title,
-        revision: params.revision,
-        latestRevision: params.latestRevision,
-        createdAt: "2026-12-16T10:00:00Z",
-        sha256,
-        byteLength: params.pdfBytes.byteLength,
-        pageCount: pages.length,
-        pageWidth: 1404,
-        pageHeight: 1872,
-        pages,
-        pdf: `/v1/device/documents/${params.documentId}/revisions/${params.revision}/review.pdf`,
-      };
-
-      reviewFilesByKey.set(`${params.documentId}:${params.revision}`, {
-        file,
-        bytes: Buffer.from(params.pdfBytes),
-      });
-      reviewFilesByHash.set(sha256, file);
-
-      return file;
-    },
-    setLatestRevision(documentId, latestRevision) {
-      for (const entry of reviewFilesByKey.values()) {
-        if (entry.file.documentId === documentId) {
-          entry.file.latestRevision = latestRevision;
-        }
-      }
-
-      for (const rf of reviewFilesByHash.values()) {
-        if (rf.documentId === documentId) {
-          rf.latestRevision = latestRevision;
-        }
-      }
-    },
-    setRefreshPdfBytes(documentId, revision, pdfBytes) {
-      refreshBytesByKey.set(`${documentId}:${revision}`, Buffer.from(pdfBytes));
-    },
-    pairCode(code) {
-      validCodes.add(code);
-    },
-    revokeCurrentToken() {
-      revokedTokens.add(stateObj.token);
-    },
-    async close() {
-      await new Promise<void>((resClose) => server.close(() => resClose()));
-    },
-  };
-
-  const authenticate = (req: IncomingMessage, res: ServerResponse): string | null => {
-    const authHeader = req.headers.authorization ?? "";
-    const tok = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-
-    if (!tok || revokedTokens.has(tok) || !tokens.has(tok)) {
-      sendError(res, 401, "unauthorized", "Invalid or revoked token");
-
-      return null;
-    }
-
-    return tokens.get(tok) ?? null;
-  };
-
-  const server = createServer(async (req, res) => {
-    if (stateObj.offline) {
-      req.socket.destroy();
-
-      return;
-    }
-
-    const method = req.method ?? "GET";
-    const fullUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    const pathname = fullUrl.pathname;
-    const rawBody = await readBodyBuffer(req);
-    requests.push({ method, path: pathname + fullUrl.search, hasBody: rawBody.byteLength > 0 });
-
-    if (method === "POST" && pathname === "/v1/pair") {
-      // SAFETY: Synthetic test server parses JSON pairing body.
-      const body = JSON.parse(rawBody.toString("utf8")) as { code?: string };
-
-      if (!body.code || !validCodes.has(body.code)) {
-        sendError(res, 401, "invalid_pairing_code", "Invalid pairing code");
-
-        return;
-      }
-
-      validCodes.delete(body.code);
-      pairSeq += 1;
-      const newDevId = `dev_paired_${pairSeq}`;
-      const newTok = `mnl_dev_tok_${pairSeq}`;
-      tokens.set(newTok, newDevId);
-      stateObj.deviceId = newDevId;
-      stateObj.token = newTok;
-      sendJson(res, 201, { deviceId: newDevId, token: newTok, tokenType: "Bearer" });
-
-      return;
-    }
-
-    const deviceId = authenticate(req, res);
-
-    if (!deviceId) {
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/device/projects") {
-      sendJson(res, 200, { projects: [{ key: "locus", label: "Locus" }] });
-
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/device/documents") {
-      const byDoc = new Map<
-        string,
-        {
-          id: string;
-          sessionId: string;
-          title: string;
-          latestRevision: number;
-          createdAt: string;
-          updatedAt: string;
-        }
-      >();
-
-      for (const entry of reviewFilesByKey.values()) {
-        const f = entry.file;
-        byDoc.set(f.documentId, {
-          id: f.documentId,
-          sessionId: f.sessionId,
-          title: f.title,
-          latestRevision: f.latestRevision,
-          createdAt: f.createdAt,
-          updatedAt: f.createdAt,
-        });
-      }
-
-      sendJson(res, 200, { documents: Array.from(byDoc.values()) });
-
-      return;
-    }
-
-    const reviewMetaMatch = /^\/v1\/device\/documents\/([^/]+)\/revisions\/([^/]+)\/review$/.exec(
-      pathname,
-    );
-
-    if (method === "GET" && reviewMetaMatch) {
-      const docId = decodeURIComponent(reviewMetaMatch[1] ?? "");
-      const revToken = reviewMetaMatch[2] ?? "latest";
-      const refresh = fullUrl.searchParams.get("refresh") === "1";
-
-      let targetEntry: { file: ReviewFile; bytes: Buffer } | null = null;
-
-      if (revToken === "latest") {
-        for (const entry of reviewFilesByKey.values()) {
-          if (entry.file.documentId === docId) {
-            if (!targetEntry || entry.file.revision > targetEntry.file.revision) {
-              targetEntry = entry;
-            }
-          }
-        }
-      } else {
-        targetEntry = reviewFilesByKey.get(`${docId}:${Number(revToken)}`) ?? null;
-      }
-
-      if (!targetEntry) {
-        sendError(res, 404, "not_found", "Review file not found");
-
-        return;
-      }
-
-      if (refresh) {
-        const refreshedBytes = refreshBytesByKey.get(`${docId}:${targetEntry.file.revision}`);
-
-        if (refreshedBytes) {
-          const newSha = sha256Buf(refreshedBytes);
-
-          const refreshedFile: ReviewFile = {
-            ...targetEntry.file,
-            sha256: newSha,
-            byteLength: refreshedBytes.byteLength,
-          };
-
-          targetEntry.file = refreshedFile;
-          targetEntry.bytes = Buffer.from(refreshedBytes);
-          reviewFilesByHash.set(newSha, refreshedFile);
-        }
-      }
-
-      sendJson(res, 200, { reviewFile: targetEntry.file });
-
-      return;
-    }
-
-    const reviewPdfMatch = /^\/v1\/device\/documents\/([^/]+)\/revisions\/(\d+)\/review\.pdf$/.exec(
-      pathname,
-    );
-
-    if (method === "GET" && reviewPdfMatch) {
-      const docId = decodeURIComponent(reviewPdfMatch[1] ?? "");
-      const rev = Number(reviewPdfMatch[2]);
-      const entry = reviewFilesByKey.get(`${docId}:${rev}`);
-
-      if (!entry) {
-        sendError(res, 404, "not_found", "PDF not found");
-
-        return;
-      }
-
-      pdfReqCount += 1;
-      const override = stateObj.pdfResponseOverride?.(rev, pdfReqCount) ?? null;
-
-      if (override && !Buffer.isBuffer(override)) {
-        res.writeHead(override.status, { Location: `${stateObj.origin}/redirected` });
-        res.end();
-
-        return;
-      }
-
-      const payload = override ?? entry.bytes;
-      res.writeHead(200, {
-        "Content-Type": "application/pdf",
-        "Content-Length": payload.byteLength,
-        ETag: `"${entry.file.sha256}"`,
-        "X-Manual-SHA256": entry.file.sha256,
-      });
-      res.end(payload);
-
-      return;
-    }
-
-    const lookupMatch = /^\/v1\/device\/review-files\/([a-fA-F0-9]{64})$/.exec(pathname);
-
-    if (method === "GET" && lookupMatch) {
-      const sha = (lookupMatch[1] ?? "").toLowerCase();
-      const rf = reviewFilesByHash.get(sha);
-
-      if (!rf) {
-        sendError(res, 404, "not_found", "Not a review PDF of this workspace");
-
-        return;
-      }
-
-      sendJson(res, 200, { reviewFile: rf });
-
-      return;
-    }
-
-    if (method === "POST" && pathname === "/v1/device/reviews") {
-      const fault = stateObj.reviewBeginFault?.() ?? null;
-
-      if (fault && fault !== "drop_after_commit") {
-        sendError(res, fault.status, fault.code, fault.message);
-
-        return;
-      }
-
-      // SAFETY: Synthetic contract fake parses CreateReviewRequest JSON.
-      const body = JSON.parse(rawBody.toString("utf8")) as {
-        clientId: string;
-        createdAt?: string;
-        documentId: string;
-        revision: number;
-        fileSha256: string;
-        pages: Array<{ page: number; clientId: string }>;
-        unreadable?: Array<{ page: number; reason: string }>;
-      };
-
-      const rf = reviewFilesByHash.get(body.fileSha256);
-
-      if (!rf || rf.documentId !== body.documentId || rf.revision !== body.revision) {
-        sendError(res, 409, "review_file_unknown", "Unknown review PDF hash for document/revision");
-
-        return;
-      }
-
-      const clientKey = `${deviceId}:${body.clientId}`;
-      const reqHash = sha256Buf(JSON.stringify(body));
-      const existingId = reviewIdByClientKey.get(clientKey);
-
-      if (existingId) {
-        const stored = reviewsById.get(existingId);
-
-        if (stored) {
-          if (stored.requestHash !== reqHash) {
-            sendError(res, 409, "idempotency_conflict", "clientId reused with different content");
-
-            return;
-          }
-
-          if (fault === "drop_after_commit") {
-            req.socket.destroy();
-
-            return;
-          }
-
-          sendJson(res, 200, { review: stored.review });
-
-          return;
-        }
-      }
-
-      const expectedPages = body.pages.map((p) => p.page).sort((a, b) => a - b);
-      const id = `rvw_${reviewSeq}`;
-      reviewSeq += 1;
-
-      const review: Review = {
-        id,
-        clientId: body.clientId,
-        state: "uploading",
-        documentId: body.documentId,
-        sessionId: rf.sessionId,
-        revision: body.revision,
-        fileSha256: body.fileSha256,
-        pageCount: rf.pageCount,
-        expected: expectedPages,
-        received: [],
-        missing: [...expectedPages],
-        unreadable: body.unreadable ?? [],
-        prompts: [],
-        resolvedRevision: null,
-        createdAt: body.createdAt ?? "2026-12-16T10:05:00Z",
-        submittedAt: null,
-      };
-
-      const pageClientIds = new Map<number, string>();
-
-      for (const p of body.pages) {
-        pageClientIds.set(p.page, p.clientId);
-      }
-
-      reviewsById.set(id, { review, deviceId, requestHash: reqHash, pageClientIds });
-      reviewIdByClientKey.set(clientKey, id);
-
-      if (fault === "drop_after_commit") {
-        req.socket.destroy();
-
-        return;
-      }
-
-      sendJson(res, 201, { review });
-
-      return;
-    }
-
-    const pageUploadMatch = /^\/v1\/device\/reviews\/([^/]+)\/pages\/(\d+)$/.exec(pathname);
-
-    if (method === "POST" && pageUploadMatch) {
-      const reviewId = decodeURIComponent(pageUploadMatch[1] ?? "");
-      const pageNum = Number(pageUploadMatch[2]);
-      const stored = reviewsById.get(reviewId);
-
-      if (!stored || stored.deviceId !== deviceId) {
-        sendError(res, 404, "not_found", "Review not found");
-
-        return;
-      }
-
-      const fault = stateObj.reviewUploadFault?.(pageNum) ?? null;
-
-      if (fault && fault !== "drop_after_commit") {
-        sendError(res, fault.status, fault.code, fault.message);
-
-        return;
-      }
-
-      if (stored.review.state === "submitted") {
-        sendError(res, 409, "review_submitted", "Review already submitted");
-
-        return;
-      }
-
-      const metaRaw = extractMultipartMetaJson(rawBody, req.headers["content-type"] ?? "");
-
-      if (!metaRaw) {
-        sendError(res, 400, "invalid_multipart", "Missing meta part");
-
-        return;
-      }
-
-      // SAFETY: Synthetic fake parses multipart meta JSON.
-      const meta = JSON.parse(metaRaw) as { clientId: string };
-
-      if (stored.pageClientIds.get(pageNum) !== meta.clientId) {
-        sendError(res, 409, "idempotency_conflict", "Page clientId mismatch");
-
-        return;
-      }
-
-      const alreadyReceived = stored.review.received.includes(pageNum);
-
-      if (!alreadyReceived) {
-        stored.review.received = [...stored.review.received, pageNum].sort((a, b) => a - b);
-        stored.review.missing = stored.review.expected.filter(
-          (p) => !stored.review.received.includes(p),
-        );
-      }
-
-      if (fault === "drop_after_commit") {
-        req.socket.destroy();
-
-        return;
-      }
-
-      sendJson(res, alreadyReceived ? 200 : 202, { review: stored.review });
-
-      return;
-    }
-
-    const submitMatch = /^\/v1\/device\/reviews\/([^/]+)\/submit$/.exec(pathname);
-
-    if (method === "POST" && submitMatch) {
-      if (rawBody.byteLength > 0) {
-        sendError(res, 400, "bad_request", "POST /submit must have no body");
-
-        return;
-      }
-
-      const reviewId = decodeURIComponent(submitMatch[1] ?? "");
-      const stored = reviewsById.get(reviewId);
-
-      if (!stored || stored.deviceId !== deviceId) {
-        sendError(res, 404, "not_found", "Review not found");
-
-        return;
-      }
-
-      const fault = stateObj.reviewSubmitFault?.() ?? null;
-
-      if (fault && fault !== "drop_after_commit") {
-        sendError(res, fault.status, fault.code, fault.message);
-
-        return;
-      }
-
-      if (stored.review.state === "submitted") {
-        if (fault === "drop_after_commit") {
-          req.socket.destroy();
-
-          return;
-        }
-
-        sendJson(res, 200, { review: stored.review, replayed: true });
-
-        return;
-      }
-
-      if (stored.review.missing.length > 0) {
-        sendError(res, 409, "review_incomplete", "Missing pages", stored.review.missing);
-
-        return;
-      }
-
-      const rf = reviewFilesByHash.get(stored.review.fileSha256);
-      const prompts: PromptRecord[] = [];
-
-      for (const pageNum of stored.review.expected) {
-        const pageEntry = rf?.pages.find((p) => p.page === pageNum);
-        const pid = `ann_rvw_${promptSeq}`;
-        promptSeq += 1;
-        prompts.push({
-          id: pid,
-          clientId: stored.pageClientIds.get(pageNum) ?? `cid_${pageNum}`,
-          kind: "page",
-          status: "queued",
-          reason: null,
-          sessionId: stored.review.sessionId,
-          documentId: stored.review.documentId,
-          revision: stored.review.revision,
-          sectionId: pageEntry?.sectionId ?? null,
-          resolvedRevision: null,
-          createdAt: "2026-12-16T10:10:00Z",
-        });
-      }
-
-      stored.review.state = "submitted";
-      stored.review.prompts = prompts;
-      stored.review.submittedAt = "2026-12-16T10:10:00Z";
-      submittedReviews.push({ ...stored.review });
-
-      if (fault === "drop_after_commit") {
-        req.socket.destroy();
-
-        return;
-      }
-
-      sendJson(res, 200, { review: stored.review, replayed: false });
-
-      return;
-    }
-
-    const getReviewMatch = /^\/v1\/device\/reviews\/([^/]+)$/.exec(pathname);
-
-    if (method === "GET" && getReviewMatch) {
-      const reviewId = decodeURIComponent(getReviewMatch[1] ?? "");
-      const stored = reviewsById.get(reviewId);
-
-      if (!stored || stored.deviceId !== deviceId) {
-        sendError(res, 404, "not_found", "Review not found");
-
-        return;
-      }
-
-      sendJson(res, 200, { review: stored.review });
-
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/device/reviews") {
-      const docId = fullUrl.searchParams.get("documentId") ?? "";
-
-      const list = Array.from(reviewsById.values())
-        .filter((s) => s.deviceId === deviceId && s.review.documentId === docId)
-        .map((s) => s.review)
-        .reverse()
-        .slice(0, 20);
-
-      sendJson(res, 200, { reviews: list });
-
-      return;
-    }
-
-    if (method === "POST" && pathname === "/v1/device/prompts") {
-      const metaRaw = extractMultipartMetaJson(rawBody, req.headers["content-type"] ?? "");
-
-      if (!metaRaw) {
-        sendError(res, 400, "invalid_multipart", "Missing meta");
-
-        return;
-      }
-
-      // SAFETY: Synthetic test server parses PromptMeta JSON.
-      const meta = JSON.parse(metaRaw) as RecordedPromptSubmission["meta"];
-      recordedPrompts.push({ meta });
-      const pid = `ann_prompt_${promptSeq}`;
-      promptSeq += 1;
-
-      const prompt: PromptRecord = {
-        id: pid,
-        clientId: meta.clientId,
-        kind: meta.kind === "lasso" ? "lasso" : "page",
-        status: "queued",
-        reason: null,
-        sessionId: "ses_1",
-        documentId: meta.target.documentId ?? null,
-        revision: meta.target.revision ?? null,
-        sectionId: meta.target.sectionId ?? null,
-        resolvedRevision: null,
-        createdAt: "2026-12-16T10:15:00Z",
-      };
-
-      sendJson(res, 202, { prompt, replayed: false });
-
-      return;
-    }
-
-    sendError(res, 404, "not_found", `Unhandled test route: ${method} ${pathname}`);
-  });
-
-  await new Promise<void>((resListen) => server.listen(0, "127.0.0.1", () => resListen()));
-  const addr = server.address();
-
-  if (!addr || Object.prototype.toString.call(addr) === "[object String]") {
-    throw new Error("Could not determine fake server port");
-  }
-
-  // SAFETY: a TCP server's address is never a string; that case threw above.
-  const port = (addr as { port: number }).port;
-  stateObj.origin = `http://127.0.0.1:${port}`;
-
-  return stateObj;
-}
-
-async function seedPairedController(params: {
-  storage: NodeNativeStorage;
-  host: FakeSupernoteHost;
-  server: FakeContractServer;
-  now?: () => number;
-}): Promise<ManualController> {
-  const auth: AuthState = {
-    origin: params.server.origin,
-    deviceId: params.server.deviceId,
-    token: params.server.token,
-    deviceName: "Nomad",
-    pairedAt: "2026-12-16T09:00:00Z",
-    revoked: false,
-  };
-
-  const statePath = join(params.storage.privateRoot, "state", "manual-state.json");
-
-  if (!existsSync(statePath)) {
-    mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(
-      statePath,
-      JSON.stringify({
-        version: 1,
-        auth,
-        lastAccount: { origin: auth.origin, deviceId: auth.deviceId },
-        bindings: {},
-        recentNotes: [],
-        outbox: [],
-        activePrompts: {},
-        cachedSectionPngs: {},
-        cachedPromptImages: {},
-      }),
-    );
-  }
-
-  const api = new ManualApiClient({
-    allowLoopbackHttp: true,
-    buildMultipartFile: makeNodeMultipartBuilder(),
-  });
-
-  const controller = new ManualController(params.host, params.storage, api, params.now);
-  await controller.init();
-
-  return controller;
-}
+  makeErasedPageElements,
+  makeFakePdfBytes,
+  makeUnsupportedStarElement,
+  makeVisibleStroke,
+  seedPairedController,
+  sha256Buf,
+  startContractFakeServer,
+  type FakeContractServer,
+} from "./reviewFixtures.ts";
+
+const PLUGIN_ROOT = join(import.meta.dirname, "..");
 
 describe("whole-plan PDF review: open, download, and offline reopen", () => {
   let tmpDir: string;
@@ -1030,23 +97,40 @@ describe("whole-plan PDF review: open, download, and offline reopen", () => {
 
     assert.equal(pdfReqsOnReopen.length, 0);
 
-    // 3. Taken name gets " (2)" and " (3)" without overwriting existing file
-    const forceCopy2 = await controller.openPlanForReview({
+    // 3. An intact copy holds the user's ink: even a request for a fresh copy reopens it.
+    const askedFresh = await controller.openPlanForReview({
       documentId: "doc_alpha001",
       revision: 1,
       forceFreshCopy: true,
     });
 
-    assert.match(forceCopy2.path, /Architecture Plan Alpha v1 alpha001 \(2\)\.pdf$/);
-    assert.equal(readFileSync(first.path).equals(pdfV1), true);
+    assert.equal(askedFresh.path, first.path);
+    assert.equal(askedFresh.reusedExisting, true);
 
-    const forceCopy3 = await controller.openPlanForReview({
+    // Once its bytes changed, a new copy is made under " (2)", and the changed file is left alone.
+    const changedBytes = makeFakePdfBytes("Plan Alpha v1 rewritten by something else");
+    writeFileSync(first.path, changedBytes);
+
+    const secondCopy = await controller.openPlanForReview({
       documentId: "doc_alpha001",
       revision: 1,
-      forceFreshCopy: true,
     });
 
-    assert.match(forceCopy3.path, /Architecture Plan Alpha v1 alpha001 \(3\)\.pdf$/);
+    assert.match(secondCopy.path, /Architecture Plan Alpha v1 alpha001 \(2\)\.pdf$/);
+    assert.deepEqual(readFileSync(first.path), changedBytes);
+
+    // The user removed that copy and keeps another file under its name: never overwritten.
+    const userBytes = Buffer.from("not even a PDF");
+    writeFileSync(secondCopy.path, userBytes);
+
+    const thirdCopy = await controller.openPlanForReview({
+      documentId: "doc_alpha001",
+      revision: 1,
+    });
+
+    assert.match(thirdCopy.path, /Architecture Plan Alpha v1 alpha001 \(3\)\.pdf$/);
+    assert.deepEqual(readFileSync(secondCopy.path), userBytes);
+    assert.deepEqual(readFileSync(thirdCopy.path), pdfV1);
 
     // 4. Offline reopen opens the recorded file cleanly
     server.offline = true;
@@ -1059,7 +143,7 @@ describe("whole-plan PDF review: open, download, and offline reopen", () => {
     server.offline = false;
     assert.equal(offlineOpen.offline, true);
     assert.equal(offlineOpen.reusedExisting, true);
-    assert.equal(offlineOpen.path, forceCopy3.path);
+    assert.equal(offlineOpen.path, thirdCopy.path);
 
     // 5. Two revisions side by side: v2 opens as a new file, v1 bytes untouched
     server.registerRevision({
@@ -1078,9 +162,9 @@ describe("whole-plan PDF review: open, download, and offline reopen", () => {
     });
 
     assert.equal(secondRev.reusedExisting, false);
-    assert.notEqual(secondRev.path, first.path);
+    assert.notEqual(secondRev.path, thirdCopy.path);
     assert.match(secondRev.path, /Architecture Plan Alpha v2 alpha001\.pdf$/);
-    assert.equal(readFileSync(first.path).equals(pdfV1), true);
+    assert.deepEqual(readFileSync(thirdCopy.path), pdfV1);
     assert.equal(readFileSync(secondRev.path).equals(pdfV2), true);
 
     // 6. Wrong hash triggers ?refresh=1 and downloads refreshed PDF cleanly
@@ -1355,6 +439,7 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
 
     // 4. Repeat send with same strokes (remove unsupported page 9 so we hit already_sent)
     host.docElementsByPage[9] = [];
+    host.markPages = [2, 6, 7, 11];
     const repeatRes = await controller.sendReview();
     assert.equal(repeatRes.outcome, "already_sent");
     assert.deepEqual(repeatRes.pages, [2, 6, 11]);
@@ -1831,6 +916,9 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1876,10 +964,27 @@ public class ReviewNativeCheck {
     if (hr.byteLength != validPdf.length || !OriginGuard.isValidSha256Hex(hr.sha256)) {
       throw new AssertionError("Bad sha256File result");
     }
+    Files.write(hashSample.toPath(), "abc".getBytes(StandardCharsets.UTF_8));
+    if (!"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".equals(PathGuard.sha256File(hashSample).sha256)) {
+      throw new AssertionError("sha256File does not compute SHA-256");
+    }
     hashSample.delete();
 
+    // Only files under a trusted root can be hashed, also through a link
+    File outsideFile = new File(outsideDir, "secret.pdf");
+    Files.write(outsideFile.toPath(), validPdf);
+    File linkToOutside = new File(docDir, "looks-inside.pdf");
+    Files.createSymbolicLink(linkToOutside.toPath(), outsideFile.toPath());
+    for (File untrusted : new File[] { outsideFile, linkToOutside, new File(extRoot, "../outside/secret.pdf") }) {
+      try {
+        PathGuard.resolveTrustedSourceFile(Collections.singletonList(extRoot), untrusted.getPath());
+        throw new AssertionError("Untrusted source must fail: " + untrusted);
+      } catch (SecurityException expected) {}
+    }
+    linkToOutside.delete();
+
     final AtomicInteger submitBodyBytes = new AtomicInteger(-1);
-    final AtomicReference<String> submitContentType = new AtomicReference<String>("unset");
+    final AtomicReference<String> submitContentLength = new AtomicReference<String>("unset");
     final AtomicInteger redirectTargetHits = new AtomicInteger(0);
 
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -1912,6 +1017,23 @@ public class ReviewNativeCheck {
         ex.close();
       }
     });
+    server.createContext("/pdf/revoked", new HttpHandler() {
+      @Override public void handle(HttpExchange ex) throws IOException {
+        ex.sendResponseHeaders(401, -1);
+        ex.close();
+      }
+    });
+    server.createContext("/pdf/huge", new HttpHandler() {
+      @Override public void handle(HttpExchange ex) throws IOException {
+        ex.sendResponseHeaders(200, ManualHttpClient.MAX_PDF_DOWNLOAD_BYTES + 1);
+        ex.close();
+      }
+    });
+    server.setExecutor(Executors.newCachedThreadPool(r -> {
+      Thread thread = new Thread(r);
+      thread.setDaemon(true);
+      return thread;
+    }));
     server.createContext("/stolen", new HttpHandler() {
       @Override public void handle(HttpExchange ex) throws IOException {
         redirectTargetHits.incrementAndGet();
@@ -1921,7 +1043,7 @@ public class ReviewNativeCheck {
     });
     server.createContext("/v1/device/reviews/rvw_1/submit", new HttpHandler() {
       @Override public void handle(HttpExchange ex) throws IOException {
-        submitContentType.set(ex.getRequestHeaders().getFirst("Content-Type"));
+        submitContentLength.set(ex.getRequestHeaders().getFirst("Content-Length"));
         InputStream is = ex.getRequestBody();
         int count = 0;
         byte[] buf = new byte[64];
@@ -2012,18 +1134,68 @@ public class ReviewNativeCheck {
       } catch (ManualHttpClient.RedirectBlockedException expected) {}
       if (redirectTargetHits.get() != 0) throw new AssertionError("Redirect was followed!");
 
+      // 8b. Revoked token keeps its status; an oversize file is refused before it is read
+      File targetRefused = new File(docDir, "refused.pdf");
+      try {
+        ManualHttpClient.downloadPdfToPublic(
+          pinnedOrigin + "/pdf/revoked", pinnedOrigin, "tok_123", hr.sha256, validPdf.length, targetRefused, 5000, loopbackFactory
+        );
+        throw new AssertionError("401 must fail");
+      } catch (ManualHttpClient.PdfDownloadHttpException expected) {
+        if (expected.status != 401) throw new AssertionError("Wrong status: " + expected.status);
+      }
+      try {
+        ManualHttpClient.downloadPdfToPublic(
+          pinnedOrigin + "/pdf/huge", pinnedOrigin, "tok_123", hr.sha256, validPdf.length, targetRefused, 5000, loopbackFactory
+        );
+        throw new AssertionError("Oversize must fail");
+      } catch (ManualHttpClient.PayloadTooLargeException expected) {}
+      if (targetRefused.exists()) throw new AssertionError("Refused download must not create a file");
+
+      // 8c. Two downloads to one name: one wins, the other is told the name is taken
+      for (int round = 0; round < 20; round++) {
+        final File raced = new File(docDir, "raced-" + round + ".pdf");
+        final CountDownLatch go = new CountDownLatch(1);
+        final AtomicInteger won = new AtomicInteger();
+        final AtomicInteger taken = new AtomicInteger();
+        final AtomicReference<Throwable> other = new AtomicReference<Throwable>();
+        Thread[] racers = new Thread[4];
+        for (int i = 0; i < racers.length; i++) {
+          racers[i] = new Thread(() -> {
+            try {
+              go.await();
+              ManualHttpClient.downloadPdfToPublic(
+                pinnedOrigin + "/pdf/ok", pinnedOrigin, "tok_123", hr.sha256, validPdf.length, raced, 5000, loopbackFactory
+              );
+              won.incrementAndGet();
+            } catch (FileAlreadyExistsException expected) {
+              taken.incrementAndGet();
+            } catch (Throwable t) {
+              other.set(t);
+            }
+          });
+          racers[i].start();
+        }
+        go.countDown();
+        for (Thread racer : racers) racer.join();
+        if (other.get() != null) throw new AssertionError("Unexpected race error", other.get());
+        if (won.get() != 1 || taken.get() != racers.length - 1) {
+          throw new AssertionError("Race: won " + won.get() + ", taken " + taken.get());
+        }
+      }
+
       // Verify zero leftover temp files in Document/Manual
       for (File f : docDir.listFiles()) {
         if (f.getName().contains(".tmp")) throw new AssertionError("Leftover temp file: " + f.getName());
       }
 
-      // 9. Bodyless POST /submit sends 0 bytes and no Content-Type
+      // 9. Bodyless POST /submit sends 0 bytes and says so
       ManualHttpClient.HttpResult submitRes = ManualHttpClient.requestJson(
         "POST", pinnedOrigin + "/v1/device/reviews/rvw_1/submit", pinnedOrigin, "tok_123", null, 5000, loopbackFactory
       );
       if (submitRes.status != 200) throw new AssertionError("Submit status: " + submitRes.status);
       if (submitBodyBytes.get() != 0) throw new AssertionError("Submit body not empty: " + submitBodyBytes.get());
-      if (submitContentType.get() != null) throw new AssertionError("Unexpected Content-Type: " + submitContentType.get());
+      if (!"0".equals(submitContentLength.get())) throw new AssertionError("Submit Content-Length: " + submitContentLength.get());
 
       System.out.println("JAVA_REVIEW_OK");
     } finally {
