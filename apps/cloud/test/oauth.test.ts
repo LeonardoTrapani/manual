@@ -17,6 +17,8 @@ import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
+import { sanitizeReturnTo } from "../src/gateway/httpUtils.ts";
+import { renderConsentPage } from "../src/gateway/pages.ts";
 import {
   decodeClientId,
   redirectUriMatches,
@@ -24,6 +26,7 @@ import {
   validateAuthorizeParams,
   verifyPkceS256,
 } from "../src/oauth/client.ts";
+import { SpaceId } from "../src/spaceId.ts";
 import { browserSoftwareAuthenticatorInitScript } from "./fixtures/softwareAuthenticator.ts";
 
 const isDecoded = <S extends Schema.Top & Schema.Decoder<string, never>>(
@@ -433,5 +436,158 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Effect.provide(ServiceLayer.pipe(Layer.provideMerge(platform))),
       Effect.runPromise,
     );
+  });
+
+  it("supports safe private-use custom redirect schemes with exact match only and blocks dangerous schemes", () => {
+    const cursorUri = "cursor://anysphere.cursor-mcp/oauth/callback";
+    const reverseDnsUri = "com.example.app:/oauth/callback";
+
+    const registered = registerDynamicClient({
+      client_name: "Cursor",
+      redirect_uris: [
+        "http://localhost:8787/callback",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        cursorUri,
+        reverseDnsUri,
+      ],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      scope: "manual",
+    });
+
+    assert.ok(Result.isSuccess(registered));
+    assert.equal(redirectUriMatches(registered.success.redirectUris, cursorUri), true);
+    assert.equal(redirectUriMatches(registered.success.redirectUris, reverseDnsUri), true);
+    // Custom schemes require exact match only (no path/host/port/case flexibility)
+    assert.equal(
+      redirectUriMatches(
+        registered.success.redirectUris,
+        "cursor://anysphere.cursor-mcp/oauth/other",
+      ),
+      false,
+    );
+    assert.equal(
+      redirectUriMatches(registered.success.redirectUris, "cursor://evil/oauth/callback"),
+      false,
+    );
+    assert.equal(
+      redirectUriMatches(
+        registered.success.redirectUris,
+        "cursor://anysphere.cursor-mcp:9999/oauth/callback",
+      ),
+      false,
+    );
+
+    const dangerousUris = [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "blob:https://example.com/123",
+      "about:blank",
+      "chrome://settings",
+      "chrome-extension://abcdefghijklmnop/cb",
+      "moz-extension://1234/cb",
+      "intent://scan/#Intent;scheme=zxing;end",
+      "ws://evil.example/cb",
+      "ftp://evil.example/cb",
+      "mailto:user@example.com",
+      "cursor://anysphere.cursor-mcp/cb#frag",
+      "cursor://user:pass@anysphere.cursor-mcp/cb",
+      "cursor://",
+      "cursor://anysphere.cursor-mcp/cb with-space",
+    ];
+
+    for (const badUri of dangerousUris) {
+      const outcome = registerDynamicClient({ redirect_uris: [badUri] });
+
+      assert.ok(Result.isFailure(outcome), `expected ${badUri} to be rejected`);
+    }
+  });
+
+  it("escapes HTML in client names and redirect URIs on the consent page and omits form-action cleanly", () =>
+    Effect.gen(function* () {
+      const evilName = `<form action="https://evil.example"><script>alert('x')</script>&"ok"`;
+      const evilRedirect = `https://client.example/cb?a=1&b=<b>x</b>&c="q"&d='s'`;
+
+      const response = renderConsentPage({
+        csrf: "csrf-token-value",
+        spaceId: SpaceId.make("7K2M9Q"),
+        workspaceLabel: "Studio",
+        clientId: "mc1_test",
+        clientName: evilName,
+        redirectUri: evilRedirect,
+        redirectHost: "client.example",
+        codeChallenge: Str.repeat(43)("c"),
+        scope: "manual",
+        resource: "https://manual.example/mcp",
+        state: Option.some("st_1"),
+      });
+
+      const csp = response.headers.get("content-security-policy") ?? "";
+
+      assert.match(csp, /default-src 'none'/u);
+      assert.match(csp, /style-src 'nonce-[^']+'/u);
+      assert.match(csp, /base-uri 'none'/u);
+      assert.match(csp, /frame-ancestors 'none'/u);
+      assert.doesNotMatch(csp, /script-src/u);
+      assert.doesNotMatch(csp, /connect-src/u);
+      assert.doesNotMatch(csp, /form-action/u);
+      assert.equal(response.headers.get("referrer-policy"), "same-origin");
+
+      const html = yield* Effect.promise(() => response.text());
+
+      assert.doesNotMatch(html, /<script>/u);
+      assert.doesNotMatch(html, /<form action="https:\/\/evil\.example"/u);
+      assert.ok(
+        Str.includes(
+          "&lt;form action=&quot;https://evil.example&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;ok&quot;",
+        )(html),
+      );
+      assert.ok(
+        Str.includes(
+          "https://client.example/cb?a=1&amp;b=&lt;b&gt;x&lt;/b&gt;&amp;c=&quot;q&quot;&amp;d=&#39;s&#39;",
+        )(html),
+      );
+    }).pipe(Effect.runPromise));
+
+  it("preserves the longest valid /authorize returnTo across sign-in while blocking open redirects", () => {
+    const prefix = "https://client.example/";
+    const maxRedirect = `${prefix}${Str.repeat(512 - prefix.length)("r")}`;
+    const maxState = Str.repeat(512)("s");
+    const maxClientId = `mc1_${Str.repeat(1020)("a")}`;
+    const challenge = Str.repeat(43)("c");
+
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: maxClientId,
+      redirect_uri: maxRedirect,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      scope: "manual",
+      resource: "https://manual.example.workers.dev/mcp",
+      state: maxState,
+    });
+
+    const maxReturnTo = `/authorize?${params.toString()}`;
+
+    assert.ok(maxReturnTo.length > 2048, `expected >2048 chars, got ${maxReturnTo.length}`);
+    assert.deepEqual(sanitizeReturnTo(Option.some(maxReturnTo)), Option.some(maxReturnTo));
+
+    // Open redirects and malformed paths remain blocked
+    const rejectedReturnTos = [
+      "https://evil.example/authorize?a=1",
+      "//evil.example/authorize?a=1",
+      "/signin?a=1",
+      "/authorize?a=1\r\nX-Injected: 1",
+    ];
+
+    for (const candidate of rejectedReturnTos) {
+      const sanitized = sanitizeReturnTo(Option.some(candidate));
+
+      assert.ok(Option.isNone(sanitized), `expected ${candidate} to be rejected`);
+    }
   });
 });

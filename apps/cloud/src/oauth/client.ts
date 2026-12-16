@@ -28,6 +28,54 @@ const MAX_STATE_LENGTH = 512;
 /** Loopback hosts allowed to use `http://` and variable ports per RFC 8252 §7.3. */
 const RFC8252_LOOPBACK: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
+/** RFC 3986 private-use scheme syntax (normalized to lowercase with trailing colon by `URL`). */
+const CUSTOM_SCHEME = /^[a-z][a-z0-9+.-]{1,31}:$/u;
+
+/** Rejects whitespace and ASCII control characters in redirect URIs. */
+const CONTROL_OR_SPACE = /[\u0000-\u0020\u007F]/u;
+
+/**
+ * Schemes that must never be accepted as private-use OAuth redirect URIs (executable, local file,
+ * browser-internal, web, or messaging schemes).
+ */
+const FORBIDDEN_CUSTOM_SCHEMES: ReadonlySet<string> = new Set([
+  "http:",
+  "https:",
+  "javascript:",
+  "vbscript:",
+  "data:",
+  "file:",
+  "blob:",
+  "about:",
+  "chrome:",
+  "chrome-extension:",
+  "chrome-untrusted:",
+  "edge:",
+  "moz-extension:",
+  "safari-extension:",
+  "safari-web-extension:",
+  "view-source:",
+  "filesystem:",
+  "ws:",
+  "wss:",
+  "ftp:",
+  "ftps:",
+  "mailto:",
+  "tel:",
+  "sms:",
+  "urn:",
+  "cid:",
+  "mid:",
+  "intent:",
+  "market:",
+  "jar:",
+  "wyciwyg:",
+  "devtools:",
+  "opera:",
+  "brave:",
+  "vivaldi:",
+]);
+
 /** Printable non-control characters for client display names. */
 const PRINTABLE = /^[\u0020-\u007E\u00A0-\uFFFF]+$/u;
 
@@ -48,8 +96,18 @@ const fail = (error: string, description: string): Result.Result<never, OAuthFai
 const isLoopbackRedirectUrl = (url: URL) =>
   url.protocol === "http:" && RFC8252_LOOPBACK.has(url.hostname);
 
+const isCustomSchemeRedirectUrl = (url: URL) =>
+  CUSTOM_SCHEME.test(url.protocol) &&
+  !FORBIDDEN_CUSTOM_SCHEMES.has(url.protocol) &&
+  (url.host.length > 0 || (url.pathname.length > 1 && url.pathname !== "//"));
+
 const validateRedirectUri = (raw: string): Option.Option<URL> => {
-  if (raw.length === 0 || raw.length > MAX_REDIRECT_URI_LENGTH || !URL.canParse(raw)) {
+  if (
+    raw.length === 0 ||
+    raw.length > MAX_REDIRECT_URI_LENGTH ||
+    CONTROL_OR_SPACE.test(raw) ||
+    !URL.canParse(raw)
+  ) {
     return Option.none();
   }
 
@@ -63,12 +121,23 @@ const validateRedirectUri = (raw: string): Option.Option<URL> => {
       : Option.some(url);
   }
 
-  return isLoopbackRedirectUrl(url) ? Option.some(url) : Option.none();
+  if (url.protocol === "http:") {
+    return isLoopbackRedirectUrl(url) ? Option.some(url) : Option.none();
+  }
+
+  return isCustomSchemeRedirectUrl(url) ? Option.some(url) : Option.none();
+};
+
+const redirectDisplayHost = (url: URL, raw: string): string => {
+  if (url.protocol === "https:" || url.protocol === "http:") return url.host;
+
+  return url.host.length > 0 ? `${url.protocol}//${url.host}` : raw;
 };
 
 const RedirectUri = Schema.String.check(
   Schema.makeFilter((value: string) => Option.isSome(validateRedirectUri(value)), {
-    message: "redirect_uri must be an https:// URL or an RFC 8252 loopback http:// URL",
+    message:
+      "redirect_uri must be an https:// URL, an RFC 8252 loopback http:// URL, or a safe private-use URI scheme",
   }),
 );
 
@@ -138,7 +207,7 @@ export const registerDynamicClient = (
   if (!Arr.every(redirectUris, (uri) => Option.isSome(validateRedirectUri(uri)))) {
     return fail(
       "invalid_redirect_uri",
-      "Each redirect_uri must be an https:// URL or an RFC 8252 loopback http:// URL without fragment or credentials",
+      "Each redirect_uri must be an https:// URL, an RFC 8252 loopback http:// URL, or a safe private-use URI scheme without fragment or credentials",
     );
   }
 
@@ -177,7 +246,9 @@ export const registerDynamicClient = (
 
   if (Result.isFailure(scope)) return fail(scope.failure.error, scope.failure.description);
 
-  const firstHost = new URL(redirectUris[0] ?? "").host;
+  const firstUri = redirectUris[0] ?? "";
+  const firstParsed = new URL(firstUri);
+  const firstHost = redirectDisplayHost(firstParsed, firstUri);
 
   const rawName =
     input.client_name === undefined || Str.trim(input.client_name) === ""
@@ -357,7 +428,7 @@ export const validateAuthorizeParams = (
   return Result.succeed({
     client: client.value,
     redirectUri,
-    redirectHost: new URL(redirectUri).host,
+    redirectHost: redirectDisplayHost(new URL(redirectUri), redirectUri),
     codeChallenge,
     scope: scopeResult.success,
     resource: expectedResource,

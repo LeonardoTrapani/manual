@@ -609,7 +609,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
 
         assert.match(csp, /frame-ancestors 'none'/u);
         assert.match(csp, /script-src 'nonce-[^']+'/u);
-        assert.equal(created.completeRes.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(created.completeRes.headers.get("referrer-policy"), "same-origin");
         assert.equal(created.completeRes.headers.get("cache-control"), "no-store");
         assert.equal(created.completeRes.headers.get("x-frame-options"), "DENY");
 

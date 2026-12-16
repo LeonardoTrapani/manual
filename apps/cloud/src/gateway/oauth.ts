@@ -285,17 +285,28 @@ export class OAuth extends Context.Service<
 
       const session = yield* loadSession(request, info);
       const csrf = ensureCsrf(request, info);
+      const req = validated.success;
 
       if (Option.isNone(session)) {
-        const returnTo = `${url.pathname}${url.search}`;
+        const canonical = new URLSearchParams({
+          response_type: "code",
+          client_id: req.client.clientId,
+          redirect_uri: req.redirectUri,
+          code_challenge: req.codeChallenge,
+          code_challenge_method: "S256",
+          scope: req.scope,
+          resource: req.resource,
+        });
+
+        if (Option.isSome(req.state)) canonical.set("state", req.state.value);
+
+        const returnTo = `/authorize?${canonical.toString()}`;
 
         return redirectResponse(
           `/signin?returnTo=${encodeURIComponent(returnTo)}`,
           csrf.setCookies,
         );
       }
-
-      const req = validated.success;
 
       return renderConsentPage({
         csrf: csrf.token,

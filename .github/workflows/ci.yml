@@ -43,6 +43,9 @@ jobs:
       - name: Monospace font for section rendering
         run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
 
+      - name: Install Chromium for Cloud browser tests
+        run: node apps/cloud/node_modules/playwright-core/cli.js install --with-deps chromium
+
       # Format, lint ratchet (strict on new code, debt in the step summary), tsrs type check, tests, knip.
       # --no-cache: the cached runner filters env vars, dropping the comparison refs.
       - run: vp run --no-cache ready
