@@ -16,7 +16,7 @@ import type {
   ReviewUnreadableDetail,
   SupernoteHostBridge,
 } from "./types";
-import type { ManualApiClient } from "./apiClient";
+import type { ManualApiClient, ManualApiError } from "./apiClient";
 import { generateClientId, normalizeDevicePath } from "./crypto";
 import { getErrorMessage } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
@@ -30,6 +30,7 @@ import {
 import { identifyOpenReviewPdf, readReviewFingerprints } from "./reviewFile";
 import {
   collectActiveQueuedFingerprints,
+  deleteReviewOutboxFiles,
   type ReviewFlushResult,
   type ReviewOutboxManager,
 } from "./reviewOutbox";
@@ -68,12 +69,24 @@ interface ReviewTarget {
   binding: ReviewFileBinding;
 }
 
-interface PendingConfirmation extends ReviewTarget {
+interface LivePendingConfirmation extends ReviewTarget {
+  kind: "live";
   origin: string;
   deviceId: string;
+  latestRevision: number;
   readyPages: Array<{ page: number; fingerprint: string }>;
   unreadablePages: ReviewUnreadableDetail[];
 }
+
+interface QueuedPendingConfirmation {
+  kind: "queued";
+  clientId: string;
+  origin: string;
+  deviceId: string;
+  latestRevision: number;
+}
+
+type PendingConfirmation = LivePendingConfirmation | QueuedPendingConfirmation;
 
 type ReviewScan = Extract<ReviewScanResult, { status: "ok" }>;
 
@@ -83,7 +96,7 @@ interface OutcomeExtras extends Pick<ReviewActionResult, "review" | "outboxItem"
   skippedPages?: number[];
 }
 
-function sameReadyPages(a: PendingConfirmation["readyPages"], b: ScannedReviewPage[]): boolean {
+function sameReadyPages(a: LivePendingConfirmation["readyPages"], b: ScannedReviewPage[]): boolean {
   return (
     a.length === b.length &&
     a.every((p, i) => p.page === b[i]?.page && p.fingerprint === b[i]?.fingerprint)
@@ -123,13 +136,14 @@ export class ReviewSender {
   prompt: ReviewPrompt | null = null;
   notice: ReviewNotice | null = null;
   private pending: PendingConfirmation | null = null;
+  private dismissedQueuedPrompts = new Set<string>();
   private running = false;
 
   constructor(private readonly deps: ReviewSenderDeps) {}
 
   /** The file a confirmation is waiting for, which must not be evicted meanwhile. */
   get pendingFileSha256(): string | null {
-    return this.pending?.fileSha256 ?? null;
+    return this.pending?.kind === "live" ? this.pending.fileSha256 : null;
   }
 
   /** Another pairing, or none: nothing on screen may refer to the old one. */
@@ -138,19 +152,102 @@ export class ReviewSender {
     this.prompt = null;
     this.notice = null;
     this.pending = null;
+    this.dismissedQueuedPrompts.clear();
   }
 
   clearNotice(): void {
     this.notice = null;
   }
 
+  clearQueuedPrompt(clientId: string): void {
+    this.dismissedQueuedPrompts.delete(clientId);
+
+    if (this.pending?.kind === "queued" && this.pending.clientId === clientId) {
+      this.prompt = null;
+      this.pending = null;
+
+      if (this.notice?.outcome === "needs_confirmation") {
+        this.notice = null;
+      }
+    }
+  }
+
   cancel(): void {
+    if (this.pending?.kind === "queued") {
+      this.dismissedQueuedPrompts.add(this.pending.clientId);
+    }
+
     this.prompt = null;
     this.pending = null;
 
     if (this.notice?.outcome === "needs_confirmation") {
       this.notice = null;
     }
+  }
+
+  /** Surfaces the same stale-revision confirmation for a queued review held on reconnect. */
+  promptForQueuedStale(
+    item: ReviewOutboxItem,
+    opts: { force?: boolean } = {},
+  ): ReviewActionResult | null {
+    if (opts.force) {
+      this.dismissedQueuedPrompts.delete(item.clientId);
+    } else if (this.dismissedQueuedPrompts.has(item.clientId)) {
+      return null;
+    }
+
+    const latestRevision = item.latestRevision ?? item.revision + 1;
+
+    const prompt: ReviewPrompt = {
+      reason: ["stale_revision"],
+      title: item.title,
+      revision: item.revision,
+      latestRevision,
+      readyPages: item.pages.map((p) => p.page),
+      skippedPages: [],
+      unreadablePages: item.unreadable.map((u) => ({
+        page: u.page,
+        reason: u.reason,
+        message: "Page could not be read reliably.",
+      })),
+    };
+
+    const message = confirmationMessage(prompt);
+
+    this.progress = null;
+    this.prompt = prompt;
+    this.notice = { outcome: "needs_confirmation", message, pages: [...prompt.readyPages] };
+    this.pending = {
+      kind: "queued",
+      clientId: item.clientId,
+      origin: item.origin,
+      deviceId: item.deviceId,
+      latestRevision,
+    };
+    this.deps.showBanner("warn", message);
+    this.deps.emit();
+
+    return { outcome: "needs_confirmation", message, pages: [...prompt.readyPages], prompt };
+  }
+
+  /** Updates the review notice and banner when a queued review is delivered asynchronously. */
+  reportDeliveredQueuedReview(item: ReviewOutboxItem): void {
+    const pages = item.pages.map((p) => p.page);
+    const message = `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`;
+
+    this.progress = null;
+    this.notice = { outcome: "sent", message, pages };
+    this.deps.showBanner("ok", message);
+  }
+
+  /** Surfaces a permanently rejected queued review truthfully while keeping the user's ink. */
+  reportDroppedQueuedReview(item: ReviewOutboxItem, error: ManualApiError): void {
+    const pages = item.pages.map((p) => p.page);
+    const message = `Review rejected (${error.code}): ${error.message}`;
+
+    this.progress = null;
+    this.notice = { outcome: "error", message, pages };
+    this.deps.showBanner("error", message);
   }
 
   send(
@@ -361,6 +458,10 @@ export class ReviewSender {
       return this.finish("error", `This device was paired again. ${startOver}`, { banner: "warn" });
     }
 
+    if (pending.kind === "queued") {
+      return this.confirmQueuedStale(pending);
+    }
+
     const pathResp = await this.deps.host.getCurrentFilePath().catch(() => null);
     const pageResp = await this.deps.host.getCurrentPageNum().catch(() => null);
 
@@ -404,7 +505,73 @@ export class ReviewSender {
       });
     }
 
-    return this.captureAndSend(auth, pending, scan);
+    return this.captureAndSend(auth, pending, scan, pending.latestRevision);
+  }
+
+  private async confirmQueuedStale(
+    pending: QueuedPendingConfirmation,
+  ): Promise<ReviewActionResult> {
+    const state = this.deps.getState();
+    const item = (state.reviewOutbox ?? []).find((x) => x.clientId === pending.clientId);
+
+    if (!item) {
+      return this.finish("error", "This queued review is no longer in Outbox.", { banner: "warn" });
+    }
+
+    item.confirmedLatestRevision = Math.max(
+      item.confirmedLatestRevision ?? item.revision,
+      pending.latestRevision,
+    );
+    item.state = "pending";
+    item.nextRetryAt = this.deps.now();
+    delete item.lastError;
+    this.dismissedQueuedPrompts.delete(item.clientId);
+    await this.deps.persist();
+
+    const pages = item.pages.map((p) => p.page);
+    this.showProgress("sending", 0, pages.length);
+    const flush = await this.flush();
+    const delivered = flush.sent.find((s) => s.item.clientId === item.clientId);
+
+    if (delivered) {
+      return this.finish(
+        "sent",
+        `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        { banner: "ok", pages, review: delivered.review },
+      );
+    }
+
+    const heldAgain = flush.needsConfirmation.find((h) => h.clientId === item.clientId);
+
+    if (heldAgain) {
+      return (
+        this.promptForQueuedStale(heldAgain, { force: true }) ??
+        this.finish("needs_confirmation", "A newer revision is available.", {
+          banner: "warn",
+          pages,
+        })
+      );
+    }
+
+    if (flush.authRevoked) {
+      return this.finish("auth_required", REVOKED, { banner: "error", pages, outboxItem: item });
+    }
+
+    const refused = flush.dropped.find((d) => d.item.clientId === item.clientId);
+
+    if (refused) {
+      return this.finish(
+        "error",
+        `Review rejected (${refused.error.code}): ${refused.error.message}`,
+        { banner: "error", pages },
+      );
+    }
+
+    return this.finish(
+      "queued_offline",
+      "Server unreachable: the review is saved on this device and will retry automatically.",
+      { banner: "warn", pages, outboxItem: item },
+    );
   }
 
   private async scan(auth: AuthState, target: ReviewTarget): Promise<ReviewScanResult> {
@@ -452,9 +619,11 @@ export class ReviewSender {
     this.prompt = prompt;
     this.notice = { outcome: "needs_confirmation", message, pages: [...prompt.readyPages] };
     this.pending = {
+      kind: "live",
       ...target,
       origin: auth.origin,
       deviceId: auth.deviceId,
+      latestRevision,
       readyPages: scan.readyPages.map((p) => ({ page: p.page, fingerprint: p.fingerprint })),
       unreadablePages: scan.unreadablePages,
     };
@@ -495,6 +664,16 @@ export class ReviewSender {
 
       if (flush.authRevoked) {
         return this.finish("auth_required", REVOKED, { banner: "error", pages });
+      }
+
+      const held = flush.needsConfirmation.find((h) => h.fileSha256 === fileSha256);
+
+      if (held) {
+        const prompted = this.promptForQueuedStale(held, { force: true });
+
+        if (prompted) {
+          return prompted;
+        }
       }
 
       const refused = flush.dropped.find((d) => d.item.fileSha256 === fileSha256);
@@ -547,6 +726,7 @@ export class ReviewSender {
     auth: AuthState,
     target: ReviewTarget,
     scan: ReviewScan,
+    confirmedLatestRevision?: number,
   ): Promise<ReviewActionResult> {
     const { binding, fileSha256 } = target;
     const { skippedPages } = scan;
@@ -592,10 +772,25 @@ export class ReviewSender {
       state: "pending",
     };
 
+    if (confirmedLatestRevision !== undefined) {
+      outboxItem.confirmedLatestRevision = confirmedLatestRevision;
+    }
+
     // Durable before any network call: from here on a kill only delays the review.
+    // Any still-queued review for the same file and account is superseded by this newer capture.
     const state = this.deps.getState();
     const before = state.reviewOutbox ?? [];
-    state.reviewOutbox = [...before, outboxItem];
+
+    const superseded = before.filter(
+      (x) =>
+        isSameOriginAndDevice(x, auth) &&
+        x.fileSha256 === fileSha256 &&
+        x.state !== "blocked_origin_mismatch" &&
+        x.state !== "auth_required",
+    );
+
+    const remaining = before.filter((x) => !superseded.includes(x));
+    state.reviewOutbox = [...remaining, outboxItem];
 
     try {
       await this.deps.persist();
@@ -607,6 +802,10 @@ export class ReviewSender {
         capture.createdRelPaths,
       );
       throw err;
+    }
+
+    for (const oldItem of superseded) {
+      await deleteReviewOutboxFiles(this.deps.storage, this.deps.getPrivateRoot(), oldItem);
     }
 
     const pages = capture.pages.map((p) => p.page);
@@ -634,6 +833,16 @@ export class ReviewSender {
         `Review rejected (${refused.error.code}): ${refused.error.message}`,
         { banner: "error", pages },
       );
+    }
+
+    const held = flush.needsConfirmation.find((h) => h.clientId === clientId);
+
+    if (held) {
+      const prompted = this.promptForQueuedStale(held, { force: true });
+
+      if (prompted) {
+        return prompted;
+      }
     }
 
     return this.finish(

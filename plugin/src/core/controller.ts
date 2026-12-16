@@ -1499,7 +1499,15 @@ export class ManualController {
       }
     }
 
-    const binding = this.state.bindings[slotKey] ?? null;
+    let binding: PageBinding | null = this.state.bindings[slotKey] ?? null;
+
+    if (fileKind === "DOC" && binding?.fileSha256) {
+      const hashed = await this.storage.sha256File(filePath).catch(() => null);
+
+      if (!hashed || hashed.sha256 !== binding.fileSha256) {
+        binding = null;
+      }
+    }
 
     const { bindingUncertain, structureChanged } = evaluateBindingCertainty(
       fileKind,
@@ -1581,6 +1589,10 @@ export class ManualController {
         };
       } else {
         this.reviewFile = null;
+
+        if (passiveId?.status === "file_changed" && this.activePage.binding?.mode === "section") {
+          this.activePage = { ...this.activePage, pageKey: null, binding: null };
+        }
       }
     } else {
       this.reviewFile = null;
@@ -1746,7 +1758,15 @@ export class ManualController {
       docTitle: string;
       sectionTitle: string;
       pageCount: number;
+      fileSha256: string;
     } | null = null;
+
+    let currentDocSha256: string | null = null;
+
+    if (ctx.fileKind === "DOC") {
+      currentDocSha256 =
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ?? null;
+    }
 
     if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
       const idRes = await identifyOpenReviewPdf({
@@ -1768,6 +1788,8 @@ export class ManualController {
       }
 
       if (idRes && idRes.status === "identified") {
+        currentDocSha256 = idRes.sha256;
+
         this.reviewFile = {
           path: ctx.filePath,
           title: idRes.binding.title,
@@ -1788,12 +1810,25 @@ export class ManualController {
             docTitle: idRes.binding.title,
             sectionTitle: pageEntry.sectionTitle,
             pageCount: idRes.binding.pageCount,
+            fileSha256: idRes.sha256,
           };
         }
       }
     }
 
-    const binding = ctx.binding;
+    let binding = ctx.binding;
+
+    if (ctx.fileKind === "DOC" && binding) {
+      const hashMismatch =
+        Boolean(binding.fileSha256) &&
+        (!currentDocSha256 || currentDocSha256 !== binding.fileSha256);
+
+      const unverifiedSection = binding.mode === "section" && !reviewPageBinding;
+
+      if (hashMismatch || unverifiedSection) {
+        binding = null;
+      }
+    }
 
     if (opts.continueBinding) {
       const expectedBindingPageKey = opts.expectedPageKey ?? pendingPick?.existingBinding?.pageKey;
@@ -2014,7 +2049,13 @@ export class ManualController {
       }
 
       // Guard against page/file switches during asynchronous capture so we never send a different file.
-      if (!(await this.isActivePageStill(ctx))) {
+      const docHashUnchanged =
+        ctx.fileKind !== "DOC" ||
+        !currentDocSha256 ||
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ===
+          currentDocSha256;
+
+      if (!(await this.isActivePageStill(ctx)) || !docHashUnchanged) {
         await cleanupUncommittedOutboxFiles();
 
         const msg =
@@ -2096,7 +2137,8 @@ export class ManualController {
 
       if (startingNewThread && opts.projectKey) {
         const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
-        this.state.bindings[ctx.slotKey] = {
+
+        const nextBinding: PageBinding = {
           pageKey: effectivePageKey,
           slotKey: ctx.slotKey,
           mode: "page",
@@ -2108,6 +2150,12 @@ export class ManualController {
           noteTotalPages: ctx.totalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
       } else if (reviewPageBinding) {
         this.state.bindings[ctx.slotKey] = {
           pageKey: effectivePageKey,
@@ -2124,15 +2172,22 @@ export class ManualController {
           sectionTitle: reviewPageBinding.sectionTitle,
           pageIndex: ctx.page,
           pageCount: reviewPageBinding.pageCount,
+          fileSha256: reviewPageBinding.fileSha256,
           updatedAt: new Date(this.now()).toISOString(),
         };
       } else if (opts.continueBinding && binding && binding.mode === "page") {
-        this.state.bindings[ctx.slotKey] = {
+        const nextBinding: PageBinding = {
           ...binding,
           slotKey: ctx.slotKey,
           noteTotalPages: ctx.totalPages ?? binding.noteTotalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
       }
 
       const outboxItem: OutboxItem = {
@@ -2426,24 +2481,37 @@ export class ManualController {
         this.upsertActiveDocumentReview(sentReview.review);
       }
 
-      const totalSent = res.sent.length + reviewRes.sent.length;
-      const firstDropped = res.dropped[0] ?? reviewRes.dropped[0];
+      const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
+
+      const prompted = held
+        ? this.reviewSender.promptForQueuedStale(held, { force: forceAll })
+        : null;
+
+      const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
+      const firstDroppedReview = reviewRes.dropped[0];
       const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
       const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
 
-      if (totalSent > 0) {
+      if (firstDroppedReview) {
+        this.reviewSender.reportDroppedQueuedReview(
+          firstDroppedReview.item,
+          firstDroppedReview.error,
+        );
+      } else if (lastDeliveredReview && !prompted) {
+        this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
+      } else if (res.sent.length > 0 && !prompted) {
         this.setBanner(
           "ok",
-          `${totalSent} ${totalSent === 1 ? "send" : "sends"} delivered from outbox.`,
+          `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
         );
-      } else if (anyAuthRevoked) {
+      } else if (anyAuthRevoked && !prompted) {
         this.setBanner(
           "error",
           "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
         );
-      } else if (firstDropped) {
-        this.setBanner("error", `Send rejected: ${firstDropped.error.message}`);
-      } else if (anyBlockedOrigin) {
+      } else if (res.dropped[0] && !prompted) {
+        this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
+      } else if (anyBlockedOrigin && !prompted) {
         this.setBanner(
           "warn",
           "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
@@ -2540,7 +2608,7 @@ export class ManualController {
     }
 
     // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
-    await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+    const outboxFlush = await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
 
     const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
       this.persist(),
@@ -2548,6 +2616,27 @@ export class ManualController {
 
     for (const sentReview of reviewFlush.sent) {
       this.upsertActiveDocumentReview(sentReview.review);
+    }
+
+    const held = reviewFlush.newlyNeedsConfirmation[0] ?? reviewFlush.needsConfirmation[0];
+    const prompted = held ? this.reviewSender.promptForQueuedStale(held) : null;
+    const firstDroppedReview = reviewFlush.dropped[0];
+    const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
+
+    if (firstDroppedReview) {
+      this.reviewSender.reportDroppedQueuedReview(
+        firstDroppedReview.item,
+        firstDroppedReview.error,
+      );
+    } else if (!prompted && lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
+    } else if (!prompted && (reviewFlush.authRevoked || outboxFlush.authRevoked)) {
+      this.setBanner(
+        "error",
+        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+      );
+    } else if (!prompted && outboxFlush.dropped[0]) {
+      this.setBanner("error", `Send rejected: ${outboxFlush.dropped[0].error.message}`);
     }
 
     if (
@@ -3321,6 +3410,7 @@ export class ManualController {
       await this.reviewOutbox.dismissItem(this.state, this.privateRoot, clientId, () =>
         this.persist(),
       );
+      this.reviewSender.clearQueuedPrompt(clientId);
       this.emit();
     });
   }

@@ -12,8 +12,8 @@ import {
 } from "../build/test-dist/bridge/eventBus.js";
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
-import type { PersistedState } from "../src/core/types";
-import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
+import type { NativeHttpBridge, PersistedState } from "../src/core/types";
+import { makeNodeMultipartBuilder, makeSdkAccessor } from "./nodeAdapters.ts";
 import { decodePng } from "./pngCodec.ts";
 import {
   makeErasedPageElements,
@@ -670,11 +670,11 @@ describe("review: what counts as already sent", () => {
       const back = await plan.controller.sendReview();
       assert.equal(back.outcome, "queued_offline");
       assert.deepEqual(back.pages, [2]);
-      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 2);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
     });
   });
 
-  it("remembers the newest ink even when an older review arrives last", async () => {
+  it("replaces an older queued review with a newer capture and remembers the newest ink", async () => {
     await withPlan(async (plan) => {
       plan.server.offline = true;
       plan.draw(2, 200);
@@ -682,15 +682,11 @@ describe("review: what counts as already sent", () => {
       plan.advance(1000);
       plan.draw(2, 400);
       await plan.controller.sendReview();
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
       plan.server.offline = false;
 
-      let begins = 0;
-      plan.server.reviewBeginFault = () =>
-        ++begins === 1 ? { status: 503, code: "unavailable", message: "later" } : null;
       await plan.controller.flushOutbox(true);
       assert.equal(plan.server.submittedReviews.length, 1);
-      await plan.controller.flushOutbox(true);
-      assert.equal(plan.server.submittedReviews.length, 2);
 
       assert.equal((await plan.controller.sendReview()).outcome, "already_sent");
     });
@@ -972,5 +968,521 @@ describe("review: native toolbar", () => {
     clock += 1000;
     queue.pushButton(BUTTON_ID_SEND_REVIEW);
     assert.deepEqual(seen, ["send_review", "send_review"]);
+  });
+});
+
+describe("review: audit regression guards", () => {
+  it("refuses as file_changed when plan A's PDF is replaced with previously downloaded plan B", async () => {
+    await withPlan(async (plan) => {
+      const planBPdf = makeFakePdfBytes("Other Plan B v1");
+      plan.server.registerRevision({
+        documentId: "doc_other",
+        sessionId: "sess_other",
+        title: "Other Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: planBPdf,
+      });
+
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_other",
+        revision: 1,
+      });
+
+      // Replace plan A's PDF with previously downloaded plan B's bytes, leaving A's ink sidecar.
+      writeFileSync(`${plan.path}.mark`, "plan A ink sidecar");
+      writeFileSync(plan.path, planBPdf);
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(2);
+
+      const res = await plan.controller.sendReview();
+      assert.equal(res.outcome, "file_changed");
+      assert.deepEqual(plan.server.submittedReviews, []);
+      assert.deepEqual(reviewPosts(plan), []);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "plan A ink sidecar");
+
+      // Plan B's own binding must still point to plan B's path, not plan A's path.
+      const state = readState(plan);
+
+      const bBinding = Object.values(state.reviewFiles ?? {}).find(
+        (b) => b.documentId === "doc_other",
+      );
+
+      assert.equal(bBinding?.localPath, openedB.path);
+
+      // Also verify a moved/renamed plan A (recorded via reviewFiles.localPath, not reviewCreatedPaths).
+      const movedA = join(plan.storage.externalStorageDir, "Document", "Moved Plan A.pdf");
+      writeFileSync(movedA, plan.pdf);
+      plan.host.currentFilePath = movedA;
+      plan.host.docElementsByPage = {};
+      assert.equal((await plan.controller.sendReview()).outcome, "nothing_to_send");
+
+      writeFileSync(movedA, planBPdf);
+      plan.draw(2);
+      const movedRes = await plan.controller.sendReview();
+      assert.equal(movedRes.outcome, "file_changed");
+      assert.deepEqual(plan.server.submittedReviews, []);
+    });
+  });
+
+  it("does not reuse an old DOC binding on Send page after the PDF bytes are replaced", async () => {
+    await withPlan(async (plan) => {
+      plan.host.currentPage = 0;
+      plan.draw(0);
+
+      const first = await plan.controller.sendGesture("page");
+      assert.equal(first.outcome, "sent");
+      assert.equal(plan.server.recordedPrompts.length, 1);
+      assert.equal(plan.server.recordedPrompts[0]?.meta.target.documentId, PLAN_ID);
+
+      // Replace the review PDF with an unrelated PDF and send the same page again.
+      writeFileSync(plan.path, makeFakePdfBytes("Unrelated replacement PDF"));
+
+      const second = await plan.controller.sendGesture("page");
+      assert.equal(second.outcome, "needs_project");
+      assert.equal(plan.server.recordedPrompts.length, 1);
+
+      // Explicitly choosing a project sends to that project, never the old plan document.
+      const chosen = await plan.controller.sendGesture("page", { projectKey: "locus" });
+      assert.equal(chosen.outcome, "sent");
+      assert.equal(plan.server.recordedPrompts.length, 2);
+      assert.equal(plan.server.recordedPrompts[1]?.meta.target.documentId, undefined);
+      assert.equal(plan.server.recordedPrompts[1]?.meta.target.projectKey, "locus");
+
+      // Replacing a free-bound PDF must also invalidate its page binding before reuse.
+      writeFileSync(plan.path, makeFakePdfBytes("Second unrelated replacement PDF"));
+
+      const third = await plan.controller.sendGesture("page");
+      assert.equal(third.outcome, "needs_project");
+      assert.equal(plan.server.recordedPrompts.length, 2);
+    });
+  });
+
+  it("treats a truncated HTTP 200 submit response as outcome unknown and reconciles without creating a second review", async () => {
+    await withPlan(async (plan) => {
+      let truncateNextSubmit = true;
+      const buildMultipart = makeNodeMultipartBuilder();
+
+      const makeNativeHttp = (): NativeHttpBridge => ({
+        async requestJson(method, url, _expectedOrigin, bearerToken, jsonBody) {
+          const headers = new Headers({ Accept: "application/json" });
+
+          if (bearerToken) {
+            headers.set("Authorization", `Bearer ${bearerToken}`);
+          }
+
+          if (jsonBody !== null) {
+            headers.set("Content-Type", "application/json");
+          }
+
+          const reqInit: RequestInit = { method, headers };
+
+          if (jsonBody !== null) {
+            reqInit.body = jsonBody;
+          }
+
+          const res = await fetch(url, reqInit);
+
+          const text = await res.text();
+
+          if (truncateNextSubmit && method === "POST" && url.endsWith("/submit") && res.ok) {
+            truncateNextSubmit = false;
+
+            return { status: res.status, body: text.slice(0, Math.floor(text.length / 2)) };
+          }
+
+          return { status: res.status, body: text };
+        },
+        async uploadPromptMultipart(
+          url,
+          _expectedOrigin,
+          bearerToken,
+          metaJson,
+          imageAbsPath,
+          imageFileName,
+          _pageAbsPath,
+          inkAbsPath,
+        ) {
+          const form = new FormData();
+          form.append("meta", metaJson);
+          const imagePart = await buildMultipart(imageAbsPath, imageFileName);
+          // SAFETY: Node FormData accepts the File returned by makeNodeMultipartBuilder.
+          form.append("image", imagePart as never);
+
+          if (inkAbsPath) {
+            form.append("ink", readFileSync(inkAbsPath, "utf8"));
+          }
+
+          const headers = new Headers({ Accept: "application/json" });
+
+          if (bearerToken) {
+            headers.set("Authorization", `Bearer ${bearerToken}`);
+          }
+
+          const res = await fetch(url, { method: "POST", headers, body: form });
+
+          return { status: res.status, body: await res.text() };
+        },
+      });
+
+      const startNative = async () => {
+        const api = new ManualApiClient({
+          allowLoopbackHttp: true,
+          nativeHttp: makeNativeHttp(),
+        });
+
+        const ctrl = new ManualController(plan.host, plan.storage, api);
+        await ctrl.init();
+
+        return ctrl;
+      };
+
+      const firstController = await startNative();
+      plan.draw(2);
+
+      const first = await firstController.sendReview();
+      assert.equal(first.outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(firstController.getSnapshot().reviewOutbox.length, 1);
+
+      const restarted = await startNative();
+      const second = await restarted.sendReview();
+      assert.equal(second.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+
+      const third = await restarted.sendReview();
+      assert.equal(third.outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+    });
+  });
+
+  it("supersedes still-queued older ink with a newer capture and never uploads superseded queued ink after delivery", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(2, 200);
+      plan.draw(5, 300);
+
+      const queuedA = await plan.controller.sendReview();
+      assert.equal(queuedA.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      plan.advance(1000);
+      const restarted = await plan.restart();
+      // Edit page 2 to newer ink B while keeping page 5 intact, then reconnect.
+      plan.draw(2, 400);
+      plan.server.offline = false;
+
+      let begins = 0;
+
+      plan.server.reviewBeginFault = () => {
+        begins += 1;
+
+        if (begins === 1 && restarted.getSnapshot().reviewOutbox.length > 1) {
+          return { status: 503, code: "unavailable", message: "older review retry failed" };
+        }
+
+        return null;
+      };
+
+      const sentB = await restarted.sendReview();
+      assert.equal(sentB.outcome, "sent");
+      assert.deepEqual(sentB.pages, [2, 5]);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.deepEqual(plan.outboxFiles(), []);
+
+      // Sending unchanged B again must be already_sent and never upload superseded A or a duplicate B.
+      const repeatB = await restarted.sendReview();
+      assert.equal(repeatB.outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+
+      const uploadedYs = plan.server.pageUploads
+        .filter((u) => u.page === 2)
+        .map((u) => {
+          // SAFETY: the plugin wrote this ink JSON payload.
+          const parsed = JSON.parse(u.ink) as { strokes: Array<{ segments: number[][][] }> };
+
+          return parsed.strokes[0]?.segments[0]?.[0]?.[1];
+        });
+
+      assert.deepEqual(uploadedYs, [200]);
+
+      // Even if persisted state holds both an older queued item A and a newer item B, delivering B removes A.
+      plan.server.offline = true;
+      plan.draw(3, 200);
+      const legacyOld = await restarted.sendReview();
+      assert.equal(legacyOld.outcome, "queued_offline");
+      const oldState = readState(plan);
+      const oldItem = oldState.reviewOutbox?.[0];
+      assert.ok(oldItem);
+
+      plan.advance(1000);
+      plan.draw(3, 600);
+      const legacyNew = await restarted.sendReview();
+      assert.equal(legacyNew.outcome, "queued_offline");
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
+
+      // Re-inject the older queued item before the newer one to verify delivery prunes superseded items too.
+      const combinedState = readState(plan);
+      const currentOutbox = combinedState.reviewOutbox ?? [];
+      combinedState.reviewOutbox = [oldItem, ...currentOutbox];
+      writeFileSync(statePath(plan), JSON.stringify(combinedState));
+
+      const afterInject = await plan.restart();
+      plan.server.offline = false;
+      let legacyBegins = 0;
+
+      plan.server.reviewBeginFault = () =>
+        ++legacyBegins === 1
+          ? { status: 503, code: "unavailable", message: "older item deferred" }
+          : null;
+
+      await afterInject.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 2);
+      assert.equal(afterInject.getSnapshot().reviewOutbox.length, 0);
+      assert.equal((await afterInject.sendReview()).outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 2);
+    });
+  });
+
+  it("holds an offline queued v1 review for stale confirmation when v2 exists on reconnect", async () => {
+    await withPlan(async (plan) => {
+      writeFileSync(`${plan.path}.mark`, "v1 offline ink sidecar");
+      plan.draw(2, 240);
+      plan.server.offline = true;
+
+      const queued = await plan.controller.sendReview();
+      assert.equal(queued.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Server publishes v2 while tablet is offline; tablet reconnects and polls.
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      await plan.controller.pollOnce();
+
+      assert.equal(plan.server.submittedReviews.length, 0);
+      const heldSnap = plan.controller.getSnapshot();
+      assert.equal(heldSnap.reviewOutbox.length, 1);
+      assert.equal(heldSnap.reviewOutbox[0]?.state, "needs_confirmation");
+      assert.deepEqual(heldSnap.reviewPrompt?.reason, ["stale_revision"]);
+      assert.equal(heldSnap.reviewPrompt?.revision, 1);
+      assert.equal(heldSnap.reviewPrompt?.latestRevision, 2);
+      assert.deepEqual(heldSnap.reviewPrompt?.readyPages, [2]);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "v1 offline ink sidecar");
+      assert.equal(plan.outboxFiles().length, 2);
+
+      // Cancelling keeps the queued draft and ink held, and later polls must not auto-submit it.
+      plan.controller.cancelReview();
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      plan.advance(10_000);
+      await plan.controller.pollOnce();
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Tapping Send review again surfaces the same stale confirmation.
+      const recheck = await plan.controller.sendReview();
+      assert.equal(recheck.outcome, "needs_confirmation");
+      assert.equal(recheck.prompt?.revision, 1);
+      assert.equal(recheck.prompt?.latestRevision, 2);
+      assert.equal(plan.server.submittedReviews.length, 0);
+
+      // Explicit confirmation submits the held v1 review once.
+      const confirmed = await plan.controller.confirmReview();
+      assert.equal(confirmed.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.server.submittedReviews[0]?.revision, 1);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "v1 offline ink sidecar");
+    });
+  });
+
+  it("fails closed when points are missing with visibility flags set or eraser trail references are invalid", async () => {
+    await withPlan(async (plan) => {
+      // Case 1: stroke with 0 returned points but 3 visible flags must be unreadable, never erased.
+      plan.draw(0);
+      plan.host.docElementsByPage[1] = [
+        {
+          uuid: "zero-pts-visible-flags",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([]),
+            flagDraw: makeSdkAccessor([true, true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+      ];
+
+      const zeroPts = await plan.controller.sendReview();
+      assert.equal(zeroPts.outcome, "needs_confirmation");
+      assert.deepEqual(zeroPts.prompt?.readyPages, [0]);
+      assert.deepEqual(
+        zeroPts.prompt?.unreadablePages.map((u) => u.page),
+        [1],
+      );
+      assert.deepEqual(plan.server.submittedReviews, []);
+
+      // Case 2: erased stroke with an invalid trail number (NaN) must fail closed, never be sent.
+      plan.host.docElementsByPage[1] = [
+        makeVisibleStroke("bad-num", Number.NaN, 260),
+        {
+          uuid: "eraser-valid-ref",
+          type: 0,
+          numInPage: 2,
+          thickness: 10,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 100, y: 260 },
+              { x: 700, y: 260 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([1]),
+          },
+        },
+      ];
+
+      const invalidStrokeNum = await plan.controller.sendReview();
+      assert.equal(invalidStrokeNum.outcome, "needs_confirmation");
+      assert.deepEqual(invalidStrokeNum.prompt?.readyPages, [0]);
+      assert.deepEqual(
+        invalidStrokeNum.prompt?.unreadablePages.map((u) => u.page),
+        [1],
+      );
+      assert.deepEqual(plan.server.submittedReviews, []);
+
+      // Case 3: eraser with a negative or unmatched trail reference must fail closed.
+      for (const badRef of [-1, 999, 1.5]) {
+        plan.host.docElementsByPage[1] = [
+          makeVisibleStroke("s-good", 1, 260),
+          {
+            uuid: `eraser-bad-ref-${badRef}`,
+            type: 0,
+            numInPage: 2,
+            thickness: 10,
+            stroke: {
+              penColor: 0x00,
+              penType: 10,
+              points: makeSdkAccessor([
+                { x: 100, y: 260 },
+                { x: 700, y: 260 },
+              ]),
+              flagDraw: makeSdkAccessor([true, true]),
+              eraseLineTrailNums: makeSdkAccessor([badRef]),
+            },
+          },
+        ];
+
+        const invalidRef = await plan.controller.sendReview();
+        assert.equal(invalidRef.outcome, "needs_confirmation");
+        assert.deepEqual(invalidRef.prompt?.readyPages, [0]);
+        assert.deepEqual(
+          invalidRef.prompt?.unreadablePages.map((u) => u.page),
+          [1],
+        );
+      }
+
+      assert.deepEqual(plan.server.submittedReviews, []);
+    });
+  });
+
+  it("surfaces dropped and delivered queued reviews on automatic poll while keeping ink on device", async () => {
+    await withPlan(async (plan) => {
+      // Part A: offline send, stay on Sheet, Wi-Fi returns -> automatic poll updates reviewNotice to sent.
+      writeFileSync(`${plan.path}.mark`, "poll ink sidecar");
+      plan.draw(2, 220);
+      plan.server.offline = true;
+
+      const queued = await plan.controller.sendReview();
+      assert.equal(queued.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewNotice?.outcome, "queued_offline");
+
+      plan.server.offline = false;
+      plan.advance(10_000);
+      await plan.controller.pollOnce();
+
+      const deliveredSnap = plan.controller.getSnapshot();
+      assert.equal(deliveredSnap.reviewOutbox.length, 0);
+      assert.equal(deliveredSnap.reviewNotice?.outcome, "sent");
+      assert.deepEqual(deliveredSnap.reviewNotice?.pages, [2]);
+
+      assert.match(deliveredSnap.reviewNotice?.message ?? "", /Read my notes and revise the plan/);
+
+      assert.equal(deliveredSnap.banner?.kind, "ok");
+      assert.match(deliveredSnap.banner?.text ?? "", /Read my notes and revise the plan/);
+
+      // Part 7: restart with queued ink and 409 review_file_unknown -> poll surfaces notice & banner, ink stays.
+      plan.draw(3, 300);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      const restarted = await plan.restart();
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      plan.server.reviewBeginFault = () => ({
+        status: 409,
+        code: "review_file_unknown",
+        message: "Unknown review PDF hash for document/revision",
+      });
+
+      await restarted.pollOnce();
+
+      const droppedSnap = restarted.getSnapshot();
+      assert.equal(droppedSnap.reviewOutbox.length, 0);
+      assert.equal(droppedSnap.reviewNotice?.outcome, "error");
+      assert.deepEqual(droppedSnap.reviewNotice?.pages, [3]);
+      assert.match(droppedSnap.reviewNotice?.message ?? "", /review_file_unknown/);
+      assert.equal(droppedSnap.banner?.kind, "error");
+      assert.match(droppedSnap.banner?.text ?? "", /review_file_unknown/);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "poll ink sidecar");
+    });
+  });
+
+  it("surfaces delivered review outcome on Retry now while preserving banner for non-review sends", async () => {
+    await withPlan(async (plan) => {
+      // Queued review delivered via Retry now -> reviewNotice + banner match Send review delivered outcome.
+      plan.draw(2, 240);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+
+      const reviewSnap = plan.controller.getSnapshot();
+      assert.equal(reviewSnap.reviewOutbox.length, 0);
+      assert.equal(reviewSnap.reviewNotice?.outcome, "sent");
+      assert.deepEqual(reviewSnap.reviewNotice?.pages, [2]);
+
+      assert.match(reviewSnap.reviewNotice?.message ?? "", /Read my notes and revise the plan/);
+
+      assert.equal(reviewSnap.banner?.kind, "ok");
+      assert.match(reviewSnap.banner?.text ?? "", /Read my notes and revise the plan/);
+
+      // Non-review send delivered via Retry now -> keeps existing "1 send delivered from outbox." banner.
+      plan.controller.clearReviewNotice();
+      plan.host.currentPage = 4;
+      plan.draw(4, 300);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendGesture("page")).outcome, "queued_offline");
+
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+
+      const promptSnap = plan.controller.getSnapshot();
+      assert.equal(promptSnap.outbox.length, 0);
+      assert.equal(promptSnap.banner?.kind, "ok");
+      assert.equal(promptSnap.banner?.text, "1 send delivered from outbox.");
+    });
   });
 });

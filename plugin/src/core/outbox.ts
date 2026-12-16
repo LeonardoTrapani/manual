@@ -24,6 +24,8 @@ export function formatOutboxState(state: OutboxState): string {
       return "Blocked";
     case "auth_required":
       return "Pair again";
+    case "needs_confirmation":
+      return "Confirm";
   }
 }
 

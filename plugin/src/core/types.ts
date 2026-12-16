@@ -178,6 +178,8 @@ export interface PageBinding {
   pageCount?: number;
   /** Observed total page count of a .note file when this binding was created/confirmed. */
   noteTotalPages?: number;
+  /** Observed SHA-256 of a DOC file when this binding was created/verified. */
+  fileSha256?: string;
   updatedAt: string;
 }
 
@@ -198,7 +200,8 @@ export type OutboxState =
   | "sending"
   | "error"
   | "blocked_origin_mismatch"
-  | "auth_required";
+  | "auth_required"
+  | "needs_confirmation";
 
 export interface OutboxItem {
   id: string;
@@ -390,6 +393,8 @@ export interface ReviewOutboxItem {
   attempts: number;
   nextRetryAt: number;
   state: OutboxState;
+  latestRevision?: number;
+  confirmedLatestRevision?: number;
   lastError?: string;
   lastHttpStatus?: number;
 }

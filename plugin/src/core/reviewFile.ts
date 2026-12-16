@@ -647,7 +647,34 @@ export async function identifyOpenReviewPdf(params: {
     };
   }
 
+  const auth = params.auth;
   const nowIso = new Date(params.now()).toISOString();
+  const createdRec = params.state.reviewCreatedPaths?.[normalizedPath];
+
+  if (createdRec && isSameOriginAndDevice(createdRec, auth) && createdRec.sha256 !== sha256) {
+    return {
+      status: "file_changed",
+      message:
+        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+      previousRecord: createdRec,
+    };
+  }
+
+  const boundAtPath = Object.values(params.state.reviewFiles ?? {}).find(
+    (entry) =>
+      isSameOriginAndDevice(entry, auth) &&
+      entry.localPath === normalizedPath &&
+      entry.sha256 !== sha256,
+  );
+
+  if (boundAtPath) {
+    return {
+      status: "file_changed",
+      message:
+        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+    };
+  }
+
   const local = params.state.reviewFiles?.[sha256];
 
   if (local && isSameOriginAndDevice(local, params.auth)) {
@@ -701,21 +728,6 @@ export async function identifyOpenReviewPdf(params: {
       binding: local,
       pages: pages ?? [],
       sha256,
-    };
-  }
-
-  const createdRec = params.state.reviewCreatedPaths?.[normalizedPath];
-
-  if (
-    createdRec &&
-    isSameOriginAndDevice(createdRec, params.auth) &&
-    createdRec.sha256 !== sha256
-  ) {
-    return {
-      status: "file_changed",
-      message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
-      previousRecord: createdRec,
     };
   }
 
