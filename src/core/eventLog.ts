@@ -479,7 +479,7 @@ const recordDropped = (db: Db, entry: DeliveryEntry): void => {
  * Enqueues one event for one subscription if within workspace and per-subscription queue caps.
  * Without room it records the delivery as failed (`queue_full`) and answers false.
  */
-export const enqueueDeliveryIfRoom = (
+const enqueueDeliveryIfRoom = (
   db: Db,
   entry: DeliveryEntry,
   limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
