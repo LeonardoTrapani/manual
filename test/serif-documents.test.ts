@@ -22,6 +22,11 @@ const manual = Effect.acquireRelease(
   (harness) => Effect.promise(() => harness.close()),
 );
 
+const manualWithSample = Effect.acquireRelease(
+  Effect.promise(() => startHarness({ host: "none", sample: true })),
+  (harness) => Effect.promise(() => harness.close()),
+);
+
 const call = (harness: Harness, name: string, args: Parameters<typeof tool>[2]) =>
   Effect.promise(() => tool(harness, name, args));
 
@@ -239,7 +244,11 @@ describe("a document's typeface", () => {
 
         assert.match(archived, /"typeface":\s*"serif"/u);
 
-        const target = yield* manual;
+        // An untouched onboarding sample must not block restoring a serif backup.
+        const target = yield* manualWithSample;
+
+        assert.equal(target.app.store.listDocuments()[0]?.title, "Welcome to Manual");
+
         const backup = yield* call(source, "manual_backup", {});
         const restore = yield* call(target, "manual_restore", {});
 
@@ -254,6 +263,10 @@ describe("a document's typeface", () => {
         const stored = yield* HttpClient.execute(put);
 
         assert.equal(stored.status, 200);
+        assert.deepEqual(
+          Arr.map(target.app.store.listDocuments(), (doc) => doc.id),
+          [documentId],
+        );
 
         const restored = yield* call(target, "manual_list", { documentId });
 
@@ -262,6 +275,19 @@ describe("a document's typeface", () => {
         const redrawn = yield* sectionPng(target, documentId, 1, "first");
 
         assert.ok(drawing.equals(redrawn));
+
+        // Clean streaming PDF from the restored serif document keeps every section's text.
+        const restoredExport = yield* call(target, "manual_export", { documentId, format: "pdf" });
+        const cleanBytes = yield* download(String(restoredExport.data.files.clean.url));
+
+        const cleanPdf = yield* Effect.acquireRelease(
+          readPdfIndependent(cleanBytes),
+          (doc) => doc.close,
+        );
+
+        assert.equal(cleanPdf.pageCount, 2);
+        assert.ok(Str.includes(FIRST.body)(Option.getOrThrow(Arr.get(cleanPdf.pages, 0)).text));
+        assert.ok(Str.includes(SECOND.body)(Option.getOrThrow(Arr.get(cleanPdf.pages, 1)).text));
       }),
     ));
 });

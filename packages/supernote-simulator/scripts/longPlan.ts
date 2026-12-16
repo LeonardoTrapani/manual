@@ -22,6 +22,7 @@ import {
   type LongPlanSectionJson,
 } from "../src/fixtures.ts";
 import type { NetworkController } from "../src/network.ts";
+import { compareInk } from "../src/inkProof.ts";
 import { decodePng } from "../src/png.ts";
 import { PROOF_HEADING, type ProofRecorder } from "../src/proof.ts";
 import type { UiError } from "../src/reactHost.ts";
@@ -329,7 +330,12 @@ export const runLongPlanScenario = (
     // Drop the network connection between Send #2 and Send #3, then recover and retry.
     const openedV1Notes = new Map<
       string,
-      { readonly notePath: string; readonly blankDark: number }
+      {
+        readonly notePath: string;
+        readonly blankDark: number;
+        readonly blankPng: Uint8Array;
+        readonly inkPng: Uint8Array;
+      }
     >();
 
     yield* Effect.forEach(
@@ -344,10 +350,6 @@ export const runLongPlanScenario = (
           });
 
           const v1CanvasPng = yield* device.renderPagePng(notePath, 0, true);
-          openedV1Notes.set(target.sectionId, {
-            notePath,
-            blankDark: countDarkInkPixels(v1CanvasPng),
-          });
 
           recorder.record({
             id: `longplan-open-v1-${target.fileTag}`,
@@ -358,13 +360,20 @@ export const runLongPlanScenario = (
             pngBytes: v1CanvasPng,
             assertions: [
               `Opened section ${target.sectionId} v1 as a dedicated .note`,
-              `Distinct notes opened so far: ${openedV1Notes.size}`,
+              `Distinct notes opened so far: ${openedV1Notes.size + 1}`,
             ],
           });
 
           const ink = yield* loadHandwritingFixture(target.inkName);
           yield* device.writeOn(0, ink, notePath);
           const inkCanvasPng = yield* device.renderPagePng(notePath, 0, true);
+
+          openedV1Notes.set(target.sectionId, {
+            notePath,
+            blankDark: countDarkInkPixels(v1CanvasPng),
+            blankPng: v1CanvasPng,
+            inkPng: inkCanvasPng,
+          });
 
           recorder.record({
             id: `longplan-ink-v1-${target.fileTag}`,
@@ -469,6 +478,20 @@ export const runLongPlanScenario = (
             img !== undefined && img.byteLength > 1000,
             `Annotation ${i} missing image`,
           );
+
+          // The page the agent got must show this section's handwriting, not the blank page.
+          const opened = openedV1Notes.get(expectedSec);
+
+          yield* assertPlan(opened !== undefined, `No v1 page recorded for ${expectedSec}`);
+
+          if (img !== undefined && opened !== undefined) {
+            const check = compareInk(img, decodePng(opened.blankPng), decodePng(opened.inkPng));
+
+            yield* assertPlan(
+              check.reached,
+              `Annotation ${i} (${expectedSec}) lacks the handwriting: ${check.detail}`,
+            );
+          }
         }),
       { concurrency: 1 },
     );
@@ -482,6 +505,7 @@ export const runLongPlanScenario = (
       assertions: [
         "annotations.length === 3 (none lost, none duplicated after drop + retry)",
         "Targets verified: rollout (rev 1, p.0), stop (rev 1, p.0), owner (rev 1, p.0)",
+        "Each page the agent got matches its inked page, not the blank one",
       ],
     });
 

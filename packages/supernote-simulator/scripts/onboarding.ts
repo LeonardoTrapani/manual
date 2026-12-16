@@ -28,7 +28,9 @@ import { FIGURE_ITEMS, SAMPLE_DOCUMENT } from "../../../src/onboarding/sample.ts
 import { resvgRasterizerLayer } from "../../../src/render/resvg.ts";
 import { SetupResult } from "../../../test/fixtures/setup.ts";
 import { SupernoteDevice } from "../src/device.ts";
+import { compareInk } from "../src/inkProof.ts";
 import { NetworkController } from "../src/network.ts";
+import { decodePng } from "../src/png.ts";
 import type { ProofRecorder } from "../src/proof.ts";
 import type { StrokeInput } from "../src/types.ts";
 
@@ -205,6 +207,7 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const { sampleDocument } = yield* setupAt(agent, "needs_sample_note");
     const sample = yield* Effect.mapError(Effect.fromNullishOr(sampleDocument), failed);
     const firstNote = yield* openSample(tablet, "v1");
+    const blank = yield* tablet.renderPagePng(firstNote, 0, true);
 
     recorder.record({
       id: "open-sample-v1",
@@ -212,7 +215,7 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       actor: "tablet",
       summary: "The new workspace already had one document, and the tablet opened it.",
       imageFile: "00a-sample-v1.png",
-      pngBytes: yield* tablet.renderPagePng(firstNote, 0, true),
+      pngBytes: blank,
       assertions: ["manual_setup says needs_sample_note", "Version 1 opened in its own .note"],
     });
 
@@ -244,6 +247,9 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     ).pipe(Effect.mapError(failed));
 
     const received = yield* Effect.mapError(Effect.fromOption(Arr.head(notes.images)), failed);
+    const inkCheck = compareInk(received, decodePng(blank), decodePng(marked));
+
+    yield* check(inkCheck.reached, `Agent's sample page lacks the handwriting: ${inkCheck.detail}`);
 
     const revised = yield* call(
       agent,
@@ -268,7 +274,11 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       summary: "The agent called what manual_setup named: manual_annotations, then manual_update.",
       imageFile: "00c-sample-agent-received.png",
       pngBytes: received,
-      assertions: ["One handwritten note, with its page image", "Version 2 resolves the note"],
+      assertions: [
+        "One handwritten note, with its page image",
+        `Agent's page matches the marked page, not the blank one: ${inkCheck.detail}`,
+        "Version 2 resolves the note",
+      ],
     });
 
     const secondNote = yield* openSample(tablet, "v2");

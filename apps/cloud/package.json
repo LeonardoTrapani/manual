@@ -27,7 +27,9 @@
     "@types/node": "catalog:",
     "playwright-core": "catalog:",
     "standardwebhooks": "catalog:",
-    "tsrs": "catalog:"
+    "tsrs": "catalog:",
+    "vite": "catalog:",
+    "workerd": "catalog:"
   },
   "engines": {
     "node": ">=24"

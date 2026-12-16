@@ -392,6 +392,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Layer.succeed(Blobs, {
         stage: () => Effect.die("unused"),
         stageWithId: () => Effect.die("unused"),
+        missing: () => Effect.die("unused"),
         load: () => Effect.succeedNone,
         storedSize: () => Option.none(),
         fitting: (items) => items.length,

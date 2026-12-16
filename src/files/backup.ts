@@ -7,18 +7,20 @@ import {
   Clock,
   Context,
   DateTime,
+  Duration,
   Effect,
   Layer,
   Option,
   Predicate,
   Ref,
   Schema,
+  Semaphore,
   Stream,
 } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Blobs, uploadedImage } from "../core/blobs.ts";
+import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
@@ -66,15 +68,24 @@ export const DEFAULT_RESTORE_LIMITS: ZipReadLimits = {
   ratioThresholdBytes: MIB,
 };
 
-const DATA_PATHS = [
-  "data/sessions.ndjson",
-  "data/page_bindings.ndjson",
-  "data/documents.ndjson",
-  "data/revisions.ndjson",
-  "data/renders.ndjson",
-  "data/prompts.ndjson",
-  "data/blobs.ndjson",
+const TABLES = [
+  "sessions",
+  "page_bindings",
+  "documents",
+  "revisions",
+  "renders",
+  "prompts",
+  "blobs",
 ] as const;
+
+type TableName = (typeof TABLES)[number];
+
+/** The first part of each table, which every backup has, even empty. */
+const DATA_PATHS = Arr.map(TABLES, (table) => `data/${table}.ndjson`);
+
+/** A metadata part: `data/<table>.ndjson`, then `data/<table>.2.ndjson` and on. */
+const DATA_PART =
+  /^data\/(sessions|page_bindings|documents|revisions|renders|prompts|blobs)(?:\.([2-9]|[1-9][0-9]{1,4}))?\.ndjson$/u;
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 
@@ -85,10 +96,7 @@ const BLOB_PATH = /^blobs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.png$/u;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 const isAllowedBackupPath = (path: string): boolean =>
-  path === "manifest.json" ||
-  Arr.contains(DATA_PATHS, path) ||
-  INK_PATH.test(path) ||
-  BLOB_PATH.test(path);
+  path === "manifest.json" || DATA_PART.test(path) || INK_PATH.test(path) || BLOB_PATH.test(path);
 
 const encodeJsonSync = (value: Schema.Json): string => canonicalJson(value);
 
@@ -401,15 +409,48 @@ interface MeasuredNdjson {
   readonly rows: number;
 }
 
-const measureNdjson = <A extends Schema.Json>(
-  path: string,
+/**
+ * Text of one metadata entry before a table continues in the next part (`data/<table>.2.ndjson`, and
+ * so on). A restore holds one entry at a time, and accepts up to `MAX_METADATA_BYTES` each: one row
+ * is far smaller (a document comes in MCP bodies of at most 2 MiB).
+ */
+const PART_BYTES = 4 * MIB;
+
+interface MeasuredPart extends MeasuredNdjson {
+  /** Offset of the part's first row in its table. */
+  readonly firstRow: number;
+}
+
+const partPath = (table: string, index: number) =>
+  index === 0 ? `data/${table}.ndjson` : `data/${table}.${index + 1}.ndjson`;
+
+const measureParts = <A extends Schema.Json>(
+  table: string,
   fetchPage: (offset: number) => ReadonlyArray<A>,
-): MeasuredNdjson => {
-  const hash = createSha256();
+): ReadonlyArray<MeasuredPart> => {
+  const parts: Array<MeasuredPart> = [];
+  let hash = createSha256();
   let runningCrc = 0;
   let bytes = 0;
   let rows = 0;
+  let firstRow = 0;
   let offset = 0;
+
+  const close = () => {
+    parts.push({
+      path: partPath(table, parts.length),
+      sha256: hash.digest("hex"),
+      crc32: runningCrc,
+      bytes,
+      rows,
+      firstRow,
+    });
+    hash = createSha256();
+    runningCrc = 0;
+    bytes = 0;
+    firstRow += rows;
+    rows = 0;
+  };
 
   for (;;) {
     const page = fetchPage(offset);
@@ -418,6 +459,8 @@ const measureNdjson = <A extends Schema.Json>(
 
     for (const row of page) {
       const line = utf8Bytes(`${encodeJsonSync(row)}\n`);
+
+      if (rows > 0 && bytes + line.byteLength > PART_BYTES) close();
 
       hash.update(line);
       runningCrc = crc32(line, runningCrc);
@@ -430,27 +473,24 @@ const measureNdjson = <A extends Schema.Json>(
     if (page.length < PAGE_SIZE) break;
   }
 
-  return { path, sha256: hash.digest("hex"), crc32: runningCrc, bytes, rows };
+  close();
+
+  return parts;
 };
 
+/** The rows of one part, read a page at a time. */
 const ndjsonStream = <A extends Schema.Json>(
   fetchPage: (offset: number) => ReadonlyArray<A>,
+  part: MeasuredPart,
 ): ReadableStream<Uint8Array<ArrayBuffer>> => {
-  let offset = 0;
-  let done = false;
+  let offset = part.firstRow;
+  let remaining = part.rows;
 
   return new ReadableStream<Uint8Array<ArrayBuffer>>({
     pull(controller) {
-      if (done) {
-        controller.close();
-
-        return;
-      }
-
-      const page = fetchPage(offset);
+      const page = remaining === 0 ? [] : Arr.take(fetchPage(offset), remaining);
 
       if (page.length === 0) {
-        done = true;
         controller.close();
 
         return;
@@ -463,8 +503,7 @@ const ndjsonStream = <A extends Schema.Json>(
 
       controller.enqueue(utf8Bytes(lines));
       offset += page.length;
-
-      if (page.length < PAGE_SIZE) done = true;
+      remaining -= page.length;
     },
   });
 };
@@ -478,43 +517,6 @@ const decodeUtf8 = (bytes: Uint8Array, label: string): Effect.Effect<string, App
   Effect.try({
     try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
     catch: (cause) => restoreError("invalid_backup", `${label} is not valid UTF-8`, 422, cause),
-  });
-
-const parseNdjson = <S extends Schema.Top & Schema.Decoder<unknown>>(
-  bytes: Uint8Array,
-  path: string,
-  schema: S,
-): Effect.Effect<ReadonlyArray<S["Type"]>, AppError> =>
-  Effect.gen(function* () {
-    const text = yield* decodeUtf8(bytes, path);
-
-    if (text.length === 0) return [];
-
-    const trimmed = Str.endsWith("\n")(text) ? Str.slice(0, -1)(text) : text;
-    const lines = Str.split("\n")(trimmed);
-    const rows: Array<S["Type"]> = [];
-
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index] ?? "";
-
-      if (line.length === 0) continue;
-
-      const parsed = yield* parseJson(line).pipe(
-        Effect.mapError((cause) =>
-          restoreError("invalid_backup", `${path}:${index + 1} is not valid JSON`, 422, cause),
-        ),
-      );
-
-      const decoded = yield* Schema.decodeEffect(schema)(parsed).pipe(
-        Effect.mapError((cause) =>
-          restoreError("invalid_backup", `${path}:${index + 1}: ${cause.message}`, 422, cause),
-        ),
-      );
-
-      rows.push(decoded);
-    }
-
-    return rows;
   });
 
 const ensureRestoreStagingTables = (db: Db): void => {
@@ -531,13 +533,72 @@ const ensureRestoreStagingTables = (db: Db): void => {
       ink_json TEXT NOT NULL,
       PRIMARY KEY (restore_id, prompt_id)
     );
+    CREATE TABLE IF NOT EXISTS restore_staged_rows (
+      restore_id TEXT NOT NULL,
+      tbl TEXT NOT NULL,
+      ord INTEGER NOT NULL,
+      json TEXT NOT NULL,
+      PRIMARY KEY (restore_id, tbl, ord)
+    );
   `);
 };
 
 const cleanupStagingTables = (db: Db, restoreId: string): void => {
   db.run("DELETE FROM restore_staged_blobs WHERE restore_id = ?", restoreId);
   db.run("DELETE FROM restore_staged_ink WHERE restore_id = ?", restoreId);
+  db.run("DELETE FROM restore_staged_rows WHERE restore_id = ?", restoreId);
 };
+
+/** Staged rows read back per query. */
+const STAGED_PAGE = 200;
+
+/** Where each line of an NDJSON part starts and ends, and its number. */
+const ndjsonLines = (bytes: Uint8Array) => {
+  const lines: Array<{ readonly start: number; readonly end: number; readonly line: number }> = [];
+  let start = 0;
+
+  while (start < bytes.byteLength) {
+    const newline = bytes.indexOf(0x0a, start);
+    const end = newline === -1 ? bytes.byteLength : newline;
+
+    lines.push({ start, end, line: lines.length + 1 });
+    start = end + 1;
+  }
+
+  return lines;
+};
+
+/**
+ * Rows a restore staged before the object died with it: no restore runs before the service starts,
+ * so every staged row is left over. Their images are orphans that the blob sweep removes.
+ */
+const dropAbandonedStaging = (db: Db): void => {
+  const tables = db.all<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('restore_staged_blobs', 'restore_staged_ink', 'restore_staged_rows')",
+  );
+
+  Arr.forEach(tables, ({ name }) => db.run(`DELETE FROM ${name}`));
+};
+
+const restoreInProgress = () =>
+  new AppError({
+    status: 409,
+    code: "restore_in_progress",
+    message: "Another restore of this workspace is running; try again when it has finished",
+  });
+
+/** Longest wait for the next part of an upload before the restore gives up. */
+const RESTORE_IDLE = Duration.minutes(2);
+
+const stalled = () =>
+  new AppError({
+    status: 408,
+    code: "restore_stalled",
+    message: "The upload stopped sending data; upload the backup again",
+  });
+
+const restoreInterrupted = (message: string) =>
+  new AppError({ status: 409, code: "restore_interrupted", message });
 
 interface StagedBlobMeta {
   readonly sha256: string;
@@ -626,6 +687,8 @@ export interface BackupSummary {
   readonly counts: BackupCounts;
   readonly blobBytes: number;
   readonly inkBytes: number;
+  /** The archive's metadata files: sessions, documents with every revision's text, notes. */
+  readonly metadataBytes: number;
   readonly estimatedBytes: number;
 }
 
@@ -652,6 +715,12 @@ export class WorkspaceBackup extends Context.Service<
     const db = yield* Database;
     const blobs = yield* Blobs;
 
+    yield* attempt(() => dropAbandonedStaging(db));
+
+    // One restore at a time: two would stage the same blob ids. A restore that ends however it
+    // ends, its client gone included, releases it; one that dies with the object takes it along.
+    const restoring = yield* Semaphore.make(1);
+
     const blobByteSize = (row: RawBlobMeta): number =>
       Option.getOrElse(blobs.storedSize(row.id), () => row.inline_size);
 
@@ -672,6 +741,25 @@ export class WorkspaceBackup extends Context.Service<
           bytes: blobByteSize(row),
           created_at: row.created_at,
         }),
+      );
+
+    /** Every metadata table, in archive order, with the pages it is read in. */
+    const tableSources: ReadonlyArray<{
+      readonly table: TableName;
+      readonly fetch: (offset: number) => ReadonlyArray<Schema.Json>;
+    }> = [
+      { table: "sessions", fetch: (offset) => querySessionPage(db, offset) },
+      { table: "page_bindings", fetch: (offset) => queryPageBindingPage(db, offset) },
+      { table: "documents", fetch: (offset) => queryDocumentPage(db, offset) },
+      { table: "revisions", fetch: (offset) => queryRevisionPage(db, offset) },
+      { table: "renders", fetch: (offset) => queryRenderPage(db, offset) },
+      { table: "prompts", fetch: (offset) => queryPromptPage(db, offset) },
+      { table: "blobs", fetch: queryBlobMetaPage },
+    ];
+
+    const measureTables = () =>
+      Arr.flatMap(tableSources, ({ table, fetch }) =>
+        Arr.map(measureParts(table, fetch), (part) => ({ ...part, table, fetch })),
       );
 
     const isEmpty = attempt(() => isWorkspaceEmpty(db));
@@ -700,13 +788,16 @@ export class WorkspaceBackup extends Context.Service<
         ink: countOf(db, "SELECT count(*) AS n FROM prompts WHERE ink_json IS NOT NULL"),
       };
 
+      const metadataBytes = Arr.reduce(measureTables(), 0, (sum, part) => sum + part.bytes);
+
       return {
         format: BACKUP_FORMAT,
         version: BACKUP_VERSION,
         counts,
         blobBytes,
         inkBytes,
-        estimatedBytes: blobBytes + inkBytes,
+        metadataBytes,
+        estimatedBytes: blobBytes + inkBytes + metadataBytes,
       } satisfies BackupSummary;
     });
 
@@ -714,15 +805,7 @@ export class WorkspaceBackup extends Context.Service<
       const now = yield* Clock.currentTimeMillis;
 
       const metadata = yield* attempt(() => {
-        const tables = [
-          measureNdjson("data/sessions.ndjson", (offset) => querySessionPage(db, offset)),
-          measureNdjson("data/page_bindings.ndjson", (offset) => queryPageBindingPage(db, offset)),
-          measureNdjson("data/documents.ndjson", (offset) => queryDocumentPage(db, offset)),
-          measureNdjson("data/revisions.ndjson", (offset) => queryRevisionPage(db, offset)),
-          measureNdjson("data/renders.ndjson", (offset) => queryRenderPage(db, offset)),
-          measureNdjson("data/prompts.ndjson", (offset) => queryPromptPage(db, offset)),
-          measureNdjson("data/blobs.ndjson", (offset) => queryBlobMetaPage(offset)),
-        ] as const;
+        const tables = measureTables();
 
         const inkIds = db.all<{ id: string }>(
           "SELECT id FROM prompts WHERE ink_json IS NOT NULL ORDER BY created_at, id",
@@ -759,14 +842,21 @@ export class WorkspaceBackup extends Context.Service<
           bytes: blobByteSize(row),
         }));
 
+        const rowsOf = (table: TableName) =>
+          Arr.reduce(
+            Arr.filter(tables, (part) => part.table === table),
+            0,
+            (sum, part) => sum + part.rows,
+          );
+
         const counts: BackupCounts = {
-          sessions: tables[0].rows,
-          pageBindings: tables[1].rows,
-          documents: tables[2].rows,
-          revisions: tables[3].rows,
-          renders: tables[4].rows,
-          prompts: tables[5].rows,
-          blobs: tables[6].rows,
+          sessions: rowsOf("sessions"),
+          pageBindings: rowsOf("page_bindings"),
+          documents: rowsOf("documents"),
+          revisions: rowsOf("revisions"),
+          renders: rowsOf("renders"),
+          prompts: rowsOf("prompts"),
+          blobs: rowsOf("blobs"),
           ink: inkEntries.length,
         };
 
@@ -793,43 +883,11 @@ export class WorkspaceBackup extends Context.Service<
         compress: true,
       });
 
-      const tableStreams: ReadonlyArray<ZipWriteEntry> = [
-        {
-          path: "data/sessions.ndjson",
-          stream: ndjsonStream((offset) => querySessionPage(db, offset)),
-          known: { size: metadata.tables[0].bytes, crc32: metadata.tables[0].crc32 },
-        },
-        {
-          path: "data/page_bindings.ndjson",
-          stream: ndjsonStream((offset) => queryPageBindingPage(db, offset)),
-          known: { size: metadata.tables[1].bytes, crc32: metadata.tables[1].crc32 },
-        },
-        {
-          path: "data/documents.ndjson",
-          stream: ndjsonStream((offset) => queryDocumentPage(db, offset)),
-          known: { size: metadata.tables[2].bytes, crc32: metadata.tables[2].crc32 },
-        },
-        {
-          path: "data/revisions.ndjson",
-          stream: ndjsonStream((offset) => queryRevisionPage(db, offset)),
-          known: { size: metadata.tables[3].bytes, crc32: metadata.tables[3].crc32 },
-        },
-        {
-          path: "data/renders.ndjson",
-          stream: ndjsonStream((offset) => queryRenderPage(db, offset)),
-          known: { size: metadata.tables[4].bytes, crc32: metadata.tables[4].crc32 },
-        },
-        {
-          path: "data/prompts.ndjson",
-          stream: ndjsonStream((offset) => queryPromptPage(db, offset)),
-          known: { size: metadata.tables[5].bytes, crc32: metadata.tables[5].crc32 },
-        },
-        {
-          path: "data/blobs.ndjson",
-          stream: ndjsonStream((offset) => queryBlobMetaPage(offset)),
-          known: { size: metadata.tables[6].bytes, crc32: metadata.tables[6].crc32 },
-        },
-      ];
+      const tableStreams = Arr.map(metadata.tables, (part): ZipWriteEntry => ({
+        path: part.path,
+        stream: ndjsonStream(part.fetch, part),
+        known: { size: part.bytes, crc32: part.crc32 },
+      }));
 
       const inkStream = Stream.fromIterable(metadata.inkEntries).pipe(
         Stream.mapEffect(
@@ -918,7 +976,7 @@ export class WorkspaceBackup extends Context.Service<
       body: ReadableStream<Uint8Array>,
       limits: ZipReadLimits = DEFAULT_RESTORE_LIMITS,
     ) {
-      return yield* Effect.gen(function* () {
+      const restored = Effect.gen(function* () {
         const emptyBefore = yield* isEmpty;
 
         if (!emptyBefore) {
@@ -942,29 +1000,137 @@ export class WorkspaceBackup extends Context.Service<
             string,
             { readonly sha256: string; readonly bytes: number }
           >;
-          readonly sessions: ReadonlyArray<SessionRecord>;
-          readonly pageBindings: ReadonlyArray<PageBindingRecord>;
-          readonly documents: ReadonlyArray<DocumentRecord>;
-          readonly revisions: ReadonlyArray<RevisionRecord>;
-          readonly renders: ReadonlyArray<RenderRecord>;
-          readonly prompts: ReadonlyArray<PromptRecord>;
-          readonly blobRecords: ReadonlyArray<BlobRecord>;
         }>({
           manifest: Option.none(),
           manifestIndex: new Map(),
-          sessions: [],
-          pageBindings: [],
-          documents: [],
-          revisions: [],
-          renders: [],
-          prompts: [],
-          blobRecords: [],
         });
 
         const seenEntries = new Map<string, { readonly sha256: string; readonly bytes: number }>();
         const seenTables = new Set<string>();
         const stagedBlobs = new Map<string, StagedBlobMeta>();
         const stagedInkIds = new Set<string>();
+        const stagedRows = new Map<TableName, number>();
+
+        /**
+         * Validates each row of a metadata part as it arrives and stages it in SQLite: memory holds
+         * one part and one row, however large the workspace. The staged text is the decoded row
+         * encoded again, so SQL reads exactly what was validated.
+         */
+        const stageLines = <S extends Schema.Top & Schema.Decoder<unknown>>(
+          table: TableName,
+          entry: ZipReadEntry,
+          schema: S,
+          check: (row: S["Type"]) => Effect.Effect<void, AppError> = () => Effect.void,
+        ) =>
+          Effect.forEach(
+            ndjsonLines(entry.bytes),
+            ({ start, end, line }) =>
+              Effect.gen(function* () {
+                const text = yield* decodeUtf8(entry.bytes.subarray(start, end), entry.path);
+
+                if (text.length === 0) return;
+
+                const parsed = yield* parseJson(text).pipe(
+                  Effect.mapError((cause) =>
+                    restoreError(
+                      "invalid_backup",
+                      `${entry.path}:${line} is not valid JSON`,
+                      422,
+                      cause,
+                    ),
+                  ),
+                );
+
+                const row = yield* Schema.decodeEffect(schema)(parsed).pipe(
+                  Effect.mapError((cause) =>
+                    restoreError(
+                      "invalid_backup",
+                      `${entry.path}:${line}: ${cause.message}`,
+                      422,
+                      cause,
+                    ),
+                  ),
+                );
+
+                yield* check(row);
+
+                const ord = (stagedRows.get(table) ?? 0) + 1;
+
+                stagedRows.set(table, ord);
+                yield* attempt(() =>
+                  db.run(
+                    "INSERT INTO restore_staged_rows (restore_id, tbl, ord, json) VALUES (?, ?, ?, ?)",
+                    restoreId,
+                    table,
+                    ord,
+                    canonicalJson(row),
+                  ),
+                );
+              }),
+            { concurrency: 1, discard: true },
+          );
+
+        const stageTable = (table: TableName, entry: ZipReadEntry) => {
+          switch (table) {
+            case "sessions":
+              return stageLines(table, entry, SessionRecordSchema);
+            case "page_bindings":
+              return stageLines(table, entry, PageBindingRecordSchema);
+            case "documents":
+              return stageLines(table, entry, DocumentRecordSchema);
+            case "revisions":
+              return stageLines(table, entry, RevisionRecordSchema, validateRevisionSource);
+            case "renders":
+              return stageLines(table, entry, RenderRecordSchema);
+            case "prompts":
+              return stageLines(table, entry, PromptRecordSchema, validatePromptMetaJson);
+            case "blobs":
+              return stageLines(table, entry, BlobRecordSchema);
+          }
+        };
+
+        /** Runs `f` on every staged row of `table`, a page at a time. */
+        const eachStaged = <S extends Schema.Top & Schema.Decoder<unknown>>(
+          table: TableName,
+          schema: S,
+          f: (row: S["Type"]) => Effect.Effect<void, AppError>,
+        ) =>
+          Effect.forEach(
+            Arr.makeBy(Math.ceil((stagedRows.get(table) ?? 0) / STAGED_PAGE), (page) => page),
+            (page) =>
+              Effect.gen(function* () {
+                const rows = yield* attempt(() =>
+                  db.all<{ json: string }>(
+                    `SELECT json FROM restore_staged_rows
+                      WHERE restore_id = ? AND tbl = ? AND ord > ? AND ord <= ? ORDER BY ord`,
+                    restoreId,
+                    table,
+                    page * STAGED_PAGE,
+                    (page + 1) * STAGED_PAGE,
+                  ),
+                );
+
+                yield* Effect.forEach(
+                  rows,
+                  ({ json }) =>
+                    Effect.flatMap(
+                      Effect.mapError(
+                        Schema.decodeEffect(Schema.fromJsonString(schema))(json),
+                        (cause) =>
+                          restoreError(
+                            "invalid_backup",
+                            `Staged ${table} row: ${cause.message}`,
+                            422,
+                            cause,
+                          ),
+                      ),
+                      f,
+                    ),
+                  { concurrency: 1, discard: true },
+                );
+              }),
+            { concurrency: 1, discard: true },
+          );
 
         const handleManifest = (entry: ZipReadEntry) =>
           Effect.gen(function* () {
@@ -1032,6 +1198,14 @@ export class WorkspaceBackup extends Context.Service<
               manifestIndex: index,
             }));
           });
+
+        /**
+         * Stages one image of the archive. The release it registers lives until the restore ends
+         * and keeps its caller's frame: called from here, that frame holds no archive entry, so
+         * each image is freed once written instead of all of them staying alive until commit.
+         */
+        const stageImage = (blobId: string, image: UploadedImage) =>
+          blobs.stageWithId(blobId, image);
 
         const processEntry = (entry: ZipReadEntry) =>
           Effect.gen(function* () {
@@ -1105,7 +1279,7 @@ export class WorkspaceBackup extends Context.Service<
                 return yield* restoreError("invalid_backup", `${entry.path} is not a valid PNG`);
               }
 
-              const staged = yield* blobs.stageWithId(
+              const staged = yield* stageImage(
                 blobId,
                 uploadedImage({ bytes: entry.bytes, ...info.value }),
               );
@@ -1134,89 +1308,36 @@ export class WorkspaceBackup extends Context.Service<
               return;
             }
 
-            seenTables.add(entry.path);
+            const part = DATA_PART.exec(entry.path);
+            const table = Arr.findFirst(TABLES, (name) => name === part?.[1]);
 
-            switch (entry.path) {
-              case "data/sessions.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, SessionRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, sessions: parsed }));
-
-                return;
-              }
-
-              case "data/page_bindings.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, PageBindingRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, pageBindings: parsed }));
-
-                return;
-              }
-
-              case "data/documents.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, DocumentRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, documents: parsed }));
-
-                return;
-              }
-
-              case "data/revisions.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, RevisionRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, revisions: parsed }));
-
-                return;
-              }
-
-              case "data/renders.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, RenderRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, renders: parsed }));
-
-                return;
-              }
-
-              case "data/prompts.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, PromptRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, prompts: parsed }));
-
-                return;
-              }
-
-              case "data/blobs.ndjson": {
-                const parsed = yield* parseNdjson(entry.bytes, entry.path, BlobRecordSchema);
-
-                yield* Ref.update(stateRef, (current) => ({ ...current, blobRecords: parsed }));
-
-                return;
-              }
-
-              default:
-                return yield* restoreError(
-                  "unexpected_archive_entry",
-                  `Unexpected backup entry: ${entry.path}`,
-                );
+            if (part === null || Option.isNone(table)) {
+              return yield* restoreError(
+                "unexpected_archive_entry",
+                `Unexpected backup entry: ${entry.path}`,
+              );
             }
+
+            if (part[2] === undefined) seenTables.add(entry.path);
+
+            yield* stageTable(table.value, entry);
           });
 
+        // A client that stops sending without hanging up would otherwise hold the restore forever.
+        const watched = yield* Stream.fromReadableStream({
+          evaluate: () => body,
+          onError: toAppError,
+        }).pipe(
+          Stream.timeoutOrElse({ duration: RESTORE_IDLE, orElse: () => Stream.fail(stalled()) }),
+          Stream.toReadableStreamEffect(),
+        );
+
         yield* Stream.fromReadableStream({
-          evaluate: () => zipEntriesStream(body, limits),
+          evaluate: () => zipEntriesStream(watched, limits),
           onError: toAppError,
         }).pipe(Stream.runForEach(processEntry));
 
-        const {
-          manifest,
-          manifestIndex,
-          sessions,
-          pageBindings,
-          documents,
-          revisions,
-          renders,
-          prompts,
-          blobRecords,
-        } = yield* Ref.get(stateRef);
+        const { manifest, manifestIndex } = yield* Ref.get(stateRef);
 
         if (Option.isNone(manifest)) {
           return yield* restoreError("missing_manifest", "Backup archive lacks manifest.json");
@@ -1256,15 +1377,16 @@ export class WorkspaceBackup extends Context.Service<
         }
 
         const { counts } = verifiedManifest;
+        const staged = (table: TableName) => stagedRows.get(table) ?? 0;
 
         if (
-          counts.sessions !== sessions.length ||
-          counts.pageBindings !== pageBindings.length ||
-          counts.documents !== documents.length ||
-          counts.revisions !== revisions.length ||
-          counts.renders !== renders.length ||
-          counts.prompts !== prompts.length ||
-          counts.blobs !== blobRecords.length ||
+          counts.sessions !== staged("sessions") ||
+          counts.pageBindings !== staged("page_bindings") ||
+          counts.documents !== staged("documents") ||
+          counts.revisions !== staged("revisions") ||
+          counts.renders !== staged("renders") ||
+          counts.prompts !== staged("prompts") ||
+          counts.blobs !== staged("blobs") ||
           counts.ink !== stagedInkIds.size
         ) {
           return yield* restoreError(
@@ -1275,169 +1397,194 @@ export class WorkspaceBackup extends Context.Service<
 
         const sessionIds = new Set<string>();
 
-        for (const row of sessions) {
-          if (sessionIds.has(row.id)) {
-            return yield* restoreError("invalid_backup", `Duplicate session id ${row.id}`);
-          }
-
-          sessionIds.add(row.id);
-        }
+        yield* eachStaged("sessions", SessionRecordSchema, (row) =>
+          sessionIds.has(row.id)
+            ? Effect.fail(restoreError("invalid_backup", `Duplicate session id ${row.id}`))
+            : Effect.sync(() => sessionIds.add(row.id)),
+        );
 
         const blobIds = new Set<string>();
 
-        if (blobRecords.length !== stagedBlobs.size) {
+        if (staged("blobs") !== stagedBlobs.size) {
           return yield* restoreError("invalid_backup", "Blob metadata does not match blob files");
         }
 
-        for (const row of blobRecords) {
-          if (blobIds.has(row.id)) {
-            return yield* restoreError("invalid_backup", `Duplicate blob id ${row.id}`);
-          }
+        yield* eachStaged("blobs", BlobRecordSchema, (row) =>
+          Effect.gen(function* () {
+            if (blobIds.has(row.id)) {
+              return yield* restoreError("invalid_backup", `Duplicate blob id ${row.id}`);
+            }
 
-          const staged = stagedBlobs.get(row.id);
+            const file = stagedBlobs.get(row.id);
 
-          if (
-            staged === undefined ||
-            staged.sha256 !== row.sha256 ||
-            staged.bytes !== row.bytes ||
-            staged.width !== row.width ||
-            staged.height !== row.height
-          ) {
-            return yield* restoreError(
-              "digest_mismatch",
-              `Blob ${row.id} metadata does not match PNG bytes`,
-            );
-          }
+            if (
+              file === undefined ||
+              file.sha256 !== row.sha256 ||
+              file.bytes !== row.bytes ||
+              file.width !== row.width ||
+              file.height !== row.height
+            ) {
+              return yield* restoreError(
+                "digest_mismatch",
+                `Blob ${row.id} metadata does not match PNG bytes`,
+              );
+            }
 
-          blobIds.add(row.id);
-        }
+            blobIds.add(row.id);
+          }),
+        );
 
-        for (const row of pageBindings) {
-          if (!sessionIds.has(row.session_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `page_binding references unknown session ${row.session_id}`,
-            );
-          }
-        }
+        yield* eachStaged("page_bindings", PageBindingRecordSchema, (row) =>
+          sessionIds.has(row.session_id)
+            ? Effect.void
+            : Effect.fail(
+                restoreError(
+                  "invalid_backup",
+                  `page_binding references unknown session ${row.session_id}`,
+                ),
+              ),
+        );
 
         const documentIds = new Set<string>();
 
-        for (const row of documents) {
-          if (documentIds.has(row.id)) {
-            return yield* restoreError("invalid_backup", `Duplicate document id ${row.id}`);
-          }
+        yield* eachStaged("documents", DocumentRecordSchema, (row) =>
+          Effect.gen(function* () {
+            if (documentIds.has(row.id)) {
+              return yield* restoreError("invalid_backup", `Duplicate document id ${row.id}`);
+            }
 
-          if (!sessionIds.has(row.session_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Document ${row.id} references unknown session ${row.session_id}`,
-            );
-          }
+            if (!sessionIds.has(row.session_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Document ${row.id} references unknown session ${row.session_id}`,
+              );
+            }
 
-          documentIds.add(row.id);
-        }
+            documentIds.add(row.id);
+          }),
+        );
 
         const revisionKeys = new Set<string>();
 
-        for (const row of revisions) {
-          if (!documentIds.has(row.document_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Revision references unknown document ${row.document_id}`,
-            );
-          }
+        yield* eachStaged("revisions", RevisionRecordSchema, (row) =>
+          Effect.gen(function* () {
+            if (!documentIds.has(row.document_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Revision references unknown document ${row.document_id}`,
+              );
+            }
 
-          const key = `${row.document_id}#${row.revision}`;
+            const key = `${row.document_id}#${row.revision}`;
 
-          if (revisionKeys.has(key)) {
-            return yield* restoreError("invalid_backup", `Duplicate revision ${key}`);
-          }
+            if (revisionKeys.has(key)) {
+              return yield* restoreError("invalid_backup", `Duplicate revision ${key}`);
+            }
 
-          yield* validateRevisionSource(row);
-          revisionKeys.add(key);
-        }
+            revisionKeys.add(key);
+          }),
+        );
 
-        for (const row of documents) {
-          if (!revisionKeys.has(`${row.id}#${row.latest_revision}`)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Document ${row.id} latest_revision ${row.latest_revision} is missing`,
-            );
-          }
-        }
+        yield* eachStaged("documents", DocumentRecordSchema, (row) =>
+          revisionKeys.has(`${row.id}#${row.latest_revision}`)
+            ? Effect.void
+            : Effect.fail(
+                restoreError(
+                  "invalid_backup",
+                  `Document ${row.id} latest_revision ${row.latest_revision} is missing`,
+                ),
+              ),
+        );
 
-        for (const row of renders) {
-          if (!revisionKeys.has(`${row.document_id}#${row.revision}`)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Render references unknown revision ${row.document_id}#${row.revision}`,
-            );
-          }
+        yield* eachStaged("renders", RenderRecordSchema, (row) =>
+          Effect.gen(function* () {
+            if (!revisionKeys.has(`${row.document_id}#${row.revision}`)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Render references unknown revision ${row.document_id}#${row.revision}`,
+              );
+            }
 
-          if (!blobIds.has(row.blob_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Render references unknown blob ${row.blob_id}`,
-            );
-          }
-        }
+            if (!blobIds.has(row.blob_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Render references unknown blob ${row.blob_id}`,
+              );
+            }
+          }),
+        );
 
         const promptIds = new Set<string>();
         const expectedInkIds = new Set<string>();
 
-        for (const row of prompts) {
-          if (promptIds.has(row.id)) {
-            return yield* restoreError("invalid_backup", `Duplicate prompt id ${row.id}`);
-          }
+        yield* eachStaged("prompts", PromptRecordSchema, (row) =>
+          Effect.gen(function* () {
+            if (promptIds.has(row.id)) {
+              return yield* restoreError("invalid_backup", `Duplicate prompt id ${row.id}`);
+            }
 
-          if (!sessionIds.has(row.session_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Prompt ${row.id} references unknown session ${row.session_id}`,
-            );
-          }
-
-          if (!blobIds.has(row.image_blob_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Prompt ${row.id} references unknown image blob`,
-            );
-          }
-
-          if (row.page_blob_id !== null && !blobIds.has(row.page_blob_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Prompt ${row.id} references unknown page blob`,
-            );
-          }
-
-          if (row.document_id !== null && !documentIds.has(row.document_id)) {
-            return yield* restoreError(
-              "invalid_backup",
-              `Prompt ${row.id} references unknown document`,
-            );
-          }
-
-          yield* validatePromptMetaJson(row);
-
-          if (row.has_ink) {
-            if (!stagedInkIds.has(row.id)) {
+            if (!sessionIds.has(row.session_id)) {
               return yield* restoreError(
                 "invalid_backup",
-                `Prompt ${row.id} declares ink but ink/${row.id}.json is missing`,
+                `Prompt ${row.id} references unknown session ${row.session_id}`,
               );
             }
 
-            expectedInkIds.add(row.id);
-          }
+            if (!blobIds.has(row.image_blob_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Prompt ${row.id} references unknown image blob`,
+              );
+            }
 
-          promptIds.add(row.id);
-        }
+            if (row.page_blob_id !== null && !blobIds.has(row.page_blob_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Prompt ${row.id} references unknown page blob`,
+              );
+            }
+
+            if (row.document_id !== null && !documentIds.has(row.document_id)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Prompt ${row.id} references unknown document`,
+              );
+            }
+
+            if (row.has_ink) {
+              if (!stagedInkIds.has(row.id)) {
+                return yield* restoreError(
+                  "invalid_backup",
+                  `Prompt ${row.id} declares ink but ink/${row.id}.json is missing`,
+                );
+              }
+
+              expectedInkIds.add(row.id);
+            }
+
+            promptIds.add(row.id);
+          }),
+        );
 
         if (expectedInkIds.size !== stagedInkIds.size) {
           return yield* restoreError("invalid_backup", "Archive contains unreferenced ink files");
         }
+
+        // Rows must never refer to an image that is gone: whatever happened while the upload ran.
+        const elsewhere = Arr.filter(
+          Arr.fromIterable(stagedBlobs),
+          ([, staged]) => !staged.inlineStaged,
+        );
+
+        const gone = yield* blobs.missing(Arr.map(elsewhere, ([id]) => id));
+
+        if (Arr.isReadonlyArrayNonEmpty(gone)) {
+          return yield* restoreInterrupted(
+            `${gone.length} staged image(s) are gone, ${Arr.headNonEmpty(gone)} first; upload the backup again`,
+          );
+        }
+
+        const stagedRowCount = stagedBlobs.size - elsewhere.length + stagedInkIds.size;
 
         yield* attempt(() =>
           db.tx(() => {
@@ -1449,137 +1596,87 @@ export class WorkspaceBackup extends Context.Service<
               });
             }
 
+            const stagedCount = countOf(
+              db,
+              `SELECT (SELECT count(*) FROM restore_staged_blobs WHERE restore_id = ?)
+                    + (SELECT count(*) FROM restore_staged_ink WHERE restore_id = ?) AS n`,
+              restoreId,
+              restoreId,
+            );
+
+            if (stagedCount !== stagedRowCount) {
+              throw restoreInterrupted("The staged upload was cleared; upload the backup again");
+            }
+
             clearUntouchedSample(db);
 
-            const emptyBytes = new Uint8Array(0);
+            const field = (name: string) => `json_extract(r.json, '$.${name}')`;
 
-            for (const row of blobRecords) {
-              const staged = stagedBlobs.get(row.id);
+            const fields = (names: ReadonlyArray<string>) => Arr.join(Arr.map(names, field), ", ");
 
-              if (staged !== undefined && staged.inlineStaged) {
-                db.run(
-                  `INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at)
-                   SELECT ?, ?, ?, ?, ?, s.bytes, ?
-                     FROM restore_staged_blobs s
-                    WHERE s.restore_id = ? AND s.id = ?`,
-                  row.id,
-                  row.mime,
-                  row.sha256,
-                  row.width,
-                  row.height,
-                  row.created_at,
-                  restoreId,
-                  row.id,
-                );
-              } else {
-                db.run(
-                  "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  row.id,
-                  row.mime,
-                  row.sha256,
-                  row.width,
-                  row.height,
-                  emptyBytes,
-                  row.created_at,
-                );
-              }
-            }
+            const fromStaged = (table: TableName) =>
+              `FROM restore_staged_rows r WHERE r.restore_id = ? AND r.tbl = '${table}' ORDER BY r.ord`;
 
-            for (const row of sessions) {
-              db.run(
-                `INSERT INTO sessions (id, project_key, title, thread_id, wake_pending, launch_blocked,
-                   wake_owner, wake_linked, agent_state, agent_state_at, created_by, created_at, updated_at)
-                 VALUES (?, ?, ?, NULL, 0, 0, NULL, 0, NULL, NULL, ?, ?, ?)`,
-                row.id,
-                row.project_key,
-                row.title,
-                row.created_by,
-                row.created_at,
-                row.updated_at,
-              );
-            }
+            // Every value was validated row by row; SQL copies them in archive order.
+            db.run(
+              `INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at)
+               SELECT ${fields(["id", "mime", "sha256", "width", "height"])},
+                      coalesce((SELECT s.bytes FROM restore_staged_blobs s
+                                 WHERE s.restore_id = r.restore_id AND s.id = ${field("id")}), X''),
+                      ${field("created_at")}
+               ${fromStaged("blobs")}`,
+              restoreId,
+            );
 
-            for (const row of pageBindings) {
-              db.run(
-                "INSERT INTO page_bindings (device_id, page_key, session_id, created_at) VALUES (?, ?, ?, ?)",
-                row.device_id,
-                row.page_key,
-                row.session_id,
-                row.created_at,
-              );
-            }
+            db.run(
+              `INSERT INTO sessions (id, project_key, title, thread_id, wake_pending, launch_blocked,
+                 wake_owner, wake_linked, agent_state, agent_state_at, created_by, created_at, updated_at)
+               SELECT ${field("id")}, ${field("project_key")}, ${field("title")}, NULL, 0, 0, NULL, 0,
+                      NULL, NULL, ${fields(["created_by", "created_at", "updated_at"])}
+               ${fromStaged("sessions")}`,
+              restoreId,
+            );
 
-            for (const row of documents) {
-              db.run(
-                "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                row.id,
-                row.session_id,
-                row.title,
-                row.latest_revision,
-                row.created_at,
-                row.updated_at,
-              );
-            }
+            db.run(
+              `INSERT INTO page_bindings (device_id, page_key, session_id, created_at)
+               SELECT ${fields(["device_id", "page_key", "session_id", "created_at"])}
+               ${fromStaged("page_bindings")}`,
+              restoreId,
+            );
 
-            for (const row of revisions) {
-              db.run(
-                `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                row.document_id,
-                row.revision,
-                row.base_revision,
-                row.source_json,
-                row.note,
-                row.resolves_json,
-                row.merged,
-                row.created_at,
-              );
-            }
+            db.run(
+              `INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at)
+               SELECT ${fields(["id", "session_id", "title", "latest_revision", "created_at", "updated_at"])}
+               ${fromStaged("documents")}`,
+              restoreId,
+            );
 
-            for (const row of renders) {
-              db.run(
-                "INSERT INTO renders (document_id, revision, section_id, blob_id) VALUES (?, ?, ?, ?)",
-                row.document_id,
-                row.revision,
-                row.section_id,
-                row.blob_id,
-              );
-            }
+            db.run(
+              `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
+               SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at"])}
+               ${fromStaged("revisions")}`,
+              restoreId,
+            );
 
-            for (const row of prompts) {
-              const inkRow = row.has_ink
-                ? db.get<{ ink_json: string }>(
-                    "SELECT ink_json FROM restore_staged_ink WHERE restore_id = ? AND prompt_id = ?",
-                    restoreId,
-                    row.id,
-                  )
-                : undefined;
+            db.run(
+              `INSERT INTO renders (document_id, revision, section_id, blob_id)
+               SELECT ${fields(["document_id", "revision", "section_id", "blob_id"])}
+               ${fromStaged("renders")}`,
+              restoreId,
+            );
 
-              db.run(
-                `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
-                   meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                row.id,
-                row.device_id,
-                row.client_id,
-                row.request_hash,
-                row.session_id,
-                row.kind,
-                row.document_id,
-                row.revision,
-                row.section_id,
-                row.meta_json,
-                inkRow?.ink_json ?? null,
-                row.image_blob_id,
-                row.page_blob_id,
-                row.status,
-                row.resolved_revision,
-                row.device_created_at,
-                row.created_at,
-                row.seen_at,
-                row.resolved_at,
-              );
-            }
+            db.run(
+              `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
+                 meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at)
+               SELECT ${fields(["id", "device_id", "client_id", "request_hash", "session_id", "kind", "document_id", "revision", "section_id", "meta_json"])},
+                      CASE WHEN ${field("has_ink")} THEN
+                        (SELECT i.ink_json FROM restore_staged_ink i
+                          WHERE i.restore_id = r.restore_id AND i.prompt_id = ${field("id")})
+                      END,
+                      ${fields(["image_blob_id", "page_blob_id", "status", "resolved_revision", "device_created_at", "created_at", "seen_at", "resolved_at"])}
+               ${fromStaged("prompts")}`,
+              restoreId,
+            );
 
             cleanupStagingTables(db, restoreId);
           }),
@@ -1592,6 +1689,10 @@ export class WorkspaceBackup extends Context.Service<
           counts,
         } satisfies RestoreResult;
       }).pipe(Effect.scoped);
+
+      const alone = yield* restoring.withPermitsIfAvailable(1)(restored);
+
+      return yield* Effect.mapError(Effect.fromOption(alone), restoreInProgress);
     });
 
     return { isEmpty, describe, backupStream, restore };

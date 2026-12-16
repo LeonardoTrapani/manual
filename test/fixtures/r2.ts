@@ -10,7 +10,7 @@ interface MemoryObject {
   readonly contentType: string;
 }
 
-type Operation = "put" | "get" | "delete";
+type Operation = "put" | "get" | "head" | "delete";
 
 /**
  * An R2-shaped bucket in memory. `failNext` makes calls of an operation fail before they do
@@ -20,7 +20,7 @@ type Operation = "put" | "get" | "delete";
 export const memoryBucket = () => {
   const objects = new Map<string, MemoryObject>();
   const failures = new Map<Operation, { readonly after: number; readonly times: number }>();
-  const calls = { put: 0, get: 0, delete: 0 };
+  const calls = { put: 0, get: 0, head: 0, delete: 0 };
 
   const answer = <A>(operation: Operation, run: () => A): Promise<A> => {
     const { after, times } = failures.get(operation) ?? { after: 0, times: 0 };
@@ -58,6 +58,7 @@ export const memoryBucket = () => {
               arrayBuffer: () => Promise.resolve(new Uint8Array(found.bytes).buffer),
             };
       }),
+    head: (key) => answer("head", () => (objects.has(key) ? {} : null)),
     delete: (keys) =>
       answer("delete", () => {
         for (const key of keys) objects.delete(key);

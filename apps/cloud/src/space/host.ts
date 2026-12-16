@@ -111,7 +111,9 @@ const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
 
 /**
  * Routes that hold an image, or several, in memory. One runs at a time: each may take tens of
- * megabytes of the isolate's 128. Everything else answers alongside.
+ * megabytes of the isolate's 128. Everything else answers alongside. File links (`/v1/files/`) stay
+ * out: their downloads follow the client's pace and hold about one entry, and their restores one
+ * entry and one at a time, so a slow transfer must not hold this permit or meet its timeout.
  */
 const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page)$|\.png$/u;
 

@@ -219,6 +219,7 @@ export class FileTools extends Context.Service<
         counts: summary.counts,
         blobBytes: summary.blobBytes,
         inkBytes: summary.inkBytes,
+        metadataBytes: summary.metadataBytes,
         estimatedBytes: summary.estimatedBytes,
         restoreUploadLimitBytes: HOSTED_RESTORE_UPLOAD_BYTES,
         exceedsRestoreUploadLimit,

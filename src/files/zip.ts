@@ -208,9 +208,49 @@ export interface StreamZipOptions {
 export const streamZip = (
   entries: ReadableStream<ZipWriteEntry>,
   options: StreamZipOptions = {},
-): ReadableStream<Uint8Array<ArrayBuffer>> =>
-  new ReadableStream<Uint8Array<ArrayBuffer>>({
+): ReadableStream<Uint8Array<ArrayBuffer>> => {
+  // Output is made only as fast as the reader takes it: every pump waits for `demand` before it
+  // reads more, so a slow client never makes the archive pile up in memory. A cancelled download
+  // cancels every reader still open, so nothing more is read from storage.
+  let wake = () => {};
+
+  let stop = () => {};
+
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
     start(controller) {
+      let cancelled = false;
+      const open = new Set<ReadableStreamDefaultReader<unknown>>();
+
+      const demand = (): Promise<void> => {
+        if (cancelled) return Promise.reject(new Error("ZIP download cancelled"));
+
+        if ((controller.desiredSize ?? 0) > 0) return Promise.resolve();
+
+        const { promise, resolve } = Promise.withResolvers<void>();
+
+        wake = () => {
+          wake = () => {};
+
+          resolve();
+        };
+
+        return promise.then(demand);
+      };
+
+      const reading = <A>(reader: ReadableStreamDefaultReader<A>) => {
+        open.add(reader);
+
+        return reader;
+      };
+
+      stop = () => {
+        cancelled = true;
+
+        for (const reader of open) void reader.cancel().catch(() => undefined);
+
+        wake();
+      };
+
       let offset = 0;
       const records: Array<CentralRecord> = [];
       const written: Array<ZipWrittenEntry> = [];
@@ -330,33 +370,36 @@ export const streamZip = (
         };
 
         if (method === METHOD_STORE) {
-          const reader = entry.stream.getReader();
+          const reader = reading(entry.stream.getReader());
 
           const pump = (): Promise<void> =>
-            reader.read().then((next) => {
-              if (next.done) {
-                finishStream();
+            demand()
+              .then(() => reader.read())
+              .then((next) => {
+                if (next.done) {
+                  open.delete(reader);
+                  finishStream();
 
-                return undefined;
-              }
+                  return undefined;
+                }
 
-              const chunk = next.value;
+                const chunk = next.value;
 
-              entryCrc = crc32(chunk, entryCrc);
-              hash.update(chunk);
-              uncompressedSize += chunk.byteLength;
-              compressedSize += chunk.byteLength;
-              emit(chunk);
+                entryCrc = crc32(chunk, entryCrc);
+                hash.update(chunk);
+                uncompressedSize += chunk.byteLength;
+                compressedSize += chunk.byteLength;
+                emit(chunk);
 
-              return pump();
-            });
+                return pump();
+              });
 
           return pump();
         }
 
         const compressor = new CompressionStream("deflate-raw");
         const writer = compressor.writable.getWriter();
-        const reader = entry.stream.getReader();
+        const reader = reading(entry.stream.getReader());
 
         const pumpIn = (): Promise<void> =>
           reader.read().then(
@@ -377,29 +420,37 @@ export const streamZip = (
               }),
           );
 
-        const compReader = compressor.readable.getReader();
+        const compReader = reading(compressor.readable.getReader());
 
         const pumpOut = (): Promise<void> =>
-          compReader.read().then((next) => {
-            if (next.done) return undefined;
+          demand()
+            .then(() => compReader.read())
+            .then((next) => {
+              if (next.done) return undefined;
 
-            compressedSize += next.value.byteLength;
-            emit(next.value);
+              compressedSize += next.value.byteLength;
+              emit(next.value);
 
-            return pumpOut();
-          });
+              return pumpOut();
+            });
 
-        return Promise.all([pumpIn(), pumpOut()]).then(() => finishStream());
+        return Promise.all([pumpIn(), pumpOut()]).then(() => {
+          open.delete(reader);
+          open.delete(compReader);
+          finishStream();
+        });
       };
 
-      const entryReader = entries.getReader();
+      const entryReader = reading(entries.getReader());
 
       const pumpEntries = (): Promise<void> =>
-        entryReader.read().then((next) => {
-          if (next.done) return undefined;
+        demand()
+          .then(() => entryReader.read())
+          .then((next) => {
+            if (next.done) return undefined;
 
-          return writeOne(next.value).then(pumpEntries);
-        });
+            return writeOne(next.value).then(pumpEntries);
+          });
 
       const finalize = (): Promise<void> => {
         const trailing =
@@ -425,9 +476,15 @@ export const streamZip = (
 
       void pumpEntries()
         .then(finalize)
-        .catch((cause) => controller.error(cause));
+        .catch((cause) => {
+          stop();
+          controller.error(cause);
+        });
     },
+    pull: () => wake(),
+    cancel: () => stop(),
   });
+};
 
 // ------------------------------------------------------------------ streaming reader
 

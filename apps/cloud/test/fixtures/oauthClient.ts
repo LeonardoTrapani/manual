@@ -59,7 +59,9 @@ const connected = <A, E, R>(
       (open) => Effect.promise(() => open.close()),
     );
 
-    return { client, signedIn };
+    const accessToken = Option.getOrThrow(box.tokens).access_token;
+
+    return { client, signedIn, accessToken };
   });
 
 /** A new workspace, created from an invite with a new passkey while its first client connects. */
@@ -68,11 +70,11 @@ export const connectNewWorkspace = (url: string, label: string) =>
     const invite = yield* issueInvite(url, label);
     const authenticator = createSoftwareAuthenticator();
 
-    const { client, signedIn } = yield* connected(url, label, (jar, returnTo) =>
+    const { accessToken, client, signedIn } = yield* connected(url, label, (jar, returnTo) =>
       createWorkspaceInBrowser(url, jar, authenticator, invite.code, label, Option.some(returnTo)),
     );
 
-    return { client, authenticator, space: signedIn.spaceId };
+    return { client, authenticator, space: signedIn.spaceId, accessToken };
   });
 
 /** One more client of the workspace `authenticator` holds a passkey for. */

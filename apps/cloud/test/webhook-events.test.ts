@@ -9,6 +9,7 @@ import {
   Layer,
   Match,
   Option,
+  pipe,
   Predicate,
   Queue,
   Ref,
@@ -30,9 +31,11 @@ import {
   pair,
   pairingCode,
   provisioned,
+  request,
   sendNote,
 } from "./fixtures/clients.ts";
 import { run, runningStack, stateDirectory } from "./fixtures/stack.ts";
+import { workerdSpace } from "./fixtures/workerd.ts";
 
 /**
  * Official MCP Events protocol on real workerd against a real local HTTP receiver:
@@ -224,7 +227,51 @@ const verifyWebhook = (secret: string, req: ReceivedRequest) =>
     "webhook-signature": req.headers["webhook-signature"] ?? "",
   });
 
+const WorkerdSecrets = Schema.Struct({ code: Schema.String, token: Schema.String });
+
+const PairedDevice = Schema.Struct({ token: Schema.String });
+
 describe("Official MCP Events on real workerd", () => {
+  it("verifies a callback and delivers a signed event through workerd's own fetch", () =>
+    run(
+      Effect.gen(function* () {
+        const receiver = yield* localReceiver();
+        const url = yield* workerdSpace(ALLOWED_ORIGIN, receiver.url);
+        const provisioning = yield* request(`${url}/provision`, { method: "POST" });
+        const { code, token } = yield* decoded(provisioning, WorkerdSecrets);
+        const device = yield* Effect.flatMap(pair(url, code), (res) => decoded(res, PairedDevice));
+        const secret = secretOf(0x31);
+
+        const subscribed = yield* mcpRpc(url, token, "events/subscribe", {
+          name: "annotation.created",
+          delivery: { mode: "webhook", url: `${ALLOWED_ORIGIN}/default-fetch`, secret },
+        });
+
+        assert.deepEqual(subscribed.error, undefined);
+
+        const challenge = yield* receiver.takeNext();
+
+        assert.equal(challenge.path, "/default-fetch");
+        assert.equal(challenge.headers.host, "hooks.receiver.example");
+        assert.ok(pipe(challenge.body, decodeVerification, Option.isSome));
+        verifyWebhook(secret, challenge);
+
+        const sent = yield* sendNote(url, device.token, {
+          meta: pageNote("workerd-note-1"),
+          image: pngOfSize(64),
+        });
+
+        assert.equal(sent.status, 202);
+
+        const delivery = yield* receiver.takeNext();
+        const event = yield* decodeEvent(delivery.body);
+
+        verifyWebhook(secret, delivery);
+        assert.equal(event.name, "annotation.created");
+        assert.equal(delivery.headers["webhook-id"], event.eventId);
+      }),
+    ));
+
   it("stays off when MANUAL_EVENT_ORIGINS is empty and enforces strict egress on the production stack", () =>
     run(
       Effect.gen(function* () {

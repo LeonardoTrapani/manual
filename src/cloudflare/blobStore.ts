@@ -22,6 +22,8 @@ export interface R2BucketLike {
     },
   ) => Promise<{ readonly key: string } | R2Missing>;
   get: (key: string) => Promise<R2ObjectLike | R2Missing>;
+  /** Whether the object is there, without its body. */
+  head: (key: string) => Promise<object | R2Missing>;
   /** Deletes every key, those already gone included. */
   delete: (keys: Array<string>) => Promise<void>;
 }
@@ -75,6 +77,7 @@ export class BlobStore extends Context.Service<
       object: ObjectBody & { readonly sha256: string },
     ) => Effect.Effect<void, AppError>;
     readonly get: (key: string) => Effect.Effect<Option.Option<ObjectBody>, AppError>;
+    readonly exists: (key: string) => Effect.Effect<boolean, AppError>;
     readonly remove: (keys: ReadonlyArray<string>) => Effect.Effect<void, AppError>;
   }
 >()("manual/cloudflare/blobStore") {
@@ -126,13 +129,20 @@ export class BlobStore extends Context.Service<
 
       const get = Effect.fn("BlobStore.get")((key: string) => Effect.retry(read(key), RETRY));
 
+      const exists = Effect.fn("BlobStore.exists")((key: string) =>
+        Effect.tryPromise({ try: () => bucket.head(key), catch: unavailable }).pipe(
+          Effect.map(Predicate.isNotNull),
+          Effect.retry(RETRY),
+        ),
+      );
+
       const remove = Effect.fn("BlobStore.remove")((keys: ReadonlyArray<string>) =>
         Effect.tryPromise({ try: () => bucket.delete([...keys]), catch: unavailable }).pipe(
           Effect.retry(RETRY),
         ),
       );
 
-      return { put, get, remove };
+      return { put, get, exists, remove };
     });
 
   static readonly layer = (bucket: R2BucketLike) => Layer.effect(this, this.make(bucket));
