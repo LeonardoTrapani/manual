@@ -53,6 +53,16 @@ export const RENDER_LIMITS: RenderLimits = {
   maxImageHeight: 2 * 1872,
 };
 
+/**
+ * One image budget for serif everywhere (local, hosted and PDF export), so a published serif
+ * revision always lays out identically and fits a 128 MB renderer isolate.
+ */
+export const SERIF_LIMITS: RenderLimits = {
+  ...RENDER_LIMITS,
+  maxEmbeddedPixels: 8_000_000,
+  maxEmbeddedBytes: 12 * 1024 * 1024,
+};
+
 /** How a platform draws the layout, where it differs from resvg's native binding. */
 export interface LayoutOptions {
   readonly limits: RenderLimits;
@@ -141,7 +151,9 @@ export const layoutSection = (
   fontFamily: string,
   options: LayoutOptions = INLINE_LAYOUT,
 ): SectionLayout => {
-  if (input.typeface === "serif") return layoutSerifSection(input, options);
+  if (input.typeface === "serif") {
+    return layoutSerifSection(input, { ...options, limits: SERIF_LIMITS });
+  }
 
   const { limits: L, href } = options;
   const inner = PAGE_WIDTH - 2 * MARGIN;

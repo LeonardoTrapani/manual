@@ -379,6 +379,25 @@ export class OAuth extends Context.Service<
         });
       }
 
+      if (form.get("space_id") !== session.value.space) {
+        const csrf = ensureCsrf(request, info);
+
+        return renderConsentPage({
+          csrf: csrf.token,
+          spaceId: session.value.space,
+          workspaceLabel: session.value.info.label,
+          clientId: req.client.clientId,
+          clientName: req.client.clientName,
+          redirectUri: req.redirectUri,
+          redirectHost: req.redirectHost,
+          codeChallenge: req.codeChallenge,
+          scope: req.scope,
+          resource: req.resource,
+          state: req.state,
+          cookies: csrf.setCookies,
+        });
+      }
+
       const issued = yield* spaces.issueAuthCode(session.value.space, {
         sessionSecret: session.value.secret,
         clientId: req.client.clientId,

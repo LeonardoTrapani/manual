@@ -734,8 +734,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   const revisionList = (documentId: string) =>
     db
-      .all<RevisionRow>(
-        "SELECT * FROM revisions WHERE document_id = ? ORDER BY revision",
+      .all<Omit<RevisionRow, "source_json">>(
+        `SELECT document_id, revision, base_revision, note, resolves_json, merged, created_at
+           FROM revisions WHERE document_id = ? ORDER BY revision`,
         documentId,
       )
       .map((r) => ({

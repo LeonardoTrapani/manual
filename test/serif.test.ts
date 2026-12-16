@@ -217,6 +217,44 @@ describe("serif layout", () => {
       assert.ok(Option.getOrThrow(Arr.last(layout.textRuns)).y < layout.height);
     }
   });
+
+  it("uses one deterministic 8 MP embedded image budget on local and hosted", () => {
+    const fullPage = new Resvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872"><rect width="100" height="100" fill="#222"/></svg>',
+    )
+      .render()
+      .asPng();
+
+    const body = `${Str.repeat(4)("![](annotation:ann_full)\n\n")}After`;
+
+    const input = {
+      docTitle: "Test",
+      documentId: "doc_budget",
+      revision: 1,
+      typeface: "serif" as const,
+      section: { id: "one", title: "Photos", body },
+      annotationImage: () => fullPage,
+    };
+
+    const localLayout = layoutSection(input, "ignored");
+
+    const hostedLayout = layoutSection(input, "DejaVu Sans Mono", {
+      limits: {
+        ...RENDER_LIMITS,
+        maxEmbeddedPixels: 8_000_000,
+        maxEmbeddedBytes: 12 * 1024 * 1024,
+      },
+      href: (id) => `https://annotation.invalid/${id}`,
+    });
+
+    assert.equal(localLayout.embeddedImages, 3);
+    assert.equal(localLayout.height, hostedLayout.height);
+    assert.deepEqual(localLayout.textRuns, hostedLayout.textRuns);
+    assert.ok(Arr.some(localLayout.textRuns, (run) => run.text === "After"));
+    assert.ok(
+      Arr.some(localLayout.textRuns, (run) => run.text === "[image omitted: too large to embed]"),
+    );
+  });
 });
 
 const wordsOf = (run: TextRun) =>

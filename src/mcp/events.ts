@@ -409,7 +409,7 @@ const replayMatchingEvents = (
     }),
   );
 
-  // Failed deliveries are sent again, delivered ones never; any a cap refused makes it incomplete.
+  // Retryable failed deliveries are sent again; delivered and terminal-failure ones are kept as-is.
   const outcomes = Arr.map(matching, (row) =>
     requeueDelivery(
       db,

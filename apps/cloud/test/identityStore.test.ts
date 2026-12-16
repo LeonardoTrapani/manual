@@ -17,7 +17,9 @@ import {
   finalizeRecoveryPasskey,
   findPasskeyByCredentialId,
   issueOAuthCode,
+  readSessionInfo,
   recordPasskeySignIn,
+  revokeGrantBySession,
   startRecoveryChallenge,
   storeInitialIdentity,
   type TokenExchangeOutcome,
@@ -206,6 +208,58 @@ describe("Identity storage", () => {
       assert.ok(findPasskeyByCredentialId(db, "two").pipe(Option.isNone));
       assert.equal(count(db, "browser_sessions"), 1);
       assert.equal(key?.key_hash, sha256(owner.recoveryKey));
+    }));
+
+  it("does not count expired OAuth grants as connected clients in workspace info or recovery", () =>
+    withDatabase((db) => {
+      const owner = storeInitialIdentity(db, START, passkey("one"));
+      const code = approve(db, START, owner.session);
+
+      tokensOf(redeem(db, START, code));
+
+      // After access token expiry (2h) the refresh token is still live, so the grant stays connected.
+      const row = Option.getOrThrow(findPasskeyByCredentialId(db, "one"));
+      const twoHours = START + 2 * 60 * MINUTE;
+      const midSession = recordPasskeySignIn(db, twoHours, row.rowId, 1);
+      const midInfo = Option.getOrThrow(readSessionInfo(db, twoHours, midSession.session, "Test"));
+
+      assert.equal(midInfo.grants.length, 1);
+      assert.equal(startRecoveryChallenge(db, twoHours, owner.recoveryKey).activeGrants, 1);
+
+      // After 31 days without refresh both tokens have expired: not connected before or after sign-in.
+      const expiredAt = START + 31 * DAY;
+
+      assert.equal(startRecoveryChallenge(db, expiredAt, owner.recoveryKey).activeGrants, 0);
+
+      const laterSession = recordPasskeySignIn(db, expiredAt, row.rowId, 2);
+
+      const laterInfo = Option.getOrThrow(
+        readSessionInfo(db, expiredAt, laterSession.session, "Test"),
+      );
+
+      assert.equal(laterInfo.grants.length, 0);
+      assert.equal(startRecoveryChallenge(db, expiredAt, owner.recoveryKey).activeGrants, 0);
+      assert.equal(count(db, "oauth_grants"), 0);
+
+      // A live grant issued afterward is counted and can still be revoked from the workspace session.
+      const freshCode = approve(db, expiredAt, laterSession.session);
+
+      tokensOf(redeem(db, expiredAt, freshCode));
+
+      const freshInfo = Option.getOrThrow(
+        readSessionInfo(db, expiredAt, laterSession.session, "Test"),
+      );
+
+      assert.equal(freshInfo.grants.length, 1);
+      const grantId = freshInfo.grants[0]?.id ?? "";
+
+      assert.equal(revokeGrantBySession(db, expiredAt, laterSession.session, grantId), true);
+      assert.equal(
+        Option.getOrThrow(readSessionInfo(db, expiredAt, laterSession.session, "Test")).grants
+          .length,
+        0,
+      );
+      assert.equal(startRecoveryChallenge(db, expiredAt, owner.recoveryKey).activeGrants, 0);
     }));
 });
 

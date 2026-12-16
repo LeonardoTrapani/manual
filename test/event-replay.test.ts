@@ -4,7 +4,7 @@ import { Effect, Option, Order, Predicate, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import * as Str from "effect/String";
-import { Database } from "../src/core/db.ts";
+import { Database, type SqlNull } from "../src/core/db.ts";
 import { jsonText } from "../src/core/json.ts";
 import type { WebhookFetch } from "../src/mcp/eventEgress.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
@@ -47,9 +47,9 @@ const decodeVerification = Schema.decodeOption(Schema.fromJsonString(Verificatio
 
 const decodeDelivered = Schema.decodeOption(Schema.fromJsonString(Delivered));
 
-/** A receiver that answers challenges always and events only while it is up. */
+/** A receiver that answers challenges always and events with `status` when not up. */
 const receiver = () => {
-  const state = { up: true, received: Array.of<string>() };
+  const state = { up: true, failStatus: 503, deliveries: 0, received: Array.of<string>() };
 
   const answer = (status: number, body: string) =>
     new Response(body, { status, headers: { "content-type": "application/json" } });
@@ -64,7 +64,9 @@ const receiver = () => {
       );
     }
 
-    if (!state.up) return Promise.resolve(answer(503, "{}"));
+    state.deliveries += 1;
+
+    if (!state.up) return Promise.resolve(answer(state.failStatus, "{}"));
 
     Option.map(decodeDelivered(body), ({ data }) => state.received.push(data.annotationId));
 
@@ -249,6 +251,55 @@ describe("event replay after an outage", () => {
         const ids = yield* promptIds;
 
         assert.deepEqual(sorted(state.received), ids);
+      }),
+      host,
+    );
+  });
+
+  it("never replays an event whose delivery received a terminal 413", () => {
+    const { state, fetchImpl } = receiver();
+    const host = workerHost(options(fetchImpl));
+
+    return inWorker(
+      Effect.gen(function* () {
+        const { agent, device } = yield* credentials;
+        const first = yield* subscribe(agent);
+
+        state.up = false;
+        state.failStatus = 413;
+        yield* notes(device, "too-large", 1);
+        yield* drain;
+
+        assert.equal(state.deliveries, 1, "413 is not retried");
+
+        state.failStatus = 503;
+        yield* notes(device, "transient", 1);
+        yield* drain;
+
+        const deliveriesBeforeReplay = state.deliveries;
+
+        state.up = true;
+        const replayed = yield* subscribe(agent, first.cursor);
+
+        assert.equal(replayed.truncated, false);
+        yield* drain;
+
+        const db = yield* Database;
+
+        const rows = db.all<{
+          readonly state: string;
+          readonly last_status: number | SqlNull;
+          readonly last_error: string | SqlNull;
+        }>("SELECT state, last_status, last_error FROM event_deliveries ORDER BY event_seq ASC");
+
+        assert.equal(state.deliveries, deliveriesBeforeReplay + 1, "only the 503 event replayed");
+        assert.equal(state.received.length, 1, "only the transient event was delivered on replay");
+        assert.deepEqual(rows[0], {
+          state: "failed",
+          last_status: 413,
+          last_error: "payload_too_large",
+        });
+        assert.equal(rows[1]?.state, "delivered");
       }),
       host,
     );

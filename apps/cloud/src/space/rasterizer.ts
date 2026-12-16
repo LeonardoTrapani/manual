@@ -19,6 +19,11 @@ const unavailable = (cause: unknown) =>
     cause,
   });
 
+const layoutOf = (
+  input: SectionRenderInput,
+  href: (annotationId: string, png: Uint8Array) => string,
+) => layoutSection(input, FONT_FAMILY, { limits: CLOUD_LIMITS, href });
+
 /** The job that draws a section: its layout, and the images the layout kept. */
 const jobOf = (input: SectionRenderInput): RenderJob => {
   const used = new Map<string, Uint8Array>();
@@ -29,7 +34,7 @@ const jobOf = (input: SectionRenderInput): RenderJob => {
     return hrefOf(annotationId);
   };
 
-  const { band, height, width } = layoutSection(input, FONT_FAMILY, { limits: CLOUD_LIMITS, href });
+  const { band, height, width } = layoutOf(input, href);
 
   const bands = Arr.makeBy(Math.ceil(height / BAND_ROWS), (index) => {
     const top = index * BAND_ROWS;
@@ -52,4 +57,5 @@ export const remoteRasterizerLayer = (render: (job: RenderJob) => Promise<Uint8A
     sectionPng: Effect.fn("Rasterizer.sectionPng")((input: SectionRenderInput) =>
       Effect.tryPromise({ try: () => render(jobOf(input)), catch: unavailable }),
     ),
+    sectionLayout: (input: SectionRenderInput) => layoutOf(input, hrefOf),
   });

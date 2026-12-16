@@ -1737,6 +1737,101 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
       }),
     ));
 
+  it("refuses approving a stale consent form after the session switched to another workspace", () =>
+    runManual(
+      Effect.gen(function* () {
+        const { url } = stack;
+        const inviteA = yield* issueInvite(url, "Consent Alpha");
+        const inviteB = yield* issueInvite(url, "Consent Beta");
+        const authA = createSoftwareAuthenticator();
+        const authB = createSoftwareAuthenticator();
+        const jar = yield* openBrowserJar;
+
+        const wsA = yield* createWorkspaceInBrowser(url, jar, authA, inviteA.code, "Consent Alpha");
+        const wsB = yield* createWorkspaceInBrowser(url, jar, authB, inviteB.code, "Consent Beta");
+
+        // Switch jar back to Alpha so tab 1 opens consent showing Alpha.
+        yield* signInInBrowser(url, jar, authA);
+
+        const redirectUri = "http://127.0.0.1:44012/cb";
+        const client = yield* registerClientDirect(url, [redirectUri], "Two Tab Client");
+        const pkce = makePkce();
+        const authUrl = new URL(`${url}/authorize`);
+
+        authUrl.searchParams.set("response_type", "code");
+        authUrl.searchParams.set("client_id", client.client_id);
+        authUrl.searchParams.set("redirect_uri", redirectUri);
+        authUrl.searchParams.set("code_challenge", pkce.challenge);
+        authUrl.searchParams.set("code_challenge_method", "S256");
+        authUrl.searchParams.set("resource", `${url}/mcp`);
+        authUrl.searchParams.set("state", "two-tab-state");
+
+        // Tab 1 renders consent for Alpha.
+        const consentAlpha = yield* jar.send(authUrl.toString());
+
+        assert.equal(consentAlpha.status, 200);
+        assert.match(
+          consentAlpha.text,
+          new RegExp(`id="consent-workspace"[^>]*>Consent Alpha \\(${wsA.spaceId}\\)`, "u"),
+        );
+
+        const staleForm = new URLSearchParams({
+          csrf: extractInput(consentAlpha.text, "csrf"),
+          space_id: extractInput(consentAlpha.text, "space_id"),
+          response_type: "code",
+          client_id: extractInput(consentAlpha.text, "client_id"),
+          redirect_uri: extractInput(consentAlpha.text, "redirect_uri"),
+          code_challenge: extractInput(consentAlpha.text, "code_challenge"),
+          code_challenge_method: "S256",
+          scope: extractInput(consentAlpha.text, "scope"),
+          resource: extractInput(consentAlpha.text, "resource"),
+          state: extractInput(consentAlpha.text, "state"),
+          decision: "approve",
+        });
+
+        // Tab 2 switches the browser's active session cookie to Beta.
+        const switched = yield* signInInBrowser(url, jar, authB);
+
+        assert.equal(switched.status, 302);
+
+        // Tab 1 submits its stale Alpha consent form: must NOT issue a Beta code; re-renders Beta consent.
+        const staleApproval = yield* postForm(jar, url, "/authorize", staleForm);
+
+        assert.equal(staleApproval.status, 200);
+        assert.equal(staleApproval.headers.get("location"), null);
+        assert.match(
+          staleApproval.text,
+          new RegExp(`id="consent-workspace"[^>]*>Consent Beta \\(${wsB.spaceId}\\)`, "u"),
+        );
+        assert.equal(extractInput(staleApproval.text, "space_id"), wsB.spaceId);
+
+        // Approving the refreshed consent form for Beta succeeds and issues a Beta code.
+        const refreshedForm = new URLSearchParams({
+          csrf: extractInput(staleApproval.text, "csrf"),
+          space_id: extractInput(staleApproval.text, "space_id"),
+          response_type: "code",
+          client_id: extractInput(staleApproval.text, "client_id"),
+          redirect_uri: extractInput(staleApproval.text, "redirect_uri"),
+          code_challenge: extractInput(staleApproval.text, "code_challenge"),
+          code_challenge_method: "S256",
+          scope: extractInput(staleApproval.text, "scope"),
+          resource: extractInput(staleApproval.text, "resource"),
+          state: extractInput(staleApproval.text, "state"),
+          decision: "approve",
+        });
+
+        const approvedBeta = yield* postForm(jar, url, "/authorize", refreshedForm);
+
+        assert.equal(approvedBeta.status, 302);
+        const location = approvedBeta.headers.get("location");
+
+        assert.ok(location !== null);
+        const code = new URL(location).searchParams.get("code") ?? "";
+
+        assert.ok(Str.endsWith(`.${wsB.spaceId}`)(code), `expected Beta code, got ${code}`);
+      }),
+    ));
+
   it("refuses tampered or external returnTo on sign-out, sign-in, invite creation, and recovery", () =>
     runManual(
       Effect.gen(function* () {

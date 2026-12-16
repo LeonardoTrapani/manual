@@ -26,7 +26,6 @@ import { jsonText, parseJson } from "../core/json.ts";
 import { Repository } from "../core/store.ts";
 import { pngInfo, type PngInfo } from "../render/png.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
-import { layoutSection } from "../render/render.ts";
 import { utf8Bytes } from "./bytes.ts";
 import { streamPdf, type PdfOverlay, type PdfPageSpec } from "./pdf.ts";
 import { pngContainsBaseContent } from "./pngCodec.ts";
@@ -53,15 +52,21 @@ interface ExportPromptRow {
   readonly resolved_at: number | SqlNull;
 }
 
-interface StoredRevisionRow {
-  readonly document_id: string;
-  readonly revision: number;
-  readonly base_revision: number | SqlNull;
-  readonly source_json: string;
-  readonly note: string | SqlNull;
-  readonly resolves_json: string;
-  readonly merged: number;
+interface PdfPromptRow {
+  readonly id: string;
+  readonly kind: "page" | "lasso";
+  readonly section_id: string | SqlNull;
+  readonly meta_json: string;
+  readonly image_blob_id: string;
+  readonly page_blob_id: string | SqlNull;
+  readonly status: string;
   readonly created_at: number;
+}
+
+interface PromptSizeRow {
+  readonly image_blob_id: string;
+  readonly page_blob_id: string | SqlNull;
+  readonly ink_bytes: number;
 }
 
 const StoredPromptMeta = Schema.Struct({
@@ -145,7 +150,7 @@ const safeFileSlug = (title: string): string => {
 };
 
 const captionLinesForNote = (
-  note: ExportPromptRow,
+  note: Pick<PdfPromptRow, "id" | "kind" | "status" | "created_at">,
   meta: Option.Option<ParsedPromptMeta>,
   revision: number,
   sectionLabel: string,
@@ -197,23 +202,67 @@ const isFullPageAlignedToSection = (
   );
 
 const revisionPrompts = (db: Db, documentId: string, revision: number) =>
-  db.all<ExportPromptRow>(
-    "SELECT * FROM prompts WHERE document_id = ? AND revision = ? ORDER BY created_at, rowid",
+  db.all<PdfPromptRow>(
+    `SELECT id, kind, section_id, meta_json, image_blob_id, page_blob_id, status, created_at
+       FROM prompts WHERE document_id = ? AND revision = ? ORDER BY created_at, rowid`,
     documentId,
     revision,
   );
 
-const documentPrompts = (db: Db, documentId: string, revisions: ReadonlyArray<number>) => {
-  const rows = db.all<ExportPromptRow>(
-    "SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at, rowid",
-    documentId,
+const revisionNumbersOf = (db: Db, documentId: string, onlyRevision?: number) =>
+  Arr.map(
+    onlyRevision !== undefined
+      ? db.all<{ readonly revision: number }>(
+          "SELECT revision FROM revisions WHERE document_id = ? AND revision = ?",
+          documentId,
+          onlyRevision,
+        )
+      : db.all<{ readonly revision: number }>(
+          "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
+          documentId,
+        ),
+    (row) => row.revision,
   );
 
-  if (revisions.length === 0) return rows;
-  const allowed = new Set(revisions);
+const documentPromptIds = (db: Db, documentId: string, onlyRevision?: number) =>
+  Arr.map(
+    onlyRevision !== undefined
+      ? db.all<{ readonly id: string }>(
+          "SELECT id FROM prompts WHERE document_id = ? AND (revision IS NULL OR revision = ?) ORDER BY created_at, rowid",
+          documentId,
+          onlyRevision,
+        )
+      : db.all<{ readonly id: string }>(
+          "SELECT id FROM prompts WHERE document_id = ? ORDER BY created_at, rowid",
+          documentId,
+        ),
+    (row) => row.id,
+  );
 
-  return Arr.filter(rows, (row) => row.revision === null || allowed.has(row.revision));
-};
+const revisionPromptSizes = (db: Db, documentId: string, revision: number) =>
+  db.all<PromptSizeRow>(
+    `SELECT image_blob_id, page_blob_id,
+            CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
+       FROM prompts WHERE document_id = ? AND revision = ?`,
+    documentId,
+    revision,
+  );
+
+const documentPromptSizes = (db: Db, documentId: string, onlyRevision?: number) =>
+  onlyRevision !== undefined
+    ? db.all<PromptSizeRow>(
+        `SELECT image_blob_id, page_blob_id,
+                CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
+           FROM prompts WHERE document_id = ? AND (revision IS NULL OR revision = ?)`,
+        documentId,
+        onlyRevision,
+      )
+    : db.all<PromptSizeRow>(
+        `SELECT image_blob_id, page_blob_id,
+                CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
+           FROM prompts WHERE document_id = ?`,
+        documentId,
+      );
 
 export type PdfVariant = "clean" | "annotated";
 
@@ -340,10 +389,14 @@ export class DocumentExporter extends Context.Service<
         const lookupImage = (id: string) =>
           Option.fromUndefinedOr(embedded.get(id)).pipe(Option.flatten, Option.getOrNull);
 
-        const layout = layoutSection(
-          { docTitle, documentId, revision, typeface, section, annotationImage: lookupImage },
-          "monospace",
-        );
+        const layout = rasterizer.sectionLayout({
+          docTitle,
+          documentId,
+          revision,
+          typeface,
+          section,
+          annotationImage: lookupImage,
+        });
 
         const cachedRow = yield* attempt(() =>
           Option.fromUndefinedOr(store.getRender(documentId, revision, section.id)),
@@ -371,88 +424,138 @@ export class DocumentExporter extends Context.Service<
         return { png: rendered, textRuns: layout.textRuns };
       });
 
-    const sectionAnnotatedPages = (params: {
+    const blobDimensions = (blobId: string): Option.Option<PngInfo> => {
+      const row = db.get<{ readonly width: number | SqlNull; readonly height: number | SqlNull }>(
+        "SELECT width, height FROM blobs WHERE id = ?",
+        blobId,
+      );
+
+      if (row === undefined || row.width === null || row.height === null) return Option.none();
+
+      return Option.some({ width: row.width, height: row.height });
+    };
+
+    const sectionAnnotatedPagesStream = (params: {
       readonly documentId: string;
       readonly revision: number;
       readonly docTitle: string;
       readonly typeface: Typeface;
       readonly sessionId: string;
       readonly section: Section;
-      readonly notes: ReadonlyArray<ExportPromptRow>;
-    }): Effect.Effect<ReadonlyArray<PdfPageSpec>, AppError> =>
-      Effect.gen(function* () {
-        const { notes, revision, section } = params;
-        const base = yield* sectionPngAndText(params);
+      readonly notes: ReadonlyArray<PdfPromptRow>;
+    }): Stream.Stream<PdfPageSpec, AppError> =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const { notes, revision, section } = params;
+          const base = yield* sectionPngAndText(params);
 
-        if (notes.length === 0) {
-          return [{ kind: "image", png: base.png, textRuns: base.textRuns }];
-        }
-
-        const sectionInfo = Option.getOrElse(pngInfo(base.png), () => ({
-          width: 1404,
-          height: 1872,
-        }));
-
-        const fullPageNotes: Array<ExportPromptRow> = [];
-        const overlays: Array<PdfOverlay> = [];
-
-        const appendedLassos: Array<{
-          readonly note: ExportPromptRow;
-          readonly meta: Option.Option<ParsedPromptMeta>;
-          readonly png: Uint8Array;
-        }> = [];
-
-        for (const note of notes) {
-          if (note.kind === "page" || note.page_blob_id !== null) {
-            fullPageNotes.push(note);
-            continue;
-          }
-
-          const lassoPng = yield* loadBlobRequired(note.image_blob_id);
-          const lassoInfo = pngInfo(lassoPng);
-          const parsedMeta = decodePromptMeta(note.meta_json);
-
-          if (
-            Option.isSome(parsedMeta) &&
-            Option.isSome(lassoInfo) &&
-            parsedMeta.value.rect !== null &&
-            canOverlayLasso(parsedMeta.value, lassoInfo.value, sectionInfo)
-          ) {
-            const { rect } = parsedMeta.value;
-
-            overlays.push({
-              png: lassoPng,
-              x: rect.x,
-              y: rect.y,
-              width: rect.width,
-              height: rect.height,
+          if (notes.length === 0) {
+            return Stream.succeed<PdfPageSpec>({
+              kind: "image",
+              png: base.png,
+              textRuns: base.textRuns,
             });
-          } else {
-            appendedLassos.push({ note, meta: parsedMeta, png: lassoPng });
           }
-        }
 
-        const pages: Array<PdfPageSpec> = [];
+          const sectionInfo = Option.getOrElse(pngInfo(base.png), () => ({
+            width: 1404,
+            height: 1872,
+          }));
 
-        const inlineFullPages: Array<PdfPageSpec> = [];
+          interface FullPageCandidate {
+            readonly note: PdfPromptRow;
+            readonly blobId: string;
+            readonly meta: Option.Option<ParsedPromptMeta>;
+            readonly aligned: boolean | "unknown";
+          }
 
-        const supplementalFullPages: Array<PdfPageSpec> = [];
+          const fullCandidates: Array<FullPageCandidate> = [];
+          const overlays: Array<PdfOverlay> = [];
 
-        for (const note of fullPageNotes) {
-          const blobId =
-            note.kind === "page" ? note.image_blob_id : (note.page_blob_id ?? note.image_blob_id);
+          const appendedLassos: Array<{
+            readonly note: PdfPromptRow;
+            readonly meta: Option.Option<ParsedPromptMeta>;
+          }> = [];
 
-          const fullPng = yield* loadBlobRequired(blobId);
-          const fullInfo = pngInfo(fullPng);
-          const parsedMeta = decodePromptMeta(note.meta_json);
+          for (const note of notes) {
+            const parsedMeta = decodePromptMeta(note.meta_json);
 
-          const aligned =
-            Option.isSome(fullInfo) &&
-            isFullPageAlignedToSection(parsedMeta, fullInfo.value, sectionInfo);
+            if (note.kind === "page" || note.page_blob_id !== null) {
+              const blobId =
+                note.kind === "page"
+                  ? note.image_blob_id
+                  : (note.page_blob_id ?? note.image_blob_id);
 
-          const containsBase = aligned
-            ? yield* Effect.tryPromise({
-                try: () => pngContainsBaseContent(base.png, fullPng),
+              const dims = yield* attempt(() => blobDimensions(blobId));
+
+              const aligned: boolean | "unknown" = Option.match(dims, {
+                onNone: () => "unknown",
+                onSome: (info) => isFullPageAlignedToSection(parsedMeta, info, sectionInfo),
+              });
+
+              fullCandidates.push({ note, blobId, meta: parsedMeta, aligned });
+              continue;
+            }
+
+            if (Option.isSome(parsedMeta) && parsedMeta.value.rect !== null) {
+              const dims = yield* attempt(() => blobDimensions(note.image_blob_id));
+
+              if (Option.isSome(dims)) {
+                if (canOverlayLasso(parsedMeta.value, dims.value, sectionInfo)) {
+                  const lassoPng = yield* loadBlobRequired(note.image_blob_id);
+                  const { rect } = parsedMeta.value;
+
+                  overlays.push({
+                    png: lassoPng,
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                  });
+                } else {
+                  appendedLassos.push({ note, meta: parsedMeta });
+                }
+              } else {
+                const lassoPng = yield* loadBlobRequired(note.image_blob_id);
+                const lassoInfo = pngInfo(lassoPng);
+
+                if (
+                  Option.isSome(lassoInfo) &&
+                  canOverlayLasso(parsedMeta.value, lassoInfo.value, sectionInfo)
+                ) {
+                  const { rect } = parsedMeta.value;
+
+                  overlays.push({
+                    png: lassoPng,
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                  });
+                } else {
+                  appendedLassos.push({ note, meta: parsedMeta });
+                }
+              }
+            } else {
+              appendedLassos.push({ note, meta: parsedMeta });
+            }
+          }
+
+          const checkContainsBase = (basePng: Uint8Array, candidate: FullPageCandidate) =>
+            Effect.gen(function* () {
+              const fullPng = yield* loadBlobRequired(candidate.blobId);
+
+              const aligned =
+                candidate.aligned === "unknown"
+                  ? Option.exists(pngInfo(fullPng), (info) =>
+                      isFullPageAlignedToSection(candidate.meta, info, sectionInfo),
+                    )
+                  : candidate.aligned;
+
+              if (!aligned) return Option.none<Uint8Array>();
+
+              const contains = yield* Effect.tryPromise({
+                try: () => pngContainsBaseContent(basePng, fullPng),
                 catch: (cause) =>
                   new AppError({
                     status: 500,
@@ -460,86 +563,282 @@ export class DocumentExporter extends Context.Service<
                     message: "Unable to verify captured page content",
                     cause,
                   }),
-              }).pipe(Effect.orElseSucceed(() => false))
-            : false;
+              }).pipe(Effect.orElseSucceed(() => false));
 
-          if (containsBase) {
-            inlineFullPages.push({
-              kind: "image",
-              png: fullPng,
-              textRuns: base.textRuns,
+              return contains ? Option.some(fullPng) : Option.none<Uint8Array>();
             });
-          } else {
-            supplementalFullPages.push({
-              kind: "captioned",
-              png: fullPng,
-              heading: `Page note on ${section.title || section.id}`,
-              lines: captionLinesForNote(note, parsedMeta, revision, `section ${section.id}`),
-            });
-          }
-        }
 
-        if (overlays.length > 0 || inlineFullPages.length === 0) {
-          pages.push({
-            kind: "image",
-            png: base.png,
-            textRuns: base.textRuns,
-            overlays,
-          });
-        }
+          const hasPossiblyAligned = Arr.some(fullCandidates, (c) => c.aligned !== false);
 
-        for (const page of inlineFullPages) pages.push(page);
-
-        for (const page of supplementalFullPages) pages.push(page);
-
-        for (const appended of appendedLassos) {
-          pages.push({
-            kind: "captioned",
-            png: appended.png,
-            heading: `Lasso note on ${section.title || section.id}`,
-            lines: captionLinesForNote(
-              appended.note,
-              appended.meta,
-              revision,
-              `section ${section.id}`,
+          const initialSupplemental = new Set<number>(
+            Arr.filterMap(
+              Arr.map(fullCandidates, (candidate, index) => [index, candidate] as const),
+              ([index, candidate]) =>
+                candidate.aligned === false ? Result.succeed(index) : Result.failVoid,
             ),
-          });
+          );
+
+          interface PageStreamState {
+            readonly phase: "first" | "inline" | "supplemental" | "lassos" | "done";
+            readonly basePng: Option.Option<Uint8Array>;
+            readonly overlays: ReadonlyArray<PdfOverlay>;
+            readonly scanIndex: number;
+            readonly suppIndex: number;
+            readonly lassoIndex: number;
+            readonly supplemental: ReadonlySet<number>;
+          }
+
+          const scanInline = (
+            basePng: Uint8Array,
+            startIndex: number,
+            supplemental: ReadonlySet<number>,
+          ): Effect.Effect<
+            {
+              readonly page: Option.Option<PdfPageSpec>;
+              readonly nextIndex: number;
+              readonly supplemental: ReadonlySet<number>;
+            },
+            AppError
+          > =>
+            Effect.gen(function* () {
+              const nextSupplemental = new Set(supplemental);
+
+              const indices =
+                startIndex < fullCandidates.length
+                  ? Arr.range(startIndex, fullCandidates.length - 1)
+                  : [];
+
+              for (const idx of indices) {
+                const candidate = fullCandidates[idx];
+
+                if (candidate === undefined || candidate.aligned === false) continue;
+
+                const matched = yield* checkContainsBase(basePng, candidate);
+
+                if (Option.isSome(matched)) {
+                  return {
+                    page: Option.some<PdfPageSpec>({
+                      kind: "image",
+                      png: matched.value,
+                      textRuns: base.textRuns,
+                    }),
+                    nextIndex: idx + 1,
+                    supplemental: nextSupplemental,
+                  };
+                }
+
+                nextSupplemental.add(idx);
+              }
+
+              return {
+                page: Option.none(),
+                nextIndex: fullCandidates.length,
+                supplemental: nextSupplemental,
+              };
+            });
+
+          const step = (
+            state: PageStreamState,
+          ): Effect.Effect<
+            readonly [ReadonlyArray<PdfPageSpec>, Option.Option<PageStreamState>],
+            AppError
+          > =>
+            Effect.gen(function* () {
+              if (state.phase === "first") {
+                if (state.overlays.length > 0 || !hasPossiblyAligned) {
+                  if (Option.isSome(state.basePng)) {
+                    return [
+                      [
+                        {
+                          kind: "image",
+                          png: state.basePng.value,
+                          textRuns: base.textRuns,
+                          overlays: state.overlays,
+                        },
+                      ],
+                      Option.some({
+                        ...state,
+                        phase: hasPossiblyAligned ? "inline" : "supplemental",
+                        basePng: hasPossiblyAligned ? state.basePng : Option.none(),
+                        overlays: [],
+                      }),
+                    ] as const;
+                  }
+                } else if (Option.isSome(state.basePng)) {
+                  const found = yield* scanInline(
+                    state.basePng.value,
+                    state.scanIndex,
+                    state.supplemental,
+                  );
+
+                  if (Option.isSome(found.page)) {
+                    return [
+                      [found.page.value],
+                      Option.some({
+                        ...state,
+                        phase: "inline",
+                        overlays: [],
+                        scanIndex: found.nextIndex,
+                        supplemental: found.supplemental,
+                      }),
+                    ] as const;
+                  }
+
+                  return [
+                    [
+                      {
+                        kind: "image",
+                        png: state.basePng.value,
+                        textRuns: base.textRuns,
+                        overlays: [],
+                      },
+                    ],
+                    Option.some({
+                      ...state,
+                      phase: "supplemental",
+                      basePng: Option.none(),
+                      overlays: [],
+                      scanIndex: found.nextIndex,
+                      supplemental: found.supplemental,
+                    }),
+                  ] as const;
+                }
+              }
+
+              if (state.phase === "inline") {
+                if (Option.isSome(state.basePng)) {
+                  const found = yield* scanInline(
+                    state.basePng.value,
+                    state.scanIndex,
+                    state.supplemental,
+                  );
+
+                  if (Option.isSome(found.page)) {
+                    return [
+                      [found.page.value],
+                      Option.some({
+                        ...state,
+                        scanIndex: found.nextIndex,
+                        supplemental: found.supplemental,
+                      }),
+                    ] as const;
+                  }
+
+                  return yield* step({
+                    ...state,
+                    phase: "supplemental",
+                    basePng: Option.none(),
+                    scanIndex: found.nextIndex,
+                    supplemental: found.supplemental,
+                  });
+                }
+
+                return yield* step({ ...state, phase: "supplemental" });
+              }
+
+              if (state.phase === "supplemental") {
+                const indices =
+                  state.suppIndex < fullCandidates.length
+                    ? Arr.range(state.suppIndex, fullCandidates.length - 1)
+                    : [];
+
+                for (const idx of indices) {
+                  if (!state.supplemental.has(idx)) continue;
+
+                  const entry = fullCandidates[idx];
+
+                  if (entry === undefined) continue;
+
+                  const fullPng = yield* loadBlobRequired(entry.blobId);
+
+                  return [
+                    [
+                      {
+                        kind: "captioned",
+                        png: fullPng,
+                        heading: `Page note on ${section.title || section.id}`,
+                        lines: captionLinesForNote(
+                          entry.note,
+                          entry.meta,
+                          revision,
+                          `section ${section.id}`,
+                        ),
+                      },
+                    ],
+                    Option.some({ ...state, suppIndex: idx + 1 }),
+                  ] as const;
+                }
+
+                return yield* step({ ...state, phase: "lassos", suppIndex: fullCandidates.length });
+              }
+
+              if (state.phase === "lassos") {
+                const entry = appendedLassos[state.lassoIndex];
+
+                if (entry !== undefined) {
+                  const lassoPng = yield* loadBlobRequired(entry.note.image_blob_id);
+
+                  return [
+                    [
+                      {
+                        kind: "captioned",
+                        png: lassoPng,
+                        heading: `Lasso note on ${section.title || section.id}`,
+                        lines: captionLinesForNote(
+                          entry.note,
+                          entry.meta,
+                          revision,
+                          `section ${section.id}`,
+                        ),
+                      },
+                    ],
+                    Option.some({ ...state, lassoIndex: state.lassoIndex + 1 }),
+                  ] as const;
+                }
+              }
+
+              return [[], Option.none()] as const;
+            });
+
+          return Stream.paginate<PageStreamState, PdfPageSpec, AppError>(
+            {
+              phase: "first",
+              basePng: Option.some(base.png),
+              overlays,
+              scanIndex: 0,
+              suppIndex: 0,
+              lassoIndex: 0,
+              supplemental: initialSupplemental,
+            },
+            step,
+          );
+        }),
+      );
+
+    const unsectionedNotePage = (
+      revision: number,
+      note: PdfPromptRow,
+    ): Effect.Effect<PdfPageSpec, AppError> =>
+      Effect.gen(function* () {
+        if (note.kind === "page" || note.page_blob_id !== null) {
+          const blobId =
+            note.kind === "page" ? note.image_blob_id : (note.page_blob_id ?? note.image_blob_id);
+
+          const png = yield* loadBlobRequired(blobId);
+
+          return { kind: "image", png } satisfies PdfPageSpec;
         }
 
-        return pages;
+        const png = yield* loadBlobRequired(note.image_blob_id);
+        const parsedMeta = decodePromptMeta(note.meta_json);
+
+        return {
+          kind: "captioned",
+          png,
+          heading: `Document note (rev ${revision})`,
+          lines: captionLinesForNote(note, parsedMeta, revision, "document"),
+        } satisfies PdfPageSpec;
       });
-
-    const unsectionedNotePages = (
-      revision: number,
-      notes: ReadonlyArray<ExportPromptRow>,
-    ): Effect.Effect<ReadonlyArray<PdfPageSpec>, AppError> =>
-      Effect.forEach(
-        notes,
-        (note) =>
-          Effect.gen(function* () {
-            if (note.kind === "page" || note.page_blob_id !== null) {
-              const blobId =
-                note.kind === "page"
-                  ? note.image_blob_id
-                  : (note.page_blob_id ?? note.image_blob_id);
-
-              const png = yield* loadBlobRequired(blobId);
-
-              return { kind: "image", png } satisfies PdfPageSpec;
-            }
-
-            const png = yield* loadBlobRequired(note.image_blob_id);
-            const parsedMeta = decodePromptMeta(note.meta_json);
-
-            return {
-              kind: "captioned",
-              png,
-              heading: `Document note (rev ${revision})`,
-              lines: captionLinesForNote(note, parsedMeta, revision, "document"),
-            } satisfies PdfPageSpec;
-          }),
-        { concurrency: 1 },
-      );
 
     const pdfStream = Effect.fn("DocumentExporter.pdfStream")(function* (
       documentId: string,
@@ -553,10 +852,10 @@ export class DocumentExporter extends Context.Service<
         variant === "annotated" ? yield* attempt(() => revisionPrompts(db, doc.id, revision)) : [];
 
       const sectionStream = Stream.fromIterable(source.sections).pipe(
-        Stream.mapEffect(
-          (section) =>
-            variant === "clean"
-              ? sectionPngAndText({
+        Stream.flatMap((section) =>
+          variant === "clean"
+            ? Stream.fromEffect(
+                sectionPngAndText({
                   documentId: doc.id,
                   revision,
                   docTitle: source.title,
@@ -564,22 +863,23 @@ export class DocumentExporter extends Context.Service<
                   sessionId: doc.session_id,
                   section,
                 }).pipe(
-                  Effect.map(({ png, textRuns }): ReadonlyArray<PdfPageSpec> => [
-                    { kind: "image", png, textRuns },
-                  ]),
-                )
-              : sectionAnnotatedPages({
-                  documentId: doc.id,
-                  revision,
-                  docTitle: source.title,
-                  typeface: typefaceOf(source),
-                  sessionId: doc.session_id,
-                  section,
-                  notes: Arr.filter(notes, (note) => note.section_id === section.id),
-                }),
-          { concurrency: 1 },
+                  Effect.map(({ png, textRuns }): PdfPageSpec => ({
+                    kind: "image",
+                    png,
+                    textRuns,
+                  })),
+                ),
+              )
+            : sectionAnnotatedPagesStream({
+                documentId: doc.id,
+                revision,
+                docTitle: source.title,
+                typeface: typefaceOf(source),
+                sessionId: doc.session_id,
+                section,
+                notes: Arr.filter(notes, (note) => note.section_id === section.id),
+              }),
         ),
-        Stream.flatMap(Stream.fromIterable),
       );
 
       const extraNotes =
@@ -588,12 +888,13 @@ export class DocumentExporter extends Context.Service<
       const extraStream =
         extraNotes.length === 0
           ? Stream.empty
-          : Stream.fromEffect(unsectionedNotePages(revision, extraNotes)).pipe(
-              Stream.flatMap(Stream.fromIterable),
+          : Stream.fromIterable(extraNotes).pipe(
+              Stream.mapEffect((note) => unsectionedNotePage(revision, note), { concurrency: 1 }),
             );
 
       const pageReadable = yield* Stream.toReadableStreamEffect(
         Stream.concat(sectionStream, extraStream),
+        { strategy: { highWaterMark: 0 } },
       );
 
       const title = variant === "annotated" ? `${source.title} (annotated)` : source.title;
@@ -618,28 +919,11 @@ export class DocumentExporter extends Context.Service<
     ) {
       const now = yield* Clock.currentTimeMillis;
       const detail = yield* attempt(() => store.documentDetail(documentId));
+      const revNumbers = yield* attempt(() => revisionNumbersOf(db, documentId, onlyRevision));
 
-      const revisionRows = yield* attempt(() =>
-        onlyRevision !== undefined
-          ? db.all<StoredRevisionRow>(
-              "SELECT * FROM revisions WHERE document_id = ? AND revision = ?",
-              documentId,
-              onlyRevision,
-            )
-          : db.all<StoredRevisionRow>(
-              "SELECT * FROM revisions WHERE document_id = ? ORDER BY revision",
-              documentId,
-            ),
-      );
+      if (revNumbers.length === 0) return yield* attempt(() => notFound("Revision"));
 
-      if (revisionRows.length === 0) return yield* attempt(() => notFound("Revision"));
-
-      const revNumbers = Arr.map(revisionRows, (row) => row.revision);
-
-      const notes = yield* attempt(() =>
-        documentPrompts(db, documentId, onlyRevision !== undefined ? revNumbers : []),
-      );
-
+      const noteIds = yield* attempt(() => documentPromptIds(db, documentId, onlyRevision));
       const docJson = yield* jsonText({ ...detail, exportedRevisions: revNumbers });
       const docJsonBytes = utf8Bytes(docJson);
 
@@ -649,71 +933,80 @@ export class DocumentExporter extends Context.Service<
         compress: true,
       });
 
-      const revisionsStream = Stream.fromIterable(revisionRows).pipe(
-        Stream.flatMap((row) => {
-          const { source } = store.requireRevision(documentId, row.revision);
-          const prefix = `revisions/r${row.revision}`;
+      const revisionsStream = Stream.fromIterable(revNumbers).pipe(
+        Stream.flatMap((revision) => {
+          const prefix = `revisions/r${revision}`;
 
-          const sourceEntry = Stream.fromEffect(
+          const sourceAndSections = Stream.unwrap(
             Effect.gen(function* () {
-              const resolves = yield* Schema.decodeEffect(StringArrayFromJson)(
-                row.resolves_json,
-              ).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new AppError({
-                      status: 500,
-                      code: "internal",
-                      message: "Invalid resolves_json",
-                      cause,
-                    }),
+              const { row, source } = yield* attempt(() =>
+                store.requireRevision(documentId, revision),
+              );
+
+              const sourceEntry = Stream.fromEffect(
+                Effect.gen(function* () {
+                  const resolves = yield* Schema.decodeEffect(StringArrayFromJson)(
+                    row.resolves_json,
+                  ).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new AppError({
+                          status: 500,
+                          code: "internal",
+                          message: "Invalid resolves_json",
+                          cause,
+                        }),
+                    ),
+                  );
+
+                  const text = yield* jsonText({
+                    documentId: row.document_id,
+                    revision: row.revision,
+                    baseRevision: row.base_revision,
+                    merged: row.merged === 1,
+                    note: row.note,
+                    resolves,
+                    createdAt: isoMs(row.created_at),
+                    source,
+                  });
+
+                  return {
+                    path: `${prefix}/source.json`,
+                    bytes: utf8Bytes(text),
+                    compress: true,
+                  } satisfies ZipWriteEntry;
+                }),
+              );
+
+              const sectionEntries = Stream.fromIterable(source.sections).pipe(
+                Stream.mapEffect(
+                  (section) =>
+                    sectionPngAndText({
+                      documentId,
+                      revision,
+                      docTitle: source.title,
+                      typeface: typefaceOf(source),
+                      sessionId: detail.sessionId,
+                      section,
+                    }).pipe(
+                      Effect.map(({ png }): ZipWriteEntry => ({
+                        path: `${prefix}/sections/${section.id}.png`,
+                        bytes: png,
+                        compress: false,
+                      })),
+                    ),
+                  { concurrency: 1 },
                 ),
               );
 
-              const text = yield* jsonText({
-                documentId: row.document_id,
-                revision: row.revision,
-                baseRevision: row.base_revision,
-                merged: row.merged === 1,
-                note: row.note,
-                resolves,
-                createdAt: isoMs(row.created_at),
-                source,
-              });
-
-              return {
-                path: `${prefix}/source.json`,
-                bytes: utf8Bytes(text),
-                compress: true,
-              } satisfies ZipWriteEntry;
+              return Stream.concat(sourceEntry, sectionEntries);
             }),
-          );
-
-          const sectionEntries = Stream.fromIterable(source.sections).pipe(
-            Stream.mapEffect(
-              (section) =>
-                sectionPngAndText({
-                  documentId,
-                  revision: row.revision,
-                  docTitle: source.title,
-                  typeface: typefaceOf(source),
-                  sessionId: detail.sessionId,
-                  section,
-                }).pipe(
-                  Effect.map(({ png }): ZipWriteEntry => ({
-                    path: `${prefix}/sections/${section.id}.png`,
-                    bytes: png,
-                    compress: false,
-                  })),
-                ),
-              { concurrency: 1 },
-            ),
           );
 
           const pdfEntries = Stream.fromIterable<PdfVariant>(["clean", "annotated"]).pipe(
             Stream.mapEffect(
               (variant) =>
-                pdfStream(documentId, row.revision, variant).pipe(
+                pdfStream(documentId, revision, variant).pipe(
                   Effect.map((stream): ZipWriteEntry => ({
                     path: `${prefix}/${variant}.pdf`,
                     stream,
@@ -724,88 +1017,102 @@ export class DocumentExporter extends Context.Service<
             ),
           );
 
-          return Stream.concat(Stream.concat(sourceEntry, sectionEntries), pdfEntries);
+          return Stream.concat(sourceAndSections, pdfEntries);
         }),
       );
 
-      const notesStream = Stream.fromIterable(notes).pipe(
-        Stream.flatMap((note) => {
-          const prefix = `notes/${note.id}`;
-
-          const metaEntry = Stream.fromEffect(
+      const notesStream = Stream.fromIterable(noteIds).pipe(
+        Stream.flatMap((noteId) =>
+          Stream.unwrap(
             Effect.gen(function* () {
-              const meta = yield* parseJson(note.meta_json);
+              const note = yield* attempt(() =>
+                Option.fromUndefinedOr(
+                  db.get<ExportPromptRow>("SELECT * FROM prompts WHERE id = ?", noteId),
+                ),
+              );
 
-              const text = yield* jsonText({
-                id: note.id,
-                deviceId: note.device_id,
-                clientId: note.client_id,
-                sessionId: note.session_id,
-                kind: note.kind,
-                documentId: note.document_id,
-                revision: note.revision,
-                sectionId: note.section_id,
-                status: note.status,
-                resolvedRevision: note.resolved_revision,
-                deviceCreatedAt: note.device_created_at,
-                createdAt: isoMs(note.created_at),
-                seenAt: isoOptionalMs(note.seen_at),
-                resolvedAt: isoOptionalMs(note.resolved_at),
-                hasPageImage: note.page_blob_id !== null,
-                hasInk: note.ink_json !== null,
-                meta,
-              });
+              if (Option.isNone(note)) return Stream.empty;
 
-              return {
-                path: `${prefix}/meta.json`,
-                bytes: utf8Bytes(text),
-                compress: true,
-              } satisfies ZipWriteEntry;
+              const row = note.value;
+              const prefix = `notes/${row.id}`;
+
+              const metaEntry = Stream.fromEffect(
+                Effect.gen(function* () {
+                  const meta = yield* parseJson(row.meta_json);
+
+                  const text = yield* jsonText({
+                    id: row.id,
+                    deviceId: row.device_id,
+                    clientId: row.client_id,
+                    sessionId: row.session_id,
+                    kind: row.kind,
+                    documentId: row.document_id,
+                    revision: row.revision,
+                    sectionId: row.section_id,
+                    status: row.status,
+                    resolvedRevision: row.resolved_revision,
+                    deviceCreatedAt: row.device_created_at,
+                    createdAt: isoMs(row.created_at),
+                    seenAt: isoOptionalMs(row.seen_at),
+                    resolvedAt: isoOptionalMs(row.resolved_at),
+                    hasPageImage: row.page_blob_id !== null,
+                    hasInk: row.ink_json !== null,
+                    meta,
+                  });
+
+                  return {
+                    path: `${prefix}/meta.json`,
+                    bytes: utf8Bytes(text),
+                    compress: true,
+                  } satisfies ZipWriteEntry;
+                }),
+              );
+
+              const imageEntry = Stream.fromEffect(
+                loadBlobRequired(row.image_blob_id).pipe(
+                  Effect.map((bytes): ZipWriteEntry => ({
+                    path: `${prefix}/image.png`,
+                    bytes,
+                    compress: false,
+                  })),
+                ),
+              );
+
+              const pageEntry =
+                row.page_blob_id === null
+                  ? Stream.empty
+                  : Stream.fromEffect(
+                      loadBlobRequired(row.page_blob_id).pipe(
+                        Effect.map((bytes): ZipWriteEntry => ({
+                          path: `${prefix}/page.png`,
+                          bytes,
+                          compress: false,
+                        })),
+                      ),
+                    );
+
+              // Keep original ink JSON byte for byte — never parse/re-stringify.
+              const inkEntry =
+                row.ink_json === null
+                  ? Stream.empty
+                  : Stream.succeed<ZipWriteEntry>({
+                      path: `${prefix}/ink.json`,
+                      bytes: utf8Bytes(row.ink_json),
+                      compress: true,
+                    });
+
+              return Stream.concat(
+                Stream.concat(metaEntry, imageEntry),
+                Stream.concat(pageEntry, inkEntry),
+              );
             }),
-          );
-
-          const imageEntry = Stream.fromEffect(
-            loadBlobRequired(note.image_blob_id).pipe(
-              Effect.map((bytes): ZipWriteEntry => ({
-                path: `${prefix}/image.png`,
-                bytes,
-                compress: false,
-              })),
-            ),
-          );
-
-          const pageEntry =
-            note.page_blob_id === null
-              ? Stream.empty
-              : Stream.fromEffect(
-                  loadBlobRequired(note.page_blob_id).pipe(
-                    Effect.map((bytes): ZipWriteEntry => ({
-                      path: `${prefix}/page.png`,
-                      bytes,
-                      compress: false,
-                    })),
-                  ),
-                );
-
-          // Keep original ink JSON byte for byte — never parse/re-stringify.
-          const inkEntry =
-            note.ink_json === null
-              ? Stream.empty
-              : Stream.succeed<ZipWriteEntry>({
-                  path: `${prefix}/ink.json`,
-                  bytes: utf8Bytes(note.ink_json),
-                  compress: true,
-                });
-
-          return Stream.concat(
-            Stream.concat(metaEntry, imageEntry),
-            Stream.concat(pageEntry, inkEntry),
-          );
-        }),
+          ),
+        ),
       );
 
       const entryReadable = yield* Stream.toReadableStreamEffect(
         Stream.concat(Stream.concat(headerStream, revisionsStream), notesStream),
+        { strategy: { highWaterMark: 0 } },
       );
 
       const exportedAt = isoMs(now);
@@ -848,26 +1155,9 @@ export class DocumentExporter extends Context.Service<
       const detail = yield* attempt(() => store.documentDetail(documentId));
       const targetRev = revision ?? detail.latestRevision;
       const { source } = yield* attempt(() => store.requireRevision(documentId, targetRev));
-
-      const revisionRows = yield* attempt(() =>
-        revision !== undefined
-          ? db.all<StoredRevisionRow>(
-              "SELECT * FROM revisions WHERE document_id = ? AND revision = ?",
-              documentId,
-              revision,
-            )
-          : db.all<StoredRevisionRow>(
-              "SELECT * FROM revisions WHERE document_id = ? ORDER BY revision",
-              documentId,
-            ),
-      );
-
-      const revNumbers = Arr.map(revisionRows, (row) => row.revision);
-      const revNotes = yield* attempt(() => revisionPrompts(db, documentId, targetRev));
-
-      const archiveNotes = yield* attempt(() =>
-        documentPrompts(db, documentId, revision !== undefined ? revNumbers : []),
-      );
+      const revNumbers = yield* attempt(() => revisionNumbersOf(db, documentId, revision));
+      const revNotes = yield* attempt(() => revisionPromptSizes(db, documentId, targetRev));
+      const archiveNotes = yield* attempt(() => documentPromptSizes(db, documentId, revision));
 
       const renderBytes = (rev: number, sections: ReadonlyArray<Section>) =>
         Arr.reduce(sections, 0, (sum, section) => {
@@ -876,19 +1166,18 @@ export class DocumentExporter extends Context.Service<
           return render === undefined ? sum : sum + blobSizeBytes(render.id);
         });
 
-      const noteBytes = (rows: ReadonlyArray<ExportPromptRow>) =>
+      const noteBytes = (rows: ReadonlyArray<PromptSizeRow>) =>
         Arr.reduce(rows, 0, (sum, row) => {
           const img = blobSizeBytes(row.image_blob_id);
           const page = row.page_blob_id === null ? 0 : blobSizeBytes(row.page_blob_id);
-          const ink = row.ink_json === null ? 0 : utf8Bytes(row.ink_json).byteLength;
 
-          return sum + img + page + ink;
+          return sum + img + page + row.ink_bytes;
         });
 
-      const allRenderBytes = Arr.reduce(revisionRows, 0, (sum, row) => {
-        const { source: revSource } = store.requireRevision(documentId, row.revision);
+      const allRenderBytes = Arr.reduce(revNumbers, 0, (sum, rev) => {
+        const { source: revSource } = store.requireRevision(documentId, rev);
 
-        return sum + renderBytes(row.revision, revSource.sections);
+        return sum + renderBytes(rev, revSource.sections);
       });
 
       const slug = safeFileSlug(source.title);

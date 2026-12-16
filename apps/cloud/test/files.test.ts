@@ -391,6 +391,7 @@ const signInOAuthWorkspace = (baseUrl: string, label: string) =>
 
     const approveForm = new URLSearchParams({
       csrf: extractInput(consentPage.text, "csrf"),
+      space_id: extractInput(consentPage.text, "space_id"),
       response_type: "code",
       client_id: extractInput(consentPage.text, "client_id"),
       redirect_uri: extractInput(consentPage.text, "redirect_uri"),
