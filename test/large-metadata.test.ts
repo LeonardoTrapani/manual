@@ -95,7 +95,8 @@ describe("a workspace with a lot of text", () => {
           ),
         );
 
-        assert.equal(Result.getOrThrow(restored.result).counts.revisions, REVISIONS);
+        assert.equal(Result.getOrThrow(restored.result).counts.revisions, summary.counts.revisions);
+        assert.equal(restored.rows.length, REVISIONS);
         assert.deepEqual(restored.rows, original);
         assert.ok(counted, "the estimate counts the metadata");
 
