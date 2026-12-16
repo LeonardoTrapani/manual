@@ -338,6 +338,82 @@ describe("the review PDF", () => {
       }),
     ));
 
+  it("keeps a stable page map with all sections and body text for the launch plan in serif", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* local;
+
+        const serifSections = Arr.map(LONG_PLAN.sections, (section) => {
+          const { caption: _caption, ...figure } = section.figure;
+
+          return {
+            id: section.id,
+            title: section.title,
+            body: `Body of ${section.id}: decide before launch.`,
+            figure,
+          };
+        });
+
+        const { documentId } = yield* publish(h, {
+          projectKey: "locus",
+          title: LONG_PLAN.title,
+          typeface: "serif",
+          sections: serifSections,
+        });
+
+        const { bytes, file, pdf } = yield* opened(h, documentId);
+
+        assert.equal(file.title, LONG_PLAN.title);
+        assert.equal(pdf.title, LONG_PLAN.title);
+        assert.equal(file.pageCount, 24);
+        assert.equal(file.pageCount, pdf.pageCount);
+        assert.equal(file.pages.length, file.pageCount);
+
+        const sectionOrder = Arr.dedupe(Arr.map(file.pages, ({ sectionId }) => sectionId));
+
+        assert.deepEqual(
+          sectionOrder,
+          Arr.map(serifSections, ({ id }) => id),
+        );
+
+        for (const [index, section] of serifSections.entries()) {
+          const pages = pagesOf(file, section.id);
+          const image = yield* sectionImage(h, file, section.id);
+          const text = textOf(pdf, pages);
+
+          assert.ok(pages.length >= 1, `${section.id} must have at least one page`);
+          assertSection(pages, image, pdf);
+          assert.ok(Str.includes(solid(section.title))(text), section.title);
+          assert.ok(Str.includes(solid(section.body))(text), section.body);
+
+          const original = LONG_PLAN.sections[index];
+
+          if (original !== undefined) {
+            for (const label of labelsOf(original.figure)) {
+              assert.ok(Str.includes(solid(label))(text), label);
+            }
+          }
+        }
+
+        const routes = routesOf(h);
+        const again = yield* routes.pdf(documentId, 1);
+
+        assert.ok(Buffer.from(again.bytes).equals(bytes), "the same serif bytes every time");
+        yield* Effect.promise(() => h.restart());
+
+        const refreshed = yield* Effect.flatMap(
+          routesOf(h).file(documentId, 1, "?refresh=1"),
+          (answer) => parsed(answer, FileAnswer),
+        );
+
+        assert.deepEqual(
+          refreshed.reviewFile,
+          file,
+          "serif page map and sha256 stay stable after a restart",
+        );
+      }),
+    ));
+
   it("cuts long paragraphs, lists, code and figures between their lines, and loses no row", () =>
     run(
       Effect.gen(function* () {
