@@ -113,6 +113,21 @@ export interface PromptRow {
   review_page: number | SqlNull;
 }
 
+/** Metadata of a prompt without its ink JSON or meta JSON payloads. */
+export type PromptSummaryRow = Pick<
+  PromptRow,
+  | "id"
+  | "client_id"
+  | "kind"
+  | "status"
+  | "session_id"
+  | "document_id"
+  | "revision"
+  | "section_id"
+  | "resolved_revision"
+  | "created_at"
+>;
+
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
@@ -467,7 +482,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- prompts (device)
 
-  const promptView = (p: PromptRow) => {
+  const promptView = (p: PromptSummaryRow) => {
     let status: string = p.status;
     let reason: string | null = null;
 
@@ -932,9 +947,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     revision: number,
   ) => {
     for (const id of ids) {
-      const p = getPromptRow(id);
+      const p = db.get<{ readonly session_id: string }>(
+        "SELECT session_id FROM prompts WHERE id = ?",
+        id,
+      );
 
-      if (!p || p.session_id !== sessionId) {
+      if (p === undefined || p.session_id !== sessionId) {
         unprocessable(
           "invalid_resolves",
           `Annotation ${id} does not belong to session ${sessionId}`,
