@@ -134,11 +134,19 @@ function Confirmation({
       </Text>
       <View style={sharedStyles.row}>
         {canSend ? (
-          <Pressable style={sharedStyles.primaryBtn} disabled={busy} onPress={onConfirmReview}>
+          <Pressable
+            style={[sharedStyles.primaryBtn, busy && sharedStyles.disabledBtn]}
+            disabled={busy}
+            onPress={onConfirmReview}
+          >
             <Text style={sharedStyles.primaryBtnText}>Send review</Text>
           </Pressable>
         ) : null}
-        <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={onCancelReview}>
+        <Pressable
+          style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
+          disabled={busy}
+          onPress={onCancelReview}
+        >
           <Text style={sharedStyles.secondaryBtnText}>Cancel</Text>
         </Pressable>
       </View>

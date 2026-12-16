@@ -39,6 +39,7 @@ function App(): React.JSX.Element {
 
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
   const [tab, setTab] = useState<MainTab>("sheet");
+  const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
@@ -171,11 +172,17 @@ function App(): React.JSX.Element {
   };
 
   const handleOpenPlan = (params: OpenPlanForReviewParams) => {
-    controller.openPlanForReview(params).catch(() => {
-      controller.setErrorBanner(
-        "Could not open the plan PDF. Check your connection and file permissions.",
-      );
-    });
+    if (openingPlan) return;
+
+    setOpeningPlan(true);
+    controller
+      .openPlanForReview(params)
+      .catch(() => {
+        controller.setErrorBanner(
+          "Could not open the plan PDF. Check your connection and file permissions.",
+        );
+      })
+      .finally(() => setOpeningPlan(false));
   };
 
   const handleManualRefresh = async () => {
@@ -236,7 +243,13 @@ function App(): React.JSX.Element {
         ))}
       </View>
 
-      {snap.banner ? (
+      {openingPlan ? (
+        <View style={styles.banner}>
+          <Text style={styles.bannerText} accessibilityLiveRegion="polite">
+            Opening plan PDF…
+          </Text>
+        </View>
+      ) : snap.banner ? (
         <View style={styles.banner}>
           <Text style={styles.bannerText}>{snap.banner.text}</Text>
           <Pressable onPress={() => controller.clearBanner()}>

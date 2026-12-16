@@ -87,7 +87,7 @@ function OpenPlan({
           </Text>
           <View style={sharedStyles.row}>
             <Pressable
-              style={sharedStyles.primaryBtn}
+              style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
               disabled={snap.busy}
               onPress={() => onOpenPlan({ documentId: file.documentId, revision: latest })}
             >
@@ -103,7 +103,10 @@ function OpenPlan({
       <View style={styles.spacer} />
       <View style={sharedStyles.row}>
         <Pressable
-          style={newer ? sharedStyles.secondaryBtn : sharedStyles.primaryBtn}
+          style={[
+            newer ? sharedStyles.secondaryBtn : sharedStyles.primaryBtn,
+            snap.busy && sharedStyles.disabledBtn,
+          ]}
           disabled={snap.busy}
           onPress={onSendReview}
         >
@@ -111,7 +114,11 @@ function OpenPlan({
             Send review
           </Text>
         </Pressable>
-        <Pressable style={sharedStyles.secondaryBtn} disabled={snap.busy} onPress={onSendPage}>
+        <Pressable
+          style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
+          disabled={snap.busy}
+          onPress={onSendPage}
+        >
           <Text style={sharedStyles.secondaryBtnText}>Send page</Text>
         </Pressable>
       </View>

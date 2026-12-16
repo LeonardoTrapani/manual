@@ -48,14 +48,14 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
           </Text>
           <View style={sharedStyles.row}>
             <Pressable
-              style={sharedStyles.secondaryBtn}
+              style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
               disabled={busy}
               onPress={() => setRemoving(false)}
             >
               <Text style={sharedStyles.secondaryBtnText}>Cancel</Text>
             </Pressable>
             <Pressable
-              style={sharedStyles.secondaryBtn}
+              style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
               disabled={busy}
               onPress={() => onRemoveReview(review.clientId)}
             >
@@ -66,7 +66,7 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
       ) : (
         <View style={styles.btnRow}>
           <Pressable
-            style={sharedStyles.secondaryBtn}
+            style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
             disabled={busy}
             onPress={() => setRemoving(true)}
           >
@@ -103,7 +103,11 @@ export function OutboxView({
             </Text>
           </View>
           {canRetry ? (
-            <Pressable style={sharedStyles.primaryBtn} disabled={snap.busy} onPress={onRetryAll}>
+            <Pressable
+              style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
+              disabled={snap.busy}
+              onPress={onRetryAll}
+            >
               <Text style={sharedStyles.primaryBtnText}>Retry now</Text>
             </Pressable>
           ) : null}
