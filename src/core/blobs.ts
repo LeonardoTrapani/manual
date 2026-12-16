@@ -73,6 +73,13 @@ export class Blobs extends Context.Service<
       id: string,
       image: UploadedImage,
     ) => Effect.Effect<StagedBlob, AppError, Scope.Scope>;
+    /**
+     * Of these staged ids, those whose bytes are no longer where they were staged: what a restore
+     * checks before its rows commit. Bytes inline in a row are never elsewhere.
+     */
+    readonly missing: (
+      ids: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, AppError>;
     /** The bytes of a stored image; none when they are gone. */
     readonly load: (blob: StoredBlob) => Effect.Effect<Option.Option<Uint8Array>, AppError>;
     /** Stored byte length of an external blob without loading its bytes; none for inline blobs. */
@@ -92,6 +99,7 @@ export class Blobs extends Context.Service<
     stageWithId: Effect.fn("Blobs.stageWithId")((id: string, image: UploadedImage) =>
       Effect.sync(() => stagedBlobWithId(id, image, image.bytes)),
     ),
+    missing: () => Effect.succeed([]),
     load: Effect.fn("Blobs.load")((blob: StoredBlob) => Effect.succeedSome(blob.inline)),
     storedSize: () => Option.none(),
     fitting: Arr.length,

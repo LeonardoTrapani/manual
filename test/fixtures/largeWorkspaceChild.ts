@@ -160,6 +160,16 @@ const diskBucket = (dir: string): R2BucketLike => {
           };
         }),
       ),
+    head: (key) =>
+      nodeRuntime.runPromise(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const target = yield* fileFor(key);
+          const found = yield* Effect.orElseSucceed(fs.exists(target), () => false);
+
+          return found ? {} : null;
+        }),
+      ),
     delete: (keys) =>
       nodeRuntime.runPromise(
         Effect.gen(function* () {

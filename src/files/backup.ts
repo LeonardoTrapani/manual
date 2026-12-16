@@ -7,12 +7,14 @@ import {
   Clock,
   Context,
   DateTime,
+  Duration,
   Effect,
   Layer,
   Option,
   Predicate,
   Ref,
   Schema,
+  Semaphore,
   Stream,
 } from "effect";
 import * as Arr from "effect/Array";
@@ -539,6 +541,41 @@ const cleanupStagingTables = (db: Db, restoreId: string): void => {
   db.run("DELETE FROM restore_staged_ink WHERE restore_id = ?", restoreId);
 };
 
+/**
+ * Rows a restore staged before the object died with it: no restore runs before the service starts,
+ * so every staged row is left over. Their images are orphans that the blob sweep removes.
+ */
+const dropAbandonedStaging = (db: Db): void => {
+  const tables = db.get<{ n: number }>(
+    "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('restore_staged_blobs', 'restore_staged_ink')",
+  );
+
+  if ((tables?.n ?? 0) === 0) return;
+
+  db.run("DELETE FROM restore_staged_blobs");
+  db.run("DELETE FROM restore_staged_ink");
+};
+
+const restoreInProgress = () =>
+  new AppError({
+    status: 409,
+    code: "restore_in_progress",
+    message: "Another restore of this workspace is running; try again when it has finished",
+  });
+
+/** Longest wait for the next part of an upload before the restore gives up. */
+const RESTORE_IDLE = Duration.minutes(2);
+
+const stalled = () =>
+  new AppError({
+    status: 408,
+    code: "restore_stalled",
+    message: "The upload stopped sending data; upload the backup again",
+  });
+
+const restoreInterrupted = (message: string) =>
+  new AppError({ status: 409, code: "restore_interrupted", message });
+
 interface StagedBlobMeta {
   readonly sha256: string;
   readonly bytes: number;
@@ -648,6 +685,12 @@ export class WorkspaceBackup extends Context.Service<
   make: Effect.gen(function* () {
     const db = yield* Database;
     const blobs = yield* Blobs;
+
+    yield* attempt(() => dropAbandonedStaging(db));
+
+    // One restore at a time: two would stage the same blob ids. A restore that ends however it
+    // ends, its client gone included, releases it; one that dies with the object takes it along.
+    const restoring = yield* Semaphore.make(1);
 
     const blobByteSize = (row: RawBlobMeta): number =>
       Option.getOrElse(blobs.storedSize(row.id), () => row.inline_size);
@@ -915,7 +958,7 @@ export class WorkspaceBackup extends Context.Service<
       body: ReadableStream<Uint8Array>,
       limits: ZipReadLimits = DEFAULT_RESTORE_LIMITS,
     ) {
-      return yield* Effect.gen(function* () {
+      const restored = Effect.gen(function* () {
         const emptyBefore = yield* isEmpty;
 
         if (!emptyBefore) {
@@ -1198,8 +1241,17 @@ export class WorkspaceBackup extends Context.Service<
             }
           });
 
+        // A client that stops sending without hanging up would otherwise hold the restore forever.
+        const watched = yield* Stream.fromReadableStream({
+          evaluate: () => body,
+          onError: toAppError,
+        }).pipe(
+          Stream.timeoutOrElse({ duration: RESTORE_IDLE, orElse: () => Stream.fail(stalled()) }),
+          Stream.toReadableStreamEffect(),
+        );
+
         yield* Stream.fromReadableStream({
-          evaluate: () => zipEntriesStream(body, limits),
+          evaluate: () => zipEntriesStream(watched, limits),
           onError: toAppError,
         }).pipe(Stream.runForEach(processEntry));
 
@@ -1436,6 +1488,22 @@ export class WorkspaceBackup extends Context.Service<
           return yield* restoreError("invalid_backup", "Archive contains unreferenced ink files");
         }
 
+        // Rows must never refer to an image that is gone: whatever happened while the upload ran.
+        const elsewhere = Arr.filter(
+          Arr.fromIterable(stagedBlobs),
+          ([, staged]) => !staged.inlineStaged,
+        );
+
+        const gone = yield* blobs.missing(Arr.map(elsewhere, ([id]) => id));
+
+        if (Arr.isReadonlyArrayNonEmpty(gone)) {
+          return yield* restoreInterrupted(
+            `${gone.length} staged image(s) are gone, ${Arr.headNonEmpty(gone)} first; upload the backup again`,
+          );
+        }
+
+        const stagedRowCount = stagedBlobs.size - elsewhere.length + stagedInkIds.size;
+
         yield* attempt(() =>
           db.tx(() => {
             if (!isWorkspaceEmpty(db)) {
@@ -1444,6 +1512,18 @@ export class WorkspaceBackup extends Context.Service<
                 code: "workspace_not_empty",
                 message: "Restore is only allowed into an empty workspace",
               });
+            }
+
+            const stagedRows = countOf(
+              db,
+              `SELECT (SELECT count(*) FROM restore_staged_blobs WHERE restore_id = ?)
+                    + (SELECT count(*) FROM restore_staged_ink WHERE restore_id = ?) AS n`,
+              restoreId,
+              restoreId,
+            );
+
+            if (stagedRows !== stagedRowCount) {
+              throw restoreInterrupted("The staged upload was cleared; upload the backup again");
             }
 
             clearUntouchedSample(db);
@@ -1589,6 +1669,10 @@ export class WorkspaceBackup extends Context.Service<
           counts,
         } satisfies RestoreResult;
       }).pipe(Effect.scoped);
+
+      const alone = yield* restoring.withPermitsIfAvailable(1)(restored);
+
+      return yield* Effect.mapError(Effect.fromOption(alone), restoreInProgress);
     });
 
     return { isEmpty, describe, backupStream, restore };

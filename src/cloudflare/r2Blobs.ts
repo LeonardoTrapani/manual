@@ -8,8 +8,12 @@
 // request that staged it deletes it at once, and the Durable Object's alarm again later: a write
 // that was interrupted, or whose answer was lost, can still land after the first delete. A row never
 // exists without an object that R2 acknowledged.
+//
+// A restore stages images under the ids of its backup, for as long as its upload takes. Until its
+// scope closes they are held: the sweep leaves them, however old, and nothing else may stage the same
+// id. The hold lives in memory, so a restore that dies with the object leaves ordinary orphans.
 
-import { Clock, Context, Duration, Effect, Layer, Option } from "effect";
+import { Clock, Context, Duration, Effect, Layer, MutableHashSet, Option } from "effect";
 import * as Arr from "effect/Array";
 
 import {
@@ -21,6 +25,7 @@ import {
 } from "../core/blobs.ts";
 import { Database } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
+import { jsonText } from "../core/json.ts";
 import { BlobStore } from "./blobStore.ts";
 
 /** A Durable Object without a pending alarm says null. */
@@ -71,7 +76,7 @@ export class R2Blobs extends Context.Service<
   R2Blobs,
   {
     readonly blobs: (typeof Blobs)["Service"];
-    /** Deletes old orphans and asks for the next alarm while any orphan is left. */
+    /** Deletes old orphans, held ones aside, and asks for the next alarm while any is left. */
     readonly sweep: Effect.Effect<void, AppError>;
   }
 >()("manual/cloudflare/r2Blobs") {
@@ -86,6 +91,9 @@ export class R2Blobs extends Context.Service<
     );
 
     const keyOf = (id: string) => `${prefix}${id}`;
+
+    /** Ids a restore staged and has not yet committed or dropped. */
+    const held = MutableHashSet.empty<string>();
 
     const forget = (ids: ReadonlyArray<string>) =>
       attempt(() =>
@@ -161,8 +169,29 @@ export class R2Blobs extends Context.Service<
         });
       }
 
+      if (MutableHashSet.has(held, id)) {
+        return yield* new AppError({
+          status: 409,
+          code: "blob_staging",
+          message: `Blob ${id} is being restored by another upload`,
+        });
+      }
+
+      // Acquired before the object, so released after its settle: the sweep never sees it unheld
+      // while this scope may still commit it.
+      yield* Effect.acquireRelease(
+        Effect.sync(() => MutableHashSet.add(held, id)),
+        () => Effect.sync(() => MutableHashSet.remove(held, id)),
+      );
+
       return yield* stageBlob(stagedBlobWithId(id, image, NO_BYTES), image);
     });
+
+    const missing = Effect.fn("Blobs.missing")((ids: ReadonlyArray<string>) =>
+      Effect.filter(ids, (id) => Effect.map(objects.exists(keyOf(id)), (found) => !found), {
+        concurrency: 8,
+      }),
+    );
 
     const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>
       Effect.map(
@@ -186,11 +215,14 @@ export class R2Blobs extends Context.Service<
 
     const sweep = Effect.gen(function* () {
       const before = (yield* Clock.currentTimeMillis) - Duration.toMillis(ORPHAN_AGE);
+      const kept = yield* held.pipe(Arr.fromIterable, jsonText);
 
       const old = yield* attempt(() =>
         db.all<{ id: string }>(
-          `SELECT id ${ORPHANS} AND created_at <= ? LIMIT ?`,
+          `SELECT id ${ORPHANS} AND created_at <= ?
+             AND id NOT IN (SELECT value FROM json_each(?)) LIMIT ?`,
           before,
+          kept,
           SWEEP_BATCH,
         ),
       );
@@ -207,7 +239,7 @@ export class R2Blobs extends Context.Service<
       if (left.length > 0) yield* armSweep;
     }).pipe(Effect.withSpan("R2Blobs.sweep"));
 
-    return { blobs: { stage, stageWithId, load, storedSize, fitting }, sweep };
+    return { blobs: { stage, stageWithId, missing, load, storedSize, fitting }, sweep };
   });
 
   static readonly layer = (options: R2BlobsOptions) => Layer.effect(this, this.make(options));
