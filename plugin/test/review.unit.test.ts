@@ -439,6 +439,7 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
     assert.equal(snapAfterSend.reviewNotice?.outcome, "sent");
     assert.deepEqual(snapAfterSend.reviewNotice?.pages, [2, 6, 11]);
     assert.deepEqual(snapAfterSend.reviewNotice?.skippedPages, [7]);
+    assert.deepEqual(snapAfterSend.reviewNotice?.unreadablePages, [9]);
 
     // 4. Repeat send with same strokes (remove unsupported page 9 so we hit already_sent)
     host.docElementsByPage[9] = [];
@@ -457,6 +458,7 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
 
     const changedSend = await controller.sendReview();
     assert.equal(changedSend.outcome, "sent");
+    assert.equal(controller.getSnapshot().reviewNotice?.unreadablePages, undefined);
     assert.deepEqual(changedSend.pages, [6]);
     assert.deepEqual(controller.getSnapshot().reviewNotice?.skippedPages, [7]);
     assert.equal(server.submittedReviews.length, 2);

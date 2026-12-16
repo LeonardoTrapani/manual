@@ -81,6 +81,7 @@ interface OutcomeExtras extends Pick<ReviewActionResult, "review" | "outboxItem"
   banner: BannerKind;
   pages?: number[];
   skippedPages?: number[];
+  unreadablePages?: number[];
 }
 
 function sameReadyPages(a: PendingConfirmation["readyPages"], b: ScannedReviewPage[]): boolean {
@@ -215,7 +216,7 @@ export class ReviewSender {
     message: string,
     extras: OutcomeExtras,
   ): ReviewActionResult {
-    const { banner, skippedPages, ...result } = extras;
+    const { banner, skippedPages, unreadablePages, ...result } = extras;
     const pages = extras.pages?.slice() ?? [];
 
     this.progress = null;
@@ -223,6 +224,10 @@ export class ReviewSender {
 
     if (skippedPages) {
       this.notice.skippedPages = [...skippedPages];
+    }
+
+    if (unreadablePages?.length) {
+      this.notice.unreadablePages = unreadablePages;
     }
 
     this.deps.showBanner(banner, message);
@@ -618,7 +623,13 @@ export class ReviewSender {
       return this.finish(
         "sent",
         `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
-        { banner: "ok", pages, skippedPages, review: delivered.review },
+        {
+          banner: "ok",
+          pages,
+          skippedPages,
+          unreadablePages: scan.unreadablePages.map(({ page }) => page),
+          review: delivered.review,
+        },
       );
     }
 

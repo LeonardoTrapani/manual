@@ -247,6 +247,12 @@ function Result({
         <Text style={sharedStyles.bodyText}>{detail ?? notice.message}</Text>
       </View>
       {pages ? <Pages label={pages} pages={notice.pages} /> : null}
+      {notice.unreadablePages?.length ? (
+        <View>
+          <Pages label="Not sent, unreadable" pages={notice.unreadablePages} />
+          <Text style={sharedStyles.bodyText}>Use Lasso › Send on the unreadable pages.</Text>
+        </View>
+      ) : null}
       {notice.skippedPages ? (
         <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
       ) : null}
