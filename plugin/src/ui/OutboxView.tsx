@@ -19,7 +19,8 @@ const reviewState = {
   error: "Couldn’t send this review. Check your connection and try again.",
   blocked_origin_mismatch: "This review belongs to a different pairing. Manual can’t send it here.",
   auth_required: "Pair again in Settings, then send your review from the PDF.",
-  needs_confirmation: "A newer revision is available. Confirm before sending.",
+  needs_confirmation:
+    "A newer version is available. Tap Retry now to open the next confirmation — this review won’t be sent until you confirm.",
 };
 
 interface QueuedReviewProps extends Pick<OutboxViewProps, "onRemoveReview"> {
@@ -147,7 +148,8 @@ export function OutboxView({
             {item.lastError ? <Text style={sharedStyles.bodyText}>{item.lastError}</Text> : null}
             <View style={styles.btnRow}>
               <Pressable
-                style={sharedStyles.secondaryBtn}
+                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
+                disabled={snap.busy}
                 onPress={() => onDismissOutboxItem(item.id)}
               >
                 <Text style={sharedStyles.secondaryBtnText}>Remove from outbox</Text>
