@@ -20,8 +20,9 @@ pnpm simulate
 
 Proof artifacts are written to `output/simulator/` (git-ignored):
 
-- Step PNGs (`01-*.png`, …)
+- Step PNGs (`01-*.png`, `longplan-*.png`, …)
 - `timeline.json` (deterministic except generated IDs and timestamps)
+- `longplan-summary.json` (assertion summary for the 12-section long-plan scenario)
 - `index.html` (self-contained HTML with embedded PNGs)
 
 Run the simulator unit & JVM conformance tests:

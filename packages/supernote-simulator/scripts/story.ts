@@ -25,6 +25,7 @@ import {
   PROJECT,
 } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
+import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
 import { SupernoteDevice, type DeviceError } from "../src/device.ts";
 import {
   buildPlayerFixture,
@@ -351,7 +352,14 @@ export const runSimulationStory = (
   opts: SimulationOptions = {},
 ): Effect.Effect<
   SimulationResult,
-  StoryError | DeviceError | UiError | RuntimeError | NativeModuleError | FixtureError | ProofError,
+  | StoryError
+  | LongPlanError
+  | DeviceError
+  | UiError
+  | RuntimeError
+  | NativeModuleError
+  | FixtureError
+  | ProofError,
   | FileSystem.FileSystem
   | Path.Path
   | HttpClient.HttpClient
@@ -962,6 +970,17 @@ export const runSimulationStory = (
       summary:
         "Second MCP agent attempted manual_update with stale baseRevision 1 while document was already at v2; workerd returned status: conflict.",
       assertions: ['Second agent manual_update returned { status: "conflict" }'],
+    });
+
+    // ---- Scene 13: Long plan (12 sections, 3 far-apart marks, drop before Send #3, coherent v2) ----
+    yield* runLongPlanScenario({
+      stackUrl,
+      device: tablet1,
+      deviceToken: auth1.token,
+      network: netA,
+      agent: wsA.agent,
+      recorder,
+      outputDir,
     });
 
     const now = yield* DateTime.now;

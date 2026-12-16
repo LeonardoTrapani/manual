@@ -321,6 +321,10 @@ export class SupernoteDevice {
     return this.ui.press(labelOrPattern);
   }
 
+  tapWithin(containerText: string, labelOrPattern: string | RegExp): Effect.Effect<void, UiError> {
+    return this.ui.pressWithin(containerText, labelOrPattern);
+  }
+
   type(fieldPlaceholderOrLabel: string, value: string): Effect.Effect<void, UiError> {
     return this.ui.typeText(fieldPlaceholderOrLabel, value);
   }
