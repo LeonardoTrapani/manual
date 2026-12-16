@@ -21,6 +21,8 @@ export interface ReviewFlushResult {
   sent: Array<{ item: ReviewOutboxItem; review: Review; replayed: boolean }>;
   dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   deferred: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
+  needsConfirmation: ReviewOutboxItem[];
+  newlyNeedsConfirmation: ReviewOutboxItem[];
   blockedOrigin: ReviewOutboxItem[];
   authRevoked: boolean;
 }
@@ -117,12 +119,17 @@ function buildCreateReviewBody(item: ReviewOutboxItem): CreateReviewRequest {
 }
 
 interface DeliverReviewParams {
+  state: PersistedState;
   auth: AuthState;
   item: ReviewOutboxItem;
   privateRoot: string;
   persist: () => Promise<void>;
   onProgress?: (progress: ReviewProgress) => void;
 }
+
+type DeliverReviewOutcome =
+  | { status: "submitted"; review: Review; replayed: boolean }
+  | { status: "stale"; latestRevision: number };
 
 export class ReviewOutboxManager {
   private flushChain: Promise<void> = Promise.resolve();
@@ -227,9 +234,7 @@ export class ReviewOutboxManager {
     return { alreadySubmittedReview: null };
   }
 
-  private async deliverSingleReview(
-    params: DeliverReviewParams,
-  ): Promise<{ review: Review; replayed: boolean }> {
+  private async deliverSingleReview(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
     const knownReviewId = params.item.reviewId;
 
     try {
@@ -245,22 +250,37 @@ export class ReviewOutboxManager {
     }
   }
 
-  private async deliverOnce(
-    params: DeliverReviewParams,
-  ): Promise<{ review: Review; replayed: boolean }> {
-    const { auth, item, privateRoot, persist, onProgress } = params;
+  private async deliverOnce(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
+    const { state, auth, item, privateRoot, persist, onProgress } = params;
 
     if (item.reviewId) {
       const existing = await this.api.getReview(auth, item.reviewId);
 
       if (existing.state === "submitted") {
-        return { review: existing, replayed: true };
+        return { status: "submitted", review: existing, replayed: true };
       }
 
       if (existing.state === "expired") {
         forgetServerReview(item);
       } else {
         syncUploadedFlagsFromServer(item, existing);
+      }
+    }
+
+    // Before beginning or submitting a queued review, check whether a newer revision now exists.
+    const fresh = await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+
+    if (fresh && fresh.sha256 === item.fileSha256) {
+      const localBinding = state.reviewFiles?.[item.fileSha256];
+
+      if (localBinding && fresh.latestRevision > localBinding.latestRevision) {
+        localBinding.latestRevision = fresh.latestRevision;
+      }
+
+      const confirmedUpTo = item.confirmedLatestRevision ?? item.revision;
+
+      if (fresh.latestRevision > confirmedUpTo) {
+        return { status: "stale", latestRevision: fresh.latestRevision };
       }
     }
 
@@ -271,7 +291,7 @@ export class ReviewOutboxManager {
       await persist();
 
       if (created.review.state === "submitted") {
-        return { review: created.review, replayed: true };
+        return { status: "submitted", review: created.review, replayed: true };
       }
     }
 
@@ -295,13 +315,13 @@ export class ReviewOutboxManager {
     });
 
     if (uploadOutcome.alreadySubmittedReview) {
-      return { review: uploadOutcome.alreadySubmittedReview, replayed: true };
+      return { status: "submitted", review: uploadOutcome.alreadySubmittedReview, replayed: true };
     }
 
     try {
       const submitted = await this.api.submitReview(auth, reviewId);
 
-      return { review: submitted.review, replayed: submitted.replayed };
+      return { status: "submitted", review: submitted.review, replayed: submitted.replayed };
     } catch (err) {
       if (
         isErrorValue(err) &&
@@ -334,12 +354,16 @@ export class ReviewOutboxManager {
         });
 
         if (retryUpload.alreadySubmittedReview) {
-          return { review: retryUpload.alreadySubmittedReview, replayed: true };
+          return {
+            status: "submitted",
+            review: retryUpload.alreadySubmittedReview,
+            replayed: true,
+          };
         }
 
         const submitted = await this.api.submitReview(auth, reviewId);
 
-        return { review: submitted.review, replayed: submitted.replayed };
+        return { status: "submitted", review: submitted.review, replayed: submitted.replayed };
       }
 
       throw err;
@@ -449,6 +473,8 @@ export class ReviewOutboxManager {
       sent: [],
       dropped: [],
       deferred: [],
+      needsConfirmation: [],
+      newlyNeedsConfirmation: [],
       blockedOrigin: [],
       authRevoked: false,
     };
@@ -492,6 +518,11 @@ export class ReviewOutboxManager {
         continue;
       }
 
+      if (item.state === "needs_confirmation") {
+        result.needsConfirmation.push(item);
+        continue;
+      }
+
       if (!opts.forceAll && item.nextRetryAt > currentTime) {
         continue;
       }
@@ -500,12 +531,24 @@ export class ReviewOutboxManager {
 
       try {
         const delivered = await this.deliverSingleReview({
+          state,
           auth,
           item,
           privateRoot,
           persist,
           onProgress: opts.onProgress,
         });
+
+        if (delivered.status === "stale") {
+          item.state = "needs_confirmation";
+          item.latestRevision = delivered.latestRevision;
+          item.lastError = `v${delivered.latestRevision} is available. Confirm before sending this review of v${item.revision}.`;
+          await persist();
+          dirty = false;
+          result.needsConfirmation.push(item);
+          result.newlyNeedsConfirmation.push(item);
+          continue;
+        }
 
         await this.finalizeSubmittedReview({
           state,

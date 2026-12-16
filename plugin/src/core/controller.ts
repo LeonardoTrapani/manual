@@ -2481,6 +2481,14 @@ export class ManualController {
         this.upsertActiveDocumentReview(sentReview.review);
       }
 
+      if (reviewRes.needsConfirmation.length > 0) {
+        const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
+
+        if (held) {
+          this.reviewSender.promptForQueuedStale(held, { force: forceAll });
+        }
+      }
+
       const totalSent = res.sent.length + reviewRes.sent.length;
       const firstDropped = res.dropped[0] ?? reviewRes.dropped[0];
       const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
@@ -2603,6 +2611,14 @@ export class ManualController {
 
     for (const sentReview of reviewFlush.sent) {
       this.upsertActiveDocumentReview(sentReview.review);
+    }
+
+    if (reviewFlush.needsConfirmation.length > 0) {
+      const held = reviewFlush.newlyNeedsConfirmation[0] ?? reviewFlush.needsConfirmation[0];
+
+      if (held) {
+        this.reviewSender.promptForQueuedStale(held);
+      }
     }
 
     if (
@@ -3376,6 +3392,7 @@ export class ManualController {
       await this.reviewOutbox.dismissItem(this.state, this.privateRoot, clientId, () =>
         this.persist(),
       );
+      this.reviewSender.clearQueuedPrompt(clientId);
       this.emit();
     });
   }

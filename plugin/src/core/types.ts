@@ -200,7 +200,8 @@ export type OutboxState =
   | "sending"
   | "error"
   | "blocked_origin_mismatch"
-  | "auth_required";
+  | "auth_required"
+  | "needs_confirmation";
 
 export interface OutboxItem {
   id: string;
@@ -392,6 +393,8 @@ export interface ReviewOutboxItem {
   attempts: number;
   nextRetryAt: number;
   state: OutboxState;
+  latestRevision?: number;
+  confirmedLatestRevision?: number;
   lastError?: string;
   lastHttpStatus?: number;
 }

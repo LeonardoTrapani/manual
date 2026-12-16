@@ -1246,4 +1246,59 @@ describe("review: audit regression guards", () => {
       assert.equal(plan.server.submittedReviews.length, 2);
     });
   });
+
+  it("holds an offline queued v1 review for stale confirmation when v2 exists on reconnect", async () => {
+    await withPlan(async (plan) => {
+      writeFileSync(`${plan.path}.mark`, "v1 offline ink sidecar");
+      plan.draw(2, 240);
+      plan.server.offline = true;
+
+      const queued = await plan.controller.sendReview();
+      assert.equal(queued.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Server publishes v2 while tablet is offline; tablet reconnects and polls.
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      await plan.controller.pollOnce();
+
+      assert.equal(plan.server.submittedReviews.length, 0);
+      const heldSnap = plan.controller.getSnapshot();
+      assert.equal(heldSnap.reviewOutbox.length, 1);
+      assert.equal(heldSnap.reviewOutbox[0]?.state, "needs_confirmation");
+      assert.deepEqual(heldSnap.reviewPrompt?.reason, ["stale_revision"]);
+      assert.equal(heldSnap.reviewPrompt?.revision, 1);
+      assert.equal(heldSnap.reviewPrompt?.latestRevision, 2);
+      assert.deepEqual(heldSnap.reviewPrompt?.readyPages, [2]);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "v1 offline ink sidecar");
+      assert.equal(plan.outboxFiles().length, 2);
+
+      // Cancelling keeps the queued draft and ink held, and later polls must not auto-submit it.
+      plan.controller.cancelReview();
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      plan.advance(10_000);
+      await plan.controller.pollOnce();
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Tapping Send review again surfaces the same stale confirmation.
+      const recheck = await plan.controller.sendReview();
+      assert.equal(recheck.outcome, "needs_confirmation");
+      assert.equal(recheck.prompt?.revision, 1);
+      assert.equal(recheck.prompt?.latestRevision, 2);
+      assert.equal(plan.server.submittedReviews.length, 0);
+
+      // Explicit confirmation submits the held v1 review once.
+      const confirmed = await plan.controller.confirmReview();
+      assert.equal(confirmed.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.server.submittedReviews[0]?.revision, 1);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "v1 offline ink sidecar");
+    });
+  });
 });
