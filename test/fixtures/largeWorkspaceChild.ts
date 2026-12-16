@@ -122,6 +122,16 @@ const incompressiblePng = (width: number, height: number, seed: number): Uint8Ar
 
 const nodeRuntime = ManagedRuntime.make(NodeServices.layer);
 
+/** Object reads of every disk bucket: what a download made storage do. */
+const reads = { count: 0 };
+
+/** ArrayBuffer memory now, after a full collection when the process allows one. */
+const arrayBuffers = () => {
+  globalThis.gc?.();
+
+  return process.memoryUsage().arrayBuffers;
+};
+
 /** Disk-backed R2BucketLike so 77+ MiB of blobs live on disk rather than V8 heap. */
 const diskBucket = (dir: string): R2BucketLike => {
   const fileFor = (key: string) =>
@@ -143,8 +153,10 @@ const diskBucket = (dir: string): R2BucketLike => {
         }),
       );
     },
-    get: (key) =>
-      nodeRuntime.runPromise(
+    get: (key) => {
+      reads.count += 1;
+
+      return nodeRuntime.runPromise(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const target = yield* fileFor(key);
@@ -159,7 +171,8 @@ const diskBucket = (dir: string): R2BucketLike => {
             arrayBuffer: () => Promise.resolve(new Uint8Array(data).buffer),
           };
         }),
-      ),
+      );
+    },
     head: (key) =>
       nodeRuntime.runPromise(
         Effect.gen(function* () {
@@ -274,20 +287,57 @@ try {
       `workspace must exceed 75 MiB (got ${totalBlobBytes})`,
     );
 
+    // A client that reads up to the first image and stops: storage is read no further, and memory
+    // stays flat.
+    const idleBefore = arrayBuffers();
+
+    reads.count = 0;
+
+    const paused = await srcRuntime.runPromise(
+      Effect.flatMap(WorkspaceBackup, (service) => service.backupStream),
+    );
+
+    const pausedReader = paused.getReader();
+
+    while (reads.count === 0) {
+      const next = await pausedReader.read();
+
+      assert.ok(!next.done, "the backup ended before any image was read");
+    }
+
+    await nodeRuntime.runPromise(Effect.sleep("1 second"));
+
+    const pausedReads = reads.count;
+    const pausedArrayBufferBytes = arrayBuffers() - idleBefore;
+
+    await pausedReader.cancel();
+    await nodeRuntime.runPromise(Effect.sleep("500 millis"));
+
+    const readsAfterCancel = reads.count - pausedReads;
+
+    reads.count = 0;
+
     const backupStream = await srcRuntime.runPromise(
       Effect.flatMap(WorkspaceBackup, (service) => service.backupStream),
     );
 
     let streamedZipBytes = 0;
     let peakHeap = process.memoryUsage().heapUsed;
+    let peakArrayBuffers = idleBefore;
+    let chunks = 0;
 
     const metered = backupStream.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
           streamedZipBytes += chunk.byteLength;
-          const heap = process.memoryUsage().heapUsed;
+          const memory = process.memoryUsage();
 
-          if (heap > peakHeap) peakHeap = heap;
+          if (memory.heapUsed > peakHeap) peakHeap = memory.heapUsed;
+
+          // Live ArrayBuffers, garbage collected first: every 64 chunks, about 4 MiB.
+          chunks += 1;
+
+          if (chunks % 64 === 0) peakArrayBuffers = Math.max(peakArrayBuffers, arrayBuffers());
           controller.enqueue(chunk);
         },
       }),
@@ -296,6 +346,8 @@ try {
     const restored = await dstRuntime.runPromise(
       Effect.flatMap(WorkspaceBackup, (service) => service.restore(metered)),
     );
+
+    const backupReads = reads.count;
 
     assert.equal(restored.counts.prompts, BLOB_COUNT);
     assert.equal(restored.counts.blobs, BLOB_COUNT);
@@ -342,6 +394,11 @@ try {
         totalBlobBytes,
         streamedZipBytes,
         peakHeapBytes: peakHeap,
+        peakArrayBufferBytes: peakArrayBuffers - idleBefore,
+        pausedReads,
+        pausedArrayBufferBytes,
+        readsAfterCancel,
+        backupReads,
       })}\n`,
     );
   } finally {

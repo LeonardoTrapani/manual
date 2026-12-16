@@ -129,18 +129,22 @@ export class R2Blobs extends Context.Service<
       image: UploadedImage,
     ) {
       const now = yield* Clock.currentTimeMillis;
+      // No closure here may refer to `image`: the release below lives until the scope closes, and
+      // would keep the bytes of every image a restore staged alive until then.
+      const { id } = blob;
+      const size = image.bytes.byteLength;
 
       yield* armSweep;
       yield* Effect.acquireRelease(
         attempt(() =>
           db.run(
             "INSERT OR REPLACE INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
-            blob.id,
-            image.bytes.byteLength,
+            id,
+            size,
             now,
           ),
         ),
-        () => settle(blob.id),
+        () => settle(id),
       );
       yield* objects.put(keyOf(blob.id), {
         bytes: image.bytes,

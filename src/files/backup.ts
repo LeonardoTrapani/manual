@@ -20,7 +20,7 @@ import {
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Blobs, uploadedImage } from "../core/blobs.ts";
+import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
 import { normalizeSource } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
@@ -1196,6 +1196,14 @@ export class WorkspaceBackup extends Context.Service<
             }));
           });
 
+        /**
+         * Stages one image of the archive. The release it registers lives until the restore ends
+         * and keeps its caller's frame: called from here, that frame holds no archive entry, so
+         * each image is freed once written instead of all of them staying alive until commit.
+         */
+        const stageImage = (blobId: string, image: UploadedImage) =>
+          blobs.stageWithId(blobId, image);
+
         const processEntry = (entry: ZipReadEntry) =>
           Effect.gen(function* () {
             if (entry.path === "manifest.json") {
@@ -1268,7 +1276,7 @@ export class WorkspaceBackup extends Context.Service<
                 return yield* restoreError("invalid_backup", `${entry.path} is not a valid PNG`);
               }
 
-              const staged = yield* blobs.stageWithId(
+              const staged = yield* stageImage(
                 blobId,
                 uploadedImage({ bytes: entry.bytes, ...info.value }),
               );
