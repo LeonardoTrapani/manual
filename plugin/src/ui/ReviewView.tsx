@@ -156,7 +156,7 @@ interface ResultCopy {
 const results: Record<ReviewOutcome, ResultCopy> = {
   sent: {
     title: "Review sent",
-    detail: "Your review is saved. Your agent can read it.",
+    detail: "Ask your agent, “Read my notes and revise the plan.”",
     pages: "Sent",
   },
   queued_offline: {
@@ -193,7 +193,7 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   not_a_plan: {
     title: "This isn’t a Manual plan",
     detail:
-      "Nothing was sent. Tap Send page for this page, or select part of it with Lasso and tap Send.",
+      "Nothing was sent. Use Send page for a PDF page, Send for a notebook page, or Lasso › Send for a selection.",
   },
   cannot_identify_offline: {
     title: "Can’t check this PDF offline",

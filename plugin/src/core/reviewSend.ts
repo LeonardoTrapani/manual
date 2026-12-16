@@ -98,20 +98,20 @@ function sameUnreadablePages(a: ReviewUnreadableDetail[], b: ReviewUnreadableDet
 
 function confirmationMessage(prompt: ReviewPrompt): string {
   const unreadable = prompt.unreadablePages.length;
+  const marked = `${unreadable} marked ${unreadable === 1 ? "page" : "pages"}`;
   const ready = prompt.readyPages.length;
 
   if (ready === 0) {
-    return `${unreadable} marked page(s) cannot be read reliably, and no other page is ready to send. Use Lasso on those pages.`;
+    return `${marked} cannot be read reliably, and no other page is ready to send. Select your notes with Lasso and tap Send.`;
   }
 
   const stale = prompt.reason.includes("stale_revision")
     ? `A newer revision (v${prompt.latestRevision}) exists; this review is about v${prompt.revision}. `
     : "";
 
-  const left =
-    unreadable > 0 ? `${unreadable} marked page(s) cannot be read and would be left out. ` : "";
+  const left = unreadable > 0 ? `${marked} cannot be read and would be left out. ` : "";
 
-  return `${stale}${left}Confirm to send ${ready} page(s).`;
+  return `${stale}${left}Confirm to send ${ready} ${ready === 1 ? "page" : "pages"}.`;
 }
 
 /**
@@ -268,7 +268,7 @@ export class ReviewSender {
       return this.finish(
         "not_a_plan",
         open
-          ? "Send review works on plan PDFs. Use Send or Lasso on notebooks."
+          ? "Send review works on plan PDFs. On notebooks, use Send for a page or Lasso › Send for a selection."
           : "Open a plan PDF before tapping Send review.",
         { banner: "warn" },
       );
@@ -514,12 +514,16 @@ export class ReviewSender {
         );
       }
 
-      return this.finish("sent", "Your queued review was delivered.", {
-        banner: "ok",
-        pages,
-        skippedPages,
-        review: flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop()?.review,
-      });
+      return this.finish(
+        "sent",
+        "Your queued review was delivered. Ask your agent, “Read my notes and revise the plan.”",
+        {
+          banner: "ok",
+          pages,
+          skippedPages,
+          review: flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop()?.review,
+        },
+      );
     }
 
     if (scan.alreadySentPages.length > 0) {
@@ -613,7 +617,7 @@ export class ReviewSender {
     if (delivered) {
       return this.finish(
         "sent",
-        `Review sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Waiting for agent…`,
+        `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         { banner: "ok", pages, skippedPages, review: delivered.review },
       );
     }
