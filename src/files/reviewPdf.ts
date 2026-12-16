@@ -2,7 +2,7 @@
 // (export.ts), whose pages are as tall as their section, every page here has the shape of the tablet,
 // and belongs to exactly one section. Its page map says which rows of that section's image it shows.
 
-import { Context, Effect, Layer, Stream } from "effect";
+import { Context, Effect, Layer, Option, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { Blobs } from "../core/blobs.ts";
@@ -36,22 +36,65 @@ const textOnPage = (runs: ReadonlyArray<TextRun>, slice: PageSlice): ReadonlyArr
   return Arr.map(shown, (run) => ({ ...run, y: run.y + shift }));
 };
 
-/** Reads the whole PDF, keeping only its hash and length. */
-const digestOf = (pdf: ReadableStream<Uint8Array<ArrayBuffer>>) => {
-  const hash = createSha256();
-  let byteLength = 0;
+/** Reads one chunk from `reader`, cancelling `reader` immediately if `signal` aborts. */
+const readChunk = (
+  reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>,
+  signal: AbortSignal,
+): Promise<Option.Option<Uint8Array<ArrayBuffer>>> => {
+  if (signal.aborted) {
+    return reader.cancel("aborted").then(() => Option.none());
+  }
 
-  return pdf
-    .pipeTo(
-      new WritableStream({
-        write: (chunk) => {
-          hash.update(chunk);
-          byteLength += chunk.byteLength;
-        },
-      }),
-    )
-    .then(() => ({ sha256: hash.digest("hex"), byteLength }));
+  const onAbort = () => {
+    void reader.cancel("aborted");
+  };
+
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  return reader
+    .read()
+    .then((next) => (next.done ? Option.none() : Option.some(next.value)))
+    .finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
 };
+
+/** Reads the whole PDF one chunk at a time, cancelling the upstream stream on interruption. */
+const digestOf = (pdf: ReadableStream<Uint8Array<ArrayBuffer>>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => pdf.getReader()),
+    (reader) =>
+      Effect.gen(function* () {
+        const hash = createSha256();
+        let byteLength = 0;
+
+        for (;;) {
+          const next = yield* Effect.tryPromise({
+            try: (signal) => readChunk(reader, signal),
+            catch: toAppError,
+          });
+
+          if (Option.isNone(next)) break;
+
+          hash.update(next.value);
+          byteLength += next.value.byteLength;
+        }
+
+        return { sha256: hash.digest("hex"), byteLength };
+      }),
+    (reader) =>
+      Effect.tryPromise({
+        try: () => reader.cancel("released"),
+        catch: toAppError,
+      }).pipe(
+        Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            reader.releaseLock();
+          }),
+        ),
+      ),
+  );
 
 /** Measures a section image: where its pages are cut, and whether it needs colour. */
 const planOf = (png: ReturnType<typeof parsePngChunks>) => {
@@ -177,7 +220,7 @@ export class ReviewPdf extends Context.Service<
         pages.push({ page: pages.length, ...entry });
       });
 
-      const digest = yield* Effect.tryPromise({ try: () => digestOf(pdf), catch: toAppError });
+      const digest = yield* digestOf(pdf);
 
       return {
         ...digest,

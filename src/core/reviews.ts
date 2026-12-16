@@ -19,13 +19,16 @@ import type { DocSource } from "./document.ts";
 import { AppError, conflict, notFound, unprocessable } from "./errors.ts";
 import { recordEvent } from "./eventLog.ts";
 import { canonicalJson, newId, sha256 } from "./ids.ts";
-import type { PromptRow } from "./store.ts";
+import type { PromptRow, PromptSummaryRow } from "./store.ts";
 
 /** An uploading review nobody touched for this long is over, and its pages are deleted. */
 const REVIEW_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The most recent reviews the device gets in one list. */
 const LISTED_REVIEWS = 20;
+
+/** Max staged page rows deleted per batch during expiry, keeping memory bounded. */
+const EXPIRY_PAGE_BATCH = 32;
 
 interface ReviewFileRow {
   readonly sha256: string;
@@ -58,14 +61,10 @@ interface ReviewRow {
   readonly submitted_at: number | SqlNull;
 }
 
-interface ReviewPageRow {
-  readonly page: number;
+interface ReviewPageMetaRow {
   readonly client_id: string;
-  readonly request_hash: string;
   readonly width: number;
   readonly height: number;
-  readonly ink_json: string | SqlNull;
-  readonly image_blob_id: string;
 }
 
 /** A review PDF the server made: what `review_files` records of it. */
@@ -102,7 +101,7 @@ interface ReviewStorePorts<PromptView> {
     readonly source: DocSource;
   };
   readonly putBlob: (blob: StagedBlob) => string;
-  readonly promptView: (row: PromptRow) => PromptView;
+  readonly promptView: (row: PromptSummaryRow) => PromptView;
   readonly scheduleWake: (sessionId: string, explicit: boolean) => boolean;
   readonly unreadCount: (sessionId: string) => number;
 }
@@ -136,6 +135,9 @@ const isReviewId = Str.startsWith("rvw_");
 
 const isUnread = (row: Pick<PromptRow, "status">) =>
   row.status === "received" || row.status === "delivered";
+
+const isResolved = (row: Pick<PromptRow, "status" | "resolved_revision">) =>
+  row.status === "resolved" || row.resolved_revision !== null;
 
 const byPage = Order.mapInput(Order.Number, (entry: { readonly page: number }) => entry.page);
 
@@ -252,19 +254,28 @@ export const reviewTables = <PromptView>(
     notFound("Review");
 
   const promptsOf = (reviewId: string) =>
-    db.all<PromptRow>("SELECT * FROM prompts WHERE review_id = ? ORDER BY review_page", reviewId);
+    db.all<PromptSummaryRow>(
+      `SELECT id, client_id, kind, status, session_id, document_id, revision, section_id,
+              resolved_revision, created_at
+         FROM prompts WHERE review_id = ? ORDER BY review_page`,
+      reviewId,
+    );
 
-  const uploadedPages = (reviewId: string) =>
-    db.all<ReviewPageRow>("SELECT * FROM review_pages WHERE review_id = ? ORDER BY page", reviewId);
+  const uploadedPageNumbers = (reviewId: string) =>
+    Arr.map(
+      db.all<{ readonly page: number }>(
+        "SELECT page FROM review_pages WHERE review_id = ? ORDER BY page",
+        reviewId,
+      ),
+      ({ page }) => page,
+    );
 
   const view = (review: ReviewRow) => {
     const submitted = review.state === "submitted";
     const prompts = submitted ? promptsOf(review.id) : [];
     const expected = Arr.map(stored(expectedPagesOf(review.expected_json)), ({ page }) => page);
 
-    const received = submitted
-      ? expected
-      : Arr.map(uploadedPages(review.id), (uploaded) => uploaded.page);
+    const received = submitted ? expected : uploadedPageNumbers(review.id);
 
     const revisions = Arr.filterMap(prompts, (prompt) =>
       Result.fromNullishOr(prompt.resolved_revision, () => undefined),
@@ -316,25 +327,35 @@ export const reviewTables = <PromptView>(
   const expireStale = (): number =>
     db.tx(() => {
       const t = now();
+      const cutoff = t - REVIEW_EXPIRY_MS;
+      let deleted = 0;
 
-      const stale = db.all<{ readonly id: string }>(
-        "SELECT id FROM reviews WHERE state = 'uploading' AND updated_at <= ?",
-        t - REVIEW_EXPIRY_MS,
-      );
+      for (;;) {
+        const stale = db.get<{ readonly id: string }>(
+          "SELECT id FROM reviews WHERE state = 'uploading' AND updated_at <= ? LIMIT 1",
+          cutoff,
+        );
 
-      const deleted = Arr.flatMap(stale, ({ id }) => {
-        const pages = uploadedPages(id);
+        if (stale === undefined) return deleted;
 
-        db.run("DELETE FROM review_pages WHERE review_id = ?", id);
+        for (;;) {
+          const batch = db.all<{ readonly page: number; readonly image_blob_id: string }>(
+            "SELECT page, image_blob_id FROM review_pages WHERE review_id = ? ORDER BY page LIMIT ?",
+            stale.id,
+            EXPIRY_PAGE_BATCH,
+          );
 
-        for (const page of pages) db.run("DELETE FROM blobs WHERE id = ?", page.image_blob_id);
+          if (batch.length === 0) break;
 
-        db.run("UPDATE reviews SET state = 'expired', updated_at = ? WHERE id = ?", t, id);
+          for (const { image_blob_id, page } of batch) {
+            db.run("DELETE FROM review_pages WHERE review_id = ? AND page = ?", stale.id, page);
+            db.run("DELETE FROM blobs WHERE id = ?", image_blob_id);
+            deleted += 1;
+          }
+        }
 
-        return pages;
-      });
-
-      return deleted.length;
+        db.run("UPDATE reviews SET state = 'expired', updated_at = ? WHERE id = ?", t, stale.id);
+      }
     });
 
   /** When the next uploading review that holds images expires, if nobody touches it. */
@@ -472,7 +493,7 @@ export const reviewTables = <PromptView>(
       return unprocessable("invalid_review", `clientId is not the one announced for page ${page}`);
     }
 
-    const existing = db.get<Pick<ReviewPageRow, "request_hash">>(
+    const existing = db.get<{ readonly request_hash: string }>(
       review.state === "submitted"
         ? "SELECT request_hash FROM prompts WHERE review_id = ? AND review_page = ?"
         : "SELECT request_hash FROM review_pages WHERE review_id = ? AND page = ?",
@@ -512,12 +533,23 @@ export const reviewTables = <PromptView>(
       return { review: get(upload.deviceId, upload.reviewId), replayed: false };
     });
 
-  /** Makes the uploaded page an annotation, which takes over its image. */
-  const promptFrom = (review: ReviewRow, uploaded: ReviewPageRow, sectionId: string, t: number) => {
-    requireUnusedClientId(review.device_id, {
-      page: uploaded.page,
-      clientId: uploaded.client_id,
-    });
+  /** Makes one uploaded page an annotation, copying ink_json and image_blob_id inside SQL. */
+  const promptFrom = (review: ReviewRow, page: number, sectionId: string, t: number) => {
+    const uploaded = db.get<ReviewPageMetaRow>(
+      "SELECT client_id, width, height FROM review_pages WHERE review_id = ? AND page = ?",
+      review.id,
+      page,
+    );
+
+    if (uploaded === undefined) {
+      throw new AppError({
+        status: 500,
+        code: "internal",
+        message: "A staged review page is missing",
+      });
+    }
+
+    requireUnusedClientId(review.device_id, { page, clientId: uploaded.client_id });
 
     const id = newId("ann");
 
@@ -525,11 +557,11 @@ export const reviewTables = <PromptView>(
       `INSERT INTO prompts
          (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
           meta_json, ink_json, image_blob_id, status, device_created_at, created_at, review_id, review_page)
-       VALUES (?, ?, ?, ?, ?, 'page', ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?)`,
+       SELECT ?, ?, client_id, request_hash, ?, 'page', ?, ?, ?, ?, ink_json, image_blob_id,
+              'received', ?, ?, ?, ?
+         FROM review_pages WHERE review_id = ? AND page = ?`,
       id,
       review.device_id,
-      uploaded.client_id,
-      uploaded.request_hash,
       review.session_id,
       review.document_id,
       review.revision,
@@ -537,19 +569,19 @@ export const reviewTables = <PromptView>(
       canonicalJson({
         page: {
           fileKind: "DOC",
-          page: uploaded.page,
+          page,
           width: uploaded.width,
           height: uploaded.height,
         },
         rect: null,
         text: null,
       }),
-      uploaded.ink_json,
-      uploaded.image_blob_id,
       review.device_created_at,
       t,
       review.id,
-      uploaded.page,
+      page,
+      review.id,
+      page,
     );
 
     return { id, sectionId };
@@ -571,9 +603,9 @@ export const reviewTables = <PromptView>(
       const t = now();
       const pageMap = stored(pageMapOf(review.pages_map_json));
 
-      // The staged pages and the page map both have exactly the expected pages, in page order.
-      const prompts = Arr.zipWith(uploadedPages(reviewId), pageMap, (uploaded, { sectionId }) =>
-        promptFrom(review, uploaded, sectionId, t),
+      // Every expected page is staged; copy them one by one without pulling ink_json into JS.
+      const prompts = Arr.map(pageMap, ({ page, sectionId }) =>
+        promptFrom(review, page, sectionId, t),
       );
 
       db.run("DELETE FROM review_pages WHERE review_id = ?", reviewId);
@@ -656,13 +688,30 @@ export const reviewTables = <PromptView>(
     );
   };
 
-  const annotationsOf = (sessionId: string, reviewId: string) => {
-    const prompts = Arr.filter(promptsOf(reviewId), (prompt) => prompt.session_id === sessionId);
+  const annotationsOf = (
+    sessionId: string,
+    documentId: Option.Option<string>,
+    reviewId: string,
+  ) => {
+    const review = reviewRow(reviewId);
+
+    const prompts =
+      review !== undefined &&
+      review.session_id === sessionId &&
+      Option.isSome(documentId) &&
+      review.document_id === documentId.value
+        ? Arr.filter(
+            promptsOf(reviewId),
+            (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId.value,
+          )
+        : [];
 
     if (prompts.length === 0) {
       return unprocessable(
         "invalid_resolves",
-        `Review ${reviewId} does not belong to session ${sessionId}`,
+        Option.isSome(documentId)
+          ? `Review ${reviewId} does not belong to document ${documentId.value} in session ${sessionId}`
+          : `Review ${reviewId} can only be resolved by an update to its own document`,
       );
     }
 
@@ -676,14 +725,93 @@ export const reviewTables = <PromptView>(
       );
     }
 
+    const resolved = Arr.filter(prompts, isResolved);
+
+    if (resolved.length > 0) {
+      const revisions = Arr.filterMap(resolved, (prompt) =>
+        Result.fromNullishOr(prompt.resolved_revision, () => undefined),
+      );
+
+      throw new AppError({
+        status: 409,
+        code: "review_already_resolved",
+        message: `Review ${reviewId} was already resolved`,
+        details: {
+          reviewId,
+          resolvedRevision: revisions.length > 0 ? Math.max(...revisions) : null,
+        },
+      });
+    }
+
     return Arr.map(prompts, (prompt) => prompt.id);
   };
 
-  /** `resolves` with every review id replaced by the annotations of that review. */
-  const expandResolves = (sessionId: string, ids: ReadonlyArray<string>) =>
-    Arr.some(ids, isReviewId)
-      ? Arr.dedupe(Arr.flatMap(ids, (id) => (isReviewId(id) ? annotationsOf(sessionId, id) : [id])))
-      : ids;
+  const reviewIdOf = (id: string): Option.Option<string> =>
+    isReviewId(id)
+      ? Option.some(id)
+      : Option.fromNullishOr(
+          db.get<{ readonly review_id: string | SqlNull }>(
+            "SELECT review_id FROM prompts WHERE id = ?",
+            id,
+          )?.review_id,
+        );
+
+  /**
+   * `resolves` with every review id — and every annotation id belonging to a review — replaced by
+   * all annotations of that review, enforcing the same review rules for both.
+   */
+  const expandResolves = (
+    sessionId: string,
+    documentId: Option.Option<string>,
+    ids: ReadonlyArray<string>,
+  ) =>
+    Arr.dedupe(
+      Arr.flatMap(ids, (id) =>
+        Option.match(reviewIdOf(id), {
+          onNone: () => [id],
+          onSome: (reviewId) => annotationsOf(sessionId, documentId, reviewId),
+        }),
+      ),
+    );
+
+  /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
+  const expandResolvesForReplay = (
+    sessionId: string,
+    documentId: string,
+    ids: ReadonlyArray<string>,
+  ): Option.Option<ReadonlyArray<string>> => {
+    const expanded: Array<string> = [];
+
+    for (const id of ids) {
+      const reviewId = reviewIdOf(id);
+
+      if (Option.isNone(reviewId)) {
+        expanded.push(id);
+        continue;
+      }
+
+      const review = reviewRow(reviewId.value);
+
+      if (
+        review === undefined ||
+        review.session_id !== sessionId ||
+        review.document_id !== documentId
+      ) {
+        return Option.none();
+      }
+
+      const prompts = Arr.filter(
+        promptsOf(reviewId.value),
+        (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId,
+      );
+
+      if (prompts.length === 0 || Arr.some(prompts, isUnread)) return Option.none();
+
+      for (const prompt of prompts) expanded.push(prompt.id);
+    }
+
+    return Option.some(Arr.dedupe(expanded));
+  };
 
   return {
     fileByHash,
@@ -700,5 +828,6 @@ export const reviewTables = <PromptView>(
     pageOf,
     summaries,
     expandResolves,
+    expandResolvesForReplay,
   };
 };

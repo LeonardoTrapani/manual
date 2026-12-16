@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option } from "effect";
+import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -113,6 +113,21 @@ export interface PromptRow {
   review_page: number | SqlNull;
 }
 
+/** Metadata of a prompt without its ink JSON or meta JSON payloads. */
+export type PromptSummaryRow = Pick<
+  PromptRow,
+  | "id"
+  | "client_id"
+  | "kind"
+  | "status"
+  | "session_id"
+  | "document_id"
+  | "revision"
+  | "section_id"
+  | "resolved_revision"
+  | "created_at"
+>;
+
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
@@ -179,6 +194,10 @@ interface RevisionRow {
 }
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
+const StoredResolves = Schema.String.pipe(Schema.Array, Schema.fromJsonString);
+
+const SectionWithId = Schema.Struct({ id: Schema.NonEmptyString });
 
 /** `now` is the service's clock (Effect's Clock in the running service, so tests can move it). */
 const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
@@ -463,7 +482,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- prompts (device)
 
-  const promptView = (p: PromptRow) => {
+  const promptView = (p: PromptSummaryRow) => {
     let status: string = p.status;
     let reason: string | null = null;
 
@@ -928,9 +947,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     revision: number,
   ) => {
     for (const id of ids) {
-      const p = getPromptRow(id);
+      const p = db.get<{ readonly session_id: string }>(
+        "SELECT session_id FROM prompts WHERE id = ?",
+        id,
+      );
 
-      if (!p || p.session_id !== sessionId) {
+      if (p === undefined || p.session_id !== sessionId) {
         unprocessable(
           "invalid_resolves",
           `Annotation ${id} does not belong to session ${sessionId}`,
@@ -1043,7 +1065,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
               "Pass sessionId, or threadId + projectKey to publish from an agent thread",
             );
 
-      const resolves = reviews.expandResolves(session.id, input.resolves);
+      const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
       const id = newId("doc");
       const t = now();
       db.run(
@@ -1136,6 +1158,93 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         Option.fromUndefinedOr(base.typeface),
       );
 
+      const alignAutoIds = (candidate: DocSource): DocSource => {
+        if (!Arr.isArray(input.sections) || candidate.sections.length !== ours.sections.length) {
+          return ours;
+        }
+
+        const rawSections = input.sections;
+        const baseIds = new Set(Arr.map(base.sections, (section) => section.id));
+
+        const sections = Arr.map(ours.sections, (section, index) => {
+          const candidateId = Arr.get(candidate.sections, index).pipe(
+            Option.map((entry) => entry.id),
+          );
+
+          const hasCallerId = Arr.get(rawSections, index).pipe(
+            Option.flatMap(Schema.decodeUnknownOption(SectionWithId)),
+            Option.isSome,
+          );
+
+          return !hasCallerId && Option.isSome(candidateId) && !baseIds.has(candidateId.value)
+            ? { ...section, id: candidateId.value }
+            : section;
+        });
+
+        return withTypeface({ title: ours.title, sections }, Option.fromUndefinedOr(ours.typeface));
+      };
+
+      if (input.baseRevision !== doc.latest_revision) {
+        const candidates = db.all<RevisionRow>(
+          "SELECT * FROM revisions WHERE document_id = ? AND revision > ? AND base_revision = ? ORDER BY revision DESC",
+          doc.id,
+          input.baseRevision,
+          input.baseRevision,
+        );
+
+        const replayResolves =
+          candidates.length > 0
+            ? reviews.expandResolvesForReplay(doc.session_id, doc.id, input.resolves)
+            : Option.none();
+
+        if (Option.isSome(replayResolves)) {
+          const expectedResolves = canonicalJson(replayResolves.value);
+
+          for (const candidate of candidates) {
+            if (candidate.note !== input.note) continue;
+
+            const resolvesMatch = Option.match(
+              Schema.decodeOption(StoredResolves)(candidate.resolves_json),
+              {
+                onNone: () => false,
+                onSome: (stored) => canonicalJson(stored) === expectedResolves,
+              },
+            );
+
+            if (!resolvesMatch) continue;
+
+            const candidateSource = sourceOf(candidate);
+            const candidateJson = canonicalJson(candidateSource);
+            let sourceMatches = false;
+
+            if (candidate.merged === 0) {
+              sourceMatches = canonicalJson(alignAutoIds(candidateSource)) === candidateJson;
+            } else {
+              const prev = getRevisionRow(doc.id, candidate.revision - 1);
+
+              if (prev !== undefined) {
+                const m = merge3(base, sourceOf(prev), ours);
+
+                sourceMatches = m.ok && canonicalJson(m.source) === candidateJson;
+              }
+            }
+
+            if (sourceMatches) {
+              return {
+                status: "updated",
+                documentId: doc.id,
+                revision: candidate.revision,
+                typeface: typefaceOf(candidateSource),
+                merged: candidate.merged === 1,
+                sections: Arr.map(candidateSource.sections, ({ id, title }) => ({ id, title })),
+                viewPath: viewPath(doc.id, candidate.revision),
+                pendingAnnotations: pendingIn(doc.session_id),
+              };
+            }
+          }
+        }
+      }
+
       let next: DocSource = ours;
       let merged = false;
 
@@ -1157,7 +1266,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         merged = true;
       }
 
-      const resolves = reviews.expandResolves(doc.session_id, input.resolves);
+      const resolves = reviews.expandResolves(doc.session_id, Option.some(doc.id), input.resolves);
       const revision = doc.latest_revision + 1;
       const ts = now();
 

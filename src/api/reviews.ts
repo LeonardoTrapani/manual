@@ -31,9 +31,36 @@ export const expireReviews = ({ blobs, store }: Pick<Services, "blobs" | "store"
     deleted > 0 ? blobs.scheduleSweep : Effect.void,
   );
 
+/** Fails as soon as `signal` aborts, so racing against it interrupts in-flight measurement. */
+const aborted = (signal: AbortSignal) =>
+  Effect.callback<never, AppError>((resume) => {
+    const fail = () =>
+      resume(
+        Effect.fail(
+          new AppError({ status: 499, code: "request_aborted", message: "Request aborted" }),
+        ),
+      );
+
+    if (signal.aborted) {
+      fail();
+
+      return;
+    }
+
+    signal.addEventListener("abort", fail, { once: true });
+
+    return Effect.sync(() => {
+      signal.removeEventListener("abort", fail);
+    });
+  });
+
+const withSignal = <A, E, R>(signal: AbortSignal, effect: Effect.Effect<A, E, R>) =>
+  Effect.raceFirst(effect, aborted(signal));
+
 /** The review PDF recorded last for a revision; made and recorded if there is none, or on `refresh`. */
 const reviewFile = (
   { reviewPdf, store }: Services,
+  signal: AbortSignal,
   documentId: string,
   revision: number,
   refresh: boolean,
@@ -45,7 +72,7 @@ const reviewFile = (
 
     if (Option.isSome(recorded)) return recorded.value;
 
-    const built = yield* reviewPdf.measure(documentId, revision);
+    const built = yield* withSignal(signal, reviewPdf.measure(documentId, revision));
 
     return yield* attempt(() => store.reviews.recordFile(documentId, revision, built));
   });
@@ -54,9 +81,14 @@ const reviewFile = (
  * The PDF, made again from the stored renders. The headers say what was recorded: a tablet that gets
  * other bytes notices, and asks for a refresh.
  */
-const pdfResponse = (services: Services, documentId: string, revision: number) =>
+const pdfResponse = (
+  services: Services,
+  signal: AbortSignal,
+  documentId: string,
+  revision: number,
+) =>
   Effect.gen(function* () {
-    const { sha256 } = yield* reviewFile(services, documentId, revision, false);
+    const { sha256 } = yield* reviewFile(services, signal, documentId, revision, false);
     const pdf = yield* services.reviewPdf.stream(documentId, revision);
 
     return new Response(pdf, {
@@ -142,7 +174,13 @@ const routes = (services: Services, request: Request, url: URL, deviceId: string
       ([documentId = "", revision = ""]: ReadonlyArray<string>) =>
         latestOr(documentId, revision).pipe(
           Effect.flatMap((number) =>
-            reviewFile(services, documentId, number, url.searchParams.get("refresh") === "1"),
+            reviewFile(
+              services,
+              request.signal,
+              documentId,
+              number,
+              url.searchParams.get("refresh") === "1",
+            ),
           ),
           Effect.flatMap((file) => jsonResponse({ reviewFile: file })),
         ),
@@ -151,7 +189,7 @@ const routes = (services: Services, request: Request, url: URL, deviceId: string
       "GET",
       DeviceRoute.reviewPdf,
       ([documentId = "", revision = ""]: ReadonlyArray<string>) =>
-        pdfResponse(services, documentId, Number(revision)),
+        pdfResponse(services, request.signal, documentId, Number(revision)),
     ],
     [
       "GET",

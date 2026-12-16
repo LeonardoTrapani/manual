@@ -131,7 +131,7 @@ const RESOLVES_SCHEMA = {
   type: "array",
   items: { type: "string" },
   description:
-    "Annotation ids this revision addresses; the Nomad shows them as resolved. A review id (`rvw_…`) stands for all the pages of that review, once every one of them was read.",
+    "Annotation ids this revision addresses; the Nomad shows them as resolved. A review id (`rvw_…`) or any annotation id belonging to a review stands for all pages of that review, once every one of them was read, and only on an update to that review's own document.",
 } as const;
 
 const TYPEFACE_SCHEMA = {
