@@ -7,6 +7,7 @@ export {
   loadHandwritingFixture,
   loadLongPlanFixture,
   PLAYER_LASSO_RECT,
+  scaleHandwritingSheet,
   type DocumentFixture,
   type FigurePrimitive,
   type HandwritingFixtureName,
@@ -14,6 +15,15 @@ export {
   type LongPlanSectionJson,
   type SectionFixture,
 } from "./fixtures.ts";
+
+export {
+  checkInkReceived,
+  InkCheckError,
+  type InkCheckReport,
+  type PageReferences,
+} from "./inkCheck.ts";
+
+export { MarkError, markSidecarPathFor } from "./marks.ts";
 
 export {
   canonicalizePath,
@@ -52,6 +62,16 @@ export {
 } from "./network.ts";
 
 export {
+  fitPdfPageToScreen,
+  inspectPdfBytes,
+  isPdfBytes,
+  PdfError,
+  renderPdfPageBytes,
+  type PdfDocumentInfo,
+  type PdfPageInfo,
+} from "./pdf.ts";
+
+export {
   cloneRgba,
   compositeDocInk,
   createBlankRgba,
@@ -88,16 +108,21 @@ export { screenSizeForDevice, SupernoteDeviceCore, type CurrentFileRef } from ".
 export type {
   DeviceType,
   DrawableStroke,
+  EraseRepresentation,
+  FileAppType,
   HandwritingPointTuple,
   HandwritingSheet,
   HandwritingStroke,
   NetworkRequestRecord,
+  NonStrokeElementInput,
+  NonStrokeElementType,
   PageSize,
   PermissionName,
   PermissionPolicy,
   Rect,
   RegisteredButton,
   StrokeInput,
+  StrokePartRange,
   StrokePoint,
   WritableStrokes,
 } from "./types.ts";
