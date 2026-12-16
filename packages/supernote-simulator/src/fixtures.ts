@@ -376,9 +376,37 @@ export const PLAYER_LASSO_RECT: Rect = {
   bottom: 1300,
 };
 
+export interface LongPlanSectionJson {
+  readonly id: string;
+  readonly title: string;
+  readonly body: string;
+  readonly figure?: Schema.Json;
+}
+
+export interface LongPlanFixture {
+  readonly title: string;
+  readonly sections: ReadonlyArray<LongPlanSectionJson>;
+}
+
+const LongPlanFixtureJson = Schema.fromJsonString(
+  Schema.Struct({
+    title: Schema.String,
+    sections: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        title: Schema.String,
+        body: Schema.String,
+        figure: Schema.optionalKey(Schema.Json),
+      }),
+    ),
+  }),
+);
+
+export type HandwritingFixtureName = "rollout" | "player" | "plan-02" | "plan-06" | "plan-11";
+
 /** Loads a designer HandwritingSheet JSON from packages/supernote-simulator/fixtures/<name>.json. */
 export const loadHandwritingFixture = (
-  name: "rollout" | "player",
+  name: HandwritingFixtureName,
 ): Effect.Effect<HandwritingSheet, FixtureError, FileSystem.FileSystem | Path.Path> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -393,6 +421,28 @@ export const loadHandwritingFixture = (
     const filePath = path.join(fixturesDir, `${name}.json`);
     const raw = yield* fs.readFileString(filePath);
     const decoded = yield* Schema.decodeEffect(HandwritingSheetJson)(raw);
+
+    return decoded;
+  }).pipe(Effect.mapError((cause) => FixtureError.make({ message: String(cause) })));
+
+/** Loads the 12-section long plan fixture (v1 or v2) from fixtures/longplan/v<rev>.json. */
+export const loadLongPlanFixture = (
+  revision: 1 | 2,
+): Effect.Effect<LongPlanFixture, FixtureError, FileSystem.FileSystem | Path.Path> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const fixturesDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "fixtures",
+      "longplan",
+    );
+
+    const filePath = path.join(fixturesDir, `v${revision}.json`);
+    const raw = yield* fs.readFileString(filePath);
+    const decoded = yield* Schema.decodeEffect(LongPlanFixtureJson)(raw);
 
     return decoded;
   }).pipe(Effect.mapError((cause) => FixtureError.make({ message: String(cause) })));

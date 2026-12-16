@@ -5,9 +5,13 @@ export {
   buildRolloutFixture,
   FixtureError,
   loadHandwritingFixture,
+  loadLongPlanFixture,
   PLAYER_LASSO_RECT,
   type DocumentFixture,
   type FigurePrimitive,
+  type HandwritingFixtureName,
+  type LongPlanFixture,
+  type LongPlanSectionJson,
   type SectionFixture,
 } from "./fixtures.ts";
 

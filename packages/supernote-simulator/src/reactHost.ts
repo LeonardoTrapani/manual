@@ -7,7 +7,7 @@
 
 import * as React from "react";
 import TestRenderer, { type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
-import { Effect, Option, Predicate, Result, Schema } from "effect";
+import { Effect, Option, Order, Predicate, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -230,6 +230,81 @@ export class HeadlessReactHost {
     }
 
     return Arr.findFirst(list, (p) => query.test(p.label));
+  }
+
+  pressWithin(containerText: string, buttonQuery: string | RegExp): Effect.Effect<void, UiError> {
+    const rootOpt = this.requireRoot();
+    const flush = () => this.flush();
+
+    return Effect.gen(function* () {
+      if (Option.isNone(rootOpt)) {
+        return yield* UiError.make({ message: "React tree is not mounted" });
+      }
+
+      const lowerContainer = Str.toLowerCase(containerText);
+      const views = findNodesByHostTag(rootOpt.value, "RNView");
+
+      const matchingViews = Arr.filter(views, (v) =>
+        Str.includes(lowerContainer)(Str.toLowerCase(collectText(v))),
+      );
+
+      const byShortestText = Order.mapInput(
+        Order.Number,
+        (node: ReactTestInstance) => collectText(node).length,
+      );
+
+      // Deepest (smallest text) container that holds both the label and the target Pressable.
+      const sorted = Arr.sort(matchingViews, byShortestText);
+
+      const matched = Arr.findFirst(sorted, (view) => {
+        const pressables = findNodesByHostTag(view, "RNPressable");
+
+        return Arr.some(pressables, (node) => {
+          const label = collectText(node);
+
+          return Predicate.isString(buttonQuery)
+            ? Str.toLowerCase(label) === Str.toLowerCase(buttonQuery)
+            : buttonQuery.test(label);
+        });
+      });
+
+      if (Option.isNone(matched)) {
+        return yield* UiError.make({
+          message: `No Pressable matching ${String(buttonQuery)} inside container "${containerText}"`,
+        });
+      }
+
+      const targetNode = Arr.findFirst(findNodesByHostTag(matched.value, "RNPressable"), (node) => {
+        const label = collectText(node);
+
+        return Predicate.isString(buttonQuery)
+          ? Str.toLowerCase(label) === Str.toLowerCase(buttonQuery)
+          : buttonQuery.test(label);
+      });
+
+      if (Option.isNone(targetNode)) {
+        return yield* UiError.make({
+          message: `No Pressable matching ${String(buttonQuery)} inside container "${containerText}"`,
+        });
+      }
+
+      if (readBooleanProp(targetNode.value, "disabled")) {
+        return yield* UiError.make({
+          message: `Pressable "${collectText(targetNode.value)}" inside "${containerText}" is disabled`,
+        });
+      }
+
+      const onPress: unknown = targetNode.value.props.onPress;
+
+      if (!Predicate.isFunction(onPress)) {
+        return yield* UiError.make({
+          message: `Pressable inside "${containerText}" has no onPress handler`,
+        });
+      }
+
+      yield* runAct(() => Promise.resolve(onPress()).then(() => undefined));
+      yield* flush();
+    }).pipe(Effect.withSpan("ReactHost.pressWithin"));
   }
 
   press(query: string | RegExp): Effect.Effect<void, UiError> {
