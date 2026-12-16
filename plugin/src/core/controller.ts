@@ -1499,7 +1499,15 @@ export class ManualController {
       }
     }
 
-    const binding = this.state.bindings[slotKey] ?? null;
+    let binding: PageBinding | null = this.state.bindings[slotKey] ?? null;
+
+    if (fileKind === "DOC" && binding?.fileSha256) {
+      const hashed = await this.storage.sha256File(filePath).catch(() => null);
+
+      if (!hashed || hashed.sha256 !== binding.fileSha256) {
+        binding = null;
+      }
+    }
 
     const { bindingUncertain, structureChanged } = evaluateBindingCertainty(
       fileKind,
@@ -1581,6 +1589,10 @@ export class ManualController {
         };
       } else {
         this.reviewFile = null;
+
+        if (passiveId?.status === "file_changed" && this.activePage.binding?.mode === "section") {
+          this.activePage = { ...this.activePage, pageKey: null, binding: null };
+        }
       }
     } else {
       this.reviewFile = null;
@@ -1746,7 +1758,15 @@ export class ManualController {
       docTitle: string;
       sectionTitle: string;
       pageCount: number;
+      fileSha256: string;
     } | null = null;
+
+    let currentDocSha256: string | null = null;
+
+    if (ctx.fileKind === "DOC") {
+      currentDocSha256 =
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ?? null;
+    }
 
     if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
       const idRes = await identifyOpenReviewPdf({
@@ -1768,6 +1788,8 @@ export class ManualController {
       }
 
       if (idRes && idRes.status === "identified") {
+        currentDocSha256 = idRes.sha256;
+
         this.reviewFile = {
           path: ctx.filePath,
           title: idRes.binding.title,
@@ -1788,12 +1810,25 @@ export class ManualController {
             docTitle: idRes.binding.title,
             sectionTitle: pageEntry.sectionTitle,
             pageCount: idRes.binding.pageCount,
+            fileSha256: idRes.sha256,
           };
         }
       }
     }
 
-    const binding = ctx.binding;
+    let binding = ctx.binding;
+
+    if (ctx.fileKind === "DOC" && binding) {
+      const hashMismatch =
+        Boolean(binding.fileSha256) &&
+        (!currentDocSha256 || currentDocSha256 !== binding.fileSha256);
+
+      const unverifiedSection = binding.mode === "section" && !reviewPageBinding;
+
+      if (hashMismatch || unverifiedSection) {
+        binding = null;
+      }
+    }
 
     if (opts.continueBinding) {
       const expectedBindingPageKey = opts.expectedPageKey ?? pendingPick?.existingBinding?.pageKey;
@@ -2014,7 +2049,13 @@ export class ManualController {
       }
 
       // Guard against page/file switches during asynchronous capture so we never send a different file.
-      if (!(await this.isActivePageStill(ctx))) {
+      const docHashUnchanged =
+        ctx.fileKind !== "DOC" ||
+        !currentDocSha256 ||
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ===
+          currentDocSha256;
+
+      if (!(await this.isActivePageStill(ctx)) || !docHashUnchanged) {
         await cleanupUncommittedOutboxFiles();
 
         const msg =
@@ -2096,7 +2137,8 @@ export class ManualController {
 
       if (startingNewThread && opts.projectKey) {
         const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
-        this.state.bindings[ctx.slotKey] = {
+
+        const nextBinding: PageBinding = {
           pageKey: effectivePageKey,
           slotKey: ctx.slotKey,
           mode: "page",
@@ -2108,6 +2150,12 @@ export class ManualController {
           noteTotalPages: ctx.totalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
       } else if (reviewPageBinding) {
         this.state.bindings[ctx.slotKey] = {
           pageKey: effectivePageKey,
@@ -2124,15 +2172,22 @@ export class ManualController {
           sectionTitle: reviewPageBinding.sectionTitle,
           pageIndex: ctx.page,
           pageCount: reviewPageBinding.pageCount,
+          fileSha256: reviewPageBinding.fileSha256,
           updatedAt: new Date(this.now()).toISOString(),
         };
       } else if (opts.continueBinding && binding && binding.mode === "page") {
-        this.state.bindings[ctx.slotKey] = {
+        const nextBinding: PageBinding = {
           ...binding,
           slotKey: ctx.slotKey,
           noteTotalPages: ctx.totalPages ?? binding.noteTotalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
       }
 
       const outboxItem: OutboxItem = {

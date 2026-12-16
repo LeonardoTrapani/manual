@@ -178,6 +178,8 @@ export interface PageBinding {
   pageCount?: number;
   /** Observed total page count of a .note file when this binding was created/confirmed. */
   noteTotalPages?: number;
+  /** Observed SHA-256 of a DOC file when this binding was created/verified. */
+  fileSha256?: string;
   updatedAt: string;
 }
 

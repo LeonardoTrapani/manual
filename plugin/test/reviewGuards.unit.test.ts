@@ -1029,4 +1029,37 @@ describe("review: audit regression guards", () => {
       assert.deepEqual(plan.server.submittedReviews, []);
     });
   });
+
+  it("does not reuse an old DOC binding on Send page after the PDF bytes are replaced", async () => {
+    await withPlan(async (plan) => {
+      plan.host.currentPage = 0;
+      plan.draw(0);
+
+      const first = await plan.controller.sendGesture("page");
+      assert.equal(first.outcome, "sent");
+      assert.equal(plan.server.recordedPrompts.length, 1);
+      assert.equal(plan.server.recordedPrompts[0]?.meta.target.documentId, PLAN_ID);
+
+      // Replace the review PDF with an unrelated PDF and send the same page again.
+      writeFileSync(plan.path, makeFakePdfBytes("Unrelated replacement PDF"));
+
+      const second = await plan.controller.sendGesture("page");
+      assert.equal(second.outcome, "needs_project");
+      assert.equal(plan.server.recordedPrompts.length, 1);
+
+      // Explicitly choosing a project sends to that project, never the old plan document.
+      const chosen = await plan.controller.sendGesture("page", { projectKey: "locus" });
+      assert.equal(chosen.outcome, "sent");
+      assert.equal(plan.server.recordedPrompts.length, 2);
+      assert.equal(plan.server.recordedPrompts[1]?.meta.target.documentId, undefined);
+      assert.equal(plan.server.recordedPrompts[1]?.meta.target.projectKey, "locus");
+
+      // Replacing a free-bound PDF must also invalidate its page binding before reuse.
+      writeFileSync(plan.path, makeFakePdfBytes("Second unrelated replacement PDF"));
+
+      const third = await plan.controller.sendGesture("page");
+      assert.equal(third.outcome, "needs_project");
+      assert.equal(plan.server.recordedPrompts.length, 2);
+    });
+  });
 });
