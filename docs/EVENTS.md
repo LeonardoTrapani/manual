@@ -118,9 +118,11 @@ credential ID that performed the write, or `null` for non-credential writes). Ag
 - **TTL, refresh, replay and truncation:** Default subscription lifetime is 24 hours, bounded
   between 1 second and 7 days (`ttlMs: null` receives the 7-day finite cap, never an unbounded
   subscription). Refreshing with the last saved `cursor` updates `refreshBefore` without duplicating
-  queued deliveries, and returned cursors never skip events still awaiting delivery. Re-subscribing
-  after expiry replays missed matching events within retention (up to 250 events or 7 days); once
-  older events have been pruned, `truncated: true` is returned alongside any surviving events.
+  queued deliveries, and returned cursors never skip events still awaiting delivery, nor events
+  whose retries ran out or that a queue cap refused. Re-subscribing with a cursor replays missed
+  matching events within retention (up to 250 events or 7 days): failed deliveries are sent again,
+  delivered ones never. `truncated: true` means the replay is incomplete: older events were pruned,
+  or a queue cap refused some, which stay behind the returned cursor for the next replay.
 - **Revocation:** Revoking an agent credential immediately removes its subscriptions, queued
   deliveries and cached verifications, and delivery also rechecks credential liveness before every
   attempt.

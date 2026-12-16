@@ -437,20 +437,56 @@ const pendingCount = (db: Db, subscriptionId: Option.Option<string>): number =>
       )?.n ?? 0,
   });
 
-/** Enqueues one event for one subscription if within workspace and per-subscription queue caps. */
+/**
+ * Failures that sending again would repeat. Every other failed delivery (retries spent, a queue
+ * cap) is one a replay can mend, so no cursor moves past it.
+ */
+const LASTING_FAILURES = ["payload_too_large", "invalid_event_data", "event_pruned"];
+
+/** The SQL condition of a delivery its subscriber has not received and still can. */
+export const UNDELIVERED = `(state IN ('pending', 'delivering') OR (state = 'failed' AND coalesce(last_error, '') NOT IN (${Arr.join(
+  Arr.map(LASTING_FAILURES, (failure) => `'${failure}'`),
+  ", ",
+)})))`;
+
+const hasRoom = (db: Db, subscriptionId: string, limits: EventQueueLimits): boolean =>
+  pendingCount(db, Option.none()) < limits.maxPendingPerWorkspace &&
+  pendingCount(db, Option.some(subscriptionId)) < limits.maxPendingPerSubscription;
+
+interface DeliveryEntry {
+  readonly subscriptionId: string;
+  readonly eventSeq: number;
+  readonly eventId: string;
+  readonly now: number;
+}
+
+/** A delivery the queue had no room for: failed, so the cursor stays before it and replay resends it. */
+const recordDropped = (db: Db, entry: DeliveryEntry): void => {
+  db.run(
+    `INSERT OR IGNORE INTO event_deliveries
+       (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, last_error, created_at, updated_at)
+     VALUES (?, ?, ?, 'failed', 0, ?, 'queue_full', ?, ?)`,
+    entry.subscriptionId,
+    entry.eventSeq,
+    entry.eventId,
+    entry.now,
+    entry.now,
+    entry.now,
+  );
+};
+
+/**
+ * Enqueues one event for one subscription if within workspace and per-subscription queue caps.
+ * Without room it records the delivery as failed (`queue_full`) and answers false.
+ */
 export const enqueueDeliveryIfRoom = (
   db: Db,
-  entry: {
-    readonly subscriptionId: string;
-    readonly eventSeq: number;
-    readonly eventId: string;
-    readonly now: number;
-  },
+  entry: DeliveryEntry,
   limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
 ): boolean => {
-  if (pendingCount(db, Option.none()) >= limits.maxPendingPerWorkspace) return false;
+  if (!hasRoom(db, entry.subscriptionId, limits)) {
+    recordDropped(db, entry);
 
-  if (pendingCount(db, Option.some(entry.subscriptionId)) >= limits.maxPendingPerSubscription) {
     return false;
   }
 
@@ -467,6 +503,42 @@ export const enqueueDeliveryIfRoom = (
   );
 
   return Number(inserted.changes) > 0;
+};
+
+/**
+ * Queues one event again for a replay: a new or failed delivery is sent (again), one delivered or
+ * still queued is left alone. "full" when a cap refused it: it stays failed for a later replay.
+ */
+export const requeueDelivery = (
+  db: Db,
+  entry: DeliveryEntry,
+  limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
+): "queued" | "kept" | "full" => {
+  const existing = db.get<{ readonly state: string }>(
+    "SELECT state FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
+    entry.subscriptionId,
+    entry.eventSeq,
+  );
+
+  if (existing !== undefined && existing.state !== "failed") return "kept";
+
+  if (existing === undefined) {
+    return enqueueDeliveryIfRoom(db, entry, limits) ? "queued" : "full";
+  }
+
+  if (!hasRoom(db, entry.subscriptionId, limits)) return "full";
+
+  db.run(
+    `UPDATE event_deliveries
+     SET state = 'pending', attempts = 0, next_attempt_at = ?, last_status = NULL, last_error = NULL, updated_at = ?
+     WHERE subscription_id = ? AND event_seq = ?`,
+    entry.now,
+    entry.now,
+    entry.subscriptionId,
+    entry.eventSeq,
+  );
+
+  return "queued";
 };
 
 export interface RecordEventOptions {
