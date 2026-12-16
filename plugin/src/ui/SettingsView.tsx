@@ -62,7 +62,7 @@ export function SettingsView({
   const [localError, setLocalError] = useState<string | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
 
-  if (!snap.initialized) {
+  if (!snap.initialized && !snap.stateLoadFailed) {
     return <Text style={sharedStyles.bodyText}>Loading saved settings…</Text>;
   }
 
@@ -145,6 +145,12 @@ export function SettingsView({
         <Text style={sharedStyles.mutedText}>
           Enter the one-time code from your agent. It expires in 10 minutes.
         </Text>
+
+        {snap.stateLoadFailed ? (
+          <Text style={styles.errorText}>
+            Couldn’t load saved settings. Tap Refresh to try again.
+          </Text>
+        ) : null}
 
         <Text style={styles.label}>Server HTTPS URL · edit to use your own server</Text>
         <TextInput

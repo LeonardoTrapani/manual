@@ -633,6 +633,10 @@ describe("state resilience, section ink isolation & service status mapping", () 
 
       const ctrl = new ManualController(h, st, api);
       await assert.rejects(() => ctrl.init(), /corrupted/i);
+      ctrl.clearBanner();
+      assert.equal(ctrl.getSnapshot().stateLoadFailed, true);
+      assert.equal(ctrl.getSnapshot().initialized, false);
+      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
       // Original file must remain intact (never overwritten with emptyState!)
       assert.equal(readFileSync(stateFile, "utf8"), "{corrupted_json");
 
@@ -641,6 +645,19 @@ describe("state resilience, section ink isolation & service status mapping", () 
       const ctrl2 = new ManualController(h, st, api);
       await assert.rejects(() => ctrl2.init(), /maximum allowed size|read local state/i);
       assert.ok(readFileSync(stateFile).byteLength > 4 * 1024 * 1024);
+      assert.equal(ctrl2.getSnapshot().stateLoadFailed, true);
+
+      // A retry can recover a saved custom origin without writing a fresh state.
+      const saved = JSON.stringify({
+        version: 1,
+        lastAccount: { origin: "https://manual.example.org", deviceId: "dev_test" },
+      });
+
+      writeFileSync(stateFile, saved);
+      await ctrl2.init();
+      assert.equal(ctrl2.getSnapshot().stateLoadFailed, false);
+      assert.equal(ctrl2.getSnapshot().pairingOrigin, "https://manual.example.org");
+      assert.equal(readFileSync(stateFile, "utf8"), saved);
 
       // Direct writePrivateText > 4MB is rejected before writing
       await assert.rejects(
