@@ -42,6 +42,13 @@ const ONE = { concurrency: 1 } as const;
 
 const Published = Schema.Struct({ documentId: Schema.String, revision: Schema.Int });
 
+const Updated = Schema.Struct({
+  status: Schema.Literal("updated"),
+  documentId: Schema.String,
+  revision: Schema.Int,
+  merged: Schema.Boolean,
+});
+
 const Sent = Schema.Struct({
   prompt: Schema.Struct({ id: Schema.String, sessionId: Schema.String }),
 });
@@ -858,6 +865,87 @@ describe("a whole-plan review", () => {
         );
 
         assert.deepEqual(none.reviews, []);
+      }),
+    ));
+
+  it("is idempotent on identical manual_update replay and refuses re-resolving a review in another revision", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan();
+        const { review } = yield* reviewed(file, "review-replay-update", [1, 5]);
+
+        yield* notes();
+
+        const revisedSections = Arr.map(LONG_PLAN.sections, (section, index) =>
+          index === 1 ? { ...section, body: `${section.body}\n\nUpdated from review.` } : section,
+        );
+
+        const updateArgs = {
+          documentId: file.documentId,
+          baseRevision: 1,
+          sections: revisedSections,
+          resolves: [review.id],
+          note: "Address review",
+        };
+
+        const first = yield* called("manual_update", updateArgs, Updated);
+
+        assert.deepEqual([first.revision, first.merged], [2, false]);
+
+        const replayed = yield* called("manual_update", updateArgs, Updated);
+
+        assert.deepEqual([replayed.revision, replayed.merged], [2, false]);
+
+        const afterReplay = yield* Effect.flatMap(tablet().get(review.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(afterReplay.review.resolvedRevision, 2);
+
+        const docAfterReplay = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${file.documentId}`),
+        );
+
+        assert.equal(docAfterReplay.body.document.revisions.length, 2);
+
+        const differentFromBase2 = yield* called(
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 2,
+            sections: Arr.map(revisedSections, (section, index) =>
+              index === 5 ? { ...section, body: `${section.body}\n\nAnother edit.` } : section,
+            ),
+            resolves: [review.id],
+            note: "Second revision trying to re-resolve",
+          },
+          ToolError,
+        );
+
+        assert.equal(differentFromBase2.error, "review_already_resolved");
+
+        const differentFromBase1 = yield* called(
+          "manual_update",
+          {
+            ...updateArgs,
+            note: "Different note",
+          },
+          ToolError,
+        );
+
+        assert.equal(differentFromBase1.error, "review_already_resolved");
+
+        const afterRefusal = yield* Effect.flatMap(tablet().get(review.id), (answer) =>
+          parsed(answer, ReviewAnswer),
+        );
+
+        assert.equal(afterRefusal.review.resolvedRevision, 2);
+
+        const docAfterRefusal = yield* Effect.promise(() =>
+          deviceGet(h, `/v1/device/documents/${file.documentId}`),
+        );
+
+        assert.equal(docAfterRefusal.body.document.revisions.length, 2);
       }),
     ));
 });

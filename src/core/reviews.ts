@@ -137,6 +137,9 @@ const isReviewId = Str.startsWith("rvw_");
 const isUnread = (row: Pick<PromptRow, "status">) =>
   row.status === "received" || row.status === "delivered";
 
+const isResolved = (row: Pick<PromptRow, "status" | "resolved_revision">) =>
+  row.status === "resolved" || row.resolved_revision !== null;
+
 const byPage = Order.mapInput(Order.Number, (entry: { readonly page: number }) => entry.page);
 
 const hasRepeats = (values: ReadonlyArray<string | number>) => new Set(values).size < values.length;
@@ -676,6 +679,24 @@ export const reviewTables = <PromptView>(
       );
     }
 
+    const resolved = Arr.filter(prompts, isResolved);
+
+    if (resolved.length > 0) {
+      const revisions = Arr.filterMap(resolved, (prompt) =>
+        Result.fromNullishOr(prompt.resolved_revision, () => undefined),
+      );
+
+      throw new AppError({
+        status: 409,
+        code: "review_already_resolved",
+        message: `Review ${reviewId} was already resolved`,
+        details: {
+          reviewId,
+          resolvedRevision: revisions.length > 0 ? Math.max(...revisions) : null,
+        },
+      });
+    }
+
     return Arr.map(prompts, (prompt) => prompt.id);
   };
 
@@ -684,6 +705,31 @@ export const reviewTables = <PromptView>(
     Arr.some(ids, isReviewId)
       ? Arr.dedupe(Arr.flatMap(ids, (id) => (isReviewId(id) ? annotationsOf(sessionId, id) : [id])))
       : ids;
+
+  /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
+  const expandResolvesForReplay = (
+    sessionId: string,
+    ids: ReadonlyArray<string>,
+  ): Option.Option<ReadonlyArray<string>> => {
+    if (!Arr.some(ids, isReviewId)) return Option.some(ids);
+
+    const expanded: Array<string> = [];
+
+    for (const id of ids) {
+      if (!isReviewId(id)) {
+        expanded.push(id);
+        continue;
+      }
+
+      const prompts = Arr.filter(promptsOf(id), (prompt) => prompt.session_id === sessionId);
+
+      if (prompts.length === 0 || Arr.some(prompts, isUnread)) return Option.none();
+
+      for (const prompt of prompts) expanded.push(prompt.id);
+    }
+
+    return Option.some(Arr.dedupe(expanded));
+  };
 
   return {
     fileByHash,
@@ -700,5 +746,6 @@ export const reviewTables = <PromptView>(
     pageOf,
     summaries,
     expandResolves,
+    expandResolvesForReplay,
   };
 };
