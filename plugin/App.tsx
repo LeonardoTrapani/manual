@@ -140,7 +140,14 @@ function App(): React.JSX.Element {
     return () => clearInterval(timer);
   }, [controller, isForeground, authToken, authRevoked]);
 
+  const dismissReview = () => {
+    if (snap.reviewPrompt) controller.cancelReview();
+
+    if (snap.reviewNotice) controller.clearReviewNotice();
+  };
+
   const handleClose = () => {
+    dismissReview();
     setIsForeground(false);
     controller.onForegroundSessionEnd();
     PluginManager.closePluginView().catch(() => {});
@@ -201,7 +208,11 @@ function App(): React.JSX.Element {
           <Pressable
             key={key}
             style={[styles.navTab, tab === key && styles.navTabActive]}
-            onPress={() => setTab(key)}
+            onPress={() => {
+              if (key !== tab) dismissReview();
+
+              setTab(key);
+            }}
           >
             <Text style={[styles.navTabText, tab === key && styles.navTabTextActive]}>{label}</Text>
           </Pressable>
@@ -222,6 +233,16 @@ function App(): React.JSX.Element {
           <SheetView
             snap={snap}
             onOpenPlan={handleOpenPlan}
+            onConfirmReview={() => {
+              controller
+                .confirmReview()
+                .catch(() => controller.setErrorBanner("Could not send the review."));
+            }}
+            onCancelReview={dismissReview}
+            onFinishReview={(destination) => {
+              controller.clearReviewNotice();
+              setTab(destination);
+            }}
             onSendReview={() => {
               controller
                 .sendReview()

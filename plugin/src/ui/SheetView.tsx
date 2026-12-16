@@ -8,12 +8,13 @@ import {
   type ControllerSnapshot,
 } from "../core/controller";
 import type { OpenPlanForReviewParams } from "../core/types";
+import { ReviewView, type ReviewActions } from "./ReviewView";
 import { reviewStatus } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
 
 type PreviewTab = "latest" | "previous" | "ink" | "history";
 
-interface SheetViewProps {
+interface SheetViewProps extends ReviewActions {
   snap: ControllerSnapshot;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onSendReview: () => void;
@@ -103,6 +104,9 @@ function OpenPlan({
 
 export function SheetView({
   snap,
+  onConfirmReview,
+  onCancelReview,
+  onFinishReview,
   onOpenPlan,
   onSendReview,
   onSendPage,
@@ -164,6 +168,17 @@ export function SheetView({
 
     return Math.max(200, Math.min(520, Math.round(420 * ratio)));
   };
+
+  if (snap.reviewProgress || snap.reviewPrompt || snap.reviewNotice) {
+    return (
+      <ReviewView
+        snap={snap}
+        onConfirmReview={onConfirmReview}
+        onCancelReview={onCancelReview}
+        onFinishReview={onFinishReview}
+      />
+    );
+  }
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
