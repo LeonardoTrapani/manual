@@ -289,6 +289,9 @@ export class ReviewSender {
     try {
       return await serialize(async () => {
         this.deps.setBusy(true);
+        this.prompt = null;
+        this.pending = null;
+        this.notice = null;
         this.showProgress("checking", 0, 0);
 
         try {

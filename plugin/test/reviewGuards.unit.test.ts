@@ -11,7 +11,7 @@ import {
   HostActionQueue,
 } from "../build/test-dist/bridge/eventBus.js";
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
-import { ManualController } from "../build/test-dist/core/controller.js";
+import { ManualController, PERM_INTERNET } from "../build/test-dist/core/controller.js";
 import type { NativeHttpBridge, PersistedState } from "../src/core/types";
 import { makeNodeMultipartBuilder, makeSdkAccessor } from "./nodeAdapters.ts";
 import { decodePng } from "./pngCodec.ts";
@@ -1483,6 +1483,529 @@ describe("review: audit regression guards", () => {
       assert.equal(promptSnap.outbox.length, 0);
       assert.equal(promptSnap.banner?.kind, "ok");
       assert.equal(promptSnap.banner?.text, "1 send delivered from outbox.");
+    });
+  });
+});
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+
+  return { promise, resolve };
+}
+
+describe("review: outbox retry busy state and coalescing", () => {
+  it("coalesces two Retry now taps into one flush and one set of requests, even while queued behind other work", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      // Keep the server failing with 503 so an uncoalesced second flush would make a second POST.
+      plan.server.offline = false;
+      plan.server.reviewBeginFault = () => ({
+        status: 503,
+        code: "unavailable",
+        message: "Temporary outage",
+      });
+      plan.server.requests.length = 0;
+
+      // Part 1: block the serialized queue with a slow refreshActivePage(), then tap Retry twice.
+      const queueGate = deferred();
+      const origGetCurrentFilePath = plan.host.getCurrentFilePath.bind(plan.host);
+      let blockNextPathRead = true;
+
+      plan.host.getCurrentFilePath = async () => {
+        if (blockNextPathRead) {
+          blockNextPathRead = false;
+          await queueGate.promise;
+        }
+
+        return origGetCurrentFilePath();
+      };
+
+      const blocker = plan.controller.refreshActivePage();
+      const firstTap = plan.controller.flushOutbox(true);
+      const busyOnFirstTap = plan.controller.getSnapshot().busy;
+
+      const secondTap = plan.controller.flushOutbox(true);
+      queueGate.resolve();
+      await Promise.all([blocker, firstTap, secondTap]);
+
+      assert.equal(reviewPosts(plan).length, 1, "waiting Retry taps must coalesce into one flush");
+      assert.equal(
+        busyOnFirstTap,
+        true,
+        "busy must turn true immediately on tap even while waiting in runSerialized",
+      );
+      assert.equal(plan.controller.getSnapshot().busy, false);
+
+      // Part 2: tap Retry twice while the first retry is actively running inside runSerialized.
+      plan.server.requests.length = 0;
+      const permGate = deferred();
+      const origHasPermission = plan.host.hasPermission.bind(plan.host);
+      let internetChecks = 0;
+
+      plan.host.hasPermission = async (perm) => {
+        if (perm === PERM_INTERNET) {
+          internetChecks += 1;
+
+          if (internetChecks === 1) {
+            await permGate.promise;
+          }
+        }
+
+        return origHasPermission(perm);
+      };
+
+      const runningTap = plan.controller.flushOutbox(true);
+      assert.equal(plan.controller.getSnapshot().busy, true);
+      const duplicateTap = plan.controller.flushOutbox(true);
+      permGate.resolve();
+      await Promise.all([runningTap, duplicateTap]);
+
+      assert.equal(internetChecks, 1, "second tap during active retry must not queue a new flush");
+      assert.equal(reviewPosts(plan).length, 1, "only one set of review requests should be sent");
+      assert.equal(plan.controller.getSnapshot().busy, false);
+    });
+  });
+
+  it("sets busy true during Retry now and clears it on success, missing permission, network error, and thrown error", async () => {
+    await withPlan(async (plan) => {
+      // 1. Success path.
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+
+      const gate = deferred();
+      const origHasPermission = plan.host.hasPermission.bind(plan.host);
+      let blockOnce = true;
+
+      plan.host.hasPermission = async (perm) => {
+        if (perm === PERM_INTERNET && blockOnce) {
+          blockOnce = false;
+          await gate.promise;
+        }
+
+        return origHasPermission(perm);
+      };
+
+      const busyTrail: boolean[] = [];
+      const unsubscribe = plan.controller.subscribe((snap) => busyTrail.push(snap.busy));
+
+      try {
+        const retry = plan.controller.flushOutbox(true);
+        assert.equal(plan.controller.getSnapshot().busy, true);
+        gate.resolve();
+        await retry;
+
+        assert.equal(plan.controller.getSnapshot().busy, false);
+        assert.equal(plan.server.submittedReviews.length, 1);
+        assert.ok(busyTrail.includes(true), "busy should be emitted as true during retry");
+      } finally {
+        unsubscribe();
+        plan.host.hasPermission = origHasPermission;
+      }
+
+      // 2. Missing INTERNET permission path.
+      plan.draw(3, 240);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+
+      plan.host.permissions[PERM_INTERNET] = 0;
+      const permGate = deferred();
+      const origRequestPermission = plan.host.requestPermission.bind(plan.host);
+
+      plan.host.requestPermission = async (perm, rationale) => {
+        if (perm === PERM_INTERNET) {
+          await permGate.promise;
+
+          return 0;
+        }
+
+        return origRequestPermission(perm, rationale);
+      };
+
+      const missingPermSnapshots: Array<{ busy: boolean; banner?: string }> = [];
+
+      const unsubPerm = plan.controller.subscribe((snap) =>
+        missingPermSnapshots.push({ busy: snap.busy, banner: snap.banner?.text }),
+      );
+
+      try {
+        const retry = plan.controller.flushOutbox(true);
+        assert.equal(plan.controller.getSnapshot().busy, true);
+        permGate.resolve();
+        await retry;
+
+        assert.equal(plan.controller.getSnapshot().busy, false);
+
+        const warningSnap = missingPermSnapshots.find((s) =>
+          s.banner?.includes("INTERNET permission is required"),
+        );
+
+        assert.ok(warningSnap, "missing permission warning banner should be emitted");
+        assert.equal(
+          warningSnap.busy,
+          false,
+          "busy must be false when missing-permission banner appears",
+        );
+      } finally {
+        unsubPerm();
+        plan.host.requestPermission = origRequestPermission;
+        plan.host.permissions[PERM_INTERNET] = 2;
+      }
+
+      // 3. Network error path (server offline).
+      plan.server.offline = true;
+      const netTrail: boolean[] = [];
+      const unsubNet = plan.controller.subscribe((snap) => netTrail.push(snap.busy));
+
+      try {
+        await plan.controller.flushOutbox(true);
+        assert.ok(netTrail.includes(true), "busy should turn true on offline retry");
+        assert.equal(plan.controller.getSnapshot().busy, false);
+      } finally {
+        unsubNet();
+        plan.server.offline = false;
+      }
+
+      // 4. Thrown error path (persist fails mid-flush).
+      const origWritePrivateText = plan.storage.writePrivateText.bind(plan.storage);
+      plan.storage.writePrivateText = async () => {
+        throw new Error("disk full during retry");
+      };
+
+      try {
+        await assert.rejects(() => plan.controller.flushOutbox(true), /disk full during retry/);
+        assert.equal(
+          plan.controller.getSnapshot().busy,
+          false,
+          "busy must clear after thrown error",
+        );
+      } finally {
+        plan.storage.writePrivateText = origWritePrivateText;
+      }
+    });
+  });
+
+  it("clears busy before a held review's confirmation appears so confirmation is immediately usable", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.server.registerRevision({
+        documentId: PLAN_ID,
+        sessionId: "ses_open",
+        title: "Open plan",
+        revision: 2,
+        latestRevision: 2,
+        pdfBytes: makeFakePdfBytes("v2 while offline"),
+      });
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.offline = false;
+
+      let sawBusyDuringRetry = false;
+      const promptSnapshots: Array<{ busy: boolean; title: string }> = [];
+
+      const unsubscribe = plan.controller.subscribe((snap) => {
+        if (snap.busy) {
+          sawBusyDuringRetry = true;
+        }
+
+        if (snap.reviewPrompt) {
+          promptSnapshots.push({ busy: snap.busy, title: snap.reviewPrompt.title });
+        }
+      });
+
+      try {
+        await plan.controller.flushOutbox(true);
+      } finally {
+        unsubscribe();
+      }
+
+      assert.equal(
+        sawBusyDuringRetry,
+        true,
+        "Retry now must set busy while checking queued review",
+      );
+      assert.ok(promptSnapshots.length > 0, "held stale review confirmation prompt must appear");
+      assert.ok(
+        promptSnapshots.every((s) => s.busy === false),
+        `busy must already be false when confirmation appears, got ${JSON.stringify(promptSnapshots)}`,
+      );
+      assert.equal(plan.controller.getSnapshot().busy, false);
+
+      const confirmed = await plan.controller.confirmReview();
+      assert.equal(confirmed.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.controller.getSnapshot().busy, false);
+    });
+  });
+
+  it("keeps automatic poll and flushOutbox(false) silent (busy stays false) while flushOutbox(true) sets busy", async () => {
+    await withPlan(async (plan) => {
+      // Automatic poll stays silent.
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      const pollBusy: boolean[] = [];
+      const unsubPoll = plan.controller.subscribe((snap) => pollBusy.push(snap.busy));
+
+      try {
+        await plan.controller.pollOnce();
+      } finally {
+        unsubPoll();
+      }
+
+      assert.ok(
+        pollBusy.every((b) => b === false),
+        "pollOnce must never set busy",
+      );
+      assert.equal(plan.server.submittedReviews.length, 1);
+
+      // Silent flushOutbox(false) stays silent.
+      plan.draw(3, 240);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      const silentFlushBusy: boolean[] = [];
+      const unsubSilent = plan.controller.subscribe((snap) => silentFlushBusy.push(snap.busy));
+
+      try {
+        await plan.controller.flushOutbox(false);
+      } finally {
+        unsubSilent();
+      }
+
+      assert.ok(
+        silentFlushBusy.every((b) => b === false),
+        "flushOutbox(false) must never set busy",
+      );
+      assert.equal(plan.server.submittedReviews.length, 2);
+
+      // Contrast: user retry flushOutbox(true) DOES set busy.
+      plan.draw(4, 260);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+
+      const userRetryBusy: boolean[] = [];
+      const unsubUser = plan.controller.subscribe((snap) => userRetryBusy.push(snap.busy));
+
+      try {
+        await plan.controller.flushOutbox(true);
+      } finally {
+        unsubUser();
+      }
+
+      assert.ok(userRetryBusy.includes(true), "flushOutbox(true) must set busy");
+      assert.equal(plan.controller.getSnapshot().busy, false);
+      assert.equal(plan.server.submittedReviews.length, 3);
+    });
+  });
+
+  it("lets Send review and Send page pressed during a retry finish with their own results without busy clobber", async () => {
+    await withPlan(async (plan) => {
+      // Queue page 2 offline, reconnect, draw page 3.
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+      plan.draw(3, 260);
+
+      const retryGate = deferred();
+      const origHasPermission = plan.host.hasPermission.bind(plan.host);
+      let pausedFirstRetryCheck = false;
+
+      plan.host.hasPermission = async (perm) => {
+        if (perm === PERM_INTERNET && !pausedFirstRetryCheck) {
+          pausedFirstRetryCheck = true;
+          await retryGate.promise;
+        }
+
+        return origHasPermission(perm);
+      };
+
+      try {
+        const retryPromise = plan.controller.flushOutbox(true);
+        assert.equal(plan.controller.getSnapshot().busy, true);
+
+        // Press Send review while retry is in flight.
+        const reviewPromise = plan.controller.sendReview();
+        // Press Send page too while retry and Send review are queued.
+        plan.host.currentPage = 4;
+        plan.draw(4, 300);
+        const pagePromise = plan.controller.sendGesture("page");
+
+        retryGate.resolve();
+
+        const [, reviewResult, pageResult] = await Promise.all([
+          retryPromise,
+          reviewPromise,
+          pagePromise,
+        ]);
+
+        assert.equal(reviewResult.outcome, "sent");
+        assert.deepEqual(reviewResult.pages, [3, 4]);
+        assert.equal(pageResult.outcome, "sent");
+        assert.equal(plan.server.submittedReviews.length, 2);
+        assert.equal(plan.server.recordedPrompts.length, 1);
+        assert.equal(plan.controller.getSnapshot().busy, false);
+      } finally {
+        plan.host.hasPermission = origHasPermission;
+      }
+
+      // Also verify a held stale prompt from an in-flight retry does not leak onto a queued Send review.
+      plan.draw(5, 320);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.registerRevision({
+        documentId: PLAN_ID,
+        sessionId: "ses_open",
+        title: "Open plan",
+        revision: 2,
+        latestRevision: 2,
+        pdfBytes: makeFakePdfBytes("v2 stale during sendReview"),
+      });
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.offline = false;
+
+      const staleGate = deferred();
+      let pausedStaleCheck = false;
+
+      plan.host.hasPermission = async (perm) => {
+        if (perm === PERM_INTERNET && !pausedStaleCheck) {
+          pausedStaleCheck = true;
+          await staleGate.promise;
+        }
+
+        return origHasPermission(perm);
+      };
+
+      try {
+        const retryPromise = plan.controller.flushOutbox(true);
+        // Switch away to a notebook before pressing Send review so Send review returns not_a_plan.
+        plan.host.currentFilePath = "/storage/emulated/0/Note/scratch.note";
+        const reviewPromise = plan.controller.sendReview();
+        staleGate.resolve();
+
+        const [, reviewResult] = await Promise.all([retryPromise, reviewPromise]);
+        assert.equal(reviewResult.outcome, "not_a_plan");
+        assert.equal(
+          plan.controller.getSnapshot().reviewPrompt,
+          null,
+          "stale prompt from finished retry must not linger after queued Send review runs",
+        );
+        assert.equal(plan.controller.getSnapshot().busy, false);
+      } finally {
+        plan.host.hasPermission = origHasPermission;
+      }
+    });
+  });
+
+  it("keeps busy true across a handoff when Retry now is queued behind another busy operation", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(2, 220);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      plan.server.offline = false;
+
+      // Pause sendGesture("page") after it sets busy=true (during DOC page image export).
+      const captureReached = deferred();
+      const captureGate = deferred();
+      const origGenerateDocImage = plan.host.generateCurrentDocImage.bind(plan.host);
+      let pausedCapture = false;
+
+      plan.host.generateCurrentDocImage = async (page, pngPath) => {
+        if (!pausedCapture) {
+          pausedCapture = true;
+          captureReached.resolve();
+          await captureGate.promise;
+        }
+
+        return origGenerateDocImage(page, pngPath);
+      };
+
+      const retryReached = deferred();
+      const retryGate = deferred();
+      const origHasPermission = plan.host.hasPermission.bind(plan.host);
+      let pausedRetry = false;
+
+      plan.host.hasPermission = async (perm) => {
+        if (perm === PERM_INTERNET && pausedCapture && !pausedRetry) {
+          pausedRetry = true;
+          retryReached.resolve();
+          await retryGate.promise;
+        }
+
+        return origHasPermission(perm);
+      };
+
+      plan.host.currentPage = 4;
+      plan.draw(4, 300);
+
+      const busyDuringHandoff: boolean[] = [];
+      let tracking = false;
+
+      const unsubscribe = plan.controller.subscribe((snap) => {
+        if (tracking) {
+          busyDuringHandoff.push(snap.busy);
+        }
+      });
+
+      let retryPromise: Promise<void> | null = null;
+
+      try {
+        const sendPromise = plan.controller.sendGesture("page");
+        await captureReached.promise;
+        assert.equal(plan.controller.getSnapshot().busy, true);
+
+        // Tap Retry now while sendGesture is busy; track busy until retry itself starts.
+        tracking = true;
+        retryPromise = plan.controller.flushOutbox(true);
+        captureGate.resolve();
+        const sendResult = await sendPromise;
+        assert.equal(sendResult.outcome, "sent");
+
+        // sendGesture finished, but retry is still blocked on retryGate -> busy must STILL be true!
+        await retryReached.promise;
+
+        const busyWhileRetryBlocked = plan.controller.getSnapshot().busy;
+        tracking = false;
+        retryGate.resolve();
+        await retryPromise;
+
+        assert.equal(
+          busyWhileRetryBlocked,
+          true,
+          "first operation finishing must not clear busy while queued retry is still running",
+        );
+        assert.ok(
+          busyDuringHandoff.every((b) => b === true),
+          `busy dipped to false during handoff: ${JSON.stringify(busyDuringHandoff)}`,
+        );
+        assert.equal(plan.controller.getSnapshot().busy, false);
+        assert.equal(plan.server.submittedReviews.length, 1);
+      } finally {
+        captureGate.resolve();
+        retryGate.resolve();
+        await retryPromise?.catch(() => {});
+        unsubscribe();
+        plan.host.generateCurrentDocImage = origGenerateDocImage;
+        plan.host.hasPermission = origHasPermission;
+      }
     });
   });
 });

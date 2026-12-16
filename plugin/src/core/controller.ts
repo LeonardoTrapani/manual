@@ -653,7 +653,9 @@ export class ManualController {
   private reviewFile: ActiveReviewFile | null = null;
   private reviews: Review[] = [];
   private banner: ControllerSnapshot["banner"] = null;
-  private busy = false;
+  private busyCount = 0;
+  private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
+  private retryFlushPromise: Promise<void> | null = null;
 
   private readonly outbox: OutboxManager;
   private readonly reviewOutbox: ReviewOutboxManager;
@@ -679,7 +681,15 @@ export class ManualController {
       persist: () => this.persist(),
       emit: () => this.emit(),
       setBusy: (busy) => {
-        this.busy = busy;
+        if (busy) {
+          if (!this.releaseReviewBusy) {
+            this.releaseReviewBusy = this.beginBusy(false);
+          }
+        } else {
+          const release = this.releaseReviewBusy;
+          this.releaseReviewBusy = null;
+          release?.(false);
+        }
       },
       showBanner: (kind, text) => this.setBanner(kind, text),
       hasReviewPermissions: () => this.ensureReviewPermissions(),
@@ -691,6 +701,28 @@ export class ManualController {
       },
       onReviewSent: (review) => this.upsertActiveDocumentReview(review),
     });
+  }
+
+  private beginBusy(emit = true): (emitOnRelease?: boolean) => void {
+    this.busyCount += 1;
+    let released = false;
+
+    if (emit && this.busyCount === 1) {
+      this.emit();
+    }
+
+    return (emitOnRelease = true) => {
+      if (released) {
+        return;
+      }
+
+      released = true;
+      this.busyCount = Math.max(0, this.busyCount - 1);
+
+      if (emitOnRelease && this.busyCount === 0) {
+        this.emit();
+      }
+    };
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -767,7 +799,7 @@ export class ManualController {
       reviews: this.reviews.filter((r) => r.documentId === this.activeReviewDocumentId()),
       localPlans: this.getLocalPlans(),
       banner: this.banner,
-      busy: this.busy,
+      busy: this.busyCount > 0,
     };
   }
 
@@ -1323,7 +1355,7 @@ export class ManualController {
         throw new Error("Network permission denied. Enable INTERNET in plugin settings.");
       }
 
-      this.busy = true;
+      const releaseBusy = this.beginBusy(false);
       this.emit();
 
       try {
@@ -1386,7 +1418,7 @@ export class ManualController {
 
         return auth;
       } finally {
-        this.busy = false;
+        releaseBusy(false);
         this.emit();
       }
     });
@@ -1926,7 +1958,7 @@ export class ManualController {
     }
 
     this.pendingProjectPick = null;
-    this.busy = true;
+    const releaseBusy = this.beginBusy(false);
     this.emit();
 
     const clientId = generateClientId();
@@ -2282,7 +2314,7 @@ export class ManualController {
       await cleanupUncommittedOutboxFiles();
       throw err;
     } finally {
-      this.busy = false;
+      releaseBusy(false);
       this.emit();
     }
   }
@@ -2448,79 +2480,126 @@ export class ManualController {
     }
   }
 
-  async flushOutbox(forceAll = false): Promise<void> {
-    await this.init();
+  flushOutbox(forceAll = false): Promise<void> {
+    if (!forceAll) {
+      return this.init().then(() => this.runSerialized(() => this.flushOutboxUnlocked(false)));
+    }
 
-    return this.runSerialized(async () => {
-      if (forceAll && this.state.auth && !this.state.auth.revoked) {
-        const hasNet = await this.ensurePermission(
-          PERM_INTERNET,
-          "Manual needs HTTPS network access to retry queued sends.",
-        );
+    if (this.retryFlushPromise) {
+      return this.retryFlushPromise;
+    }
 
-        if (!hasNet) {
-          this.setBanner("warn", "INTERNET permission is required to send queued items.");
+    const wasBusy = this.busyCount > 0;
+    const releaseBusy = this.beginBusy(false);
+    let run!: Promise<void>;
 
-          return;
-        }
-
-        this.pollNetPromptedThisSession = false;
+    const finishRetry = (emitOnRelease: boolean) => {
+      if (this.retryFlushPromise === run) {
+        this.retryFlushPromise = null;
       }
 
-      const res = await this.outbox.flush(this.state, this.privateRoot, () => this.persist(), {
-        forceAll,
-      });
+      releaseBusy(emitOnRelease);
+    };
 
-      const reviewRes = await this.reviewOutbox.flush(
-        this.state,
-        this.privateRoot,
-        () => this.persist(),
-        { forceAll },
+    run = (async () => {
+      try {
+        await this.init();
+        await this.runSerialized(async () => {
+          try {
+            await this.flushOutboxUnlocked(true, () => finishRetry(false));
+          } finally {
+            finishRetry(true);
+          }
+        });
+      } finally {
+        finishRetry(true);
+      }
+    })();
+
+    this.retryFlushPromise = run;
+
+    if (!wasBusy) {
+      this.emit();
+    }
+
+    return run;
+  }
+
+  private async flushOutboxUnlocked(
+    forceAll: boolean,
+    onBeforeSurface?: () => void,
+  ): Promise<void> {
+    if (forceAll && this.state.auth && !this.state.auth.revoked) {
+      const hasNet = await this.ensurePermission(
+        PERM_INTERNET,
+        "Manual needs HTTPS network access to retry queued sends.",
       );
 
-      for (const sentReview of reviewRes.sent) {
-        this.upsertActiveDocumentReview(sentReview.review);
+      if (!hasNet) {
+        onBeforeSurface?.();
+        this.setBanner("warn", "INTERNET permission is required to send queued items.");
+
+        return;
       }
 
-      const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
+      this.pollNetPromptedThisSession = false;
+    }
 
-      const prompted = held
-        ? this.reviewSender.promptForQueuedStale(held, { force: forceAll })
-        : null;
-
-      const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
-      const firstDroppedReview = reviewRes.dropped[0];
-      const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
-      const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
-
-      if (firstDroppedReview) {
-        this.reviewSender.reportDroppedQueuedReview(
-          firstDroppedReview.item,
-          firstDroppedReview.error,
-        );
-      } else if (lastDeliveredReview && !prompted) {
-        this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
-      } else if (res.sent.length > 0 && !prompted) {
-        this.setBanner(
-          "ok",
-          `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
-        );
-      } else if (anyAuthRevoked && !prompted) {
-        this.setBanner(
-          "error",
-          "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
-        );
-      } else if (res.dropped[0] && !prompted) {
-        this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
-      } else if (anyBlockedOrigin && !prompted) {
-        this.setBanner(
-          "warn",
-          "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
-        );
-      }
-
-      this.emit();
+    const res = await this.outbox.flush(this.state, this.privateRoot, () => this.persist(), {
+      forceAll,
     });
+
+    const reviewRes = await this.reviewOutbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      { forceAll },
+    );
+
+    for (const sentReview of reviewRes.sent) {
+      this.upsertActiveDocumentReview(sentReview.review);
+    }
+
+    onBeforeSurface?.();
+
+    const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
+
+    const prompted = held
+      ? this.reviewSender.promptForQueuedStale(held, { force: forceAll })
+      : null;
+
+    const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
+    const firstDroppedReview = reviewRes.dropped[0];
+    const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
+    const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
+
+    if (firstDroppedReview) {
+      this.reviewSender.reportDroppedQueuedReview(
+        firstDroppedReview.item,
+        firstDroppedReview.error,
+      );
+    } else if (lastDeliveredReview && !prompted) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
+    } else if (res.sent.length > 0 && !prompted) {
+      this.setBanner(
+        "ok",
+        `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
+      );
+    } else if (anyAuthRevoked && !prompted) {
+      this.setBanner(
+        "error",
+        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+      );
+    } else if (res.dropped[0] && !prompted) {
+      this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
+    } else if (anyBlockedOrigin && !prompted) {
+      this.setBanner(
+        "warn",
+        "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
+      );
+    }
+
+    this.emit();
   }
 
   async dismissOutboxItem(itemId: string): Promise<void> {
@@ -3068,7 +3147,7 @@ export class ManualController {
       );
     }
 
-    this.busy = true;
+    const releaseBusy = this.beginBusy(false);
     this.emit();
 
     try {
@@ -3265,7 +3344,7 @@ export class ManualController {
         sectionId: params.sectionId,
       };
     } finally {
-      this.busy = false;
+      releaseBusy(false);
       this.emit();
     }
   }
@@ -3340,7 +3419,7 @@ export class ManualController {
         "Manual downloads the plan PDF over HTTPS.",
       );
 
-      this.busy = true;
+      const releaseBusy = this.beginBusy(false);
       this.emit();
 
       try {
@@ -3388,7 +3467,7 @@ export class ManualController {
 
         return result;
       } finally {
-        this.busy = false;
+        releaseBusy(false);
         this.emit();
       }
     });
