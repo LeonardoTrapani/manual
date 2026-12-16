@@ -140,9 +140,15 @@ export class ReviewSender {
   notice: ReviewNotice | null = null;
   private pending: PendingConfirmation | null = null;
   private dismissedQueuedPrompts = new Set<string>();
+  private queuedPromptShownOrder = new Map<string, number>();
+  private queuedPromptSeq = 0;
   private running = false;
 
   constructor(private readonly deps: ReviewSenderDeps) {}
+
+  hasOpenPrompt(): boolean {
+    return this.prompt !== null;
+  }
 
   /** The file a confirmation is waiting for, which must not be evicted meanwhile. */
   get pendingFileSha256(): string | null {
@@ -156,6 +162,8 @@ export class ReviewSender {
     this.notice = null;
     this.pending = null;
     this.dismissedQueuedPrompts.clear();
+    this.queuedPromptShownOrder.clear();
+    this.queuedPromptSeq = 0;
   }
 
   clearNotice(): void {
@@ -164,6 +172,7 @@ export class ReviewSender {
 
   clearQueuedPrompt(clientId: string): void {
     this.dismissedQueuedPrompts.delete(clientId);
+    this.queuedPromptShownOrder.delete(clientId);
 
     if (this.pending?.kind === "queued" && this.pending.clientId === clientId) {
       this.prompt = null;
@@ -188,11 +197,56 @@ export class ReviewSender {
     }
   }
 
+  /**
+   * Picks the least-recently-shown eligible held review and opens its confirmation, without ever
+   * replacing an already-open confirmation.
+   */
+  promptNextHeldReview(
+    heldItems: ReviewOutboxItem[],
+    opts: { force?: boolean } = {},
+  ): ReviewActionResult | null {
+    if (this.prompt !== null || heldItems.length === 0) {
+      return null;
+    }
+
+    const candidates = opts.force
+      ? heldItems
+      : heldItems.filter((item) => !this.dismissedQueuedPrompts.has(item.clientId));
+
+    if (candidates.length === 0) {
+      return null;
+    }
+
+    let chosen = candidates[0];
+    let chosenOrder = chosen ? (this.queuedPromptShownOrder.get(chosen.clientId) ?? 0) : 0;
+
+    for (let i = 1; i < candidates.length; i++) {
+      const candidate = candidates[i];
+
+      if (!candidate) {
+        continue;
+      }
+
+      const order = this.queuedPromptShownOrder.get(candidate.clientId) ?? 0;
+
+      if (order < chosenOrder) {
+        chosen = candidate;
+        chosenOrder = order;
+      }
+    }
+
+    return chosen ? this.promptForQueuedStale(chosen, opts) : null;
+  }
+
   /** Surfaces the same stale-revision confirmation for a queued review held on reconnect. */
   promptForQueuedStale(
     item: ReviewOutboxItem,
     opts: { force?: boolean } = {},
   ): ReviewActionResult | null {
+    if (this.prompt !== null) {
+      return null;
+    }
+
     if (opts.force) {
       this.dismissedQueuedPrompts.delete(item.clientId);
     } else if (this.dismissedQueuedPrompts.has(item.clientId)) {
@@ -217,6 +271,8 @@ export class ReviewSender {
 
     const message = confirmationMessage(prompt);
 
+    this.queuedPromptSeq += 1;
+    this.queuedPromptShownOrder.set(item.clientId, this.queuedPromptSeq);
     this.progress = null;
     this.prompt = prompt;
     this.notice = { outcome: "needs_confirmation", message, pages: [...prompt.readyPages] };
@@ -465,7 +521,7 @@ export class ReviewSender {
     }
 
     if (scan.readyPages.length === 0) {
-      return this.reportNothingNew(sha256, scan, reconciled.reconciled);
+      return this.reportNothingNew(target, scan, reconciled.reconciled);
     }
 
     return this.captureAndSend(auth, target, scan);
@@ -695,10 +751,12 @@ export class ReviewSender {
 
   /** Every visible page was already sent or is still queued, or there is no ink at all. */
   private async reportNothingNew(
-    fileSha256: string,
+    target: ReviewTarget,
     scan: ReviewScan,
     reconciledReviews: Review[] = [],
   ): Promise<ReviewActionResult> {
+    const { fileSha256 } = target;
+    const normalizedPath = normalizeDevicePath(target.filePath);
     const { skippedPages } = scan;
 
     if (scan.alreadyQueuedPages.length > 0) {
@@ -710,7 +768,13 @@ export class ReviewSender {
         return this.finish("auth_required", REVOKED, { banner: "error", pages });
       }
 
-      const held = flush.needsConfirmation.find((h) => h.fileSha256 === fileSha256);
+      const held =
+        flush.needsConfirmation.find(
+          (h) =>
+            h.fileSha256 === fileSha256 &&
+            h.sourcePath !== undefined &&
+            normalizeDevicePath(h.sourcePath) === normalizedPath,
+        ) ?? flush.needsConfirmation.find((h) => h.fileSha256 === fileSha256);
 
       if (held) {
         const prompted = this.promptForQueuedStale(held, { force: true });

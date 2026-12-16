@@ -2562,11 +2562,11 @@ export class ManualController {
 
     onBeforeSurface?.();
 
-    const held = reviewRes.newlyNeedsConfirmation[0] ?? reviewRes.needsConfirmation[0];
-
-    const prompted = held
-      ? this.reviewSender.promptForQueuedStale(held, { force: forceAll })
-      : null;
+    const promptActive =
+      this.reviewSender.hasOpenPrompt() ||
+      Boolean(
+        this.reviewSender.promptNextHeldReview(reviewRes.needsConfirmation, { force: forceAll }),
+      );
 
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
     const firstDroppedReview = reviewRes.dropped[0];
@@ -2578,21 +2578,21 @@ export class ManualController {
         firstDroppedReview.item,
         firstDroppedReview.error,
       );
-    } else if (lastDeliveredReview && !prompted) {
+    } else if (lastDeliveredReview && !promptActive) {
       this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
-    } else if (res.sent.length > 0 && !prompted) {
+    } else if (res.sent.length > 0 && !promptActive) {
       this.setBanner(
         "ok",
         `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
       );
-    } else if (anyAuthRevoked && !prompted) {
+    } else if (anyAuthRevoked && !promptActive) {
       this.setBanner(
         "error",
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
-    } else if (res.dropped[0] && !prompted) {
+    } else if (res.dropped[0] && !promptActive) {
       this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
-    } else if (anyBlockedOrigin && !prompted) {
+    } else if (anyBlockedOrigin && !promptActive) {
       this.setBanner(
         "warn",
         "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
@@ -2698,8 +2698,10 @@ export class ManualController {
       this.upsertActiveDocumentReview(sentReview.review);
     }
 
-    const held = reviewFlush.newlyNeedsConfirmation[0] ?? reviewFlush.needsConfirmation[0];
-    const prompted = held ? this.reviewSender.promptForQueuedStale(held) : null;
+    const promptActive =
+      this.reviewSender.hasOpenPrompt() ||
+      Boolean(this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation));
+
     const firstDroppedReview = reviewFlush.dropped[0];
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
 
@@ -2708,14 +2710,14 @@ export class ManualController {
         firstDroppedReview.item,
         firstDroppedReview.error,
       );
-    } else if (!prompted && lastDeliveredReview) {
+    } else if (!promptActive && lastDeliveredReview) {
       this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
-    } else if (!prompted && (reviewFlush.authRevoked || outboxFlush.authRevoked)) {
+    } else if (!promptActive && (reviewFlush.authRevoked || outboxFlush.authRevoked)) {
       this.setBanner(
         "error",
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
-    } else if (!prompted && outboxFlush.dropped[0]) {
+    } else if (!promptActive && outboxFlush.dropped[0]) {
       this.setBanner("error", `Send rejected: ${outboxFlush.dropped[0].error.message}`);
     }
 

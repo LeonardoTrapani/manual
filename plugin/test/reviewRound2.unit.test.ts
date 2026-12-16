@@ -7,7 +7,13 @@ import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
 import type { PersistedState } from "../src/core/types";
 import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
-import { makeErasedPageElements, openTestPlan, type OpenPlan } from "./reviewFixtures.ts";
+import {
+  makeErasedPageElements,
+  makeFakePdfBytes,
+  openTestPlan,
+  PLAN_ID,
+  type OpenPlan,
+} from "./reviewFixtures.ts";
 
 async function withPlan(run: (plan: OpenPlan) => Promise<void>): Promise<void> {
   const plan = await openTestPlan();
@@ -279,6 +285,109 @@ describe("review round 2: P1 queued review lifecycle", () => {
       assert.equal(second.outcome, "queued_offline");
       assert.deepEqual(second.pages, [1]);
       assert.equal(restarted.getSnapshot().reviewOutbox.length, 2);
+    });
+  });
+});
+
+describe("review round 2: P2 several held reviews", () => {
+  it("R2-03: preserves an open confirmation across poll/Retry, confirms by clientId, and rotates least-recently-shown across three held reviews", async () => {
+    await withPlan(async (plan) => {
+      const pdfB = makeFakePdfBytes("Plan B v1");
+      const pdfC = makeFakePdfBytes("Plan C v1");
+
+      plan.server.registerRevision({
+        documentId: "doc_plan_b",
+        sessionId: "ses_b",
+        title: "Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfB,
+      });
+      plan.server.registerRevision({
+        documentId: "doc_plan_c",
+        sessionId: "ses_c",
+        title: "Plan C",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfC,
+      });
+
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_plan_b",
+        revision: 1,
+      });
+
+      const openedC = await plan.controller.openPlanForReview({
+        documentId: "doc_plan_c",
+        revision: 1,
+      });
+
+      // Queue A, B, C offline.
+      plan.server.offline = true;
+      plan.host.currentFilePath = plan.path;
+      plan.draw(0, 200);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedB.path;
+      plan.clearPage(0);
+      plan.draw(1, 240);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedC.path;
+      plan.clearPage(1);
+      plan.draw(2, 280);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 3);
+
+      // Publish v2 for all three, reconnect, and poll: all three become held; A is shown first.
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.setLatestRevision("doc_plan_b", 2);
+      plan.server.setLatestRevision("doc_plan_c", 2);
+      plan.server.offline = false;
+      plan.advance(60_000);
+
+      await plan.controller.pollOnce();
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Open plan");
+
+      // Cancelling A makes the next Retry now show B (least recently shown).
+      plan.controller.cancelReview();
+      await plan.controller.flushOutbox(true);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Plan B");
+
+      // Cancelling B makes the next Retry now show C.
+      plan.controller.cancelReview();
+      await plan.controller.flushOutbox(true);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Plan C");
+
+      // Cancelling C cycles Retry now back to A.
+      plan.controller.cancelReview();
+      await plan.controller.flushOutbox(true);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Open plan");
+
+      // Explicitly request B via Send review, then run pollOnce AND Retry now: B must stay open.
+      plan.controller.cancelReview();
+      plan.host.currentFilePath = openedB.path;
+      plan.clearPage(2);
+      plan.draw(1, 240);
+
+      const reqB = await plan.controller.sendReview();
+      assert.equal(reqB.outcome, "needs_confirmation");
+      assert.equal(reqB.prompt?.title, "Plan B");
+
+      await plan.controller.pollOnce();
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Plan B");
+
+      await plan.controller.flushOutbox(true);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Plan B");
+
+      // Confirm acts strictly on B (by clientId), leaving A and C held.
+      const confirmed = await plan.controller.confirmReview();
+      assert.equal(confirmed.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.server.submittedReviews[0]?.documentId, "doc_plan_b");
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 2);
     });
   });
 });
