@@ -16,7 +16,7 @@ import type {
   ReviewUnreadableDetail,
   SupernoteHostBridge,
 } from "./types";
-import type { ManualApiClient } from "./apiClient";
+import type { ManualApiClient, ManualApiError } from "./apiClient";
 import { generateClientId, normalizeDevicePath } from "./crypto";
 import { getErrorMessage } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
@@ -228,6 +228,26 @@ export class ReviewSender {
     this.deps.emit();
 
     return { outcome: "needs_confirmation", message, pages: [...prompt.readyPages], prompt };
+  }
+
+  /** Updates the review notice and banner when a queued review is delivered asynchronously. */
+  reportDeliveredQueuedReview(item: ReviewOutboxItem): void {
+    const pages = item.pages.map((p) => p.page);
+    const message = `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`;
+
+    this.progress = null;
+    this.notice = { outcome: "sent", message, pages };
+    this.deps.showBanner("ok", message);
+  }
+
+  /** Surfaces a permanently rejected queued review truthfully while keeping the user's ink. */
+  reportDroppedQueuedReview(item: ReviewOutboxItem, error: ManualApiError): void {
+    const pages = item.pages.map((p) => p.page);
+    const message = `Review rejected (${error.code}): ${error.message}`;
+
+    this.progress = null;
+    this.notice = { outcome: "error", message, pages };
+    this.deps.showBanner("error", message);
   }
 
   send(

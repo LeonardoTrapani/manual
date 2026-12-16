@@ -1395,4 +1395,57 @@ describe("review: audit regression guards", () => {
       assert.deepEqual(plan.server.submittedReviews, []);
     });
   });
+
+  it("surfaces dropped and delivered queued reviews on automatic poll while keeping ink on device", async () => {
+    await withPlan(async (plan) => {
+      // Part A: offline send, stay on Sheet, Wi-Fi returns -> automatic poll updates reviewNotice to sent.
+      writeFileSync(`${plan.path}.mark`, "poll ink sidecar");
+      plan.draw(2, 220);
+      plan.server.offline = true;
+
+      const queued = await plan.controller.sendReview();
+      assert.equal(queued.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewNotice?.outcome, "queued_offline");
+
+      plan.server.offline = false;
+      plan.advance(10_000);
+      await plan.controller.pollOnce();
+
+      const deliveredSnap = plan.controller.getSnapshot();
+      assert.equal(deliveredSnap.reviewOutbox.length, 0);
+      assert.equal(deliveredSnap.reviewNotice?.outcome, "sent");
+      assert.deepEqual(deliveredSnap.reviewNotice?.pages, [2]);
+
+      assert.match(deliveredSnap.reviewNotice?.message ?? "", /Read my notes and revise the plan/);
+
+      assert.equal(deliveredSnap.banner?.kind, "ok");
+      assert.match(deliveredSnap.banner?.text ?? "", /Read my notes and revise the plan/);
+
+      // Part 7: restart with queued ink and 409 review_file_unknown -> poll surfaces notice & banner, ink stays.
+      plan.draw(3, 300);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      const restarted = await plan.restart();
+      plan.server.offline = false;
+      plan.advance(10_000);
+
+      plan.server.reviewBeginFault = () => ({
+        status: 409,
+        code: "review_file_unknown",
+        message: "Unknown review PDF hash for document/revision",
+      });
+
+      await restarted.pollOnce();
+
+      const droppedSnap = restarted.getSnapshot();
+      assert.equal(droppedSnap.reviewOutbox.length, 0);
+      assert.equal(droppedSnap.reviewNotice?.outcome, "error");
+      assert.deepEqual(droppedSnap.reviewNotice?.pages, [3]);
+      assert.match(droppedSnap.reviewNotice?.message ?? "", /review_file_unknown/);
+      assert.equal(droppedSnap.banner?.kind, "error");
+      assert.match(droppedSnap.banner?.text ?? "", /review_file_unknown/);
+      assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "poll ink sidecar");
+    });
+  });
 });

@@ -2603,7 +2603,7 @@ export class ManualController {
     }
 
     // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
-    await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+    const outboxFlush = await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
 
     const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
       this.persist(),
@@ -2613,12 +2613,25 @@ export class ManualController {
       this.upsertActiveDocumentReview(sentReview.review);
     }
 
-    if (reviewFlush.needsConfirmation.length > 0) {
-      const held = reviewFlush.newlyNeedsConfirmation[0] ?? reviewFlush.needsConfirmation[0];
+    const held = reviewFlush.newlyNeedsConfirmation[0] ?? reviewFlush.needsConfirmation[0];
+    const prompted = held ? this.reviewSender.promptForQueuedStale(held) : null;
+    const firstDroppedReview = reviewFlush.dropped[0];
+    const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
 
-      if (held) {
-        this.reviewSender.promptForQueuedStale(held);
-      }
+    if (firstDroppedReview) {
+      this.reviewSender.reportDroppedQueuedReview(
+        firstDroppedReview.item,
+        firstDroppedReview.error,
+      );
+    } else if (!prompted && lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
+    } else if (!prompted && (reviewFlush.authRevoked || outboxFlush.authRevoked)) {
+      this.setBanner(
+        "error",
+        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+      );
+    } else if (!prompted && outboxFlush.dropped[0]) {
+      this.setBanner("error", `Send rejected: ${outboxFlush.dropped[0].error.message}`);
     }
 
     if (
