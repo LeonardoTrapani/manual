@@ -1,0 +1,537 @@
+// Durable workspace event log, catalog schemas, filter matching, deterministic subscription ids,
+// retention pruning and transactional enqueueing. Written inside the same SQLite transaction as
+// the change it reports so no event exists for a rolled-back write.
+
+import { Duration, Option, Result, Schema } from "effect";
+import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
+import * as Str from "effect/String";
+
+import type { Db, SqlNull } from "./db.ts";
+import { canonicalJson, newId, sha256 } from "./ids.ts";
+
+export const EventName = Schema.Literals([
+  "device.paired",
+  "annotation.created",
+  "document.updated",
+]);
+
+export type EventName = typeof EventName.Type;
+
+export interface EventFilters {
+  readonly sessionId?: string;
+  readonly documentId?: string;
+}
+
+export interface EventRetentionLimits {
+  readonly maxRetainedEvents: number;
+  readonly retentionMs: number;
+}
+
+export interface EventQueueLimits {
+  readonly maxSubscriptionsPerWorkspace: number;
+  readonly maxPendingPerSubscription: number;
+  readonly maxPendingPerWorkspace: number;
+}
+
+export const DEFAULT_EVENT_RETENTION: EventRetentionLimits = {
+  maxRetainedEvents: 250,
+  retentionMs: Duration.toMillis(Duration.days(7)),
+};
+
+export const DEFAULT_EVENT_QUEUE_LIMITS: EventQueueLimits = {
+  maxSubscriptionsPerWorkspace: 32,
+  maxPendingPerSubscription: 100,
+  maxPendingPerWorkspace: 500,
+};
+
+interface DevicePairedData {
+  readonly deviceId: string;
+  readonly pairedDeviceCount: number;
+}
+
+interface AnnotationCreatedData {
+  readonly annotationId: string;
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly kind: "page" | "lasso";
+  readonly documentId: string | SqlNull;
+  readonly revision: number | SqlNull;
+  readonly sectionId: string | SqlNull;
+  readonly pendingAnnotations: number;
+}
+
+interface DocumentUpdatedData {
+  readonly documentId: string;
+  readonly sessionId: string;
+  readonly revision: number;
+  readonly sectionCount: number;
+  readonly resolvedCount: number;
+  readonly merged: boolean;
+  readonly updatedByCredentialId: string | SqlNull;
+}
+
+export type RecordedEvent =
+  | {
+      readonly name: "device.paired";
+      readonly sessionId: Option.Option<string>;
+      readonly documentId: Option.Option<string>;
+      readonly data: DevicePairedData;
+    }
+  | {
+      readonly name: "annotation.created";
+      readonly sessionId: Option.Option<string>;
+      readonly documentId: Option.Option<string>;
+      readonly data: AnnotationCreatedData;
+    }
+  | {
+      readonly name: "document.updated";
+      readonly sessionId: Option.Option<string>;
+      readonly documentId: Option.Option<string>;
+      readonly data: DocumentUpdatedData;
+    };
+
+export interface EventRow {
+  readonly seq: number;
+  readonly id: string;
+  readonly name: EventName;
+  readonly session_id: string | SqlNull;
+  readonly document_id: string | SqlNull;
+  readonly data_json: string;
+  readonly created_at: number;
+}
+
+const SESSION_DOCUMENT_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    sessionId: {
+      type: "string",
+      minLength: 1,
+      description: "Only deliver events for this session.",
+    },
+    documentId: {
+      type: "string",
+      minLength: 1,
+      description: "Only deliver events targeting this document.",
+    },
+  },
+  additionalProperties: false,
+} as const;
+
+export const EVENT_DEFINITIONS = [
+  {
+    name: "device.paired",
+    description: "A Supernote device paired with this workspace.",
+    delivery: ["webhook"],
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        deviceId: {
+          type: "string",
+          description: "Credential id of the newly paired device.",
+        },
+        pairedDeviceCount: {
+          type: "integer",
+          minimum: 1,
+          description: "Total active paired devices in this workspace.",
+        },
+      },
+      required: ["deviceId", "pairedDeviceCount"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "annotation.created",
+    description:
+      "A handwritten note or annotation was stored durably from a Supernote device. Call manual_annotations to read its content and image.",
+    delivery: ["webhook"],
+    inputSchema: SESSION_DOCUMENT_INPUT_SCHEMA,
+    payloadSchema: {
+      type: "object",
+      properties: {
+        annotationId: { type: "string" },
+        sessionId: { type: "string" },
+        deviceId: { type: "string" },
+        kind: { type: "string", enum: ["page", "lasso"] },
+        documentId: { type: ["string", "null"] },
+        revision: { type: ["integer", "null"], minimum: 1 },
+        sectionId: { type: ["string", "null"] },
+        pendingAnnotations: { type: "integer", minimum: 0 },
+      },
+      required: [
+        "annotationId",
+        "sessionId",
+        "deviceId",
+        "kind",
+        "documentId",
+        "revision",
+        "sectionId",
+        "pendingAnnotations",
+      ],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "document.updated",
+    description:
+      "A document was published or updated to a new revision. Check updatedByCredentialId against your own credential to avoid update loops, and call manual_list to read the document.",
+    delivery: ["webhook"],
+    inputSchema: SESSION_DOCUMENT_INPUT_SCHEMA,
+    payloadSchema: {
+      type: "object",
+      properties: {
+        documentId: { type: "string" },
+        sessionId: { type: "string" },
+        revision: { type: "integer", minimum: 1 },
+        sectionCount: { type: "integer", minimum: 1 },
+        resolvedCount: { type: "integer", minimum: 0 },
+        merged: { type: "boolean" },
+        updatedByCredentialId: { type: ["string", "null"] },
+      },
+      required: [
+        "documentId",
+        "sessionId",
+        "revision",
+        "sectionCount",
+        "resolvedCount",
+        "merged",
+        "updatedByCredentialId",
+      ],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+const JsonObject = Schema.Record(Schema.String, Schema.Json);
+
+const NonEmptyText = Schema.NonEmptyString;
+
+const CURSOR_PATTERN = /^c_(\d{1,15})$/u;
+
+export const formatCursor = (seq: number): string => `c_${seq}`;
+
+export const parseCursor = (raw: string): Option.Option<number> => {
+  const match = CURSOR_PATTERN.exec(raw);
+
+  if (match === null) return Option.none();
+
+  const parsed = Number(match[1]);
+
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? Option.some(parsed) : Option.none();
+};
+
+const optionalFilterText = (
+  record: Readonly<Record<string, Schema.Json>>,
+  key: "sessionId" | "documentId",
+): Result.Result<Option.Option<string>, string> => {
+  if (!Rec.has(record, key)) return Result.succeed(Option.none());
+
+  const value = record[key];
+
+  if (value === undefined) return Result.succeed(Option.none());
+
+  const decoded = Schema.decodeUnknownOption(NonEmptyText)(value);
+
+  return Option.isSome(decoded)
+    ? Result.succeed(Option.some(decoded.value))
+    : Result.fail(`${key} must be a non-empty string`);
+};
+
+const buildFilters = (
+  sessionId: Option.Option<string>,
+  documentId: Option.Option<string>,
+): EventFilters => {
+  if (Option.isSome(sessionId) && Option.isSome(documentId)) {
+    return { sessionId: sessionId.value, documentId: documentId.value };
+  }
+
+  if (Option.isSome(sessionId)) return { sessionId: sessionId.value };
+
+  if (Option.isSome(documentId)) return { documentId: documentId.value };
+
+  return {};
+};
+
+/** Validates subscription arguments against the event's `inputSchema` (`additionalProperties: false`). */
+export const decodeEventFilters = (
+  name: EventName,
+  raw: Option.Option<Schema.Json>,
+): Result.Result<EventFilters, string> => {
+  if (Option.isNone(raw)) return Result.succeed({});
+
+  const record = Schema.decodeUnknownOption(JsonObject)(raw.value);
+
+  if (Option.isNone(record) || Arr.isArray(raw.value)) {
+    return Result.fail("arguments must be a JSON object");
+  }
+
+  const keys = Rec.keys(record.value);
+
+  if (name === "device.paired") {
+    return keys.length === 0
+      ? Result.succeed({})
+      : Result.fail(`device.paired accepts no filter arguments (got ${Arr.join(keys, ", ")})`);
+  }
+
+  const unknownKey = Arr.findFirst(keys, (key) => key !== "sessionId" && key !== "documentId");
+
+  if (Option.isSome(unknownKey)) {
+    return Result.fail(`Unknown filter argument: ${unknownKey.value}`);
+  }
+
+  const sessionId = optionalFilterText(record.value, "sessionId");
+
+  if (Result.isFailure(sessionId)) return Result.fail(sessionId.failure);
+
+  const documentId = optionalFilterText(record.value, "documentId");
+
+  if (Result.isFailure(documentId)) return Result.fail(documentId.failure);
+
+  return Result.succeed(buildFilters(sessionId.success, documentId.success));
+};
+
+export const matchesEventFilters = (
+  filters: EventFilters,
+  event: {
+    readonly sessionId: Option.Option<string>;
+    readonly documentId: Option.Option<string>;
+  },
+): boolean => {
+  if (filters.sessionId !== undefined && !Option.contains(event.sessionId, filters.sessionId)) {
+    return false;
+  }
+
+  if (filters.documentId !== undefined && !Option.contains(event.documentId, filters.documentId)) {
+    return false;
+  }
+
+  return true;
+};
+
+/** Deterministic subscription id over principal, callback URL, event name and canonical arguments. */
+export const subscriptionIdFor = (parts: {
+  readonly principalId: string;
+  readonly callbackUrl: string;
+  readonly name: EventName;
+  readonly filters: EventFilters;
+}): string => {
+  const digest = sha256(
+    canonicalJson([parts.principalId, parts.callbackUrl, parts.name, parts.filters]),
+  );
+
+  return `sub_${Str.slice(0, 24)(digest)}`;
+};
+
+interface SeqRow {
+  readonly seq: number | SqlNull;
+}
+
+interface CountRow {
+  readonly n: number;
+}
+
+interface SubscriptionMatchRow {
+  readonly id: string;
+  readonly arguments_json: string;
+}
+
+/** Reads the highest event seq ever pruned by retention, or 0 if nothing was pruned. */
+export const prunedThroughSeq = (db: Db): number =>
+  db.get<{ readonly pruned_through_seq: number }>(
+    "SELECT pruned_through_seq FROM event_state WHERE one = 1",
+  )?.pruned_through_seq ?? 0;
+
+/** Reads the highest event seq currently stored or previously pruned. */
+export const latestEventSeq = (db: Db): number => {
+  const latest = db.get<SeqRow>("SELECT max(seq) AS seq FROM events")?.seq;
+
+  return Math.max(latest ?? 0, prunedThroughSeq(db));
+};
+
+/** Deletes events past retention (by age or count) and advances `pruned_through_seq`. */
+export const pruneEvents = (
+  db: Db,
+  now: number,
+  limits: EventRetentionLimits = DEFAULT_EVENT_RETENTION,
+): void => {
+  const ageCutoff =
+    db.get<SeqRow>(
+      "SELECT max(seq) AS seq FROM events WHERE created_at < ?",
+      now - limits.retentionMs,
+    )?.seq ?? 0;
+
+  const countCutoff =
+    db.get<SeqRow>(
+      "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?",
+      limits.maxRetainedEvents,
+    )?.seq ?? 0;
+
+  const cutoff = Math.max(ageCutoff, countCutoff);
+
+  if (cutoff <= 0) return;
+
+  db.run("DELETE FROM events WHERE seq <= ?", cutoff);
+  db.run(
+    "UPDATE event_state SET pruned_through_seq = max(pruned_through_seq, ?) WHERE one = 1",
+    cutoff,
+  );
+  db.run(
+    "DELETE FROM event_deliveries WHERE state IN ('delivered', 'failed') AND event_seq <= ?",
+    cutoff,
+  );
+};
+
+/** Removes expired subscriptions (and their secrets), expired previous secrets and stale verifications. */
+export const purgeExpiredSubscriptions = (db: Db, now: number): void => {
+  db.run(
+    `DELETE FROM event_deliveries
+     WHERE subscription_id IN (
+       SELECT id FROM event_subscriptions WHERE expires_at IS NOT NULL AND expires_at <= ?
+     )`,
+    now,
+  );
+  db.run("DELETE FROM event_subscriptions WHERE expires_at IS NOT NULL AND expires_at <= ?", now);
+  db.run(
+    `UPDATE event_subscriptions
+     SET previous_secret = NULL, previous_secret_until = NULL
+     WHERE previous_secret_until IS NOT NULL AND previous_secret_until < ?`,
+    now,
+  );
+  db.run("DELETE FROM event_verifications WHERE expires_at <= ?", now);
+};
+
+/** Removes all subscriptions, queued deliveries and cached verifications of a revoked principal. */
+export const purgePrincipalSubscriptions = (db: Db, principalId: string): void => {
+  db.run(
+    `DELETE FROM event_deliveries
+     WHERE subscription_id IN (SELECT id FROM event_subscriptions WHERE principal_id = ?)`,
+    principalId,
+  );
+  db.run("DELETE FROM event_subscriptions WHERE principal_id = ?", principalId);
+  db.run("DELETE FROM event_verifications WHERE principal_id = ?", principalId);
+};
+
+const FiltersStored = Schema.Struct({
+  sessionId: Schema.optionalKey(Schema.String),
+  documentId: Schema.optionalKey(Schema.String),
+});
+
+const parseStoredFilters = (json: string): EventFilters =>
+  Option.getOrElse(Schema.decodeOption(Schema.fromJsonString(FiltersStored))(json), () => ({}));
+
+const pendingCount = (db: Db, subscriptionId: Option.Option<string>): number =>
+  Option.match(subscriptionId, {
+    onNone: () =>
+      db.get<CountRow>(
+        "SELECT count(*) AS n FROM event_deliveries WHERE state IN ('pending', 'delivering')",
+      )?.n ?? 0,
+    onSome: (id) =>
+      db.get<CountRow>(
+        "SELECT count(*) AS n FROM event_deliveries WHERE subscription_id = ? AND state IN ('pending', 'delivering')",
+        id,
+      )?.n ?? 0,
+  });
+
+/** Enqueues one event for one subscription if within workspace and per-subscription queue caps. */
+export const enqueueDeliveryIfRoom = (
+  db: Db,
+  entry: {
+    readonly subscriptionId: string;
+    readonly eventSeq: number;
+    readonly eventId: string;
+    readonly now: number;
+  },
+  limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
+): boolean => {
+  if (pendingCount(db, Option.none()) >= limits.maxPendingPerWorkspace) return false;
+
+  if (pendingCount(db, Option.some(entry.subscriptionId)) >= limits.maxPendingPerSubscription) {
+    return false;
+  }
+
+  const inserted = db.run(
+    `INSERT OR IGNORE INTO event_deliveries
+       (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, created_at, updated_at)
+     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
+    entry.subscriptionId,
+    entry.eventSeq,
+    entry.eventId,
+    entry.now,
+    entry.now,
+    entry.now,
+  );
+
+  return Number(inserted.changes) > 0;
+};
+
+export interface RecordEventOptions {
+  readonly retention?: EventRetentionLimits;
+  readonly limits?: EventQueueLimits;
+}
+
+/**
+ * Records a workspace event inside the caller's SQLite transaction and enqueues deliveries for
+ * every active, matching subscription whose credential is not revoked. Never throws on queue caps.
+ */
+export const recordEvent = (
+  db: Db,
+  now: number,
+  entry: RecordedEvent,
+  options: RecordEventOptions = {},
+): void => {
+  const retention = options.retention ?? DEFAULT_EVENT_RETENTION;
+  const limits = options.limits ?? DEFAULT_EVENT_QUEUE_LIMITS;
+  purgeExpiredSubscriptions(db, now);
+
+  const eventId = newId("evt");
+
+  db.run(
+    `INSERT INTO events (id, name, session_id, document_id, data_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    eventId,
+    entry.name,
+    Option.getOrNull(entry.sessionId),
+    Option.getOrNull(entry.documentId),
+    canonicalJson(entry.data),
+    now,
+  );
+
+  const inserted = db.get<{ readonly seq: number }>("SELECT seq FROM events WHERE id = ?", eventId);
+
+  if (inserted === undefined) return;
+
+  const active = db.all<SubscriptionMatchRow>(
+    `SELECT s.id, s.arguments_json
+     FROM event_subscriptions s
+     JOIN credentials c ON c.id = s.principal_id
+     WHERE s.name = ?
+       AND c.revoked_at IS NULL
+       AND (s.expires_at IS NULL OR s.expires_at > ?)
+     ORDER BY s.created_at, s.id`,
+    entry.name,
+    now,
+  );
+
+  Arr.forEach(active, (sub) => {
+    const filters = parseStoredFilters(sub.arguments_json);
+
+    if (
+      !matchesEventFilters(filters, { sessionId: entry.sessionId, documentId: entry.documentId })
+    ) {
+      return;
+    }
+
+    enqueueDeliveryIfRoom(
+      db,
+      { subscriptionId: sub.id, eventSeq: inserted.seq, eventId, now },
+      limits,
+    );
+  });
+
+  pruneEvents(db, now, retention);
+};

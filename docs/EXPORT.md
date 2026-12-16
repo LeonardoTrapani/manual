@@ -51,9 +51,11 @@ not the reason.)
   SHA-256 and byte size per entry), `data/*.ndjson` tables (`sessions`, `page_bindings`,
   `documents`, `revisions`, `renders`, `prompts`, `blobs`), `ink/<promptId>.json` byte for byte,
   and `blobs/<blobId>.png` streamed one blob at a time.
-- **No secrets**: backups never export or restore credentials, tokens, pairing codes, connector
-  state, delivery queues, recovery keys, event subscriptions or signing secrets. Host-specific
-  session bindings (`thread_id`, connector ownership) are cleared on restore.
+- **No secrets or event logs**: backups never export or restore credentials, tokens, pairing codes,
+  connector state, delivery queues, recovery keys, or the event tables (`events`, `event_state`,
+  `event_subscriptions`, `event_deliveries`, `event_verifications`, including webhook signing
+  secrets). Host-specific session bindings (`thread_id`, connector ownership) are cleared on
+  restore, and restoring never emits events for restored notes or revisions.
 - **Validated atomic restore**: the streaming ZIP reader checks path safety, compression method,
   CRC-32, Central Directory/EOCD consistency, zip-bomb expansion ratios, per-entry and total byte
   caps (`512 MiB` max), manifest version, 1-to-1 SHA-256 digests, counts, schemas, PNG headers, and

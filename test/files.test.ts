@@ -4,12 +4,13 @@ import { fileURLToPath } from "node:url";
 import { crc32, deflateRawSync, deflateSync } from "node:zlib";
 import { NodeServices } from "@effect/platform-node";
 import { Resvg } from "@resvg/resvg-js";
-import { Effect, Layer, Option, Schema, type Scope, Stream } from "effect";
+import { Clock, Effect, Layer, Option, Schema, type Scope, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
 
+import { Database } from "../src/core/db.ts";
 import { canonicalJson, sha256 } from "../src/core/ids.ts";
 import { WorkspaceBackup, isWorkspaceEmpty } from "../src/files/backup.ts";
 import { canOverlayLasso } from "../src/files/export.ts";
@@ -1051,6 +1052,49 @@ describe("Local Manual export, backup, restore and link security", () => {
 
         assert.equal(sent.status, 202);
 
+        const srcDb = yield* Database;
+        const now = yield* Clock.currentTimeMillis;
+
+        srcDb.run(
+          "INSERT INTO events (id, name, session_id, document_id, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "evt_do_not_export",
+          "annotation.created",
+          null,
+          null,
+          "{}",
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO event_subscriptions (id, principal_id, name, arguments_json, callback_url, secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          "sub_do_not_export",
+          "agt_1",
+          "annotation.created",
+          "{}",
+          "https://hooks.example/manual",
+          "whsec_secret_do_not_export",
+          now,
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO event_deliveries (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          "sub_do_not_export",
+          1,
+          "evt_do_not_export",
+          "pending",
+          0,
+          now,
+          now,
+          now,
+        );
+        srcDb.run(
+          "INSERT INTO event_verifications (principal_id, callback_url, verified_at, expires_at) VALUES (?, ?, ?, ?)",
+          "agt_1",
+          "https://hooks.example/manual",
+          now,
+          now + 60_000,
+        );
+        srcDb.run("UPDATE event_state SET pruned_through_seq = 5 WHERE one = 1");
+
         const backupRes = yield* rpc(tokens.agent, "manual_backup", {});
         const backupJson = yield* Effect.promise(() => backupRes.json());
         const rpcDecoded = yield* Schema.decodeUnknownEffect(RpcTextResultSchema)(backupJson);
@@ -1064,6 +1108,18 @@ describe("Local Manual export, backup, restore and link security", () => {
         const downloaded = yield* send(backupPath, { method: "GET" });
         const buf = yield* Effect.promise(() => downloaded.arrayBuffer());
         const validBackup = new Uint8Array(buf);
+        const backupEntries = readZipIndependent(validBackup);
+
+        for (const [entryPath, entry] of backupEntries) {
+          assert.ok(
+            !Str.includes("event")(entryPath),
+            `event table must never be exported: ${entryPath}`,
+          );
+          assert.ok(
+            !Str.includes("whsec_secret_do_not_export")(entry.bytes.toString("utf8")),
+            `event signing secret leaked in ${entryPath}`,
+          );
+        }
 
         const targetHost = workerHost();
 
@@ -1170,6 +1226,10 @@ describe("Local Manual export, backup, restore and link security", () => {
                 "staged R2 objects are cleaned up after interrupted restore",
               );
 
+              const earlierAlarm = (yield* Clock.currentTimeMillis) + 5_000;
+
+              yield* Effect.promise(() => targetHost.alarm.setAlarm(earlierAlarm));
+
               const ok = yield* targetBackup.restore(bytesToStream(validBackup, 512));
 
               assert.equal(ok.restored, true);
@@ -1178,6 +1238,37 @@ describe("Local Manual export, backup, restore and link security", () => {
               const emptyAfterRestore = yield* targetBackup.isEmpty;
 
               assert.equal(emptyAfterRestore, false);
+
+              const alarmAfterRestore = yield* Effect.promise(() => targetHost.alarm.getAlarm());
+
+              assert.equal(
+                alarmAfterRestore,
+                earlierAlarm,
+                "restore must never delay an earlier workspace alarm",
+              );
+
+              const targetDb = yield* Database;
+
+              const eventCount = targetDb.get<{ count: number }>(
+                "SELECT COUNT(*) AS count FROM events",
+              )?.count;
+
+              const subCount = targetDb.get<{ count: number }>(
+                "SELECT COUNT(*) AS count FROM event_subscriptions",
+              )?.count;
+
+              const dlvCount = targetDb.get<{ count: number }>(
+                "SELECT COUNT(*) AS count FROM event_deliveries",
+              )?.count;
+
+              const verCount = targetDb.get<{ count: number }>(
+                "SELECT COUNT(*) AS count FROM event_verifications",
+              )?.count;
+
+              assert.equal(eventCount, 0, "restore must not emit events for restored data");
+              assert.equal(subCount, 0, "event subscriptions must not be restored");
+              assert.equal(dlvCount, 0, "event deliveries must not be restored");
+              assert.equal(verCount, 0, "event verifications must not be restored");
             }),
             targetHost,
           ),

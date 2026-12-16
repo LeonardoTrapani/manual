@@ -29,12 +29,22 @@ export const stateDirectory = Effect.gen(function* () {
   return directory;
 });
 
+export interface StackOptions {
+  readonly config?: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 /** Runs the stack until the scope closes; its data stays in `directory`. The public Worker's URL. */
-export const runningStack = (directory: string) =>
+export const runningStack = (directory: string, options: StackOptions = {}) =>
   Effect.gen(function* () {
     const searchPath = yield* Config.String("PATH");
 
-    const child = yield* ChildProcess.make(process.execPath, [ALCHEMY, "dev", "--stage", "test"], {
+    const args =
+      options.config === undefined
+        ? [ALCHEMY, "dev", "--stage", "test"]
+        : [ALCHEMY, "dev", "--stage", "test", options.config];
+
+    const child = yield* ChildProcess.make(process.execPath, args, {
       cwd: CLOUD,
       extendEnv: false,
       env: {
@@ -47,6 +57,7 @@ export const runningStack = (directory: string) =>
         ALCHEMY_HOME: directory,
         ALCHEMY_DIR: directory,
         MANUAL_OPERATOR_TOKEN_SHA256: sha256(OPERATOR_TOKEN),
+        ...options.env,
       },
       forceKillAfter: "10 seconds",
     });

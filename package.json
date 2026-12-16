@@ -45,6 +45,7 @@
     "knip": "catalog:",
     "oxlint-plugin-effect": "catalog:",
     "pdfjs-dist": "catalog:",
+    "standardwebhooks": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",

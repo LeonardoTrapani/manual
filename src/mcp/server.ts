@@ -19,6 +19,7 @@ import { isThreadId, ThreadBinder } from "../core/host.ts";
 import { Repository, type AnnotationImages, type Store } from "../core/store.ts";
 import { FileTools } from "../files/mcp.ts";
 import { Inbox, INBOX_URI } from "./inbox.ts";
+import { WebhookEvents } from "./events.ts";
 import { TOOLS } from "./tools.ts";
 
 const PROTOCOL_VERSIONS: ReadonlyArray<string> = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -32,7 +33,7 @@ const INSTRUCTIONS =
 
 const RpcId = Schema.Union([Schema.String, Schema.Finite, Schema.Null]);
 
-type RpcId = typeof RpcId.Type;
+export type RpcId = typeof RpcId.Type;
 
 const Fields = Schema.Record(Schema.String, Schema.Unknown);
 
@@ -113,7 +114,7 @@ export interface RpcResponse<A> {
   readonly jsonrpc: "2.0";
   readonly id: RpcId;
   readonly result?: A;
-  readonly error?: { readonly code: number; readonly message: string };
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: Schema.Json };
 }
 
 const rpcError = (id: RpcId, code: number, message: string): RpcResponse<never> => ({
@@ -224,7 +225,30 @@ const callTool = Effect.fnUntraced(function* (
   return { jsonrpc: "2.0", id, result } satisfies RpcResponse<ToolResult<unknown>>;
 });
 
-const negotiate = (id: RpcId, params: Option.Option<unknown>, events: boolean) => {
+const capabilitiesOf = (inboxEvents: boolean, webhookEvents: boolean) => {
+  if (inboxEvents && webhookEvents) {
+    return {
+      tools: { listChanged: false },
+      resources: { subscribe: true, listChanged: false },
+      events: {},
+    };
+  }
+
+  if (inboxEvents) {
+    return { tools: { listChanged: false }, resources: { subscribe: true, listChanged: false } };
+  }
+
+  if (webhookEvents) return { tools: { listChanged: false }, events: {} };
+
+  return { tools: { listChanged: false } };
+};
+
+const negotiate = (
+  id: RpcId,
+  params: Option.Option<unknown>,
+  inboxEvents: boolean,
+  webhookEvents: boolean,
+) => {
   const requested = Option.flatMap(
     Option.flatMap(params, Schema.decodeUnknownOption(InitializeParams)),
     (init) => asText(init.protocolVersion),
@@ -238,9 +262,7 @@ const negotiate = (id: RpcId, params: Option.Option<unknown>, events: boolean) =
         Option.filter(requested, (version) => Arr.contains(PROTOCOL_VERSIONS, version)),
         () => DEFAULT_PROTOCOL_VERSION,
       ),
-      capabilities: events
-        ? { tools: { listChanged: false }, resources: { subscribe: true, listChanged: false } }
-        : { tools: { listChanged: false } },
+      capabilities: capabilitiesOf(inboxEvents, webhookEvents),
       serverInfo: {
         name: "manual",
         title: "Manual (Supernote Nomad bridge)",
@@ -352,7 +374,8 @@ export class McpEndpoint extends Context.Service<
     const binder = yield* ThreadBinder;
     const inbox = yield* Inbox;
     const fileTools = yield* FileTools;
-    const tools = makeTools(store, blobs, binder, fileTools);
+    const webhookEvents = yield* WebhookEvents;
+    const tools = makeTools(store, blobs, binder, fileTools, webhookEvents);
 
     const handle = Effect.fn("McpEndpoint.handle")(function* (request: McpRequest) {
       const envelope = envelopeOf(request.body);
@@ -374,10 +397,19 @@ export class McpEndpoint extends Context.Service<
         if (Option.isSome(answered)) return answered;
       }
 
+      const eventAnswer = yield* webhookEvents.handle({
+        id: call.id,
+        method: call.method,
+        params: Option.flatMap(params, Schema.decodeUnknownOption(Schema.Json)),
+        principalId: request.agentId,
+      });
+
+      if (Option.isSome(eventAnswer)) return eventAnswer;
+
       switch (call.method) {
         case "initialize":
           return Option.some<RpcResponse<unknown>>(
-            negotiate(call.id, params, session !== undefined),
+            negotiate(call.id, params, session !== undefined, webhookEvents.enabled),
           );
         case "ping":
           return Option.some<RpcResponse<unknown>>({ jsonrpc: "2.0", id: call.id, result: {} });
@@ -510,12 +542,15 @@ const threadFor = Effect.fnUntraced(function* (
   return id;
 });
 
+type WebhookEventsPort = (typeof WebhookEvents)["Service"];
+
 /** The tools over the store; `binder` confirms threads for `manual_publish`, `fileTools` handles exports/backups. */
 const makeTools = (
   store: Store,
   blobs: BlobPort,
   binder: Binder,
   fileTools: (typeof FileTools)["Service"],
+  webhookEvents: WebhookEventsPort,
 ) => {
   const annotations = Effect.fnUntraced(function* (args: ToolArgs) {
     const input = yield* decodeArgs(AnnotationsArgs, args);
@@ -635,6 +670,7 @@ const makeTools = (
       store.publish({
         sessionId: Option.getOrUndefined(sessionId),
         binding: bound,
+        actorId: agentId,
         title: input.title,
         sections: input.sections,
         resolves: input.resolves ?? [],
@@ -642,16 +678,19 @@ const makeTools = (
       }),
     );
 
+    yield* webhookEvents.wake;
+
     return yield* json(published);
   });
 
-  const update = Effect.fnUntraced(function* (args: ToolArgs) {
+  const update = Effect.fnUntraced(function* (args: ToolArgs, agentId: string) {
     const input = yield* decodeArgs(UpdateArgs, args);
 
     const updated = yield* attempt(() =>
       store.update({
         documentId: input.documentId,
         baseRevision: input.baseRevision,
+        actorId: agentId,
         title: input.title,
         sections: input.sections,
         resolves: input.resolves ?? [],
@@ -667,6 +706,8 @@ const makeTools = (
 
       return { ...conflict, isError: true };
     }
+
+    yield* webhookEvents.wake;
 
     return yield* json(updated);
   });
@@ -715,7 +756,7 @@ const makeTools = (
       case "manual_publish":
         return publish(args, agentId).pipe(Option.some);
       case "manual_update":
-        return update(args).pipe(Option.some);
+        return update(args, agentId).pipe(Option.some);
       case "manual_list":
         return list(args).pipe(Option.some);
       default:

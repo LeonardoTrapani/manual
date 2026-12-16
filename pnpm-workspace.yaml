@@ -38,6 +38,7 @@ catalog:
   oxlint-plugin-effect: 0.32.4
   # Independent PDF parser for tests (metadata, Unicode text extraction, lossless image decoding).
   pdfjs-dist: 6.5.438
+  standardwebhooks: 1.4.2
   tsrs: 7.1.0-beta.tsrs4
   # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.
   typescript: 6.0.3

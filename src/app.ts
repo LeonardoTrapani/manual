@@ -12,6 +12,7 @@ import { Repository } from "./core/store.ts";
 import { FileLinkRouter } from "./files/links.ts";
 import { nodeDatabaseLayer } from "./db.ts";
 import { nodeServer, NodeRequests } from "./http.ts";
+import { WebhookEvents } from "./mcp/events.ts";
 import { resvgRasterizerLayer } from "./render/resvg.ts";
 import { agentHostLayer, agentHostFor, type AgentHost } from "./t3/host.ts";
 
@@ -42,6 +43,7 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     nodeDatabaseLayer(config.dataDir),
     Blobs.inlineLayer,
     FileLinkRouter.localLayer,
+    WebhookEvents.disabledLayer,
   );
 
   const layer = NodeRequests.layer.pipe(
