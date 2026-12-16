@@ -387,6 +387,10 @@ export interface ReviewOutboxItem {
   title: string;
   revision: number;
   fileSha256: string;
+  /** Normalized device path of the PDF this review was captured from (absent in older state). */
+  sourcePath?: string;
+  /** Persisted true before the first POST /submit leaves; absent with reviewId !== null counts as true. */
+  submitAttempted?: boolean;
   pageCount: number;
   pages: ReviewOutboxPageItem[];
   unreadable: ReviewUnreadablePage[];

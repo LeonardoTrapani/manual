@@ -7,6 +7,7 @@ import type {
   ReviewOutboxItem,
   ReviewProgress,
 } from "./types";
+import { normalizeDevicePath } from "./crypto";
 import { getErrorMessage, isErrorValue } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
@@ -30,12 +31,78 @@ export interface ReviewFlushResult {
 export interface QueuedPageFingerprint {
   fingerprint: string;
   createdAt: string;
+  replaceable: boolean;
+}
+
+/**
+ * Queued review lifecycle (one rule for all outbox events):
+ *
+ * States of a queued ReviewOutboxItem:
+ * - unsubmitted:      submit was never attempted (`!hasSubmitAttempted(item)`). Invisible to the
+ *                     agent even if pages were staged on the server.
+ * - submit_attempted: `submitAttempted` was persisted true before POST /submit left (or legacy
+ *                     item with no flag and a server `reviewId`). The server may already have
+ *                     accepted it.
+ * - blocked:          `blocked_origin_mismatch` or `auth_required`. Never sent, never replaced.
+ *
+ * Events:
+ * - new capture, same path & hash:
+ *     - unsubmitted item from the same path -> replaceable: current PDF ink is truth; unchanged
+ *       unsent pages carry over, erased pages are dropped, old item is replaced atomically on save.
+ *     - submit_attempted item -> reconcile with server first; if confirmed submitted, finalize and
+ *       rescan; if unknown or not submitted, keep the old item and queue only changed/new pages.
+ * - new capture, another path (or item has no stored `sourcePath`):
+ *     - never replace and never carry over; both reviews stay separate.
+ * - lost answer / kill:
+ *     - before submit -> stays unsubmitted; after `submitAttempted` is persisted -> stays
+ *       submit_attempted and reconciles via GET before any resend.
+ * - delivery:   record fingerprints (newest `createdAt` wins), remove ONLY that item.
+ * - refusal:    definitive 4xx -> remove ONLY that item (no fingerprints written).
+ * - dismissal:  user removes ONLY that item (no fingerprints written).
+ * - re-pairing: items from the old `(origin, deviceId)` move to `blocked` and never mask new sends.
+ */
+export function hasSubmitAttempted(item: ReviewOutboxItem): boolean {
+  if (item.submitAttempted === true) {
+    return true;
+  }
+
+  if (item.submitAttempted === false) {
+    return false;
+  }
+
+  return item.reviewId !== null;
+}
+
+export function isReplaceableQueuedReview(
+  item: ReviewOutboxItem,
+  auth: AuthState,
+  fileSha256: string,
+  filePath: string,
+): boolean {
+  if (!isSameOriginAndDevice(item, auth) || item.fileSha256 !== fileSha256) {
+    return false;
+  }
+
+  if (item.state === "blocked_origin_mismatch" || item.state === "auth_required") {
+    return false;
+  }
+
+  if (hasSubmitAttempted(item)) {
+    return false;
+  }
+
+  if (!item.sourcePath) {
+    return false;
+  }
+
+  return normalizeDevicePath(item.sourcePath) === normalizeDevicePath(filePath);
 }
 
 export function collectActiveQueuedFingerprints(
   state: PersistedState,
   auth: AuthState,
   fileSha256: string,
+  filePath: string,
 ): Map<number, QueuedPageFingerprint> {
   const out = new Map<number, QueuedPageFingerprint>();
 
@@ -48,12 +115,35 @@ export function collectActiveQueuedFingerprints(
       continue;
     }
 
+    const replaceable = isReplaceableQueuedReview(item, auth, fileSha256, filePath);
+
     for (const p of item.pages) {
       const existing = out.get(p.page);
 
       if (!existing || existing.createdAt <= item.createdAt) {
-        out.set(p.page, { fingerprint: p.fingerprint, createdAt: item.createdAt });
+        out.set(p.page, { fingerprint: p.fingerprint, createdAt: item.createdAt, replaceable });
       }
+    }
+  }
+
+  return out;
+}
+
+export function collectReplaceableQueuedPages(
+  state: PersistedState,
+  auth: AuthState,
+  fileSha256: string,
+  filePath: string,
+): Set<number> {
+  const out = new Set<number>();
+
+  for (const item of state.reviewOutbox ?? []) {
+    if (!isReplaceableQueuedReview(item, auth, fileSha256, filePath)) {
+      continue;
+    }
+
+    for (const p of item.pages) {
+      out.add(p.page);
     }
   }
 
@@ -86,6 +176,7 @@ function mustBeginAgain(err: ManualApiError): boolean {
 
 function forgetServerReview(item: ReviewOutboxItem): void {
   item.reviewId = null;
+  item.submitAttempted = false;
 
   for (const p of item.pages) {
     p.uploaded = false;
@@ -139,6 +230,77 @@ export class ReviewOutboxManager {
     private readonly storage: NativeStorageBridge,
     private readonly now: () => number = () => Date.now(),
   ) {}
+
+  /**
+   * Reconciles any submit-attempted queued reviews for this file before a new scan decides what is
+   * new. Only reviews confirmed as submitted are finalized and removed; anything else stays queued.
+   */
+  async reconcileSubmitAttempted(
+    state: PersistedState,
+    auth: AuthState,
+    fileSha256: string,
+    privateRoot: string,
+    persist: () => Promise<void>,
+  ): Promise<{ reconciled: Review[]; authRevoked: boolean }> {
+    const run = this.flushChain.then(async () => {
+      const reconciled: Review[] = [];
+      let authRevoked = false;
+
+      const candidates = (state.reviewOutbox ?? []).filter(
+        (item) =>
+          isSameOriginAndDevice(item, auth) &&
+          item.fileSha256 === fileSha256 &&
+          item.state !== "blocked_origin_mismatch" &&
+          item.state !== "auth_required" &&
+          hasSubmitAttempted(item) &&
+          item.reviewId !== null,
+      );
+
+      for (const item of candidates) {
+        if (!item.reviewId) {
+          continue;
+        }
+
+        try {
+          const existing = await this.api.getReview(auth, item.reviewId);
+
+          if (existing.state === "submitted") {
+            await this.finalizeSubmittedReview({
+              state,
+              privateRoot,
+              item,
+              review: existing,
+              persist,
+            });
+            reconciled.push(existing);
+          }
+        } catch (err) {
+          if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+            if (state.auth && isSameOriginAndDevice(item, state.auth)) {
+              state.auth.revoked = true;
+            }
+
+            item.state = "auth_required";
+            item.lastError =
+              "Token revoked: this queued review will not be transferred after re-pairing. Pair again and send again from the PDF.";
+            await persist();
+            authRevoked = true;
+            break;
+          }
+          // Status unknown (offline, 5xx, 404, etc.): keep the item intact in the outbox.
+        }
+      }
+
+      return { reconciled, authRevoked };
+    });
+
+    this.flushChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return run;
+  }
 
   async flush(
     state: PersistedState,
@@ -319,6 +481,13 @@ export class ReviewOutboxManager {
     }
 
     try {
+      // Persist submitAttempted BEFORE the first submit request leaves so a kill or lost reply
+      // never lets a later capture silently replace a review the server may have accepted.
+      if (!item.submitAttempted) {
+        item.submitAttempted = true;
+        await persist();
+      }
+
       const submitted = await this.api.submitReview(auth, reviewId);
 
       return { status: "submitted", review: submitted.review, replayed: submitted.replayed };
@@ -359,6 +528,11 @@ export class ReviewOutboxManager {
             review: retryUpload.alreadySubmittedReview,
             replayed: true,
           };
+        }
+
+        if (!item.submitAttempted) {
+          item.submitAttempted = true;
+          await persist();
         }
 
         const submitted = await this.api.submitReview(auth, reviewId);
@@ -407,40 +581,22 @@ export class ReviewOutboxManager {
     }
 
     // The item leaves the queue only once everything before it is stored: a failure up to here keeps
-    // it, and the next flush finds the review already submitted. Also prune any older queued items
-    // for the same file and account that this delivered review supersedes.
-    const superseded = (params.state.reviewOutbox ?? []).filter(
-      (x) =>
-        x.clientId !== params.item.clientId &&
-        isSameOriginAndDevice(x, params.item) &&
-        x.fileSha256 === params.item.fileSha256 &&
-        x.state !== "blocked_origin_mismatch" &&
-        x.state !== "auth_required" &&
-        x.createdAt <= params.item.createdAt,
-    );
-
-    await this.removeItems(
-      params.state,
-      params.privateRoot,
-      [params.item, ...superseded],
-      params.persist,
-    );
+    // it, and the next flush finds the review already submitted. Delivery removes ONLY this item.
+    await this.removeItem(params.state, params.privateRoot, params.item, params.persist);
   }
 
   /**
-   * Takes items out of the persisted queue, then deletes their copies. In this order a kill in
-   * between can only leave unused files, never a dismissed, superseded, or refused review that is
-   * sent later.
+   * Takes an item out of the persisted queue, then deletes its copies. In this order a kill in
+   * between can only leave unused files, never a dismissed or refused review that is sent later.
    */
-  private async removeItems(
+  private async removeItem(
     state: PersistedState,
     privateRoot: string,
-    items: ReviewOutboxItem[],
+    item: ReviewOutboxItem,
     persist: () => Promise<void>,
   ): Promise<void> {
-    const removeIds = new Set(items.map((x) => x.clientId));
     const before = state.reviewOutbox ?? [];
-    state.reviewOutbox = before.filter((x) => !removeIds.has(x.clientId));
+    state.reviewOutbox = before.filter((x) => x.clientId !== item.clientId);
 
     try {
       await persist();
@@ -449,18 +605,7 @@ export class ReviewOutboxManager {
       throw err;
     }
 
-    for (const item of items) {
-      await deleteReviewOutboxFiles(this.storage, privateRoot, item);
-    }
-  }
-
-  private async removeItem(
-    state: PersistedState,
-    privateRoot: string,
-    item: ReviewOutboxItem,
-    persist: () => Promise<void>,
-  ): Promise<void> {
-    await this.removeItems(state, privateRoot, [item], persist);
+    await deleteReviewOutboxFiles(this.storage, privateRoot, item);
   }
 
   private async flushUnlocked(

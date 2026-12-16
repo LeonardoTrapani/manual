@@ -1,0 +1,284 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
+import { ManualController } from "../build/test-dist/core/controller.js";
+import type { PersistedState } from "../src/core/types";
+import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
+import { makeErasedPageElements, openTestPlan, type OpenPlan } from "./reviewFixtures.ts";
+
+async function withPlan(run: (plan: OpenPlan) => Promise<void>): Promise<void> {
+  const plan = await openTestPlan();
+
+  try {
+    await run(plan);
+  } finally {
+    await plan.close();
+  }
+}
+
+function statePath(plan: OpenPlan): string {
+  return join(plan.storage.privateRoot, "state", "manual-state.json");
+}
+
+function readState(plan: OpenPlan): PersistedState {
+  // SAFETY: the controller under test wrote this file.
+  return JSON.parse(readFileSync(statePath(plan), "utf8")) as PersistedState;
+}
+
+function submittedPageSets(plan: OpenPlan): number[][] {
+  return plan.server.submittedReviews.map((r) => [...r.expected].sort((a, b) => a - b));
+}
+
+describe("review round 2: P1 queued review lifecycle", () => {
+  it("R2-01: does not duplicate an accepted page when submit reply is lost and status read fails before new ink", async () => {
+    await withPlan(async (plan) => {
+      let blockStatusReads = false;
+
+      const makeController = async () => {
+        const api = new ManualApiClient({
+          allowLoopbackHttp: true,
+          buildMultipartFile: makeNodeMultipartBuilder(),
+          fetchImpl: async (input, init) => {
+            const url = new URL(input);
+
+            if (
+              blockStatusReads &&
+              (init?.method ?? "GET") === "GET" &&
+              /^\/v1\/device\/reviews\/[^/]+$/u.test(url.pathname)
+            ) {
+              throw new Error("simulated status read failure");
+            }
+
+            return fetch(input, init);
+          },
+        });
+
+        const ctrl = new ManualController(plan.host, plan.storage, api);
+        await ctrl.init();
+
+        return ctrl;
+      };
+
+      const ctrl = await makeController();
+
+      // 1. Send page 0; server commits submit, but response is dropped.
+      plan.draw(0, 200);
+      let dropOnce = true;
+
+      plan.server.reviewSubmitFault = () => {
+        if (dropOnce) {
+          dropOnce = false;
+
+          return "drop_after_commit";
+        }
+
+        return null;
+      };
+
+      const first = await ctrl.sendReview();
+      assert.equal(first.outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+
+      // 2. Prevent status reconciliation, add ink on page 1, and send.
+      blockStatusReads = true;
+      plan.draw(1, 320);
+
+      const second = await ctrl.sendReview();
+      assert.equal(second.outcome, "sent");
+      assert.deepEqual(second.pages, [1]);
+      // Old submit-attempted review stays queued while status is unknown.
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+
+      // 3. Re-enable status reads and flush: old review reconciles as submitted, no duplicate [0].
+      blockStatusReads = false;
+      await ctrl.flushOutbox(true);
+
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 0);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+      assert.equal((await ctrl.sendReview()).outcome, "already_sent");
+    });
+  });
+
+  it("R2-01: reconciles a submit-attempted review before deciding what is new when status read succeeds", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(0, 200);
+      let dropOnce = true;
+
+      plan.server.reviewSubmitFault = () => {
+        if (dropOnce) {
+          dropOnce = false;
+
+          return "drop_after_commit";
+        }
+
+        return null;
+      };
+
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Add ink on page 1 and send while server is reachable: old [0] reconciles, only [1] is captured.
+      plan.draw(1, 320);
+      const second = await plan.controller.sendReview();
+      assert.equal(second.outcome, "sent");
+      assert.deepEqual(second.pages, [1]);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+    });
+  });
+
+  it("R2-01 neighbour: persists submitAttempted before submit leaves and survives kill before reply", async () => {
+    await withPlan(async (plan) => {
+      let persistedFlagBeforeSubmit = false;
+      let abortBeforeSubmit = true;
+
+      const api = new ManualApiClient({
+        allowLoopbackHttp: true,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+        fetchImpl: async (input, init) => {
+          const url = new URL(input);
+
+          if (abortBeforeSubmit && init?.method === "POST" && url.pathname.endsWith("/submit")) {
+            const diskItem = readState(plan).reviewOutbox?.[0];
+            persistedFlagBeforeSubmit = diskItem?.submitAttempted === true;
+            abortBeforeSubmit = false;
+            throw new Error("simulated process kill before submit reply");
+          }
+
+          return fetch(input, init);
+        },
+      });
+
+      const ctrl = new ManualController(plan.host, plan.storage, api);
+      await ctrl.init();
+
+      plan.draw(0, 200);
+      assert.equal((await ctrl.sendReview()).outcome, "queued_offline");
+      assert.equal(persistedFlagBeforeSubmit, true);
+
+      // Restart with status reads blocked, add ink on page 1, and send: [0] is preserved, [1] sent separately.
+      const restartedApi = new ManualApiClient({
+        allowLoopbackHttp: true,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+        fetchImpl: async (input, init) => {
+          const url = new URL(input);
+
+          if (
+            (init?.method ?? "GET") === "GET" &&
+            /^\/v1\/device\/reviews\/[^/]+$/u.test(url.pathname)
+          ) {
+            throw new Error("status read unavailable");
+          }
+
+          return fetch(input, init);
+        },
+      });
+
+      const restarted = new ManualController(plan.host, plan.storage, restartedApi);
+      await restarted.init();
+
+      plan.draw(1, 300);
+      const next = await restarted.sendReview();
+      assert.equal(next.outcome, "sent");
+      assert.deepEqual(next.pages, [1]);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
+      assert.deepEqual(
+        restarted.getSnapshot().reviewOutbox[0]?.pages.map((p) => p.page),
+        [0],
+      );
+    });
+  });
+
+  it("R2-02: never replaces or drops queued pages from another copy of the identical PDF", async () => {
+    await withPlan(async (plan) => {
+      // Queue page 0 offline on copy A.
+      plan.server.offline = true;
+      plan.draw(0, 200);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      // Open another copy B of the identical PDF with independent ink on page 1.
+      const copyBPath = join(plan.storage.externalStorageDir, "Document", "Copy B.pdf");
+      writeFileSync(copyBPath, plan.pdf);
+      plan.host.currentFilePath = copyBPath;
+      plan.clearPage(0);
+      plan.draw(1, 340);
+
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 2);
+
+      // Reconnect and flush: BOTH reviews [0] and [1] are delivered.
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+    });
+  });
+
+  it("P1 neighbour: waiting unsubmitted review on same path updates changed, keeps unchanged, and drops erased pages", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(0, 200);
+      plan.draw(1, 300);
+      plan.draw(2, 400);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      // Change page 0, keep page 1 unchanged, erase page 2.
+      plan.advance(1000);
+      plan.draw(0, 500);
+      plan.host.docElementsByPage[2] = makeErasedPageElements("erased-p2");
+
+      const updated = await plan.controller.sendReview();
+      assert.equal(updated.outcome, "queued_offline");
+      assert.deepEqual(updated.pages, [0, 1]);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+      assert.deepEqual(
+        plan.controller.getSnapshot().reviewOutbox[0]?.pages.map((p) => p.page),
+        [0, 1],
+      );
+
+      // Erase page 1 while leaving page 0 unchanged -> replaces with [0] only.
+      plan.advance(1000);
+      plan.host.docElementsByPage[1] = makeErasedPageElements("erased-p1");
+
+      const pruned = await plan.controller.sendReview();
+      assert.equal(pruned.outcome, "queued_offline");
+      assert.deepEqual(pruned.pages, [0]);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      plan.server.offline = false;
+      await plan.controller.flushOutbox(true);
+      assert.deepEqual(submittedPageSets(plan), [[0]]);
+    });
+  });
+
+  it("P1 neighbour: treats legacy queued items without sourcePath or with reviewId conservatively", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(0, 200);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      // Simulate state saved by an older version without sourcePath.
+      const disk = readState(plan);
+      delete disk.reviewOutbox?.[0]?.sourcePath;
+      delete disk.reviewOutbox?.[0]?.submitAttempted;
+      writeFileSync(statePath(plan), JSON.stringify(disk));
+
+      const restarted = await plan.restart();
+      plan.draw(1, 300);
+
+      // No stored path: must NOT replace and must NOT carry over page 0.
+      const second = await restarted.sendReview();
+      assert.equal(second.outcome, "queued_offline");
+      assert.deepEqual(second.pages, [1]);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 2);
+    });
+  });
+});

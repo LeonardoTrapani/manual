@@ -30,7 +30,9 @@ import {
 import { identifyOpenReviewPdf, readReviewFingerprints } from "./reviewFile";
 import {
   collectActiveQueuedFingerprints,
+  collectReplaceableQueuedPages,
   deleteReviewOutboxFiles,
+  isReplaceableQueuedReview,
   type ReviewFlushResult,
   type ReviewOutboxManager,
 } from "./reviewOutbox";
@@ -426,6 +428,22 @@ export class ReviewSender {
       binding,
     };
 
+    const reconciled = await this.deps.outbox.reconcileSubmitAttempted(
+      this.deps.getState(),
+      auth,
+      sha256,
+      this.deps.getPrivateRoot(),
+      this.deps.persist,
+    );
+
+    for (const review of reconciled.reconciled) {
+      this.deps.onReviewSent(review);
+    }
+
+    if (reconciled.authRevoked) {
+      return this.finish("auth_required", REVOKED, { banner: "error" });
+    }
+
     const scan = await this.scan(auth, target);
 
     if (scan.status === "file_changed") {
@@ -447,7 +465,7 @@ export class ReviewSender {
     }
 
     if (scan.readyPages.length === 0) {
-      return this.reportNothingNew(sha256, scan);
+      return this.reportNothingNew(sha256, scan, reconciled.reconciled);
     }
 
     return this.captureAndSend(auth, target, scan);
@@ -609,6 +627,13 @@ export class ReviewSender {
         this.deps.getState(),
         auth,
         target.fileSha256,
+        target.filePath,
+      ),
+      replaceableQueuedPages: collectReplaceableQueuedPages(
+        this.deps.getState(),
+        auth,
+        target.fileSha256,
+        target.filePath,
       ),
       onProgress: (done, total) => this.showProgress("checking", done, total),
     });
@@ -672,6 +697,7 @@ export class ReviewSender {
   private async reportNothingNew(
     fileSha256: string,
     scan: ReviewScan,
+    reconciledReviews: Review[] = [],
   ): Promise<ReviewActionResult> {
     const { skippedPages } = scan;
 
@@ -722,6 +748,22 @@ export class ReviewSender {
           skippedPages,
           unreadablePages: sentEntry?.item.unreadable.map((u) => u.page),
           review: sentEntry?.review,
+        },
+      );
+    }
+
+    if (reconciledReviews.length > 0) {
+      const lastReconciled = reconciledReviews[reconciledReviews.length - 1];
+
+      return this.finish(
+        "sent",
+        "Your queued review was delivered. Ask your agent, “Read my notes and revise the plan.”",
+        {
+          banner: "ok",
+          pages: lastReconciled ? [...lastReconciled.expected] : scan.alreadySentPages,
+          skippedPages,
+          unreadablePages: lastReconciled?.unreadable.map((u) => u.page),
+          review: lastReconciled,
         },
       );
     }
@@ -784,6 +826,8 @@ export class ReviewSender {
       title: binding.title,
       revision: binding.revision,
       fileSha256,
+      sourcePath: normalizeDevicePath(target.filePath),
+      submitAttempted: false,
       pageCount: binding.pageCount,
       pages: capture.pages,
       unreadable: scan.unreadablePages.map(({ page, reason }) => ({ page, reason })),
@@ -798,16 +842,12 @@ export class ReviewSender {
     }
 
     // Durable before any network call: from here on a kill only delays the review.
-    // Any still-queued review for the same file and account is superseded by this newer capture.
+    // Replace only unsubmitted queued reviews captured from the exact same path and file hash.
     const state = this.deps.getState();
     const before = state.reviewOutbox ?? [];
 
-    const superseded = before.filter(
-      (x) =>
-        isSameOriginAndDevice(x, auth) &&
-        x.fileSha256 === fileSha256 &&
-        x.state !== "blocked_origin_mismatch" &&
-        x.state !== "auth_required",
+    const superseded = before.filter((x) =>
+      isReplaceableQueuedReview(x, auth, fileSha256, target.filePath),
     );
 
     const remaining = before.filter((x) => !superseded.includes(x));
