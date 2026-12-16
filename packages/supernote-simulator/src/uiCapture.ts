@@ -1,9 +1,10 @@
 /**
- * Draws the plugin's mounted React Native tree as a PNG, for evidence only.
+ * Draws the plugin's mounted React Native tree as a wireframe PNG, and draws a clearly labelled
+ * toolbar schematic PNG for the simulator's native toolbar state. For evidence only.
  *
- * This is a wireframe of the real host tree (texts, buttons, cards, inputs and their styles),
- * laid out by a small column/row flow and rasterized with resvg. It is not React Native's layout
- * engine and not the tablet's pixels: sizes and line breaks are approximate.
+ * The UI wireframe lays out the real host tree (texts, buttons, cards, inputs and their styles)
+ * with a small column/row flow and rasterizes with resvg. It is not React Native's layout engine
+ * and not the tablet's pixels: every wireframe image states this in its header.
  */
 
 import { Resvg } from "@resvg/resvg-js";
@@ -33,6 +34,10 @@ interface Laid {
 const SCREEN_WIDTH = 702;
 
 const FONT = "Helvetica, Arial, sans-serif";
+
+const WIREFRAME_DISCLAIMER = "Wireframe of the React tree, not device pixels";
+
+const SCHEMATIC_DISCLAIMER = "Schematic: simulated toolbar, not device pixels";
 
 const decodeStyleObject = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
 
@@ -123,12 +128,13 @@ function layoutText(raw: string, style: Style, maxWidth: number): Laid {
   const upper = str(style, "textTransform", "none") === "uppercase";
   const text = upper ? Str.toUpperCase(raw) : raw;
   const charWidth = fontSize * (bold ? 0.58 : 0.53);
-  const maxChars = Math.max(4, Math.floor(maxWidth / charWidth));
+  const maxChars = Math.max(1, Math.floor(maxWidth / charWidth));
   const lines = wrap(text, maxChars);
   const widest = Arr.reduce(lines, 0, (acc, line) => Math.max(acc, line.length));
   const width = Math.min(maxWidth, Math.ceil(widest * charWidth));
   const color = str(style, "color", "#000000");
   const weight = bold ? "700" : "400";
+  const baselineOffset = Math.round((lineHeight + fontSize * 0.72) / 2);
 
   return {
     width,
@@ -137,7 +143,7 @@ function layoutText(raw: string, style: Style, maxWidth: number): Laid {
       Arr.map(
         lines,
         (line, index) =>
-          `<text x="${x}" y="${y + index * lineHeight + fontSize}" font-family="${FONT}" font-size="${fontSize}" font-weight="${weight}" fill="${color}">${escapeXml(line)}</text>`,
+          `<text x="${x}" y="${y + index * lineHeight + baselineOffset}" font-family="${FONT}" font-size="${fontSize}" font-weight="${weight}" fill="${color}">${escapeXml(line)}</text>`,
       ),
   };
 }
@@ -155,7 +161,12 @@ function padding(style: Style) {
   };
 }
 
-function layoutNode(node: Node, maxWidth: number, inherited: Style): Option.Option<Laid> {
+function layoutNode(
+  node: Node,
+  maxWidth: number,
+  inherited: Style,
+  inRow = false,
+): Option.Option<Laid> {
   if (Predicate.isString(node)) return Option.some(layoutText(node, inherited, maxWidth));
 
   const style = styleOf(node);
@@ -181,11 +192,13 @@ function layoutNode(node: Node, maxWidth: number, inherited: Style): Option.Opti
         maxWidth - 20,
       );
 
+      const boxHeight = Math.max(44, inner.height + 20);
+
       return Option.some({
         width: maxWidth,
-        height: Math.max(44, inner.height + 20),
+        height: boxHeight,
         draw: (x, y) => [
-          `<rect x="${x + 0.5}" y="${y + 0.5}" width="${maxWidth - 1}" height="${Math.max(44, inner.height + 20) - 1}" fill="#FFFFFF" stroke="#1A1A1A" stroke-width="1"/>`,
+          `<rect x="${x + 0.5}" y="${y + 0.5}" width="${maxWidth - 1}" height="${boxHeight - 1}" fill="#FFFFFF" stroke="#1A1A1A" stroke-width="1"/>`,
           ...inner.draw(x + 10, y + 10),
         ],
       });
@@ -210,6 +223,7 @@ function layoutNode(node: Node, maxWidth: number, inherited: Style): Option.Opti
         style,
         maxWidth,
         inherited,
+        inRow,
       );
   }
 }
@@ -220,73 +234,196 @@ interface Container {
   readonly disabled: boolean;
 }
 
+interface Placed {
+  readonly laid: Laid;
+  readonly dx: number;
+  readonly dy: number;
+}
+
+interface LaidRow {
+  readonly placed: ReadonlyArray<Placed>;
+  readonly width: number;
+  readonly height: number;
+}
+
+function layoutRow(
+  children: ReadonlyArray<Node>,
+  style: Style,
+  innerMax: number,
+  gap: number,
+  inherited: Style,
+): LaidRow {
+  const justify = str(style, "justifyContent", "flex-start");
+  const alignCenter = str(style, "alignItems", "stretch") === "center";
+
+  const flexTotal = Arr.reduce(
+    children,
+    0,
+    (sum, child) => sum + Math.max(0, num(styleOf(child), "flex")),
+  );
+
+  // Measure fixed children first so flex children take only the remaining width instead of wrapping.
+  const measuredFixed = new Map<number, Laid>();
+  let fixedWidth = 0;
+  let visibleCount = 0;
+
+  for (let index = 0; index < children.length; index += 1) {
+    const child = children[index];
+
+    if (child === undefined) continue;
+
+    if (num(styleOf(child), "flex") > 0) {
+      visibleCount += 1;
+      continue;
+    }
+
+    const found = layoutNode(child, innerMax, inherited, true);
+
+    if (Option.isNone(found)) continue;
+
+    measuredFixed.set(index, found.value);
+    fixedWidth += found.value.width;
+    visibleCount += 1;
+  }
+
+  const totalGaps = Math.max(0, visibleCount - 1) * gap;
+  const remaining = Math.max(40, innerMax - fixedWidth - totalGaps);
+  const items: Array<Laid> = [];
+
+  for (let index = 0; index < children.length; index += 1) {
+    const child = children[index];
+
+    if (child === undefined) continue;
+
+    const fixed = measuredFixed.get(index);
+
+    if (fixed !== undefined) {
+      items.push(fixed);
+      continue;
+    }
+
+    const flex = num(styleOf(child), "flex");
+
+    if (flex <= 0) continue;
+
+    const share = Math.max(40, Math.floor((remaining * flex) / Math.max(1, flexTotal)));
+    const found = layoutNode(child, share, inherited, false);
+
+    if (Option.isSome(found)) items.push(found.value);
+  }
+
+  const lines: Array<Array<Laid>> = [];
+  let currentLine: Array<Laid> = [];
+  let lineWidth = 0;
+
+  for (const laid of items) {
+    if (currentLine.length > 0 && lineWidth + gap + laid.width > innerMax) {
+      lines.push(currentLine);
+      currentLine = [laid];
+      lineWidth = laid.width;
+    } else {
+      lineWidth = currentLine.length === 0 ? laid.width : lineWidth + gap + laid.width;
+      currentLine.push(laid);
+    }
+  }
+
+  if (currentLine.length > 0) lines.push(currentLine);
+
+  const placed: Array<Placed> = [];
+  let cursorY = 0;
+  let contentWidth = 0;
+
+  for (const line of lines) {
+    const rowHeight = Arr.reduce(line, 0, (acc, item) => Math.max(acc, item.height));
+    const sumWidths = Arr.reduce(line, 0, (acc, item) => acc + item.width);
+
+    const stepGap =
+      justify === "space-between" && line.length > 1
+        ? Math.max(gap, (innerMax - sumWidths) / (line.length - 1))
+        : gap;
+
+    let cursorX = 0;
+
+    for (const item of line) {
+      const itemY = alignCenter ? cursorY + Math.max(0, (rowHeight - item.height) / 2) : cursorY;
+
+      placed.push({ laid: item, dx: cursorX, dy: itemY });
+      cursorX += item.width + stepGap;
+    }
+
+    const lineRight = line.length > 0 ? cursorX - stepGap : 0;
+
+    contentWidth = Math.max(contentWidth, lineRight);
+    cursorY += rowHeight + gap;
+  }
+
+  return {
+    placed,
+    width: contentWidth,
+    height: lines.length > 0 ? Math.max(0, cursorY - gap) : 0,
+  };
+}
+
 function layoutContainer(
   node: Container,
   style: Style,
   maxWidth: number,
   inherited: Style,
+  inRow: boolean,
 ): Option.Option<Laid> {
+  const explicitWidth = num(style, "width");
+  const minWidth = num(style, "minWidth");
+  const effectiveMax = explicitWidth > 0 ? Math.min(maxWidth, explicitWidth) : maxWidth;
   const pad = padding(style);
-  const innerMax = Math.max(20, maxWidth - pad.left - pad.right);
+  const innerMax = Math.max(8, effectiveMax - pad.left - pad.right);
   const row = str(style, "flexDirection", "column") === "row";
   const gap = num(style, "gap", row ? 8 : 0);
   const children = node.children;
-  const placed: Array<{ readonly laid: Laid; readonly dx: number; readonly dy: number }> = [];
+
+  let placed: ReadonlyArray<Placed> = [];
   let contentWidth = 0;
   let contentHeight = 0;
 
   if (row) {
-    let cursorX = 0;
-    let cursorY = 0;
-    let lineHeight = 0;
+    const laidRow = layoutRow(children, style, innerMax, gap, inherited);
 
-    for (const child of children) {
-      const grow = num(styleOf(child), "flex") > 0;
-      const room = grow ? innerMax - cursorX : innerMax;
-      const found = layoutNode(child, Math.max(40, room), inherited);
-
-      if (Option.isNone(found)) continue;
-
-      const laid = found.value;
-
-      if (cursorX > 0 && cursorX + laid.width > innerMax) {
-        cursorX = 0;
-        cursorY += lineHeight + gap;
-        lineHeight = 0;
-      }
-
-      placed.push({ laid, dx: cursorX, dy: cursorY });
-      cursorX += laid.width + gap;
-      lineHeight = Math.max(lineHeight, laid.height);
-      contentWidth = Math.max(contentWidth, cursorX - gap);
-    }
-
-    contentHeight = cursorY + lineHeight;
+    placed = laidRow.placed;
+    contentWidth = laidRow.width;
+    contentHeight = laidRow.height;
   } else {
+    const column: Array<Placed> = [];
     let cursorY = 0;
 
     for (const child of children) {
       const childStyle = styleOf(child);
-      const found = layoutNode(child, innerMax, inherited);
+      const found = layoutNode(child, innerMax, inherited, false);
 
       if (Option.isNone(found)) continue;
 
       const laid = found.value;
-
       const top = num(childStyle, "marginTop", num(childStyle, "marginVertical"));
       const bottom = num(childStyle, "marginBottom", num(childStyle, "marginVertical"));
 
-      placed.push({ laid, dx: 0, dy: cursorY + top });
+      column.push({ laid, dx: 0, dy: cursorY + top });
       cursorY += top + laid.height + bottom + gap;
       contentWidth = Math.max(contentWidth, laid.width);
     }
 
+    placed = column;
     contentHeight = Math.max(0, cursorY - gap);
   }
 
   const pressable = node.pressable;
-  const stretch = !pressable && str(style, "alignSelf", "stretch") === "stretch";
-  const width = stretch ? maxWidth : Math.min(maxWidth, contentWidth + pad.left + pad.right);
+  const grow = num(style, "flex") > 0;
+  const stretch = !pressable && !inRow && str(style, "alignSelf", "stretch") === "stretch";
+  const naturalWidth = Math.max(minWidth, contentWidth + pad.left + pad.right);
+
+  const width =
+    explicitWidth > 0
+      ? Math.min(maxWidth, explicitWidth)
+      : stretch || grow
+        ? maxWidth
+        : Math.min(maxWidth, naturalWidth);
 
   const height = Math.max(
     num(style, "minHeight"),
@@ -299,9 +436,13 @@ function layoutContainer(
   const borderColor = str(style, "borderColor", "#1A1A1A");
   const radius = num(style, "borderRadius");
   const disabled = node.disabled;
-  const centered = str(style, "alignItems", "stretch") === "center";
-  const offsetX = centered ? Math.max(0, (width - pad.left - pad.right - contentWidth) / 2) : 0;
-  const offsetY = Math.max(0, (height - pad.top - pad.bottom - contentHeight) / 2);
+  const centeredX = str(style, "alignItems", "stretch") === "center";
+  const centeredY = pressable || str(style, "justifyContent", "flex-start") === "center";
+
+  const offsetX =
+    centeredX && !row ? Math.max(0, (width - pad.left - pad.right - contentWidth) / 2) : 0;
+
+  const offsetY = centeredY ? Math.max(0, (height - pad.top - pad.bottom - contentHeight) / 2) : 0;
 
   if (placed.length === 0 && background === "none" && border === 0 && height === 0) {
     return Option.none();
@@ -319,7 +460,7 @@ function layoutContainer(
           : [];
 
       const inner = Arr.flatMap(placed, ({ laid, dx, dy }) =>
-        laid.draw(x + pad.left + offsetX + dx, y + pad.top + (pressable ? offsetY : 0) + dy),
+        laid.draw(x + pad.left + offsetX + dx, y + pad.top + offsetY + dy),
       );
 
       const body = [...box, ...inner];
@@ -335,14 +476,22 @@ function isJsonList(
   return Arr.isArray(tree);
 }
 
+function rasterizeSvg(svg: ReadonlyArray<string>): Uint8Array {
+  const png = new Resvg(Arr.join(svg, "\n"), {
+    fitTo: { mode: "width", value: SCREEN_WIDTH * 2 },
+    font: { loadSystemFonts: true, defaultFontFamily: "Helvetica" },
+  })
+    .render()
+    .asPng();
+
+  return new Uint8Array(png);
+}
+
 /**
- * Renders the mounted UI as a PNG `SCREEN_WIDTH * 2` pixels wide. When the plugin view is closed,
- * the drawing says so, because the tablet then shows the document instead.
+ * Renders the mounted, visible plugin UI as a wireframe PNG `SCREEN_WIDTH * 2` pixels wide.
+ * Labels every image as a wireframe of the React tree (not device pixels).
  */
-export function renderUiPng(
-  host: HeadlessReactHost,
-  opts: { readonly title: string; readonly visible: boolean },
-): Uint8Array {
+export function renderUiPng(host: HeadlessReactHost, opts: { readonly title: string }): Uint8Array {
   const roots = Option.match(host.tree(), {
     onNone: (): ReadonlyArray<ReactTestRendererJSON> => [],
     onSome: (tree) => (isJsonList(tree) ? tree : [tree]),
@@ -352,7 +501,17 @@ export function renderUiPng(
     opts.title,
     new Map<string, StyleValue>([
       ["fontSize", 13],
-      ["color", "#4A4A4A"],
+      ["fontWeight", "700"],
+      ["color", "#1A1A1A"],
+    ]),
+    SCREEN_WIDTH - 32,
+  );
+
+  const disclaimer = layoutText(
+    WIREFRAME_DISCLAIMER,
+    new Map<string, StyleValue>([
+      ["fontSize", 11],
+      ["color", "#555555"],
     ]),
     SCREEN_WIDTH - 32,
   );
@@ -362,10 +521,11 @@ export function renderUiPng(
     NO_STYLE,
     SCREEN_WIDTH,
     NO_STYLE,
+    false,
   );
 
   const bodyHeight = Option.match(body, { onNone: () => 0, onSome: (laid) => laid.height });
-  const top = header.height + 24;
+  const top = header.height + disclaimer.height + 24;
 
   const bodyLines = Option.match(body, {
     onNone: (): ReadonlyArray<string> => [],
@@ -374,29 +534,72 @@ export function renderUiPng(
 
   const height = Math.max(936, top + bodyHeight + 16);
 
-  const closed = opts.visible
-    ? []
-    : [
-        `<rect x="0" y="${top}" width="${SCREEN_WIDTH}" height="${height - top}" fill="#FFFFFF" fill-opacity="0.8"/>`,
-        `<text x="16" y="${top + 40}" font-family="${FONT}" font-size="18" font-weight="700" fill="#000000">Plugin view closed: the tablet shows the open file</text>`,
-      ];
-
-  const svg = [
+  return rasterizeSvg([
     `<svg xmlns="http://www.w3.org/2000/svg" width="${SCREEN_WIDTH}" height="${height}" viewBox="0 0 ${SCREEN_WIDTH} ${height}">`,
     `<rect width="100%" height="100%" fill="#FFFFFF"/>`,
-    ...header.draw(16, 10),
-    `<line x1="0" y1="${top - 6}" x2="${SCREEN_WIDTH}" y2="${top - 6}" stroke="#BDBDBD"/>`,
+    `<rect x="0" y="0" width="${SCREEN_WIDTH}" height="${top - 4}" fill="#F4F4F4"/>`,
+    ...header.draw(16, 8),
+    ...disclaimer.draw(16, 10 + header.height),
+    `<line x1="0" y1="${top - 4}" x2="${SCREEN_WIDTH}" y2="${top - 4}" stroke="#BDBDBD"/>`,
     ...bodyLines,
-    ...closed,
     "</svg>",
-  ];
+  ]);
+}
 
-  const png = new Resvg(Arr.join(svg, "\n"), {
-    fitTo: { mode: "width", value: SCREEN_WIDTH * 2 },
-    font: { loadSystemFonts: true, defaultFontFamily: "Helvetica" },
-  })
-    .render()
-    .asPng();
+export interface ToolbarButtonSummary {
+  readonly id: number;
+  readonly name: string;
+}
 
-  return new Uint8Array(png);
+/**
+ * Renders a clearly labelled schematic of the simulator's native toolbar state for the open file,
+ * highlighting the button pressed in the scenario. Never draws a stale plugin screen underneath.
+ */
+export function renderToolbarSchematicPng(opts: {
+  readonly deviceName: string;
+  readonly fileName: string;
+  readonly pageNumber: number;
+  readonly totalPages: number;
+  readonly buttons: ReadonlyArray<ToolbarButtonSummary>;
+  readonly pressedButtonId: number;
+}): Uint8Array {
+  const width = SCREEN_WIDTH;
+  const height = 340;
+  const buttonGap = 14;
+  const padX = 24;
+  const count = Math.max(1, opts.buttons.length);
+  const btnWidth = Math.floor((width - padX * 2 - buttonGap * (count - 1)) / count);
+  const btnHeight = 86;
+  const btnY = 142;
+
+  const buttonSvg = Arr.flatMap(opts.buttons, (button, index) => {
+    const bx = padX + index * (btnWidth + buttonGap);
+    const pressed = button.id === opts.pressedButtonId;
+    const fill = pressed ? "#000000" : "#FFFFFF";
+    const fg = pressed ? "#FFFFFF" : "#111111";
+    const sub = pressed ? "#E0E0E0" : "#555555";
+    const cx = bx + btnWidth / 2;
+
+    return [
+      `<rect x="${bx}" y="${btnY}" width="${btnWidth}" height="${btnHeight}" rx="8" fill="${fill}" stroke="#000000" stroke-width="${pressed ? 2.5 : 1.5}"/>`,
+      `<text x="${cx}" y="${btnY + 38}" text-anchor="middle" font-family="${FONT}" font-size="18" font-weight="700" fill="${fg}">${escapeXml(button.name)}</text>`,
+      `<text x="${cx}" y="${btnY + 62}" text-anchor="middle" font-family="${FONT}" font-size="13" fill="${sub}">Button id ${button.id}${pressed ? " · PRESSED" : ""}</text>`,
+    ];
+  });
+
+  const fileSummary = `${opts.deviceName} · Open DOC: ${opts.fileName} (page ${opts.pageNumber} of ${opts.totalPages})`;
+
+  return rasterizeSvg([
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+    `<rect width="100%" height="100%" fill="#FFFFFF"/>`,
+    `<rect x="0" y="0" width="${width}" height="56" fill="#F4F4F4"/>`,
+    `<text x="${padX}" y="24" font-family="${FONT}" font-size="15" font-weight="700" fill="#111111">${escapeXml(SCHEMATIC_DISCLAIMER)}</text>`,
+    `<text x="${padX}" y="44" font-family="${FONT}" font-size="12" fill="#4A4A4A">${escapeXml(fileSummary)}</text>`,
+    `<line x1="0" y1="56" x2="${width}" y2="56" stroke="#BDBDBD"/>`,
+    `<text x="${padX}" y="96" font-family="${FONT}" font-size="13" font-weight="700" fill="#4A4A4A">SUPERNOTE DOC TOOLBAR (VISIBLE PLUGIN BUTTONS · TYPE 1)</text>`,
+    `<rect x="${padX - 10}" y="${btnY - 16}" width="${width - (padX - 10) * 2}" height="${btnHeight + 32}" rx="10" fill="#FAFAFA" stroke="#BDBDBD" stroke-width="1"/>`,
+    ...buttonSvg,
+    `<text x="${padX}" y="${btnY + btnHeight + 48}" font-family="${FONT}" font-size="12" fill="#4A4A4A">Source: device.visibleButtons(1) while the PDF viewer is active and the plugin view is closed.</text>`,
+    "</svg>",
+  ]);
 }

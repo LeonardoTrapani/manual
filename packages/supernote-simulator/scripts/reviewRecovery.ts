@@ -93,7 +93,12 @@ export const runInterruptedReview = (params: {
     network.cutAfter(1, { pathMatch: "/pages/", method: "POST" });
     yield* device.pressToolbarButton(103);
     yield* device.waitForText("Review saved on this device", 60_000);
-    yield* evidence.ui(device, "queued", "Connection cut mid-upload: review saved on the device");
+    yield* evidence.ui(
+      device,
+      "queued",
+      "Connection cut mid-upload: review saved on the device",
+      "Plugin shows 'Review saved on this device' when connection drops after first page upload",
+    );
 
     yield* check(
       countRequests(network, logStart, reviewRequests.isSubmit) === 0,
@@ -131,10 +136,20 @@ export const runInterruptedReview = (params: {
     network.dropAfterCommit({ pathMatch: "/submit", method: "POST", remaining: 1 });
     yield* device.start();
     yield* device.waitForText("Outbox (1)", 30_000);
-    yield* evidence.ui(device, "restarted", "Plugin restarted from disk: review still queued");
+    yield* evidence.ui(
+      device,
+      "restarted",
+      "Plugin restarted from disk: review still queued",
+      "After process kill and cold start, plugin restores persisted Outbox (1) badge from disk",
+    );
     yield* device.tap(/^Outbox/u);
     yield* device.waitForText("Retry now");
-    yield* evidence.ui(device, "outbox", "Outbox with the queued review");
+    yield* evidence.ui(
+      device,
+      "outbox",
+      "Outbox with the queued review",
+      "Outbox lists the saved review with Retry now available after restart",
+    );
     yield* device.tap("Retry now");
 
     yield* device.waitFor(
@@ -143,10 +158,20 @@ export const runInterruptedReview = (params: {
     );
 
     yield* device.waitForText("Retry now");
-    yield* evidence.ui(device, "retry", "Answer lost after the server committed: still queued");
+    yield* evidence.ui(
+      device,
+      "retry",
+      "Answer lost after the server committed: still queued",
+      "When submit response is lost after commit, Outbox keeps the review for an idempotent retry",
+    );
     yield* device.tap("Retry now");
     yield* device.waitForText("No pending sends", 60_000);
-    yield* evidence.ui(device, "flushed", "Retry delivered the same review: Outbox empty");
+    yield* evidence.ui(
+      device,
+      "flushed",
+      "Retry delivered the same review: Outbox empty",
+      "Idempotent retry clears Outbox without duplicating the committed review",
+    );
 
     const listed = yield* Effect.flatMap(routes.list(published.documentId), (answer) =>
       parsed(answer, ReviewsAnswer),

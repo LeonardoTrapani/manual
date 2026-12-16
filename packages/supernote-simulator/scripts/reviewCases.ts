@@ -124,7 +124,12 @@ const expectRefused = (params: Refusal) =>
 
     yield* device.pressToolbarButton(103);
     yield* device.waitForText(params.title, 60_000);
-    yield* ws.evidence.ui(device, params.name, params.caption);
+    yield* ws.evidence.ui(
+      device,
+      params.name,
+      params.caption,
+      `Plugin refuses Send review with "${params.title}" and leaves the PDF and ink untouched`,
+    );
 
     const begun = countRequests(network, logStart, reviewRequests.isBegin);
     const uploaded = countRequests(network, logStart, reviewRequests.isPageUpload);
@@ -217,7 +222,12 @@ export const runReviewCases = (params: {
     yield* device.pressToolbarButton(103);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.waitForText("v2 is available. Your notes apply to v1.");
-    yield* evidence.ui(device, "stale-confirm", "New ink on v1 after v2: confirmation");
+    yield* evidence.ui(
+      device,
+      "stale-confirm",
+      "New ink on v1 after v2: confirmation",
+      "Plugin asks for confirmation before sending 1 newly marked page on stale v1 while v2 exists",
+    );
 
     yield* check(
       Str.includes("Ready to send · 1 page")(device.text()),
@@ -241,7 +251,12 @@ export const runReviewCases = (params: {
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.tap("Send review");
     yield* device.waitForText("Review sent", 60_000);
-    yield* evidence.ui(device, "changed-sent", "Confirmed: only the changed page is sent");
+    yield* evidence.ui(
+      device,
+      "changed-sent",
+      "Confirmed: only the changed page is sent",
+      "After confirmation, plugin sends only the 1 newly marked page (7) and shows 'Review sent'",
+    );
 
     yield* check(
       countRequests(network, askStart, reviewRequests.isBegin) === 1 &&

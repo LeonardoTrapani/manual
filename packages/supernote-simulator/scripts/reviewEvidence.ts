@@ -1,6 +1,6 @@
 /**
- * Evidence of the whole-plan review scenarios: PNGs of the plugin UI and of the PDF pages, and the
- * agent's MCP transcript, written to a folder outside the repository.
+ * Evidence of the whole-plan review scenarios: device-rendered PDF pages (pdf.js), visible plugin
+ * UI wireframes, toolbar schematics, and the agent's MCP transcript, written outside the repository.
  */
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -10,7 +10,7 @@ import * as Str from "effect/String";
 
 import type { SupernoteDevice } from "../src/device.ts";
 import type { NetworkController } from "../src/network.ts";
-import { renderUiPng } from "../src/uiCapture.ts";
+import { renderToolbarSchematicPng, renderUiPng } from "../src/uiCapture.ts";
 
 export class ReviewScenarioError extends Schema.TaggedError<
   ReviewScenarioError,
@@ -65,10 +65,16 @@ const TranscriptEntry = Schema.Struct({
 
 type TranscriptEntry = typeof TranscriptEntry.Type;
 
+export type CaptureKind = "device-render" | "wireframe" | "schematic";
+
+const CaptureKindSchema = Schema.Literals(["device-render", "wireframe", "schematic"]);
+
 const Capture = Schema.Struct({
   file: Schema.String,
   scene: Schema.String,
   caption: Schema.String,
+  proves: Schema.String,
+  kind: CaptureKindSchema,
 });
 
 type Capture = typeof Capture.Type;
@@ -95,11 +101,24 @@ export class ReviewEvidence {
     this.scene = scene;
   }
 
-  /** Writes a PNG under a numbered name. */
-  png(name: string, bytes: Uint8Array, caption: string) {
+  /** Writes a PNG under a numbered name and records its kind and proof statement in `index.json`. */
+  png(
+    name: string,
+    bytes: Uint8Array,
+    caption: string,
+    meta: { readonly kind: CaptureKind; readonly proves: string },
+  ) {
     this.counter += 1;
     const file = `${Str.padStart(3, "0")(String(this.counter))}-${this.scene}-${name}.png`;
-    const capture = { file, scene: this.scene, caption };
+
+    const capture: Capture = {
+      file,
+      scene: this.scene,
+      caption,
+      proves: meta.proves,
+      kind: meta.kind,
+    };
+
     const { dir } = this;
 
     this.captures.push(capture);
@@ -115,12 +134,50 @@ export class ReviewEvidence {
     }).pipe(Effect.mapError(toScenarioError));
   }
 
-  /** Draws the plugin's current React tree as a PNG. */
-  ui(device: SupernoteDevice, name: string, caption: string) {
-    const visible = device.core.isPluginViewVisible();
-    const bytes = renderUiPng(device.ui, { title: `${device.name} · ${caption}`, visible });
+  /**
+   * Draws the plugin's currently visible React tree as a wireframe PNG.
+   * Refuses to capture when the plugin view is closed: closed overlays are never valid evidence.
+   */
+  ui(device: SupernoteDevice, name: string, caption: string, proves: string) {
+    if (!device.core.isPluginViewVisible()) {
+      return fail(
+        `Refusing to capture closed plugin view for "${this.scene}/${name}": open the plugin view or capture the device PDF render instead`,
+      );
+    }
 
-    return this.png(`ui-${name}`, bytes, caption);
+    const bytes = renderUiPng(device.ui, { title: `${device.name} · ${caption}` });
+
+    return this.png(`ui-${name}`, bytes, caption, { kind: "wireframe", proves });
+  }
+
+  /** Draws a clearly labelled schematic of the simulator's visible DOC toolbar buttons. */
+  toolbarSchematic(params: {
+    readonly device: SupernoteDevice;
+    readonly name: string;
+    readonly caption: string;
+    readonly proves: string;
+    readonly pressedButtonId: number;
+    readonly totalPages: number;
+  }) {
+    const { device } = params;
+    const current = device.currentFile();
+    const parts = Str.split("/")(current.filePath);
+    const fileName = parts[parts.length - 1] ?? current.filePath;
+    const buttons = Arr.map(device.visibleButtons(1), ({ id, name }) => ({ id, name }));
+
+    const bytes = renderToolbarSchematicPng({
+      deviceName: device.name,
+      fileName,
+      pageNumber: current.page + 1,
+      totalPages: params.totalPages,
+      buttons,
+      pressedButtonId: params.pressedButtonId,
+    });
+
+    return this.png(`schematic-${params.name}`, bytes, params.caption, {
+      kind: "schematic",
+      proves: params.proves,
+    });
   }
 
   /** Calls an MCP tool as the agent and records the call and its full answer. */
@@ -128,7 +185,12 @@ export class ReviewEvidence {
     const entryNumber = this.transcript.length + 1;
     const { scene } = this;
     const record = (entry: TranscriptEntry) => this.transcript.push(entry);
-    const writeImage = (name: string, bytes: Uint8Array) => this.png(name, bytes, name);
+
+    const writeImage = (name: string, bytes: Uint8Array, imageIndex: number) =>
+      this.png(name, bytes, name, {
+        kind: "device-render",
+        proves: `Annotated page image #${imageIndex} delivered to the agent via ${tool}`,
+      });
 
     return Effect.gen(function* () {
       const raw = yield* Effect.tryPromise({
@@ -150,7 +212,7 @@ export class ReviewEvidence {
         images,
         (bytes, index) =>
           Effect.map(
-            writeImage(`mcp-${entryNumber}-${tool}-image-${index + 1}`, bytes),
+            writeImage(`mcp-${entryNumber}-${tool}-image-${index + 1}`, bytes, index + 1),
             (file) => ({
               file,
               bytes: bytes.byteLength,
@@ -250,6 +312,7 @@ export const captureWhileHeld = <A, E, R>(params: {
   readonly pathMatch: string;
   readonly name: string;
   readonly caption: string;
+  readonly proves: string;
   readonly action: Effect.Effect<A, E, R>;
 }) =>
   Effect.gen(function* () {
@@ -270,7 +333,7 @@ export const captureWhileHeld = <A, E, R>(params: {
     const result = yield* params.action;
 
     yield* params.device.waitFor(() => held, { label: `request ${params.pathMatch} held` });
-    yield* params.evidence.ui(params.device, params.name, params.caption);
+    yield* params.evidence.ui(params.device, params.name, params.caption, params.proves);
     yield* Deferred.succeed(gate, undefined);
 
     return result;
