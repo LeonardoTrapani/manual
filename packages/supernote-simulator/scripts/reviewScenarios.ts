@@ -5,11 +5,13 @@
 import { tmpdir } from "node:os";
 
 import { Clock, Effect, Path } from "effect";
+import * as Arr from "effect/Array";
 
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { SupernoteDevice } from "../src/device.ts";
 import { NetworkController } from "../src/network.ts";
 import { pairTablet, runMainPath } from "./pdfReview.ts";
+import { runReviewCases } from "./reviewCases.ts";
 import { runInterruptedReview } from "./reviewRecovery.ts";
 import { ReviewEvidence, toScenarioError } from "./reviewEvidence.ts";
 import { connect } from "./story.ts";
@@ -48,11 +50,21 @@ export const runReviewScenarios = (opts: ReviewScenarioOptions = {}) =>
 
     const recovery = yield* runInterruptedReview({ ws, device, tablet });
 
+    const cases = yield* runReviewCases({
+      ws,
+      device,
+      tablet,
+      main,
+      retriedPdfPath: recovery.pdfPath,
+      revokeTablet: space.revokeCredential(tablet.deviceId).pipe(Effect.mapError(toScenarioError)),
+    });
+
     yield* evidence.finish({
       pageCount: main.pageCount,
       reviewId: main.reviewId,
       recovery: { ...recovery },
+      cases: Arr.map(cases, (result) => ({ ...result })),
     });
 
-    return { evidenceDir, pageCount: main.pageCount, recovery };
+    return { evidenceDir, pageCount: main.pageCount, recovery, cases };
   }).pipe(Effect.mapError(toScenarioError));

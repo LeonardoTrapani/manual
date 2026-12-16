@@ -40,6 +40,7 @@ export const PLAN_B_TITLE = "RETRY DRILL / SYNC PLAN";
 
 export interface RecoveryResult {
   readonly reviewId: string;
+  readonly pdfPath: string;
   readonly beginRequests: number;
   readonly uploadRequests: number;
   readonly submitRequests: number;
@@ -257,6 +258,7 @@ export const runInterruptedReview = (params: {
 
     return {
       reviewId: review.id,
+      pdfPath,
       beginRequests: countRequests(network, logStart, reviewRequests.isBegin),
       uploadRequests: countRequests(network, logStart, reviewRequests.isPageUpload),
       submitRequests: countRequests(network, logStart, reviewRequests.isSubmit),
