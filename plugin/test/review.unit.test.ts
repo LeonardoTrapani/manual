@@ -311,6 +311,7 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     host.currentFilePath = opened.path;
     const changedRes = await controller.sendReview();
     assert.equal(changedRes.outcome, "file_changed");
+    assert.equal(controller.getSnapshot().reviewFile, null);
     assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
 
     // Row 3: unknown hash, server says 404 -> not_a_plan
@@ -330,11 +331,17 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     server.revokeCurrentToken();
     const revokedRes = await controller.sendReview();
     assert.equal(revokedRes.outcome, "auth_required");
+    assert.equal(controller.getSnapshot().auth?.revoked, true);
+    await assert.rejects(
+      controller.openPlanForReview({ documentId: "doc_ident01" }),
+      /Pair this device before opening a plan/,
+    );
 
     // Row 5b: unpaired -> auth_required
     await controller.unpairDevice();
     const unpairedRes = await controller.sendReview();
     assert.equal(unpairedRes.outcome, "auth_required");
+    assert.equal(controller.getSnapshot().auth, null);
   });
 });
 
@@ -414,6 +421,8 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
     host.docElementsByPage[4] = [makeVisibleStroke("p4-new", 1, 250)];
     const staleConfirm = await controller.confirmReview();
     assert.equal(staleConfirm.outcome, "file_changed");
+    assert.equal(controller.getSnapshot().reviewFile?.path, opened.path);
+    assert.match(staleConfirm.message, /annotated pages changed/);
     assert.equal(controller.getSnapshot().reviewPrompt, null);
     assert.equal(server.submittedReviews.length, 0);
 
@@ -436,6 +445,7 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
     assert.equal(snapAfterSend.reviewNotice?.outcome, "sent");
     assert.deepEqual(snapAfterSend.reviewNotice?.pages, [2, 6, 11]);
     assert.deepEqual(snapAfterSend.reviewNotice?.skippedPages, [7]);
+    assert.deepEqual(snapAfterSend.reviewNotice?.unreadablePages, [9]);
 
     // 4. Repeat send with same strokes (remove unsupported page 9 so we hit already_sent)
     host.docElementsByPage[9] = [];
@@ -454,6 +464,7 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
 
     const changedSend = await controller.sendReview();
     assert.equal(changedSend.outcome, "sent");
+    assert.equal(controller.getSnapshot().reviewNotice?.unreadablePages, undefined);
     assert.deepEqual(changedSend.pages, [6]);
     assert.deepEqual(controller.getSnapshot().reviewNotice?.skippedPages, [7]);
     assert.equal(server.submittedReviews.length, 2);
@@ -673,6 +684,7 @@ describe("whole-plan PDF review: crash/restart durability, lost answers, 401, re
     const refusedRes = await controller.sendReview();
     server.reviewBeginFault = null;
     assert.equal(refusedRes.outcome, "error");
+    assert.match(controller.getSnapshot().reviewNotice?.message ?? "", /Rejected for test/);
     assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
 
     // User can immediately send page 4 again cleanly

@@ -11,6 +11,7 @@ import type {
 import { EINK, sharedStyles } from "./theme";
 
 export interface ReviewActions {
+  onSendReview: () => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onConfirmReview: () => void;
   onCancelReview: () => void;
@@ -134,11 +135,19 @@ function Confirmation({
       </Text>
       <View style={sharedStyles.row}>
         {canSend ? (
-          <Pressable style={sharedStyles.primaryBtn} disabled={busy} onPress={onConfirmReview}>
+          <Pressable
+            style={[sharedStyles.primaryBtn, busy && sharedStyles.disabledBtn]}
+            disabled={busy}
+            onPress={onConfirmReview}
+          >
             <Text style={sharedStyles.primaryBtnText}>Send review</Text>
           </Pressable>
         ) : null}
-        <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={onCancelReview}>
+        <Pressable
+          style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
+          disabled={busy}
+          onPress={onCancelReview}
+        >
           <Text style={sharedStyles.secondaryBtnText}>Cancel</Text>
         </Pressable>
       </View>
@@ -148,7 +157,7 @@ function Confirmation({
 
 interface ResultCopy {
   title: string;
-  detail: string;
+  detail?: string;
   pages?: string;
   next?: "outbox" | "settings" | "plans";
 }
@@ -185,9 +194,7 @@ const results: Record<ReviewOutcome, ResultCopy> = {
     next: "outbox",
   },
   file_changed: {
-    title: "The file changed",
-    detail:
-      "Nothing was sent. Open a fresh copy or use Send page. Your ink stays in the original PDF.",
+    title: "Review stopped",
     next: "plans",
   },
   not_a_plan: {
@@ -212,8 +219,6 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   },
   error: {
     title: "Couldn’t finish the review",
-    detail: "Your ink stays in the PDF. Check Outbox before trying again.",
-    next: "outbox",
   },
 };
 
@@ -221,28 +226,48 @@ const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Ope
 
 interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
   notice: ReviewNotice;
+  revoked: boolean;
+  hasQueuedReview: boolean;
+  retry?: () => void;
   openCopy?: () => void;
 }
 
-function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.Element {
+function Result({
+  notice,
+  revoked,
+  hasQueuedReview,
+  onFinishReview,
+  retry,
+  openCopy,
+}: ResultProps): React.JSX.Element {
   const { title, detail, pages, next } = results[notice.outcome];
 
   return (
     <>
       <View>
-        <Text style={styles.heading}>{title}</Text>
-        <Text style={sharedStyles.bodyText}>{detail}</Text>
+        <Text style={styles.heading}>
+          {notice.outcome === "auth_required" && !revoked ? "Pair this device in Settings" : title}
+        </Text>
+        <Text style={sharedStyles.bodyText}>{detail ?? notice.message}</Text>
       </View>
       {pages ? <Pages label={pages} pages={notice.pages} /> : null}
+      {notice.unreadablePages?.length ? (
+        <View>
+          <Pages label="Not sent, unreadable" pages={notice.unreadablePages} />
+          <Text style={sharedStyles.bodyText}>Use Lasso › Send on the unreadable pages.</Text>
+        </View>
+      ) : null}
       {notice.skippedPages ? (
         <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
       ) : null}
       <View style={sharedStyles.row}>
-        {openCopy ? (
-          <Pressable style={sharedStyles.primaryBtn} onPress={openCopy}>
-            <Text style={sharedStyles.primaryBtnText}>Open fresh copy</Text>
+        {retry || openCopy ? (
+          <Pressable style={sharedStyles.primaryBtn} onPress={retry ?? openCopy}>
+            <Text style={sharedStyles.primaryBtnText}>
+              {retry ? "Send review again" : "Open fresh copy"}
+            </Text>
           </Pressable>
-        ) : next ? (
+        ) : next && (next !== "outbox" || hasQueuedReview) ? (
           <Pressable style={sharedStyles.primaryBtn} onPress={() => onFinishReview(next)}>
             <Text style={sharedStyles.primaryBtnText}>{nextLabel[next]}</Text>
           </Pressable>
@@ -258,6 +283,7 @@ function Result({ notice, onFinishReview, openCopy }: ResultProps): React.JSX.El
 export function ReviewView({
   snap,
   onOpenPlan,
+  onSendReview,
   onConfirmReview,
   onCancelReview,
   onFinishReview,
@@ -278,15 +304,22 @@ export function ReviewView({
       />
     );
   } else if (reviewNotice) {
+    // A changed page or annotation still has a verified plan. Only a mismatched
+    // download loses its identity while retaining a known local path.
+    const changed = reviewNotice.outcome === "file_changed";
+
     const original =
-      reviewNotice.outcome === "file_changed"
+      changed && !reviewFile
         ? snap.localPlans.find((plan) => plan.path === snap.activePage?.filePath)
         : undefined;
 
     content = (
       <Result
         notice={reviewNotice}
+        revoked={Boolean(snap.auth?.revoked)}
+        hasQueuedReview={snap.reviewOutbox.length > 0}
         onFinishReview={onFinishReview}
+        retry={changed && reviewFile ? onSendReview : undefined}
         openCopy={
           original
             ? () => {
@@ -294,7 +327,6 @@ export function ReviewView({
                 onOpenPlan({
                   documentId: original.documentId,
                   revision: original.revision,
-                  forceFreshCopy: true,
                 });
               }
             : undefined

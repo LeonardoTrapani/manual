@@ -756,6 +756,7 @@ export class ManualController {
             ...notice,
             pages: [...notice.pages],
             skippedPages: notice.skippedPages ? [...notice.skippedPages] : undefined,
+            unreadablePages: notice.unreadablePages ? [...notice.unreadablePages] : undefined,
           }
         : null,
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({

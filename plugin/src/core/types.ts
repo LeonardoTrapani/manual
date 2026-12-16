@@ -356,6 +356,7 @@ export interface ReviewNotice {
   message: string;
   pages: number[];
   skippedPages?: number[];
+  unreadablePages?: number[];
 }
 
 export interface LocalPlanEntry {

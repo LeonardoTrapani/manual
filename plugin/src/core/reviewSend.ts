@@ -94,6 +94,7 @@ interface OutcomeExtras extends Pick<ReviewActionResult, "review" | "outboxItem"
   banner: BannerKind;
   pages?: number[];
   skippedPages?: number[];
+  unreadablePages?: number[];
 }
 
 function sameReadyPages(a: LivePendingConfirmation["readyPages"], b: ScannedReviewPage[]): boolean {
@@ -237,6 +238,11 @@ export class ReviewSender {
 
     this.progress = null;
     this.notice = { outcome: "sent", message, pages };
+
+    if (item.unreadable.length > 0) {
+      this.notice.unreadablePages = item.unreadable.map((u) => u.page);
+    }
+
     this.deps.showBanner("ok", message);
   }
 
@@ -312,7 +318,7 @@ export class ReviewSender {
     message: string,
     extras: OutcomeExtras,
   ): ReviewActionResult {
-    const { banner, skippedPages, ...result } = extras;
+    const { banner, skippedPages, unreadablePages, ...result } = extras;
     const pages = extras.pages?.slice() ?? [];
 
     this.progress = null;
@@ -320,6 +326,10 @@ export class ReviewSender {
 
     if (skippedPages) {
       this.notice.skippedPages = [...skippedPages];
+    }
+
+    if (unreadablePages?.length) {
+      this.notice.unreadablePages = unreadablePages;
     }
 
     this.deps.showBanner(banner, message);
@@ -537,7 +547,12 @@ export class ReviewSender {
       return this.finish(
         "sent",
         `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
-        { banner: "ok", pages, review: delivered.review },
+        {
+          banner: "ok",
+          pages,
+          unreadablePages: item.unreadable.map((u) => u.page),
+          review: delivered.review,
+        },
       );
     }
 
@@ -693,6 +708,8 @@ export class ReviewSender {
         );
       }
 
+      const sentEntry = flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop();
+
       return this.finish(
         "sent",
         "Your queued review was delivered. Ask your agent, “Read my notes and revise the plan.”",
@@ -700,7 +717,8 @@ export class ReviewSender {
           banner: "ok",
           pages,
           skippedPages,
-          review: flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop()?.review,
+          unreadablePages: sentEntry?.item.unreadable.map((u) => u.page),
+          review: sentEntry?.review,
         },
       );
     }
@@ -817,7 +835,13 @@ export class ReviewSender {
       return this.finish(
         "sent",
         `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
-        { banner: "ok", pages, skippedPages, review: delivered.review },
+        {
+          banner: "ok",
+          pages,
+          skippedPages,
+          unreadablePages: scan.unreadablePages.map(({ page }) => page),
+          review: delivered.review,
+        },
       );
     }
 

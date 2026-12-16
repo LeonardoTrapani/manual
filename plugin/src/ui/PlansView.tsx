@@ -102,7 +102,7 @@ function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JS
                 ) : null}
               </View>
               <Pressable
-                style={sharedStyles.secondaryBtn}
+                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
                 disabled={snap.busy}
                 onPress={() =>
                   onOpenSectionNote({
@@ -169,7 +169,7 @@ export function PlansView({
             </View>
             <View style={sharedStyles.row}>
               <Pressable
-                style={sharedStyles.primaryBtn}
+                style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
                 disabled={snap.busy}
                 onPress={() => onOpenPlan({ documentId, revision })}
               >
@@ -178,7 +178,7 @@ export function PlansView({
                 </Text>
               </Pressable>
               <Pressable
-                style={sharedStyles.secondaryBtn}
+                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
                 disabled={snap.busy}
                 accessibilityState={{ expanded: visible }}
                 onPress={() => {
@@ -198,7 +198,7 @@ export function PlansView({
                 {earlier.map((v) => (
                   <Pressable
                     key={v}
-                    style={sharedStyles.secondaryBtn}
+                    style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
                     disabled={snap.busy}
                     onPress={() => onOpenPlan({ documentId, revision: v })}
                   >

@@ -1,8 +1,9 @@
 import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { describePromptStatus, type ControllerSnapshot } from "../core/controller";
+import type { ControllerSnapshot } from "../core/controller";
 import { formatOutboxState } from "../core/outbox";
 import type { ReviewOutboxItem } from "../core/types";
+import { recentSends } from "./recentSends";
 import { EINK, sharedStyles } from "./theme";
 
 interface OutboxViewProps {
@@ -49,14 +50,14 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
           </Text>
           <View style={sharedStyles.row}>
             <Pressable
-              style={sharedStyles.secondaryBtn}
+              style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
               disabled={busy}
               onPress={() => setRemoving(false)}
             >
               <Text style={sharedStyles.secondaryBtnText}>Cancel</Text>
             </Pressable>
             <Pressable
-              style={sharedStyles.secondaryBtn}
+              style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
               disabled={busy}
               onPress={() => onRemoveReview(review.clientId)}
             >
@@ -67,7 +68,7 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
       ) : (
         <View style={styles.btnRow}>
           <Pressable
-            style={sharedStyles.secondaryBtn}
+            style={[sharedStyles.secondaryBtn, busy && sharedStyles.disabledBtn]}
             disabled={busy}
             onPress={() => setRemoving(true)}
           >
@@ -85,6 +86,7 @@ export function OutboxView({
   onRemoveReview,
   onDismissOutboxItem,
 }: OutboxViewProps): React.JSX.Element {
+  const recent = recentSends(snap);
   const pending = snap.outbox.length + snap.reviewOutbox.length;
 
   const canRetry =
@@ -109,7 +111,11 @@ export function OutboxView({
             </Text>
           </View>
           {canRetry ? (
-            <Pressable style={sharedStyles.primaryBtn} disabled={snap.busy} onPress={onRetryAll}>
+            <Pressable
+              style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
+              disabled={snap.busy}
+              onPress={onRetryAll}
+            >
               <Text style={sharedStyles.primaryBtnText}>Retry now</Text>
             </Pressable>
           ) : null}
@@ -153,29 +159,18 @@ export function OutboxView({
 
       <View style={sharedStyles.card}>
         <Text style={sharedStyles.eyebrow}>Recent sends</Text>
-        {snap.activePrompts.length === 0 ? (
-          <Text style={sharedStyles.mutedText}>No recent sends.</Text>
-        ) : (
-          snap.activePrompts.slice(0, 20).map((prompt) => {
-            const desc = describePromptStatus(prompt);
-
-            return (
-              <View key={prompt.id} style={[sharedStyles.subtleCard, styles.itemGap]}>
-                <View style={sharedStyles.rowBetween}>
-                  <Text style={sharedStyles.bodyText}>
-                    {prompt.kind === "lasso" ? "Lasso" : "Page"}
-                    {prompt.sectionId ? ` · ${prompt.sectionId}` : ""}
-                    {prompt.revision ? ` v${prompt.revision}` : ""}
-                  </Text>
-                  <View style={sharedStyles.pill}>
-                    <Text style={sharedStyles.pillText}>{desc.label}</Text>
-                  </View>
-                </View>
-                <Text style={sharedStyles.mutedText}>{desc.detail}</Text>
+        {recent.length === 0 ? <Text style={sharedStyles.mutedText}>No recent sends.</Text> : null}
+        {recent.map(({ id, title, label, detail }) => (
+          <View key={id} style={[sharedStyles.subtleCard, styles.itemGap]}>
+            <View style={sharedStyles.rowBetween}>
+              <Text style={[sharedStyles.bodyText, styles.flex1]}>{title}</Text>
+              <View style={sharedStyles.pill}>
+                <Text style={sharedStyles.pillText}>{label}</Text>
               </View>
-            );
-          })
-        )}
+            </View>
+            {detail ? <Text style={sharedStyles.mutedText}>{detail}</Text> : null}
+          </View>
+        ))}
       </View>
     </ScrollView>
   );
