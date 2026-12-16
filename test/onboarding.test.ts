@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { Clock, Effect, FileSystem, Option, Schema } from "effect";
+import { Clock, Effect, FileSystem, Option, Result, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
@@ -372,19 +372,38 @@ describe("The sample document", () => {
 
       const startAt = (yield* Clock.currentTimeMillis) + 3000;
 
-      const exits = yield* Effect.forEach(
+      const results = yield* Effect.forEach(
         Arr.range(1, 4),
-        () =>
-          Effect.flatMap(
-            ChildProcess.make(process.execPath, [script, dataDir, String(startAt)], {
-              forceKillAfter: "5 seconds",
-            }),
-            (child) => child.exitCode,
-          ),
+        (index) =>
+          Effect.gen(function* () {
+            const child = yield* ChildProcess.make(
+              process.execPath,
+              [script, dataDir, String(startAt)],
+              { forceKillAfter: "5 seconds" },
+            );
+
+            const { code, stderr } = yield* Effect.all(
+              {
+                stderr: child.stderr.pipe(Stream.decodeText, Stream.mkString),
+                code: child.exitCode,
+              },
+              { concurrency: 2 },
+            );
+
+            return { index, code: Number(code), stderr: Str.trim(stderr) };
+          }),
         { concurrency: "unbounded" },
       );
 
-      assert.deepEqual(Arr.map(exits, Number), [0, 0, 0, 0]);
+      const failures = Arr.filterMap(results, ({ code, index, stderr }) =>
+        code === 0 ? Result.failVoid : Result.succeed(`child ${index} exited ${code}:\n${stderr}`),
+      );
+
+      assert.deepEqual(
+        Arr.map(results, ({ code }) => code),
+        [0, 0, 0, 0],
+        Arr.join(failures, "\n\n"),
+      );
 
       const after = yield* Effect.acquireRelease(
         Effect.sync(() => makeApp(resolveConfig({ port: 0, dataDir, projects: [] }))),
