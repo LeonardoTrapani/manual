@@ -26,6 +26,8 @@ catalog:
   "@resvg/resvg-js": 2.6.2
   # The same resvg for Workers, which cannot load the native binding: keep both on one version.
   "@resvg/resvg-wasm": 2.6.2
+  # WebAuthn passkey verification in workerd (WebCrypto, no native bindings).
+  "@simplewebauthn/server": 14.2.0
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
   "@typescript-eslint/parser": 8.74.0
@@ -36,6 +38,10 @@ catalog:
   eslint-plugin-ai-guard: 1.4.7
   knip: 6.48.0
   oxlint-plugin-effect: 0.32.4
+  # Independent PDF parser for tests (metadata, Unicode text extraction, lossless image decoding).
+  pdfjs-dist: 6.5.438
+  # Headless Chromium browser tests against real workerd pages (matches cached chromium-1248).
+  playwright-core: 1.64.0
   standardwebhooks: 1.4.2
   tsrs: 7.1.0-beta.tsrs4
   # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.

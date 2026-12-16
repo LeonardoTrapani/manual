@@ -1,8 +1,9 @@
 # Third-party code and fonts in the Manual Cloud bundle
 
 The Renderer Worker contains the files below, unmodified, as published on npm. Exact versions and
-integrity hashes are in `pnpm-lock.yaml`. Both Workers also contain compiled npm packages, chiefly Effect (MIT)
-and Alchemy (Apache-2.0), whose licence files are in those packages.
+integrity hashes are in `pnpm-lock.yaml`. Both Workers also contain compiled npm packages, chiefly
+Effect (MIT), Alchemy (Apache-2.0) and `@simplewebauthn/server` (MIT), whose licence files are in
+those packages.
 
 ## resvg (`@resvg/resvg-wasm` 2.6.2)
 

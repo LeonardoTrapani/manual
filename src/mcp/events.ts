@@ -221,10 +221,14 @@ const requestedTtlOf = (raw: Option.Option<number | SqlNull>): RequestedTtl =>
     onSome: (value) => (value === null ? { kind: "unbounded" } : { kind: "bounded", ms: value }),
   });
 
-/** Single principal-liveness check (credential today; OAuth grants extend here). */
+/** Single principal-liveness check: active agent credential or active OAuth grant. */
 const isPrincipalActive = (db: Db, principalId: string): boolean =>
   db.get<{ readonly found: number }>(
-    "SELECT 1 AS found FROM credentials WHERE id = ? AND revoked_at IS NULL",
+    `SELECT 1 AS found FROM credentials WHERE id = ? AND revoked_at IS NULL
+     UNION ALL
+     SELECT 1 AS found FROM oauth_grants WHERE id = ? AND revoked_at IS NULL
+     LIMIT 1`,
+    principalId,
     principalId,
   ) !== undefined;
 

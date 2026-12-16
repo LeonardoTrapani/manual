@@ -45,9 +45,13 @@ export const uploadedImage = (image: Omit<UploadedImage, "sha256">): UploadedIma
   sha256: sha256(image.bytes),
 });
 
-/** An image staged with `inline` as the copy its row keeps. */
-export const stagedBlob = (image: UploadedImage, inline: Uint8Array): StagedBlob => ({
-  id: newId("blob"),
+/** An image staged with an explicit `id` and `inline` as the copy its row keeps. */
+export const stagedBlobWithId = (
+  id: string,
+  image: UploadedImage,
+  inline: Uint8Array,
+): StagedBlob => ({
+  id,
   mime: PNG,
   sha256: image.sha256,
   width: image.width,
@@ -55,13 +59,24 @@ export const stagedBlob = (image: UploadedImage, inline: Uint8Array): StagedBlob
   inline,
 });
 
+/** An image staged with `inline` as the copy its row keeps. */
+export const stagedBlob = (image: UploadedImage, inline: Uint8Array): StagedBlob =>
+  stagedBlobWithId(newId("blob"), image, inline);
+
 export class Blobs extends Context.Service<
   Blobs,
   {
     /** Makes the bytes ready for a row that the same scope commits. */
     readonly stage: (image: UploadedImage) => Effect.Effect<StagedBlob, AppError, Scope.Scope>;
+    /** Stages bytes under a preserved blob id (for workspace restore); cleaned up if uncommitted. */
+    readonly stageWithId: (
+      id: string,
+      image: UploadedImage,
+    ) => Effect.Effect<StagedBlob, AppError, Scope.Scope>;
     /** The bytes of a stored image; none when they are gone. */
     readonly load: (blob: StoredBlob) => Effect.Effect<Option.Option<Uint8Array>, AppError>;
+    /** Stored byte length of an external blob without loading its bytes; none for inline blobs. */
+    readonly storedSize: (id: string) => Option.Option<number>;
     /**
      * How many of these answers, each given by the blobs it carries, fit in one response, counted
      * from the first. At least one, so an agent always makes progress.
@@ -74,7 +89,11 @@ export class Blobs extends Context.Service<
     stage: Effect.fn("Blobs.stage")((image: UploadedImage) =>
       Effect.sync(() => stagedBlob(image, image.bytes)),
     ),
+    stageWithId: Effect.fn("Blobs.stageWithId")((id: string, image: UploadedImage) =>
+      Effect.sync(() => stagedBlobWithId(id, image, image.bytes)),
+    ),
     load: Effect.fn("Blobs.load")((blob: StoredBlob) => Effect.succeedSome(blob.inline)),
+    storedSize: () => Option.none(),
     fitting: Arr.length,
   });
 }

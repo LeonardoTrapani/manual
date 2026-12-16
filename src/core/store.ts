@@ -256,49 +256,107 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   /** Returns the credential id when `token` is an active credential of `kind`. */
   const authenticate = (token: string, kind: CredentialKind): string | null => {
+    const hash = sha256(token);
+    const t = now();
+
     const row = db.get<{ id: string; kind: string }>(
       "SELECT id, kind FROM credentials WHERE token_hash = ? AND revoked_at IS NULL",
-      sha256(token),
+      hash,
     );
 
-    if (!row || row.kind !== kind) return null;
-    db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", now(), row.id);
+    if (row !== undefined) {
+      if (row.kind !== kind) return null;
 
-    return row.id;
+      db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", t, row.id);
+
+      return row.id;
+    }
+
+    if (kind !== "agent") return null;
+
+    const grant = db.get<{ grant_id: string }>(
+      `SELECT t.grant_id
+         FROM oauth_access_tokens t
+         JOIN oauth_grants g ON g.id = t.grant_id
+        WHERE t.token_hash = ? AND t.expires_at > ? AND g.revoked_at IS NULL`,
+      hash,
+      t,
+    );
+
+    if (grant === undefined) return null;
+
+    db.run("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?", t, grant.grant_id);
+
+    return grant.grant_id;
   };
 
-  const listCredentials = () =>
-    db
-      .all<{
+  const listCredentials = () => {
+    const staticCreds = Arr.map(
+      db.all<{
         id: string;
         kind: string;
         name: string;
         created_at: number;
-        last_used_at: number | null;
-        revoked_at: number | null;
+        last_used_at: number | SqlNull;
+        revoked_at: number | SqlNull;
       }>(
         "SELECT id, kind, name, created_at, last_used_at, revoked_at FROM credentials ORDER BY created_at",
-      )
-      .map((r) => ({
+      ),
+      (r) => ({
         id: r.id,
         kind: r.kind,
         name: r.name,
         createdAt: iso(r.created_at),
         lastUsedAt: iso(r.last_used_at),
         revokedAt: iso(r.revoked_at),
-      }));
+      }),
+    );
+
+    const oauthGrants = Arr.map(
+      db.all<{
+        id: string;
+        client_name: string;
+        created_at: number;
+        last_used_at: number | SqlNull;
+        revoked_at: number | SqlNull;
+      }>(
+        "SELECT id, client_name, created_at, last_used_at, revoked_at FROM oauth_grants ORDER BY created_at",
+      ),
+      (r) => ({
+        id: r.id,
+        kind: "oauth",
+        name: r.client_name,
+        createdAt: iso(r.created_at),
+        lastUsedAt: iso(r.last_used_at),
+        revokedAt: iso(r.revoked_at),
+      }),
+    );
+
+    return [...staticCreds, ...oauthGrants];
+  };
 
   const revokeCredential = (id: string) =>
     db.tx(() => {
+      const t = now();
+
       const r = db.run(
         "UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-        now(),
+        t,
         id,
       );
 
+      const g =
+        Number(r.changes) > 0
+          ? { changes: 0 }
+          : db.run(
+              "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+              t,
+              id,
+            );
+
       purgePrincipalSubscriptions(db, id);
 
-      return Number(r.changes) > 0;
+      return Number(r.changes) > 0 || Number(g.changes) > 0;
     });
 
   // ---------------------------------------------------------------- blobs

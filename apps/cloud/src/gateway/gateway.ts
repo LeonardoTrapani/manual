@@ -1,5 +1,6 @@
-// The one public door. It keeps no data and decides no access: it finds the space a credential names
-// and hands the request over, with the credential as that space issued it.
+// The one public door. It keeps no data and decides no access: it serves OAuth discovery/pages,
+// finds the space a credential names and hands the request over, with the credential as that space
+// issued it.
 
 import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
@@ -14,11 +15,14 @@ import {
 } from "manual/src/api/web.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { jsonText } from "manual/src/core/json.ts";
+import { FILES_PATH } from "manual/src/files/links.ts";
 import { SERVER_VERSION } from "manual/src/mcp/server.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 import { LIMITS, PairRequest } from "manual/src/protocol/device.ts";
 
+import { GatewayConfig, LOOPBACK_HOSTS } from "../config.ts";
 import { parsePairingCode, parseToken, routedToken, type SpaceId } from "../spaceId.ts";
+import { OAuth } from "./oauth.ts";
 import { Operator, OPERATOR_PATH } from "./operator.ts";
 import { Spaces } from "./spaces.ts";
 
@@ -28,9 +32,6 @@ const Paired = Schema.Struct({
   token: Schema.String,
   tokenType: Schema.Literal("Bearer"),
 });
-
-/** Where `alchemy dev` serves the Worker. Cloudflare never routes a request for these names. */
-const LOOPBACK: ReadonlySet<string> = new Set(["127.0.0.1", "localhost"]);
 
 /** Routes of a space, besides its MCP endpoint. */
 const FORWARDED = ["/v1/device/", CONNECTOR_PATH];
@@ -72,16 +73,34 @@ const routedAnswer = (response: Response, space: SpaceId) =>
     return yield* jsonResponse({ ...paired, token: routedToken(paired.token, space) }, 201);
   });
 
+const withMcpChallenge = (response: Response, resourceMetadataUrl: string): Response => {
+  if (response.status !== 401) return response;
+
+  const headers = new Headers(response.headers);
+
+  headers.set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}"`);
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+};
+
 export class Gateway extends Context.Service<
   Gateway,
   {
     /** Never fails: every error is an HTTP response. */
-    readonly handle: (request: Request) => Effect.Effect<Response>;
+    readonly handle: (
+      request: Request,
+      workerUrl?: Option.Option<string>,
+    ) => Effect.Effect<Response>;
   }
 >()("@manual/cloud/gateway/gateway", {
   make: Effect.gen(function* () {
     const spaces = yield* Spaces;
     const operator = yield* Operator;
+    const oauth = yield* OAuth;
 
     const pair = (request: Request) =>
       Effect.gen(function* () {
@@ -110,38 +129,94 @@ export class Gateway extends Context.Service<
         },
       });
 
-    const route = (request: Request) => {
-      const { hostname, pathname, protocol } = new URL(request.url);
+    const forwardFile = (request: Request, pathname: string) => {
+      const raw = Str.slice(FILES_PATH.length)(pathname);
 
-      if (protocol !== "https:" && !LOOPBACK.has(hostname)) return plainHttp;
-
-      if (pathname === "/v1/health" && request.method === "GET") {
-        return jsonResponse({ ok: true, name: "manual", version: SERVER_VERSION });
+      if (raw.length === 0 || Str.includes("/")(raw)) {
+        return failWith(404, "not_found", "No such route");
       }
 
-      if (pathname === "/v1/pair" && request.method === "POST") return pair(request);
+      return Option.match(parseToken(raw), {
+        onNone: () => failWith(401, "unauthorized", "A valid file link is required"),
+        onSome: ({ secret, space }) => {
+          const target = new URL(request.url);
 
-      if (
-        pathname === "/mcp" ||
-        Arr.some(FORWARDED, (prefix) => Str.startsWith(prefix)(pathname))
-      ) {
-        return forward(request);
-      }
+          target.pathname = `${FILES_PATH}${secret}`;
 
-      if (Str.startsWith(OPERATOR_PATH)(pathname)) return operator.handle(request);
-
-      return failWith(404, "not_found", "No such route");
+          return spaces.fetch(space, new Request(target, request));
+        },
+      });
     };
 
-    const handle = Effect.fn("Gateway.handle")((request: Request) =>
-      route(request).pipe(
-        Effect.catchCause((cause) => errorResponse(cause, request)),
-        Effect.ensuring(releaseUnread(request)),
-      ),
+    const mcp = (request: Request, workerUrl: Option.Option<string>) =>
+      Effect.gen(function* () {
+        const info = yield* oauth.publicInfo(request, workerUrl);
+        const routed = Option.flatMap(bearerToken(request), parseToken);
+
+        if (Option.isNone(routed)) {
+          const response = yield* jsonResponse(
+            { error: { code: "unauthorized", message: "A valid token is required" } },
+            401,
+          );
+
+          return withMcpChallenge(response, info.resourceMetadataUrl);
+        }
+
+        const { secret, space } = routed.value;
+        const headers = new Headers(request.headers);
+
+        headers.set("authorization", `Bearer ${secret}`);
+
+        const response = yield* spaces.fetch(space, new Request(request, { headers }));
+
+        return withMcpChallenge(response, info.resourceMetadataUrl);
+      });
+
+    const route = Effect.fn("Gateway.route")(function* (
+      request: Request,
+      workerUrl: Option.Option<string>,
+    ) {
+      const { hostname, pathname, protocol } = new URL(request.url);
+
+      if (protocol !== "https:" && !LOOPBACK_HOSTS.has(hostname)) return yield* plainHttp;
+
+      if (pathname === "/v1/health" && request.method === "GET") {
+        return yield* jsonResponse({ ok: true, name: "manual", version: SERVER_VERSION });
+      }
+
+      if (pathname === "/v1/pair" && request.method === "POST") return yield* pair(request);
+
+      if (Str.startsWith(FILES_PATH)(pathname)) return yield* forwardFile(request, pathname);
+
+      if (pathname === "/mcp") return yield* mcp(request, workerUrl);
+
+      if (Arr.some(FORWARDED, (prefix) => Str.startsWith(prefix)(pathname))) {
+        return yield* forward(request);
+      }
+
+      if (Str.startsWith(OPERATOR_PATH)(pathname)) return yield* operator.handle(request);
+
+      const authResponse = yield* oauth.handle(request, workerUrl);
+
+      if (Option.isSome(authResponse)) return authResponse.value;
+
+      return yield* failWith(404, "not_found", "No such route");
+    });
+
+    const handle = Effect.fn("Gateway.handle")(
+      (request: Request, workerUrl: Option.Option<string> = Option.none()) =>
+        route(request, workerUrl).pipe(
+          Effect.catchCause((cause) => errorResponse(cause, request)),
+          Effect.ensuring(releaseUnread(request)),
+        ),
     );
 
     return { handle };
   }),
 }) {
-  static readonly layer = Layer.effect(this, this.make).pipe(Layer.provide(Operator.layer));
+  static readonly layer = Layer.effect(this, this.make).pipe(
+    Layer.provide(
+      Layer.merge(Operator.layer, OAuth.layer.pipe(Layer.provide(GatewayConfig.layer))),
+    ),
+  );
 }

@@ -128,11 +128,12 @@ interface Note {
   readonly meta: Json;
   readonly image: Uint8Array;
   readonly page?: Uint8Array;
+  readonly ink?: string;
 }
 
 const blob = (bytes: Uint8Array) => new Blob([new Uint8Array(bytes)], { type: "image/png" });
 
-export const sendNote = (url: string, token: string, { image, meta, page }: Note) =>
+export const sendNote = (url: string, token: string, { image, ink, meta, page }: Note) =>
   Effect.gen(function* () {
     const form = new FormData();
     const text = yield* jsonText(meta);
@@ -141,6 +142,8 @@ export const sendNote = (url: string, token: string, { image, meta, page }: Note
     form.set("image", blob(image), "image.png");
 
     if (page !== undefined) form.set("page", blob(page), "page.png");
+
+    if (ink !== undefined) form.set("ink", ink);
 
     return yield* request(`${url}/v1/device/prompts`, {
       method: "POST",

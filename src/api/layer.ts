@@ -8,12 +8,19 @@ import { Layer } from "effect";
 
 import { Dispatcher } from "../core/dispatcher.ts";
 import { Repository } from "../core/store.ts";
+import { WorkspaceBackup } from "../files/backup.ts";
+import { DocumentExporter } from "../files/export.ts";
+import { FileLinks } from "../files/links.ts";
+import { FileTools } from "../files/mcp.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { McpEndpoint } from "../mcp/server.ts";
 import { ManualApi } from "./handler.ts";
 
 export const ServiceLayer = ManualApi.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(Dispatcher.layer, McpEndpoint.layer)),
+  Layer.provideMerge(FileTools.layer),
+  Layer.provideMerge(FileLinks.layer),
+  Layer.provideMerge(Layer.mergeAll(DocumentExporter.layer, WorkspaceBackup.layer)),
   Layer.provideMerge(Inbox.layer),
   Layer.provideMerge(Repository.layer),
 );

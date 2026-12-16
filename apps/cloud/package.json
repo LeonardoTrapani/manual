@@ -14,6 +14,7 @@
     "@alchemy.run/cloudflare": "catalog:",
     "@effect/platform-node": "catalog:",
     "@resvg/resvg-wasm": "catalog:",
+    "@simplewebauthn/server": "catalog:",
     "alchemy": "catalog:",
     "dejavu-fonts-ttf": "catalog:",
     "effect": "catalog:",
@@ -24,6 +25,7 @@
     "@effect/tsgo": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "@types/node": "catalog:",
+    "playwright-core": "catalog:",
     "standardwebhooks": "catalog:",
     "tsrs": "catalog:"
   },

@@ -72,6 +72,18 @@ export default Space.make(
 
       return {
         configure: host.configure,
+        isProvisioned: () => host.isProvisioned,
+        provisionWithPasskey: host.provisionWithPasskey,
+        verifyPasskeyLogin: host.verifyPasskeyLogin,
+        beginRecovery: host.beginRecovery,
+        completeRecovery: host.completeRecovery,
+        inspectSession: host.inspectSession,
+        revokeSession: host.revokeSession,
+        revokeGrantBySession: host.revokeGrantBySession,
+        issueAuthCode: host.issueAuthCode,
+        exchangeAuthCode: host.exchangeAuthCode,
+        exchangeRefreshToken: host.exchangeRefreshToken,
+        revokeOAuthToken: host.revokeOAuthToken,
         createPairingCode: () => host.createPairingCode,
         createAgentToken: host.createAgentToken,
         createConnectorToken: host.createConnectorToken,

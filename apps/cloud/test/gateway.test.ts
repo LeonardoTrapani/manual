@@ -20,6 +20,26 @@ const NoSpaces = Layer.succeed(Spaces, {
   list: unreachable,
   create: () => unreachable,
   replaceSettings: () => unreachable,
+  createInvite: () => unreachable,
+  listInvites: unreachable,
+  revokeInvite: () => unreachable,
+  beginInviteRegistration: () => unreachable,
+  consumeRegistrationChallenge: () => unreachable,
+  completeInvite: () => unreachable,
+  beginPasskeyLogin: unreachable,
+  consumePasskeyLoginChallenge: () => unreachable,
+  isProvisioned: () => unreachable,
+  provisionWithPasskey: () => unreachable,
+  verifyPasskeyLogin: () => unreachable,
+  beginRecovery: () => unreachable,
+  completeRecovery: () => unreachable,
+  inspectSession: () => unreachable,
+  revokeSession: () => unreachable,
+  revokeGrantBySession: () => unreachable,
+  issueAuthCode: () => unreachable,
+  exchangeAuthCode: () => unreachable,
+  exchangeRefreshToken: () => unreachable,
+  revokeOAuthToken: () => unreachable,
   createPairingCode: () => unreachable,
   createAgentToken: () => unreachable,
   createConnectorToken: () => unreachable,
@@ -28,7 +48,10 @@ const NoSpaces = Layer.succeed(Spaces, {
 });
 
 const settings = ConfigProvider.layer(
-  ConfigProvider.fromUnknown({ MANUAL_OPERATOR_TOKEN_SHA256: sha256(OPERATOR_TOKEN) }),
+  ConfigProvider.fromUnknown({
+    MANUAL_OPERATOR_TOKEN_SHA256: sha256(OPERATOR_TOKEN),
+    MANUAL_PUBLIC_URL: "https://manual.example.com",
+  }),
 );
 
 const platform = Gateway.layer.pipe(Layer.provide(NoSpaces), Layer.provide(settings));
