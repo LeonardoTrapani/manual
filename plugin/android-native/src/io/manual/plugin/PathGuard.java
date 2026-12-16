@@ -24,7 +24,7 @@ import java.util.Set;
 /**
  * Enforces strict path confinement for Manual's private storage strictly inside
  * Supernote's Default Accessible Scope (files/plugins/<pluginID>/data),
- * dedicated shared workspace folders (Note/Manual and MyStyle/Manual),
+ * dedicated shared workspace folders (Note/Manual, MyStyle/Manual and Document/Manual),
  * plus non-destructive atomic file replacement.
  */
 public final class PathGuard {
@@ -294,8 +294,13 @@ public final class PathGuard {
     /**
      * Moves a completed temporary file into target ONLY if target does not already exist.
      * Never overwrites or deletes an existing target file.
+     *
+     * A hard link is the atomic way: it fails when the name is taken. Android's shared storage
+     * (FUSE, sdcardfs) has no hard links, so there the name is checked right before a plain move.
+     * This method is synchronized, so two downloads of this plugin cannot race each other. Only
+     * another app creating the very same name between the check and the rename could.
      */
-    public static void moveIfAbsent(File source, File target) throws IOException {
+    public static synchronized void moveIfAbsent(File source, File target) throws IOException {
         if (source == null || target == null) {
             throw new IOException("Source and target files are required");
         }
@@ -306,8 +311,6 @@ public final class PathGuard {
         }
         try {
             Files.createLink(dstPath, srcPath);
-            Files.deleteIfExists(srcPath);
-            return;
         } catch (FileAlreadyExistsException e) {
             throw e;
         } catch (UnsupportedOperationException | FileSystemException | SecurityException fallback) {
@@ -317,7 +320,10 @@ public final class PathGuard {
                 throw new FileAlreadyExistsException(target.getAbsolutePath());
             }
             Files.move(srcPath, dstPath);
+            return;
         }
+        // The target is complete. A leftover link is only the caller's own temporary file.
+        source.delete();
     }
 
     /**
