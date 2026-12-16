@@ -30,6 +30,7 @@ import {
 import { identifyOpenReviewPdf, readReviewFingerprints } from "./reviewFile";
 import {
   collectActiveQueuedFingerprints,
+  deleteReviewOutboxFiles,
   type ReviewFlushResult,
   type ReviewOutboxManager,
 } from "./reviewOutbox";
@@ -593,9 +594,20 @@ export class ReviewSender {
     };
 
     // Durable before any network call: from here on a kill only delays the review.
+    // Any still-queued review for the same file and account is superseded by this newer capture.
     const state = this.deps.getState();
     const before = state.reviewOutbox ?? [];
-    state.reviewOutbox = [...before, outboxItem];
+
+    const superseded = before.filter(
+      (x) =>
+        isSameOriginAndDevice(x, auth) &&
+        x.fileSha256 === fileSha256 &&
+        x.state !== "blocked_origin_mismatch" &&
+        x.state !== "auth_required",
+    );
+
+    const remaining = before.filter((x) => !superseded.includes(x));
+    state.reviewOutbox = [...remaining, outboxItem];
 
     try {
       await this.deps.persist();
@@ -607,6 +619,10 @@ export class ReviewSender {
         capture.createdRelPaths,
       );
       throw err;
+    }
+
+    for (const oldItem of superseded) {
+      await deleteReviewOutboxFiles(this.deps.storage, this.deps.getPrivateRoot(), oldItem);
     }
 
     const pages = capture.pages.map((p) => p.page);

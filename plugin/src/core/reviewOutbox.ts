@@ -25,12 +25,17 @@ export interface ReviewFlushResult {
   authRevoked: boolean;
 }
 
+export interface QueuedPageFingerprint {
+  fingerprint: string;
+  createdAt: string;
+}
+
 export function collectActiveQueuedFingerprints(
   state: PersistedState,
   auth: AuthState,
   fileSha256: string,
-): Map<number, string> {
-  const out = new Map<number, string>();
+): Map<number, QueuedPageFingerprint> {
+  const out = new Map<number, QueuedPageFingerprint>();
 
   for (const item of state.reviewOutbox ?? []) {
     if (!isSameOriginAndDevice(item, auth) || item.fileSha256 !== fileSha256) {
@@ -42,14 +47,18 @@ export function collectActiveQueuedFingerprints(
     }
 
     for (const p of item.pages) {
-      out.set(p.page, p.fingerprint);
+      const existing = out.get(p.page);
+
+      if (!existing || existing.createdAt <= item.createdAt) {
+        out.set(p.page, { fingerprint: p.fingerprint, createdAt: item.createdAt });
+      }
     }
   }
 
   return out;
 }
 
-async function deleteReviewOutboxFiles(
+export async function deleteReviewOutboxFiles(
   storage: NativeStorageBridge,
   privateRoot: string,
   item: ReviewOutboxItem,
@@ -374,22 +383,40 @@ export class ReviewOutboxManager {
     }
 
     // The item leaves the queue only once everything before it is stored: a failure up to here keeps
-    // it, and the next flush finds the review already submitted.
-    await this.removeItem(params.state, params.privateRoot, params.item, params.persist);
+    // it, and the next flush finds the review already submitted. Also prune any older queued items
+    // for the same file and account that this delivered review supersedes.
+    const superseded = (params.state.reviewOutbox ?? []).filter(
+      (x) =>
+        x.clientId !== params.item.clientId &&
+        isSameOriginAndDevice(x, params.item) &&
+        x.fileSha256 === params.item.fileSha256 &&
+        x.state !== "blocked_origin_mismatch" &&
+        x.state !== "auth_required" &&
+        x.createdAt <= params.item.createdAt,
+    );
+
+    await this.removeItems(
+      params.state,
+      params.privateRoot,
+      [params.item, ...superseded],
+      params.persist,
+    );
   }
 
   /**
-   * Takes an item out of the persisted queue, then deletes its copies. In this order a kill in
-   * between can only leave unused files, never a dismissed or refused review that is sent later.
+   * Takes items out of the persisted queue, then deletes their copies. In this order a kill in
+   * between can only leave unused files, never a dismissed, superseded, or refused review that is
+   * sent later.
    */
-  private async removeItem(
+  private async removeItems(
     state: PersistedState,
     privateRoot: string,
-    item: ReviewOutboxItem,
+    items: ReviewOutboxItem[],
     persist: () => Promise<void>,
   ): Promise<void> {
+    const removeIds = new Set(items.map((x) => x.clientId));
     const before = state.reviewOutbox ?? [];
-    state.reviewOutbox = before.filter((x) => x.clientId !== item.clientId);
+    state.reviewOutbox = before.filter((x) => !removeIds.has(x.clientId));
 
     try {
       await persist();
@@ -398,7 +425,18 @@ export class ReviewOutboxManager {
       throw err;
     }
 
-    await deleteReviewOutboxFiles(this.storage, privateRoot, item);
+    for (const item of items) {
+      await deleteReviewOutboxFiles(this.storage, privateRoot, item);
+    }
+  }
+
+  private async removeItem(
+    state: PersistedState,
+    privateRoot: string,
+    item: ReviewOutboxItem,
+    persist: () => Promise<void>,
+  ): Promise<void> {
+    await this.removeItems(state, privateRoot, [item], persist);
   }
 
   private async flushUnlocked(

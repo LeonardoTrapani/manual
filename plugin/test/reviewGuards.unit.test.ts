@@ -670,11 +670,11 @@ describe("review: what counts as already sent", () => {
       const back = await plan.controller.sendReview();
       assert.equal(back.outcome, "queued_offline");
       assert.deepEqual(back.pages, [2]);
-      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 2);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
     });
   });
 
-  it("remembers the newest ink even when an older review arrives last", async () => {
+  it("replaces an older queued review with a newer capture and remembers the newest ink", async () => {
     await withPlan(async (plan) => {
       plan.server.offline = true;
       plan.draw(2, 200);
@@ -682,15 +682,11 @@ describe("review: what counts as already sent", () => {
       plan.advance(1000);
       plan.draw(2, 400);
       await plan.controller.sendReview();
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
       plan.server.offline = false;
 
-      let begins = 0;
-      plan.server.reviewBeginFault = () =>
-        ++begins === 1 ? { status: 503, code: "unavailable", message: "later" } : null;
       await plan.controller.flushOutbox(true);
       assert.equal(plan.server.submittedReviews.length, 1);
-      await plan.controller.flushOutbox(true);
-      assert.equal(plan.server.submittedReviews.length, 2);
 
       assert.equal((await plan.controller.sendReview()).outcome, "already_sent");
     });
@@ -1159,6 +1155,95 @@ describe("review: audit regression guards", () => {
       const third = await restarted.sendReview();
       assert.equal(third.outcome, "already_sent");
       assert.equal(plan.server.submittedReviews.length, 1);
+    });
+  });
+
+  it("supersedes still-queued older ink with a newer capture and never uploads superseded queued ink after delivery", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(2, 200);
+      plan.draw(5, 300);
+
+      const queuedA = await plan.controller.sendReview();
+      assert.equal(queuedA.outcome, "queued_offline");
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
+
+      plan.advance(1000);
+      const restarted = await plan.restart();
+      // Edit page 2 to newer ink B while keeping page 5 intact, then reconnect.
+      plan.draw(2, 400);
+      plan.server.offline = false;
+
+      let begins = 0;
+
+      plan.server.reviewBeginFault = () => {
+        begins += 1;
+
+        if (begins === 1 && restarted.getSnapshot().reviewOutbox.length > 1) {
+          return { status: 503, code: "unavailable", message: "older review retry failed" };
+        }
+
+        return null;
+      };
+
+      const sentB = await restarted.sendReview();
+      assert.equal(sentB.outcome, "sent");
+      assert.deepEqual(sentB.pages, [2, 5]);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.deepEqual(plan.outboxFiles(), []);
+
+      // Sending unchanged B again must be already_sent and never upload superseded A or a duplicate B.
+      const repeatB = await restarted.sendReview();
+      assert.equal(repeatB.outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+
+      const uploadedYs = plan.server.pageUploads
+        .filter((u) => u.page === 2)
+        .map((u) => {
+          // SAFETY: the plugin wrote this ink JSON payload.
+          const parsed = JSON.parse(u.ink) as { strokes: Array<{ segments: number[][][] }> };
+
+          return parsed.strokes[0]?.segments[0]?.[0]?.[1];
+        });
+
+      assert.deepEqual(uploadedYs, [200]);
+
+      // Even if persisted state holds both an older queued item A and a newer item B, delivering B removes A.
+      plan.server.offline = true;
+      plan.draw(3, 200);
+      const legacyOld = await restarted.sendReview();
+      assert.equal(legacyOld.outcome, "queued_offline");
+      const oldState = readState(plan);
+      const oldItem = oldState.reviewOutbox?.[0];
+      assert.ok(oldItem);
+
+      plan.advance(1000);
+      plan.draw(3, 600);
+      const legacyNew = await restarted.sendReview();
+      assert.equal(legacyNew.outcome, "queued_offline");
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
+
+      // Re-inject the older queued item before the newer one to verify delivery prunes superseded items too.
+      const combinedState = readState(plan);
+      const currentOutbox = combinedState.reviewOutbox ?? [];
+      combinedState.reviewOutbox = [oldItem, ...currentOutbox];
+      writeFileSync(statePath(plan), JSON.stringify(combinedState));
+
+      const afterInject = await plan.restart();
+      plan.server.offline = false;
+      let legacyBegins = 0;
+
+      plan.server.reviewBeginFault = () =>
+        ++legacyBegins === 1
+          ? { status: 503, code: "unavailable", message: "older item deferred" }
+          : null;
+
+      await afterInject.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 2);
+      assert.equal(afterInject.getSnapshot().reviewOutbox.length, 0);
+      assert.equal((await afterInject.sendReview()).outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 2);
     });
   });
 });
