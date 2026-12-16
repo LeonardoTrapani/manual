@@ -35,8 +35,8 @@ no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` eve
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 10 minutes.
 4. **[Install the plugin](#install-the-supernote-plugin).**
-5. **Pair.** In the plugin, open **Settings**, check that **Server HTTPS URL** is the address your agent gave you, type
-   the code in **Device code** and tap **Pair**.
+5. **Pair.** Open **Settings** in the plugin. A new tablet defaults to Manual Cloud. If you self-host, edit **Server
+   HTTPS URL** to match your server. Enter the **Device code** from your agent and tap **Pair**.
 6. **[Try your pen](#7-try-it-pen-test)** on the sample document.
 
 ## Install the Supernote plugin
@@ -476,11 +476,11 @@ your note. Refresh **Plans** to open the revision. The sample and other earlier 
 
 Manual never answers questions or approves anything in T3; a note waits until you do. The sign-in lasts
 30 days. Projects without a `t3Project` keep working as before. Details:
-[Sign in to T3](../README.md#sign-in-to-t3).
+[Sign in to T3](OVERVIEW.md#sign-in-to-t3).
 
 ## More
 
-- [README](../README.md): every setting, running on a VPS, MCP tools, backups
+- [Technical reference](OVERVIEW.md): every setting, running on a VPS, MCP tools, backups
 - [Manual Cloud](CLOUD.md), [MCP Events](EVENTS.md), [export and backup](EXPORT.md)
 - [Plugin README](../plugin/README.md): how the plugin works and how to test it
 - [Device protocol](PROTOCOL.md): the HTTP API between the plugin and the server

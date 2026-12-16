@@ -1,23 +1,16 @@
-# Manual agent plugin
+# Manual for your agent
 
-The hosted Manual MCP server (`mcp.json`) and the Manual skill (`skills/manual/SKILL.md`) in one folder, in the
-[Agent Plugins 1.0.0](https://agent-plugins.org/) format. Add the folder to an agent that reads this format, sign in
-when the browser opens, then say:
+Add this folder to an agent that supports [Agent Plugins 1.0.0](https://agent-plugins.org/). Sign in when the browser opens, then ask your agent:
 
 ```text
 Help me set up Manual.
 ```
 
-**Private alpha.** `https://manual.ciao-d0a.workers.dev/mcp` is the canonical alpha address. Creating a workspace
-there takes a single-use invite; there is no public sign-up.
+**Private alpha, invite only.** [`mcp.json`](mcp.json) connects to `https://manual.ciao-d0a.workers.dev/mcp`. Creating a workspace takes a single-use invite.
 
-**Self-hosted.** To use your own Manual, change `mcpServers.manual.url` in `mcp.json`:
+To [self-host Manual](../docs/SETUP.md), change `mcpServers.manual.url` in that file.
 
-- Manual Cloud on your Cloudflare account: `https://<your-worker>/mcp`. Sign-in works the same way.
-- Manual on this computer: `http://127.0.0.1:8787/mcp`. It needs the header `Authorization: Bearer <token>` with a
-  token from `pnpm cli agent-token`. Keep the token in your agent's own settings, never in a file that Git tracks.
+- **Your Cloudflare account** — use `https://<your-worker>/mcp` and sign in as usual.
+- **This computer** — use `http://127.0.0.1:8787/mcp`. Run `pnpm cli agent-token` and set `Authorization: Bearer <token>` in your agent’s settings. Keep the token out of Git.
 
-Other setups and the Supernote side are in [docs/SETUP.md](../docs/SETUP.md).
-
-The skill here is a copy of [`skills/manual/SKILL.md`](../skills/manual/SKILL.md), so the folder works on its own.
-Edit the original, then run `pnpm agent-plugin:sync`. A test fails while the two differ.
+The folder includes [the skill](skills/manual/SKILL.md) so it works on its own. To update it, edit [the original](../skills/manual/SKILL.md) and run `pnpm agent-plugin:sync`. Tests check that both copies match.

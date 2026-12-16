@@ -48,4 +48,4 @@ Circle **100%**, write **5% first**, and tap **Send**.
 Ask the agent to **read my notes in Manual and update the same plan**.
 Refresh **Plans** and open **v2**. Your writing stays on v1.
 
-[See the example](../README.md#catch-a-risky-rollout) · [Wake a T3 thread automatically](SETUP.md#optional-wake-an-agent-with-t3) · [Troubleshooting](SETUP.md#troubleshooting)
+[See the example](OVERVIEW.md#catch-a-risky-rollout) · [Wake a T3 thread automatically](SETUP.md#optional-wake-an-agent-with-t3) · [Troubleshooting](SETUP.md#troubleshooting)
