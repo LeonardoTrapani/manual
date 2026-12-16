@@ -229,6 +229,7 @@ export const runInterruptedReview = (params: {
           yield* checkReceivedPage({
             received,
             references: refs,
+            otherPages: Arr.filter(references, (_, other) => other !== index),
             label: `retried page ${page + 1}`,
           });
         }),

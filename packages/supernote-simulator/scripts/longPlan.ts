@@ -26,6 +26,8 @@ import { decodePng } from "../src/png.ts";
 import { PROOF_HEADING, type ProofRecorder } from "../src/proof.ts";
 import type { UiError } from "../src/reactHost.ts";
 import { pressOpenSectionNote } from "./planNavigation.ts";
+import type { PageReferences } from "../src/inkCheck.ts";
+import { proveInkReceived } from "./inkProof.ts";
 
 export class LongPlanError extends Schema.TaggedError<
   LongPlanError,
@@ -325,6 +327,9 @@ export const runLongPlanScenario = (
       { readonly notePath: string; readonly blankDark: number }
     >();
 
+    // The page each Send started from, with and without its ink, for the ink check of step 4.
+    const sentReferences = new Map<string, PageReferences>();
+
     yield* Effect.forEach(
       MARKED_TARGETS,
       (target, idx) =>
@@ -358,6 +363,9 @@ export const runLongPlanScenario = (
           const ink = yield* loadHandwritingFixture(target.inkName);
           yield* device.writeOn(0, ink, notePath);
           const inkCanvasPng = yield* device.renderPagePng(notePath, 0, true);
+          const references = yield* device.renderPageReferences(0, notePath);
+
+          sentReferences.set(target.sectionId, references);
 
           recorder.record({
             id: `longplan-ink-v1-${target.fileTag}`,
@@ -462,6 +470,22 @@ export const runLongPlanScenario = (
             img !== undefined && img.byteLength > 1000,
             `Annotation ${i} missing image`,
           );
+
+          const references = sentReferences.get(expectedSec);
+
+          if (references === undefined || img === undefined) {
+            return yield* LongPlanError.make({ message: `No ink references for ${expectedSec}` });
+          }
+
+          yield* proveInkReceived({
+            label: `long plan Send of ${expectedSec}`,
+            received: img,
+            references,
+            otherPages: Arr.filter(
+              Arr.map(expectedSections, (other) => sentReferences.get(other)),
+              (other): other is PageReferences => other !== undefined && other !== references,
+            ),
+          }).pipe(Effect.mapError((error) => LongPlanError.make({ message: error.message })));
         }),
       { concurrency: 1 },
     );

@@ -25,6 +25,7 @@ import {
   PROJECT,
 } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
+import { cropReferences, proveInkReceived } from "./inkProof.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
 import { pressOpenSectionNote } from "./planNavigation.ts";
 import { SupernoteDevice, type DeviceError } from "../src/device.ts";
@@ -111,6 +112,12 @@ function sectionToJson(section: SectionFixture): Schema.Json {
     figure: Rec.fromEntries(figureEntries),
   };
 }
+
+/** `proveInkReceived` with the story's error. */
+const proveStoryInk = (params: Parameters<typeof proveInkReceived>[0]) =>
+  proveInkReceived(params).pipe(
+    Effect.mapError((error) => StoryError.make({ message: error.message })),
+  );
 
 function assertStory(condition: boolean, message: string): Effect.Effect<void, StoryError> {
   return condition ? Effect.void : Effect.fail(StoryError.make({ message }));
@@ -452,6 +459,7 @@ export const runSimulationStory = (
     // ---- Scene 3: Handwrite "5% first!", go offline, tap Send, kill & cold restart, come back online ----
     yield* tablet1.writeOn(0, rolloutInk, rolloutV1NotePath);
     const step02Png = yield* tablet1.renderPagePng(rolloutV1NotePath, 0, true);
+    const rolloutRefs = yield* tablet1.renderPageReferences(0, rolloutV1NotePath);
 
     recorder.record({
       id: "handwrite-rollout-ink",
@@ -509,6 +517,13 @@ export const runSimulationStory = (
 
     const receivedRolloutImg = rolloutAnns.images[0];
     yield* assertStory(receivedRolloutImg !== undefined, "Agent did not receive rollout PNG image");
+
+    yield* proveStoryInk({
+      label: "rollout Send",
+      received: receivedRolloutImg ?? new Uint8Array(),
+      references: rolloutRefs,
+      otherPages: [],
+    });
 
     const rolloutV2 = buildRolloutFixture(2);
 
@@ -640,6 +655,7 @@ export const runSimulationStory = (
 
     yield* tablet1.writeOn(0, playerInk, playerV1NotePath);
     const step07Png = yield* tablet1.renderPagePng(playerV1NotePath, 0, true);
+    const playerRefs = yield* tablet1.renderPageReferences(0, playerV1NotePath);
 
     recorder.record({
       id: "handwrite-player-ink",
@@ -686,6 +702,31 @@ export const runSimulationStory = (
       playerAnns.images.length >= 2,
       "Agent did not receive full-page context PNG",
     );
+
+    const lassoRefs = yield* cropReferences(playerRefs, PLAYER_LASSO_RECT).pipe(
+      Effect.mapError((error) => StoryError.make({ message: error.message })),
+    );
+
+    yield* proveStoryInk({
+      label: "lasso crop",
+      received: lassoCropImg ?? new Uint8Array(),
+      references: lassoRefs,
+      otherPages: [],
+    });
+
+    yield* proveStoryInk({
+      label: "lasso page context",
+      received: playerAnns.images[1] ?? new Uint8Array(),
+      references: playerRefs,
+      otherPages: [rolloutRefs],
+    });
+
+    yield* proveStoryInk({
+      label: "rollout Send, against the player page",
+      received: receivedRolloutImg ?? new Uint8Array(),
+      references: rolloutRefs,
+      otherPages: [playerRefs],
+    });
 
     recorder.record({
       id: "agent-receives-lasso-crop",
@@ -757,6 +798,8 @@ export const runSimulationStory = (
       playerV2NotePath,
     );
 
+    const replayRefs = yield* tablet1.renderPageReferences(0, playerV2NotePath);
+
     netA.addFault({ kind: "status", status: 503, pathMatch: "/v1/device/prompts", remaining: 1 });
     netA.addFault({ kind: "drop_after_commit", pathMatch: "/v1/device/prompts", remaining: 1 });
 
@@ -789,6 +832,13 @@ export const runSimulationStory = (
     );
 
     const replayDeliveredPng = replayAnns.images[0] ?? step09Png;
+
+    yield* proveStoryInk({
+      label: "Send after 503 and lost answer",
+      received: replayDeliveredPng,
+      references: replayRefs,
+      otherPages: [playerRefs],
+    });
 
     recorder.record({
       id: "fault-503-and-drop-after-commit",

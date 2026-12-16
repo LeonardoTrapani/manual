@@ -279,7 +279,15 @@ export const runReviewCases = (params: {
 
     if (received === undefined) return yield* fail("no image of the changed page");
 
-    yield* checkReceivedPage({ received, references: changedRefs, label: "changed page 7" });
+    // Display page 2 carries the first review's ink: the page 7 image must not pass as page 2.
+    const page2Refs = yield* device.renderPageReferences(1, main.v1Path);
+
+    yield* checkReceivedPage({
+      received,
+      references: changedRefs,
+      otherPages: [page2Refs],
+      label: "changed page 7",
+    });
     results.push({ name: "changed", title: "Review sent", lookups: 0 });
     yield* device.tap("Done");
 

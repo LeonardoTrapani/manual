@@ -13,7 +13,6 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Effect, FileSystem, Option, Path, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Rec from "effect/Record";
-import * as Result from "effect/Result";
 import type { HttpClient } from "effect/http";
 import * as Str from "effect/String";
 
@@ -30,7 +29,7 @@ import {
 } from "../../../test/fixtures/reviews.ts";
 import type { SupernoteDevice } from "../src/device.ts";
 import { loadLongPlanFixture, type LongPlanSectionJson } from "../src/fixtures.ts";
-import { checkInkReceived, type PageReferences } from "../src/inkCheck.ts";
+import type { PageReferences } from "../src/inkCheck.ts";
 import { markSidecarPathFor } from "../src/marks.ts";
 import { sha256Hex } from "../src/pdf.ts";
 import type { NetworkController } from "../src/network.ts";
@@ -42,6 +41,7 @@ import {
   type ReviewScenarioError,
   toScenarioError,
 } from "./reviewEvidence.ts";
+import { proveInkReceived } from "./inkProof.ts";
 import { showPlanCard } from "./planNavigation.ts";
 
 /** Display pages 2, 6 and 11. */
@@ -339,32 +339,16 @@ const isSubmit = (url: string, method: string) =>
 
 export const reviewRequests = { isBegin, isPageUpload, isSubmit };
 
-/** Checks one received page image against its references, and the blank page as a negative control. */
+/**
+ * Checks one received page image against its references, with the page without ink, the ink moved
+ * and the other marked pages as negative controls (`inkProof.ts`).
+ */
 export const checkReceivedPage = (params: {
   readonly received: Uint8Array;
   readonly references: PageReferences;
+  readonly otherPages: ReadonlyArray<PageReferences>;
   readonly label: string;
-}) =>
-  Effect.gen(function* () {
-    const report = yield* checkInkReceived(params.received, params.references).pipe(
-      Effect.mapError((err) => toScenarioError(`${params.label}: ${err.reason}: ${err.message}`)),
-    );
-
-    const blank = yield* Effect.result(
-      checkInkReceived(params.references.blank, params.references),
-    );
-
-    if (Result.isSuccess(blank)) {
-      return yield* fail(`${params.label}: the blank page passed the ink check`);
-    }
-
-    yield* check(
-      blank.failure.reason === "ink_missing",
-      `${params.label}: blank page failed with ${blank.failure.reason}`,
-    );
-
-    return report;
-  });
+}) => proveInkReceived(params).pipe(Effect.mapError(toScenarioError));
 
 export interface MainPathResult {
   readonly documentId: string;
@@ -611,6 +595,7 @@ export const runMainPath = (params: {
           yield* checkReceivedPage({
             received,
             references: refs,
+            otherPages: Arr.filter(references, (_, other) => other !== index),
             label: `display page ${page + 1}`,
           });
         }),
