@@ -130,6 +130,7 @@ describe("Locus wireframe: two rounds", () => {
         "manual_export",
         "manual_backup",
         "manual_restore",
+        "manual_setup",
       ],
     );
 

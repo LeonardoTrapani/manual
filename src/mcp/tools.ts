@@ -4,6 +4,7 @@
 
 import { FIGURE_LIMITS } from "../core/document.ts";
 import { FILE_TOOLS } from "../files/mcp.ts";
+import { SETUP_TOOLS } from "../onboarding/mcp.ts";
 
 /** The wire name of a figure's drawing items (the `figure.shapes` argument). */
 const FIGURE_ITEMS = "shapes";
@@ -229,4 +230,5 @@ export const TOOLS = [
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   ...FILE_TOOLS,
+  ...SETUP_TOOLS,
 ] as const;

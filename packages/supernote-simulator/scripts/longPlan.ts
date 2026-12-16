@@ -223,6 +223,7 @@ const countPromptPost202 = (network: NetworkController): number =>
 
 export interface LongPlanParams {
   readonly stackUrl: string;
+  readonly projectKey?: string;
   readonly device: SupernoteDevice;
   readonly deviceToken: string;
   readonly network: NetworkController;
@@ -288,7 +289,7 @@ export const runLongPlanScenario = (
       agent,
       "manual_publish",
       {
-        projectKey: PROJECT.key,
+        projectKey: params.projectKey ?? PROJECT.key,
         title: v1Plan.title,
         sections: Arr.map(v1Plan.sections, sectionInputToJson),
       },

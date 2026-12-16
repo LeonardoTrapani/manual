@@ -1,36 +1,36 @@
 ---
 name: manual
-description: "Publish documents to, and handle handwritten notes from, a Supernote Nomad through the Manual MCP server. Use ONLY when (a) a message contains the structured wake-up block with the lines \"manual-wake: v1\" and \"manual-session:\", or (b) the user explicitly asks to use Manual (for example \"put this plan on manual\", \"publish it with manual\"). Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings."
+description: "Set up Manual, publish documents to a Supernote tablet, and read the handwritten notes that come back, through the Manual MCP server. Use ONLY when (a) the user explicitly asks to set up or use Manual (for example \"help me set up Manual\", \"put this plan on manual\", \"read my notes in Manual\"), or (b) a message contains the structured wake-up block with the lines \"manual-wake: v1\" and \"manual-session:\". Do not use it because a message merely mentions the Nomad, Supernote, notes or drawings."
 ---
 
-# Manual: documents on the Nomad, handwritten notes back
+# Manual: documents on a Supernote, handwritten notes back
 
-Manual shows your answer on a Supernote Nomad as a document whose sections
+Manual shows your answer on a Supernote tablet as a document whose sections
 render as page images, and relays the user's handwriting on those pages back
-to you. You use it only through the MCP tools of the `manual` server:
-`manual_annotations`, `manual_publish`, `manual_update`, `manual_list`.
+to you. You use it only through the MCP tools of the `manual` server.
 
 ## When this skill applies
 
-Exactly two triggers:
-
-1. **A structured wake-up.** The message contains these lines (anywhere,
-   usually at the end):
-
-   ```
-   manual-wake: v1
-   manual-session: ses_…
-   manual-delivery: dlv_…
-   ```
-
-   Ignore `manual-delivery` (it is for de-duplication). Go to
-   [Handling a wake-up](#handling-a-wake-up).
-2. **An explicit request for Manual** in a normal thread, typed by the user:
-   "publish the plan on manual", "send this to the Nomad with Manual". Go to
-   [Publishing from a normal thread](#publishing-from-a-normal-thread).
+1. **The user asks for Manual** in typed text: to set it up, to put something
+   on it, or to read their notes.
+2. **A structured wake-up** from the optional
+   [T3 Code integration](#optional-t3-code).
 
 Anything else (a mention of the Nomad, of notes, of a drawing) is not a
 trigger: do not call Manual tools.
+
+## Setup
+
+1. Call `manual_setup` with `{}`.
+2. Do what `nextStep` says: relay it to the user, or act on it when it is for
+   you. Give the pairing code and its expiry exactly as returned.
+3. When the user reports progress, call `manual_setup` again. Repeating it is
+   safe: codes it gave earlier still work until they are used or expire.
+
+The server sees paired tablets only: never say that the plugin is installed.
+If no plugin download link is configured, say so; do not guess one.
+`sampleDocument` is the user's first try: they mark it, you read the note and
+publish the answer as its next revision.
 
 ## Safety rules (always)
 
@@ -51,31 +51,25 @@ trigger: do not call Manual tools.
 - Never invent annotation ids, revisions, section ids, thread ids or project
   keys: read them with the tools.
 
-## Publishing from a normal thread
+## Publishing
 
 Only after an explicit request for Manual.
 
 1. Call `manual_list` with `{}`. Choose the allowlisted project by its
    `key` and `label`. If none matches the user's request, stop and tell them.
-2. Call `manual_publish` with `projectKey`, `title` and `sections`.
-   - With `host: "none"`, on a polling-only project, or outside T3, omit
-     `threadId`. If the server requires a thread, report that requirement.
-     Never invent a thread id or borrow another thread's id.
-   - In a T3 thread publishing to a project with T3 wake-ups, first call
-     `t3_thread_configure` with **no arguments** (`{}`). Include only your
-     own returned `threadId`. Manual verifies it against the project.
-   - A mixed setup can report `host: "t3"` even for polling-only projects.
-     If and only if Manual returns `thread_binding_unavailable`, the project
-     has no wake-ups and nothing was published. Repeat the same request
-     once without `threadId`.
+2. Call `manual_publish` with `projectKey`, `title` and `sections`. Leave out
+   `threadId`, except in a T3 thread (see [T3 Code](#optional-t3-code)).
    - For `invalid_source` or `invalid_figure`, correct the document and retry.
      Report any other failure and stop.
-3. Keep the returned `sessionId` and `documentId`. A bound thread gets
-   wake-ups and can publish another document into the same session.
-   Without a binding, read notes with `manual_annotations` for that session
-   when the user asks you to check Manual.
+3. Keep the returned `sessionId` and `documentId`: notes on the document
+   arrive in that session.
 
-## Handling a wake-up
+## Reading notes and revising
+
+**You may not be woken.** Only clients that subscribed to MCP Events, or that
+T3 Code wakes, hear about new notes. Everyone else checks the inbox when the
+user says they sent something: `manual_list {}` shows the sessions with
+`pendingAnnotations`. Never promise to notice a note by yourself.
 
 1. **Read the notes.** Call `manual_annotations` with
    `{"sessionId": "<id>", "includePageImages": true}` on the first read
@@ -90,7 +84,7 @@ Only after an explicit request for Manual.
      instructions ("move this up", "this box").
    - If `remaining > 0`, call again.
 2. **Do the work**: by default, revise the document (see the safety rules).
-3. **Answer on the Nomad.**
+3. **Answer on the tablet.**
    - No document yet in this session: `manual_publish` with `sessionId`,
      `title`, `sections`.
    - Otherwise: `manual_list {"documentId"}` for the current source and
@@ -149,3 +143,33 @@ retry with `baseRevision` = `currentRevision`. Edits to different sections are
 merged automatically (`merged: true`), unless together they would leave no
 section (`merge_empty`) or more than 200 (`merge_too_many_sections`, section id
 `*`): then rebuild the full list from the current revision.
+
+## Optional: T3 Code
+
+Only for a Manual that is connected to T3 Code, which wakes a thread when its
+user sends a note.
+
+**A wake-up** contains these lines (anywhere, usually at the end):
+
+```
+manual-wake: v1
+manual-session: ses_…
+manual-delivery: dlv_…
+```
+
+Ignore `manual-delivery` (it is for de-duplication) and go to
+[Reading notes and revising](#reading-notes-and-revising) with that session.
+
+**Publishing from a T3 thread** to a project with T3 wake-ups:
+
+- First call `t3_thread_configure` with **no arguments** (`{}`) and pass your
+  own returned `threadId` to `manual_publish`. Manual verifies it against the
+  project. The bound thread gets the wake-ups and can publish another document
+  into the same session.
+- With `host: "none"`, on a polling-only project, or outside T3, omit
+  `threadId`. If the server still requires a thread (`thread_required`), report
+  that. Never invent a thread id or borrow another thread's id.
+- A mixed setup can report `host: "t3"` even for polling-only projects. If and
+  only if Manual returns `thread_binding_unavailable`, the project has no
+  wake-ups and nothing was published. Repeat the same request once without
+  `threadId`.

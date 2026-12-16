@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { Effect, Option, Schema } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
+import { pngOfSize } from "manual/test/fixtures/memory.ts";
+import { SetupResult } from "manual/test/fixtures/setup.ts";
+
+import {
+  call,
+  createSpace,
+  decoded,
+  deviceGet,
+  mcpClient,
+  operator,
+  pair,
+  Paired,
+  sendNote,
+} from "./fixtures/clients.ts";
+import { connectNewWorkspace } from "./fixtures/oauthClient.ts";
+import { run, runningStack, stateDirectory } from "./fixtures/stack.ts";
+
+const PLUGIN_URL = "https://downloads.example/Manual.snplg";
+
+const Documents = Schema.Struct({
+  documents: Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String })),
+});
+
+const Annotations = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
+
+describe("Setting up a hosted workspace", () => {
+  it("goes from an invite to the answered sample with nothing but MCP and the tablet", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory, { env: { MANUAL_PLUGIN_URL: PLUGIN_URL } });
+        const { client, space } = yield* connectNewWorkspace(url, "Studio");
+        const setup = Effect.map(call(client, "manual_setup", {}, SetupResult), ({ data }) => data);
+
+        // Two first requests at once: one sample, two codes of this workspace, both good.
+        const [first, second] = yield* Effect.all([setup, setup], { concurrency: 2 });
+
+        assert.equal(first.status, "needs_pairing");
+        assert.deepEqual(first.workspace, {
+          ready: true,
+          name: "Studio",
+          serverUrl: url,
+          projects: [{ key: "notes", label: "Notes" }],
+        });
+        assert.equal(first.plugin.downloadUrl, PLUGIN_URL);
+        assert.ok(Str.startsWith(`${space}-`)(first.pairingCode.code));
+        assert.ok(Str.includes(first.pairingCode.code)(first.nextStep));
+        assert.notEqual(first.pairingCode.code, second.pairingCode.code);
+        assert.equal((yield* pair(url, `${space}-AAAA-BBBB`)).status, 401);
+
+        const answer = yield* pair(url, first.pairingCode.code);
+        const tablet = yield* decoded(answer, Paired);
+        const listed = yield* deviceGet(url, tablet.token, "/documents");
+        const { documents } = yield* decoded(listed, Documents);
+
+        assert.deepEqual(
+          Arr.map(documents, ({ title }) => title),
+          ["Welcome to Manual"],
+        );
+
+        const paired = yield* setup;
+        const sample = Option.getOrThrow(Option.fromNullOr(paired.sampleDocument));
+
+        assert.equal(paired.status, "needs_sample_note");
+
+        yield* sendNote(url, tablet.token, {
+          meta: {
+            clientId: "sample-note-1",
+            kind: "page",
+            target: {
+              pageKey: "pk_sample",
+              documentId: sample.documentId,
+              revision: 1,
+              sectionId: "try-it",
+            },
+            page: { fileKind: "NOTE", page: 0, width: 1404, height: 1872 },
+          },
+          image: pngOfSize(64),
+        });
+
+        assert.equal((yield* setup).status, "sample_note_waiting");
+
+        const notes = yield* call(
+          client,
+          "manual_annotations",
+          { sessionId: sample.sessionId },
+          Annotations,
+        );
+
+        yield* call(
+          client,
+          "manual_update",
+          {
+            documentId: sample.documentId,
+            baseRevision: 1,
+            resolves: Arr.map(notes.data.annotations, ({ id }) => id),
+            sections: [{ id: "try-it", title: "Try a pen edit", body: "Remind me in 5 days" }],
+          },
+          Schema.Struct({ revision: Schema.Literal(2) }),
+        );
+
+        assert.equal((yield* setup).status, "ready");
+      }),
+    ));
+
+  it("says plainly that no plugin link is configured, and serves an operator's workspace too", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* createSpace(url, "Operated");
+
+        const issued = yield* operator(url, "POST", `/spaces/${space}/agent-tokens`, {
+          name: "agent",
+        });
+
+        const { token } = yield* decoded(issued, Schema.Struct({ token: Schema.String }));
+        const client = yield* mcpClient(url, token);
+        const { data } = yield* call(client, "manual_setup", {}, SetupResult);
+
+        assert.equal(data.plugin.downloadUrl, null);
+        assert.match(data.nextStep, /No download link is configured on this server/u);
+        assert.equal(data.sampleDocument?.title, "Welcome to Manual");
+      }),
+    ));
+});

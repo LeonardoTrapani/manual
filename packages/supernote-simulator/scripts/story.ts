@@ -16,16 +16,24 @@ import * as Str from "effect/String";
 
 import {
   call,
-  createSpace,
-  decoded,
   deviceGet,
-  mcpClient,
   operator,
   pairingCode,
-  PROJECT,
 } from "../../../apps/cloud/test/fixtures/clients.ts";
+import {
+  connectClient,
+  connectNewWorkspace,
+} from "../../../apps/cloud/test/fixtures/oauthClient.ts";
 import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
+import {
+  manualSetup,
+  type OnboardingError,
+  PLUGIN_URL,
+  runExpiredCode,
+  runFirstUse,
+} from "./onboarding.ts";
+import type { SetupResult } from "../../../test/fixtures/setup.ts";
 import { SupernoteDevice, type DeviceError } from "../src/device.ts";
 import {
   buildPlayerFixture,
@@ -50,8 +58,6 @@ export class StoryError extends Schema.TaggedError<StoryError, { readonly brand:
     message: Schema.String,
   },
 ) {}
-
-const IssuedToken = Schema.Struct({ id: Schema.String, token: Schema.String });
 
 const Published = Schema.Struct({
   documentId: Schema.String,
@@ -135,7 +141,9 @@ function countDarkInkPixels(pngBytes: Uint8Array): number {
 export interface ConnectedWorkspace {
   readonly spaceId: string;
   readonly pinnedOrigin: string;
-  readonly initialPairingCode: string;
+  readonly projectKey: string;
+  /** The answer to the workspace's first `manual_setup`, with its first pairing code. */
+  readonly setup: SetupResult;
   readonly agent: Client;
   readonly createPairingCode: Effect.Effect<string, StoryError, HttpClient.HttpClient>;
   readonly createAgent: (
@@ -153,9 +161,8 @@ export interface ConnectedWorkspace {
 }
 
 /**
- * Single connection seam for provisioning a workspace, pairing codes, and MCP agents.
- * Today this uses the admin/pairing-code + agent-token fixtures; OAuth sign-in and
- * `manual_setup` (built in parallel) will plug in right here without touching the story.
+ * Single connection seam for provisioning a workspace, pairing codes, and MCP agents: an invite,
+ * OAuth sign-in with a passkey, and `manual_setup`, as a person's own agent does it.
  */
 export const connect = (params: {
   readonly stackUrl: string;
@@ -167,34 +174,29 @@ export const connect = (params: {
     const pinnedOrigin = params.pinnedOrigin ?? DEFAULT_PINNED_ORIGIN;
     params.network.mapOrigin(pinnedOrigin, params.stackUrl);
 
-    const spaceId = yield* createSpace(params.stackUrl, params.label);
-    const initialPairingCode = yield* pairingCode(params.stackUrl, spaceId);
+    const {
+      authenticator,
+      client: agent,
+      space: spaceId,
+    } = yield* connectNewWorkspace(params.stackUrl, params.label);
 
-    const issued = yield* operator(params.stackUrl, "POST", `/spaces/${spaceId}/agent-tokens`, {
-      name: `${params.label}-agent-1`,
-    });
+    const setup = yield* manualSetup(agent);
 
-    const firstToken = yield* decoded(issued, IssuedToken);
-    const agent = yield* mcpClient(params.stackUrl, firstToken.token);
+    const project = yield* Effect.fromOption(Arr.head(setup.workspace.projects));
 
     return {
       spaceId,
       pinnedOrigin,
-      initialPairingCode,
+      projectKey: project.key,
+      setup,
       agent,
       createPairingCode: pairingCode(params.stackUrl, spaceId).pipe(
         Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
       ),
       createAgent: (name: string) =>
-        Effect.gen(function* () {
-          const res = yield* operator(params.stackUrl, "POST", `/spaces/${spaceId}/agent-tokens`, {
-            name,
-          });
-
-          const tok = yield* decoded(res, IssuedToken);
-
-          return yield* mcpClient(params.stackUrl, tok.token);
-        }).pipe(Effect.mapError((cause) => StoryError.make({ message: String(cause) }))),
+        connectClient(params.stackUrl, name, authenticator).pipe(
+          Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
+        ),
       revokeCredential: (credentialId: string) =>
         Effect.gen(function* () {
           const res = yield* operator(
@@ -353,6 +355,7 @@ export const runSimulationStory = (
 ): Effect.Effect<
   SimulationResult,
   | StoryError
+  | OnboardingError
   | LongPlanError
   | DeviceError
   | UiError
@@ -376,35 +379,30 @@ export const runSimulationStory = (
       Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
     );
 
-    const stackUrl = yield* runningStack(dir).pipe(
-      Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
-    );
+    const stackUrl = yield* runningStack(dir, {
+      env: { MANUAL_PLUGIN_URL: PLUGIN_URL },
+    }).pipe(Effect.mapError((cause) => StoryError.make({ message: String(cause) })));
 
     const netA = new NetworkController();
     const wsA = yield* connect({ stackUrl, network: netA, label: "Workspace A" });
 
-    // ---- Scene 1: Pair Tablet 1 via real Settings UI ----
+    // ---- Scene 1: manual_setup, pairing via real Settings UI, and the sample's full round ----
     const tablet1 = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4, network: netA });
     yield* tablet1.start();
 
-    const auth1 = yield* pairDeviceViaUi({
-      device: tablet1,
+    yield* runFirstUse({
+      space: wsA.spaceId,
       origin: wsA.pinnedOrigin,
-      code: wsA.initialPairingCode,
-      deviceName: "Nomad",
+      first: wsA.setup,
+      agent: wsA.agent,
+      tablet: tablet1,
+      network: netA,
+      recorder,
     });
 
-    recorder.record({
-      id: "pair-tablet-1",
-      title: "Pair Nomad via Settings UI",
-      actor: "tablet",
-      summary:
-        "Booted real plugin/index.js + App.tsx, entered pinned HTTPS origin and one-time pairing code, paired with workerd.",
-      assertions: [
-        "Real App.tsx Settings screen paired over pinned HTTPS origin",
-        `Registered toolbar & lasso buttons: ${tablet1.registeredButtons().length}`,
-      ],
-    });
+    const auth1 = yield* readPairedAuth(tablet1);
+
+    yield* runExpiredCode(recorder);
 
     // ---- Scene 2: Agent publishes Rollout Plan v1; tablet opens & annotates ----
     const rolloutV1 = buildRolloutFixture(1);
@@ -413,7 +411,7 @@ export const runSimulationStory = (
       wsA.agent,
       "manual_publish",
       {
-        projectKey: PROJECT.key,
+        projectKey: wsA.projectKey,
         title: rolloutV1.docTitle,
         sections: [sectionToJson(rolloutV1.section)],
       },
@@ -613,7 +611,7 @@ export const runSimulationStory = (
       wsA.agent,
       "manual_publish",
       {
-        projectKey: PROJECT.key,
+        projectKey: wsA.projectKey,
         title: playerV1.docTitle,
         sections: [sectionToJson(playerV1.section)],
       },
@@ -851,19 +849,21 @@ export const runSimulationStory = (
     yield* pairDeviceViaUi({
       device: tabletB,
       origin: wsB.pinnedOrigin,
-      code: wsB.initialPairingCode,
+      code: wsB.setup.pairingCode.code,
       deviceName: "Nomad B",
     });
 
     yield* tabletB.tap("Refresh");
     yield* tabletB.tap(/^Plans/u);
-    yield* tabletB.waitForText("No published plans yet");
+    yield* tabletB.waitForText("Welcome to Manual");
 
     const wsBSessions = yield* callMcp(wsB.agent, "manual_list", {}, SessionsList);
 
     yield* assertStory(
-      wsBSessions.data.sessions.length === 0,
-      `Expected Workspace B to see 0 sessions, got ${wsBSessions.data.sessions.length}`,
+      wsBSessions.data.sessions.length === 1 &&
+        wsBSessions.data.sessions[0]?.sessionId === wsB.setup.sampleDocument?.sessionId &&
+        !Str.includes("RELEASE PLAN")(tabletB.text()),
+      "Expected Workspace B to see no session but its own sample's",
     );
 
     recorder.record({
@@ -873,8 +873,8 @@ export const runSimulationStory = (
       summary:
         "Provisioned an isolated Workspace B with its own tablet and MCP agent; neither saw Workspace A's plans or sessions.",
       assertions: [
-        'Workspace B tablet shows "No published plans yet"',
-        "Workspace B MCP agent sees 0 sessions",
+        "Workspace B tablet shows its own sample document",
+        "Workspace B MCP agent sees no session but its own sample's",
       ],
     });
 
@@ -975,6 +975,7 @@ export const runSimulationStory = (
     // ---- Scene 13: Long plan (12 sections, 3 far-apart marks, drop before Send #3, coherent v2) ----
     yield* runLongPlanScenario({
       stackUrl,
+      projectKey: wsA.projectKey,
       device: tablet1,
       deviceToken: auth1.token,
       network: netA,

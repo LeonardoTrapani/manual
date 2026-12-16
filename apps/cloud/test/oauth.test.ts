@@ -14,6 +14,7 @@ import { newId, newToken, sha256 } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
+import { SetupEnvironment } from "manual/src/onboarding/mcp.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
@@ -44,6 +45,8 @@ const memorySqlPort = (raw: DatabaseSync): SqlPort => ({
     raw.exec(sql);
   },
   tx: <T>(fn: () => T) => {
+    if (raw.isTransaction) return fn();
+
     raw.exec("BEGIN");
 
     try {
@@ -385,6 +388,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Layer.succeed(ThreadWaker, NoHost),
       Layer.succeed(ThreadBinder, NoHost),
       FileLinkRouter.localLayer,
+      SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
       WebhookEvents.disabledLayer,
       Layer.succeed(Blobs, {
         stage: () => Effect.die("unused"),

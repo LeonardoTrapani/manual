@@ -35,7 +35,7 @@ operator     ──HTTPS──▶    /v1/admin
 | Recovery key    | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Shown once on create/recover    |
 | OAuth access    | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`              |
 | OAuth refresh   | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`              |
-| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | the operator (or workspace)     |
+| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | `manual_setup`, or the operator |
 | Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                         |
 | Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`     |
 | Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its workspace: the queue, no notes   | `pnpm operator connector-token` |
@@ -158,7 +158,8 @@ pnpm operator revoke-invite <invite-id>      # revokes an unused invite
 
 Send the invite code through a trusted channel. The person adds `https://<origin>/mcp` to their MCP
 client, creates their workspace at `/create` with the invite and a passkey, saves their recovery key, and
-approves the client. Their workspace starts with one default project `"Notes"`.
+approves the client. Their workspace starts with one default project `"Notes"` and a sample document, and
+`manual_setup` guides them from there ([SETUP.md](SETUP.md#hosted-manual-private-alpha)).
 
 Static operator provisioning also still works (existing `mnl_agt_` tokens continue to work alongside OAuth):
 

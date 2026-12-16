@@ -12,6 +12,7 @@ import { jsonText } from "../../src/core/json.ts";
 import { Repository } from "../../src/core/store.ts";
 import { FileLinkRouter } from "../../src/files/links.ts";
 import { WebhookEvents, type WebhookEventsOptions } from "../../src/mcp/events.ts";
+import { SetupEnvironment } from "../../src/onboarding/mcp.ts";
 import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
 import { durableObjectStorage, pngOfSize } from "./memory.ts";
@@ -22,8 +23,9 @@ import { memoryAlarm, memoryBucket } from "./r2.ts";
 
 export const ORIGIN = "https://manual.example";
 
-const config: ServiceConfig = {
+const config: ServiceConfig & { readonly pluginUrl: Option.Option<string> } = {
   publicBaseUrl: Option.some(ORIGIN),
+  pluginUrl: Option.none(),
   projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
 };
 
@@ -41,12 +43,19 @@ const BlankRasterizer = Layer.succeed(Rasterizer, {
     }),
 });
 
-/** The bindings of one Durable Object: its SQLite and alarm, and the bucket it shares. */
-export const workerHost = (events?: Omit<WebhookEventsOptions, "alarm">) => ({
+/**
+ * The bindings of one Durable Object: its SQLite and alarm, and the bucket it shares. `settings`
+ * replaces parts of its configuration; another host over the same `storage` is a later start of it.
+ */
+export const workerHost = (
+  events?: Omit<WebhookEventsOptions, "alarm">,
+  settings: Partial<typeof config> = {},
+) => ({
   storage: durableObjectStorage(),
   bucket: memoryBucket(),
   alarm: memoryAlarm(),
   events,
+  config: { ...config, ...settings },
 });
 
 type WorkerHost = ReturnType<typeof workerHost>;
@@ -54,11 +63,12 @@ type WorkerHost = ReturnType<typeof workerHost>;
 /** The service as a Worker composes it: storage binding and configuration in, no T3 anywhere. */
 const workerLayer = (host: WorkerHost) => {
   const platform = Layer.mergeAll(
-    Layer.succeed(ManualConfig, config),
+    Layer.succeed(ManualConfig, host.config),
     Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 30_000 }),
     Layer.succeed(ThreadWaker, NoHost),
     Layer.succeed(ThreadBinder, NoHost),
     FileLinkRouter.localLayer,
+    SetupEnvironment.localLayer(host.config),
   );
 
   const blobs = R2Blobs.blobsLayer({ prefix: "spaces/TEST/blobs/", alarm: host.alarm }).pipe(

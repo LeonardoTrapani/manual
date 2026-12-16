@@ -82,6 +82,7 @@ describe("images in R2", () => {
     return inWorker(
       Effect.gen(function* () {
         const { device } = yield* credentials;
+        const before = yield* counts("prompts", "sessions");
 
         host.bucket.failNext("put", 3);
         const down = yield* upload(device, "outage-0001", pngOfSize(64));
@@ -89,9 +90,9 @@ describe("images in R2", () => {
         const downFailure = yield* failureOf(down);
 
         assert.deepEqual(downFailure, [503, "blob_store_unavailable"]);
-        const empty = yield* counts("prompts", "sessions");
+        const after = yield* counts("prompts", "sessions");
 
-        assert.deepEqual(empty, [0, 0]);
+        assert.deepEqual(after, before);
 
         const sent = yield* upload(device, "outage-0001", pngOfSize(64));
         const first = yield* bodyOf(sent, Sent);

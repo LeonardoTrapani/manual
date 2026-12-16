@@ -40,12 +40,13 @@ import { FileLinkRouter } from "manual/src/files/links.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
+import { SetupEnvironment } from "manual/src/onboarding/mcp.ts";
 import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
 import type { RenderJob } from "../renderer/contract.ts";
 import { defaultSpaceSettings, type SpaceSettings } from "../settings.ts";
-import { routedToken, type SpaceId } from "../spaceId.ts";
+import { routedPairingCode, routedToken, type SpaceId } from "../spaceId.ts";
 import {
   SpaceMissing,
   type BeginRecoveryInput,
@@ -89,6 +90,8 @@ export interface SpacePorts {
   readonly render: (job: RenderJob) => Promise<Uint8Array>;
   readonly eventOrigins?: ReadonlySet<string>;
   readonly webhookFetch?: WebhookFetch;
+  readonly pluginUrl?: Option.Option<string>;
+  readonly publicOrigin?: Option.Option<string>;
 }
 
 /** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
@@ -130,6 +133,13 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     Layer.succeed(ThreadWaker, NoHost),
     Layer.succeed(ThreadBinder, NoHost),
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
+    SetupEnvironment.layer({
+      workspaceName: Option.some(settings.label),
+      pluginUrl: ports.pluginUrl ?? Option.none(),
+      tabletOrigin: (requestOrigin) =>
+        Option.orElse(ports.publicOrigin ?? Option.none(), () => Option.some(requestOrigin)),
+      formatPairingCode: (code) => routedPairingCode(code, id),
+    }),
     remoteRasterizerLayer(ports.render),
     blobs,
     events,

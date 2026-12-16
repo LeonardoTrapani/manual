@@ -8,7 +8,7 @@ export default defineConfig({
   },
   fmt: {
     // The published agent skill is installed byte for byte (`manual install-skill`, test/cli.test.ts).
-    ignorePatterns: [...lint.ignorePatterns, "skills/manual/SKILL.md"],
+    ignorePatterns: [...lint.ignorePatterns, "**/skills/manual/SKILL.md"],
   },
   lint,
   run: {

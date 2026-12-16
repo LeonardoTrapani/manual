@@ -20,6 +20,7 @@
     "integrity": "node tools/lint-ratchet/run.ts integrity",
     "knip": "knip",
     "ready": "vp run --no-cache check && vp run -r typecheck && vp run -r --no-cache test && vp run knip",
+    "agent-plugin:sync": "cp skills/manual/SKILL.md agent-plugin/skills/manual/SKILL.md",
     "plugin:check": "pnpm --dir plugin check",
     "docker:build": "docker build --tag manual:smoke .",
     "docker:smoke": "node --test test/docker.smoke.ts",

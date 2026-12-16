@@ -2,13 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { NodeHttpServer, NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type {
-  OAuthClientInformationMixed,
-  OAuthClientMetadata,
-  OAuthTokens,
-} from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   Config,
   Context,
@@ -18,10 +12,7 @@ import {
   Layer,
   Match,
   Option,
-  pipe,
-  Predicate,
   Queue,
-  Ref,
   Schema,
   Scope,
   Stream,
@@ -29,17 +20,14 @@ import {
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import {
-  Cookies,
   FetchHttpClient,
   HttpClient,
   HttpClientRequest,
   HttpServer,
   HttpServerRequest,
   HttpServerResponse,
-  type HttpMethod,
 } from "effect/http";
 import { ChildProcess } from "effect/process";
-import * as Rec from "effect/Record";
 import * as Str from "effect/String";
 import { randomBase64Url, sha256Base64Url } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
@@ -57,9 +45,24 @@ import {
   sendNote,
 } from "./fixtures/clients.ts";
 import {
-  createSoftwareAuthenticator,
-  type SoftwareAuthenticator,
-} from "./fixtures/softwareAuthenticator.ts";
+  approveConsentInBrowser,
+  type BrowserJar,
+  createWorkspaceInBrowser,
+  decodeAnswer,
+  extractInput,
+  extractRecoveryKey,
+  extractWorkspaceId,
+  issueInvite,
+  LoginOptionsPayload,
+  openBrowserJar,
+  sdkProvider,
+  manualHttp,
+  postForm,
+  postJson,
+  RegisterOptionsPayload,
+  signInInBrowser,
+} from "./fixtures/browser.ts";
+import { createSoftwareAuthenticator } from "./fixtures/softwareAuthenticator.ts";
 import { OPERATOR_TOKEN, runningStack, stateDirectory } from "./fixtures/stack.ts";
 
 const manualPlatform = Layer.merge(
@@ -73,65 +76,12 @@ const runManual = <A, E>(
   program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient | NodeServices.NodeServices>,
 ) => program.pipe(Effect.scoped, Effect.provide(manualPlatform), Effect.runPromise);
 
-interface SdkProviderBox {
-  clientInfo: Option.Option<OAuthClientInformationMixed>;
-  tokens: Option.Option<OAuthTokens>;
-  verifier: string;
-  authUrl: Option.Option<URL>;
-}
-
-const makeSdkProvider = (redirectUri: string, expectedState: string) => {
-  const box: SdkProviderBox = {
-    clientInfo: Option.none(),
-    tokens: Option.none(),
-    verifier: "",
-    authUrl: Option.none(),
-  };
-
-  const provider: OAuthClientProvider = {
-    get redirectUrl() {
-      return redirectUri;
-    },
-    get clientMetadata(): OAuthClientMetadata {
-      return {
-        client_name: "Official SDK MCP Client",
-        redirect_uris: [redirectUri],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-      };
-    },
-    state: () => expectedState,
-    clientInformation: () => Option.getOrUndefined(box.clientInfo),
-    saveClientInformation: (info) => {
-      box.clientInfo = Option.some(info);
-    },
-    tokens: () => Option.getOrUndefined(box.tokens),
-    saveTokens: (tokens) => {
-      box.tokens = Option.some(tokens);
-    },
-    redirectToAuthorization: (authUrl) => {
-      box.authUrl = Option.some(authUrl);
-    },
-    saveCodeVerifier: (v) => {
-      box.verifier = v;
-    },
-    codeVerifier: () => box.verifier,
-  };
-
-  return { provider, box };
-};
-
 /**
  * Full OAuth 2.1 + Passkey + Recovery + Invite suite on real workerd through the existing
  * Alchemy stack fixtures.
  */
 
 const OPERATOR_SCRIPT = `${import.meta.dirname}/../scripts/operator.ts`;
-
-const InviteCreated = Schema.Struct({
-  invite: Schema.Struct({ id: Schema.String, code: Schema.String, expiresAt: Schema.String }),
-});
 
 const ListResult = Schema.Struct({
   host: Schema.String,
@@ -150,15 +100,6 @@ const TokenPayload = Schema.Struct({
 
 const OAuthErrorPayload = Schema.Struct({ error: Schema.String });
 
-const RegisterOptionsPayload = Schema.Struct({
-  challengeId: Schema.String,
-  options: Schema.Struct({
-    challenge: Schema.String,
-    rp: Schema.Struct({ id: Schema.optionalKey(Schema.String) }),
-    user: Schema.Struct({ id: Schema.String }),
-  }),
-});
-
 const RecoverOptionsPayload = Schema.Struct({
   challengeId: Schema.String,
   existingPasskeys: Schema.Finite,
@@ -169,148 +110,6 @@ const RecoverOptionsPayload = Schema.Struct({
     user: Schema.Struct({ id: Schema.String }),
   }),
 });
-
-const LoginOptionsPayload = Schema.Struct({
-  challengeId: Schema.String,
-  options: Schema.Struct({
-    challenge: Schema.String,
-    rpId: Schema.optionalKey(Schema.String),
-  }),
-});
-
-interface HttpAnswer {
-  readonly status: number;
-  readonly headers: Headers;
-  readonly text: string;
-}
-
-const decodeAnswer = <S extends Schema.Top & Schema.Decoder<unknown>>(
-  answer: HttpAnswer,
-  schema: S,
-) => Schema.decodeEffect(Schema.fromJsonString(schema))(answer.text);
-
-/** Executes one HTTP request with redirect: "manual" so 302 redirects and Set-Cookie headers stay visible. */
-const manualHttp = (
-  url: string,
-  options: {
-    readonly method?: HttpMethod.HttpMethod;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly body?: string;
-  } = {},
-) =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
-    let req = HttpClientRequest.make(options.method ?? "GET")(url);
-
-    if (options.headers !== undefined) req = HttpClientRequest.setHeaders(req, options.headers);
-
-    if (options.body !== undefined) req = HttpClientRequest.bodyText(req, options.body);
-
-    const res = yield* client.execute(req);
-    const text = yield* res.text;
-    const headers = new Headers();
-
-    for (const [k, v] of Rec.toEntries(res.headers)) {
-      if (Predicate.isString(v)) headers.set(k, v);
-    }
-
-    // Preserve multiple Set-Cookie values from Effect's Cookies object.
-    const rawCookies = Cookies.toSetCookieHeaders(res.cookies);
-
-    headers.delete("set-cookie");
-    Arr.forEach(rawCookies, (line) => {
-      headers.append("set-cookie", line);
-    });
-
-    return { status: res.status, headers, text } satisfies HttpAnswer;
-  });
-
-/** Tiny Effect-backed cookie jar mimicking a real browser on loopback. */
-const makeBrowserJar = Effect.gen(function* () {
-  const store = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
-
-  const capture = (headers: Headers) =>
-    Ref.update(store, (current) => {
-      const next = new Map(current);
-
-      for (const line of headers.getSetCookie()) {
-        const [pair = ""] = Str.split(";")(line);
-        const idx = Str.indexOf("=")(pair);
-
-        if (Option.isNone(idx) || idx.value <= 0) continue;
-
-        const name = Str.trim(Str.takeLeft(pair, idx.value));
-        const value = Str.trim(Str.slice(idx.value + 1)(pair));
-
-        if (value === "" || /Max-Age=0/iu.test(line)) next.delete(name);
-        else next.set(name, value);
-      }
-
-      return next;
-    });
-
-  const send = (
-    url: string,
-    options: {
-      readonly method?: HttpMethod.HttpMethod;
-      readonly headers?: Readonly<Record<string, string>>;
-      readonly body?: string;
-    } = {},
-  ) =>
-    Effect.gen(function* () {
-      const cookies = yield* Ref.get(store);
-
-      const cookieHeader = Arr.join(
-        Arr.map([...cookies.entries()], ([k, v]) => `${k}=${v}`),
-        "; ",
-      );
-
-      const baseHeaders = options.headers ?? {};
-
-      const headers: Readonly<Record<string, string>> =
-        cookieHeader === "" ? baseHeaders : { ...baseHeaders, Cookie: cookieHeader };
-
-      const answer = yield* manualHttp(url, { ...options, headers });
-
-      yield* capture(answer.headers);
-
-      return answer;
-    });
-
-  return { send };
-});
-
-type BrowserJar = Effect.Success<typeof makeBrowserJar>;
-
-const extractInput = (html: string, name: string): string => {
-  const re = new RegExp(
-    `name="${name}"[^>]*value="([^"]*)"|value="([^"]*)"[^>]*name="${name}"`,
-    "u",
-  );
-
-  const m = re.exec(html);
-  const raw = m?.[1] ?? m?.[2] ?? "";
-
-  return pipe(raw, Str.replaceAll("&amp;", "&"), Str.replaceAll("&quot;", '"'));
-};
-
-const extractRecoveryKey = (html: string): string => {
-  const m = /data-recovery-key="([^"]+)"/u.exec(html);
-
-  return m?.[1] ?? "";
-};
-
-const extractWorkspaceId = (html: string): string => {
-  const m = /id="workspace-id"[^>]*>([^<]+)</u.exec(html);
-
-  return Str.trim(m?.[1] ?? "");
-};
-
-const issueInvite = (url: string, label = "Alpha") =>
-  operator(url, "POST", "/invites", { label }).pipe(
-    Effect.flatMap((answer) => decoded(answer, InviteCreated)),
-    Effect.map(({ invite }) => invite),
-  );
 
 const runOperatorCli = (args: ReadonlyArray<string>, env: Readonly<Record<string, string>>) =>
   Effect.gen(function* () {
@@ -328,32 +127,6 @@ const runOperatorCli = (args: ReadonlyArray<string>, env: Readonly<Record<string
     return { output: Str.trim(output), code };
   }).pipe(Effect.scoped);
 
-const postForm = (jar: BrowserJar, baseUrl: string, path: string, params: URLSearchParams) =>
-  jar.send(`${baseUrl}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: baseUrl },
-    body: params.toString(),
-  });
-
-const postJson = (
-  jar: BrowserJar,
-  baseUrl: string,
-  path: string,
-  csrf: string,
-  payload: Schema.Json,
-) =>
-  Effect.flatMap(jsonText(payload), (body) =>
-    jar.send(`${baseUrl}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CSRF-Token": csrf,
-        Origin: baseUrl,
-      },
-      body,
-    }),
-  );
-
 const postTokenForm = (baseUrl: string, params: URLSearchParams) =>
   manualHttp(`${baseUrl}/token`, {
     method: "POST",
@@ -369,127 +142,6 @@ const pingMcp = (baseUrl: string, token: string) =>
       body,
     }),
   );
-
-/** Creates a workspace through the real `/create` HTML page + passkey endpoints. */
-const createWorkspaceInBrowser = (
-  baseUrl: string,
-  jar: BrowserJar,
-  authenticator: SoftwareAuthenticator,
-  inviteCode: string,
-  label = "My Studio",
-  returnTo: Option.Option<string> = Option.none(),
-) =>
-  Effect.gen(function* () {
-    const createPath = Option.match(returnTo, {
-      onNone: () => "/create",
-      onSome: (target) => `/create?returnTo=${encodeURIComponent(target)}`,
-    });
-
-    const page = yield* jar.send(`${baseUrl}${createPath}`);
-
-    assert.equal(page.status, 200);
-    const csrf = extractInput(page.text, "csrf");
-
-    assert.ok(csrf.length >= 32, "CSRF token rendered on /create");
-
-    const optRes = yield* postJson(jar, baseUrl, "/auth/passkey/register/options", csrf, {
-      invite: inviteCode,
-      label,
-    });
-
-    assert.equal(optRes.status, 200);
-    const optJson = yield* decodeAnswer(optRes, RegisterOptionsPayload);
-    const credentialJson = yield* authenticator.create(optJson.options, { origin: baseUrl });
-
-    const completeForm = new URLSearchParams({
-      csrf,
-      invite: inviteCode,
-      label,
-      challengeId: optJson.challengeId,
-      credential: credentialJson,
-      returnTo: Option.getOrElse(returnTo, () => "/"),
-    });
-
-    const completeRes = yield* postForm(jar, baseUrl, "/create/complete", completeForm);
-
-    assert.equal(completeRes.status, 200);
-    const recoveryKey = extractRecoveryKey(completeRes.text);
-    const spaceId = extractWorkspaceId(completeRes.text);
-
-    assert.ok(Str.startsWith("mnl_rec_")(recoveryKey), "recovery key shown once on completion");
-    assert.match(spaceId, /^[0-9A-HJKMNP-TV-Z]{6}$/u);
-
-    return { spaceId, recoveryKey, recoveryHtml: completeRes.text, csrf, completeRes };
-  });
-
-/** Signs into an existing workspace through `/signin` + discoverable passkey. */
-const signInInBrowser = (
-  baseUrl: string,
-  jar: BrowserJar,
-  authenticator: SoftwareAuthenticator,
-  returnTo: Option.Option<string> = Option.none(),
-) =>
-  Effect.gen(function* () {
-    const signInPath = Option.match(returnTo, {
-      onNone: () => "/signin",
-      onSome: (target) => `/signin?returnTo=${encodeURIComponent(target)}`,
-    });
-
-    const page = yield* jar.send(`${baseUrl}${signInPath}`);
-
-    assert.equal(page.status, 200);
-    const csrf = extractInput(page.text, "csrf");
-    const optRes = yield* postJson(jar, baseUrl, "/auth/passkey/login/options", csrf, {});
-
-    assert.equal(optRes.status, 200);
-    const optJson = yield* decodeAnswer(optRes, LoginOptionsPayload);
-    const credentialJson = yield* authenticator.get(optJson.options, { origin: baseUrl });
-
-    const form = new URLSearchParams({
-      csrf,
-      challengeId: optJson.challengeId,
-      credential: credentialJson,
-      returnTo: Option.getOrElse(returnTo, () => "/"),
-    });
-
-    return yield* postForm(jar, baseUrl, "/signin/complete", form);
-  });
-
-/** Approves the consent screen at `authorizeUrl` with a signed-in `BrowserJar`. */
-const approveConsentInBrowser = (baseUrl: string, jar: BrowserJar, authorizeUrl: URL) =>
-  Effect.gen(function* () {
-    const res = yield* jar.send(authorizeUrl.toString());
-
-    assert.equal(res.status, 200);
-    assert.match(res.text, /id="consent-title"/u);
-    assert.match(res.text, /id="consent-client-name"/u);
-    assert.match(res.text, /id="consent-redirect-host"/u);
-
-    const form = new URLSearchParams({
-      csrf: extractInput(res.text, "csrf"),
-      response_type: "code",
-      client_id: extractInput(res.text, "client_id"),
-      redirect_uri: extractInput(res.text, "redirect_uri"),
-      code_challenge: extractInput(res.text, "code_challenge"),
-      code_challenge_method: "S256",
-      scope: extractInput(res.text, "scope"),
-      resource: extractInput(res.text, "resource"),
-      decision: "approve",
-    });
-
-    const state = extractInput(res.text, "state");
-
-    if (state !== "") form.set("state", state);
-
-    const approved = yield* postForm(jar, baseUrl, "/authorize", form);
-
-    assert.equal(approved.status, 302);
-    const location = approved.headers.get("location");
-
-    assert.ok(location !== null);
-
-    return new URL(location);
-  });
 
 const makePkce = () => {
   const verifier = randomBase64Url(48);
@@ -548,7 +200,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
       Effect.gen(function* () {
         const { url } = stack;
         const invite = yield* issueInvite(url, "SDK User");
-        const jar = yield* makeBrowserJar;
+        const jar = yield* openBrowserJar;
         const authenticator = createSoftwareAuthenticator();
 
         // 1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate header
@@ -563,7 +215,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         // 2. Official MCP SDK OAuthClientProvider
         const expectedState = randomBase64Url(16);
         const redirectUri = "http://127.0.0.1:43210/callback";
-        const { box, provider } = makeSdkProvider(redirectUri, expectedState);
+        const { box, provider } = sdkProvider(redirectUri, expectedState);
 
         const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
           authProvider: provider,
@@ -674,7 +326,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
       Effect.gen(function* () {
         const { url } = stack;
         const invite = yield* issueInvite(url, "Recovery Owner");
-        const jar = yield* makeBrowserJar;
+        const jar = yield* openBrowserJar;
         const auth1 = createSoftwareAuthenticator();
 
         const created = yield* createWorkspaceInBrowser(
@@ -731,7 +383,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
 
         assert.equal(signoutRes.status, 302);
 
-        const freshJar = yield* makeBrowserJar;
+        const freshJar = yield* openBrowserJar;
         const signedIn = yield* signInInBrowser(url, freshJar, auth1);
 
         assert.equal(signedIn.status, 302);
@@ -743,7 +395,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         assert.equal(extractWorkspaceId(homeAfterSignIn.text), created.spaceId);
 
         // Recovery flow on a second authenticator (auth2)
-        const recJar = yield* makeBrowserJar;
+        const recJar = yield* openBrowserJar;
         const recPage = yield* recJar.send(`${url}/recover`);
         const recCsrf = extractInput(recPage.text, "csrf");
 
@@ -799,8 +451,8 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         assert.equal(reuseOldKey.status, 401);
 
         // BOTH old passkey (auth1) and new passkey (auth2) still sign in
-        const jarOld = yield* makeBrowserJar;
-        const jarNew = yield* makeBrowserJar;
+        const jarOld = yield* openBrowserJar;
+        const jarNew = yield* openBrowserJar;
         const signInOld = yield* signInInBrowser(url, jarOld, auth1);
         const signInNew = yield* signInInBrowser(url, jarNew, auth2);
 
@@ -837,7 +489,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
       Effect.gen(function* () {
         const { url } = stack;
         const invite = yield* issueInvite(url, "Security Suite");
-        const jar = yield* makeBrowserJar;
+        const jar = yield* openBrowserJar;
         const authenticator = createSoftwareAuthenticator();
 
         const created = yield* createWorkspaceInBrowser(
@@ -1035,7 +687,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         assert.equal((yield* pingMcp(url, tokRev.access_token)).status, 401);
 
         // --- Wrong WebAuthn origin, wrong/replayed challenge, missing UV, CSRF ---
-        const badJar = yield* makeBrowserJar;
+        const badJar = yield* openBrowserJar;
         const signInPage = yield* badJar.send(`${url}/signin`);
         const signInCsrf = extractInput(signInPage.text, "csrf");
 
@@ -1153,7 +805,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
         assert.match(listedInvites.output, /CLI User/u);
 
         // No invite / fake invite -> refused
-        const jarA = yield* makeBrowserJar;
+        const jarA = yield* openBrowserJar;
         const createPage = yield* jarA.send(`${url}/create`);
         const csrfA = extractInput(createPage.text, "csrf");
 
@@ -1216,7 +868,7 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
 
         // Create Workspace B with a second invite
         const inviteB = yield* issueInvite(url, "Workspace B");
-        const jarB = yield* makeBrowserJar;
+        const jarB = yield* openBrowserJar;
         const authB = createSoftwareAuthenticator();
 
         const spaceB = yield* createWorkspaceInBrowser(
@@ -1518,7 +1170,7 @@ describe("OAuth grants and MCP webhook events on workerd", () => {
         });
 
         const invite = yield* issueInvite(url, "Events Owner");
-        const jar = yield* makeBrowserJar;
+        const jar = yield* openBrowserJar;
         const authenticator = createSoftwareAuthenticator();
 
         const created = yield* createWorkspaceInBrowser(

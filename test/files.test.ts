@@ -984,23 +984,8 @@ describe("Local Manual export, backup, restore and link security", () => {
         assert.ok(!Str.includes(src.agentToken)(rawBackupText));
         assert.ok(!Str.includes(src.deviceToken)(rawBackupText));
 
-        // Seed an untouched sample document in `dst` to verify untouched sample still allows restore!
-        dst.app.db.tx(() => {
-          dst.app.db.run(
-            "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_sample', 'locus', 'Sample', 'sample', 1, 1)",
-          );
-          dst.app.db.run(
-            "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES ('doc_sample', 'ses_sample', 'Welcome', 1, 1, 1)",
-          );
-          dst.app.db.run(
-            "INSERT INTO revisions (document_id, revision, source_json, created_at) VALUES ('doc_sample', 1, ?, 1)",
-            canonicalJson({
-              title: "Welcome",
-              sections: [{ id: "intro", title: "Intro", body: "Hello" }],
-            }),
-          );
-        });
-
+        // The sample every new workspace starts with does not block a restore.
+        assert.equal(dst.app.store.listDocuments()[0]?.title, "Welcome to Manual");
         assert.equal(isWorkspaceEmpty(dst.app.db), true, "untouched sample does not block restore");
 
         const restoreMeta = yield* Effect.promise(() => tool(dst, "manual_restore", {}));
@@ -1403,7 +1388,9 @@ describe("Local Manual export, backup, restore and link security", () => {
               assert.equal(leakedGrant, undefined);
 
               const eventCount = targetDb.get<{ count: number }>(
-                "SELECT COUNT(*) AS count FROM events",
+                `SELECT COUNT(*) AS count FROM events
+                  WHERE id = 'evt_do_not_export' OR document_id IN (SELECT id FROM documents)
+                     OR session_id IN (SELECT id FROM sessions)`,
               )?.count;
 
               const subCount = targetDb.get<{ count: number }>(

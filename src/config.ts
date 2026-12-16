@@ -29,11 +29,19 @@ const T3Host = Schema.Struct({
 
 const NoHost = Schema.Struct({ kind: Schema.Literal("none") });
 
+/** Where `manual_setup` sends people for Manual.snplg. */
+const PluginUrl = Schema.String.check(
+  Schema.makeFilter((raw: string) => URL.parse(raw)?.protocol === "https:", {
+    message: "pluginUrl must be an https:// URL",
+  }),
+);
+
 const ConfigFile = Schema.Struct({
   port: Schema.optional(Schema.Number),
   host: Schema.optional(Schema.String),
   dataDir: Schema.optional(Schema.String),
   publicBaseUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  pluginUrl: PluginUrl.pipe(Schema.NullOr, Schema.optional),
   projects: Schema.optional(Schema.Array(ProjectEntry)),
   agentHost: Schema.optional(Schema.Union([T3Host, NoHost])),
   dispatch: Schema.optional(
@@ -70,6 +78,7 @@ export interface AppConfig extends ServiceConfig {
   readonly port: number;
   readonly host: string;
   readonly dataDir: string;
+  readonly pluginUrl: Option.Option<string>;
   readonly agentHost: AgentHostConfig;
   /** 0 disables the background dispatch loop (tests drive it explicitly). */
   readonly dispatchIntervalMs: number;
@@ -194,6 +203,7 @@ export const resolveConfig = (raw: unknown, baseDir = process.cwd()): AppConfig 
     port,
     host,
     dataDir,
+    pluginUrl: Option.fromNullishOr(file.pluginUrl),
     publicBaseUrl: Option.map(Option.fromNullOr(publicBaseUrl), Str.replace(/\/$/u, "")),
     projects: Arr.map(file.projects ?? [], (project) => ({
       key: project.key,
