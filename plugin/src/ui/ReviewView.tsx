@@ -11,6 +11,7 @@ import type {
 import { EINK, sharedStyles } from "./theme";
 
 export interface ReviewActions {
+  onSendReview: () => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onConfirmReview: () => void;
   onCancelReview: () => void;
@@ -193,9 +194,7 @@ const results: Record<ReviewOutcome, ResultCopy> = {
     next: "outbox",
   },
   file_changed: {
-    title: "The file changed",
-    detail:
-      "Nothing was sent. Open a fresh copy or use Send page. Your ink stays in the original PDF.",
+    title: "Review stopped",
     next: "plans",
   },
   not_a_plan: {
@@ -228,6 +227,7 @@ const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Ope
 interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
   notice: ReviewNotice;
   hasQueuedReview: boolean;
+  retry?: () => void;
   openCopy?: () => void;
 }
 
@@ -235,6 +235,7 @@ function Result({
   notice,
   hasQueuedReview,
   onFinishReview,
+  retry,
   openCopy,
 }: ResultProps): React.JSX.Element {
   const { title, detail, pages, next } = results[notice.outcome];
@@ -250,9 +251,11 @@ function Result({
         <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
       ) : null}
       <View style={sharedStyles.row}>
-        {openCopy ? (
-          <Pressable style={sharedStyles.primaryBtn} onPress={openCopy}>
-            <Text style={sharedStyles.primaryBtnText}>Open fresh copy</Text>
+        {retry || openCopy ? (
+          <Pressable style={sharedStyles.primaryBtn} onPress={retry ?? openCopy}>
+            <Text style={sharedStyles.primaryBtnText}>
+              {retry ? "Send review again" : "Open fresh copy"}
+            </Text>
           </Pressable>
         ) : next && (next !== "outbox" || hasQueuedReview) ? (
           <Pressable style={sharedStyles.primaryBtn} onPress={() => onFinishReview(next)}>
@@ -270,6 +273,7 @@ function Result({
 export function ReviewView({
   snap,
   onOpenPlan,
+  onSendReview,
   onConfirmReview,
   onCancelReview,
   onFinishReview,
@@ -290,8 +294,12 @@ export function ReviewView({
       />
     );
   } else if (reviewNotice) {
+    // A changed page or annotation still has a verified plan. Only a mismatched
+    // download loses its identity while retaining a known local path.
+    const changed = reviewNotice.outcome === "file_changed";
+
     const original =
-      reviewNotice.outcome === "file_changed"
+      changed && !reviewFile
         ? snap.localPlans.find((plan) => plan.path === snap.activePage?.filePath)
         : undefined;
 
@@ -300,6 +308,7 @@ export function ReviewView({
         notice={reviewNotice}
         hasQueuedReview={snap.reviewOutbox.length > 0}
         onFinishReview={onFinishReview}
+        retry={changed && reviewFile ? onSendReview : undefined}
         openCopy={
           original
             ? () => {
@@ -307,7 +316,6 @@ export function ReviewView({
                 onOpenPlan({
                   documentId: original.documentId,
                   revision: original.revision,
-                  forceFreshCopy: true,
                 });
               }
             : undefined

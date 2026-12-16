@@ -311,6 +311,7 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     host.currentFilePath = opened.path;
     const changedRes = await controller.sendReview();
     assert.equal(changedRes.outcome, "file_changed");
+    assert.equal(controller.getSnapshot().reviewFile, null);
     assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
 
     // Row 3: unknown hash, server says 404 -> not_a_plan
@@ -414,6 +415,8 @@ describe("whole-plan PDF review: capture, confirmation, changes, switches, and d
     host.docElementsByPage[4] = [makeVisibleStroke("p4-new", 1, 250)];
     const staleConfirm = await controller.confirmReview();
     assert.equal(staleConfirm.outcome, "file_changed");
+    assert.equal(controller.getSnapshot().reviewFile?.path, opened.path);
+    assert.match(staleConfirm.message, /annotated pages changed/);
     assert.equal(controller.getSnapshot().reviewPrompt, null);
     assert.equal(server.submittedReviews.length, 0);
 

@@ -34,7 +34,6 @@ function recentNoteLabel(snap: ControllerSnapshot, note: RecentNoteEntry): strin
 
 interface SheetViewProps extends ReviewActions {
   snap: ControllerSnapshot;
-  onSendReview: () => void;
   onSendPage: () => void;
   onSelectProject: (projectKey: string) => void;
   onContinueBinding: () => void;
@@ -198,6 +197,7 @@ export function SheetView({
       <ReviewView
         snap={snap}
         onOpenPlan={onOpenPlan}
+        onSendReview={onSendReview}
         onConfirmReview={onConfirmReview}
         onCancelReview={onCancelReview}
         onFinishReview={onFinishReview}
