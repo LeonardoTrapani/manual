@@ -301,6 +301,15 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   page missing. A submitted review never expires.
 - A review belongs to the device that began it: any other device gets `404`, a
   revoked one `401`.
+- Resolving a review on the agent side (`manual_update` `resolves`): pass either
+  the review id (`rvw_…`) or any of its annotation ids. If any annotation id in
+  `resolves` belongs to a review, the same rules apply as for the review id: all
+  pages of that review must have been read (otherwise `422 review_unread`), the
+  update must target the review's own document (otherwise `422 invalid_resolves`),
+  an already-resolved review cannot be resolved again by a different revision
+  (`409 review_already_resolved`; an identical `manual_update` retry is idempotent),
+  and resolving any of its annotations resolves the whole review. Plain non-review
+  annotations keep their individual resolution behaviour.
 
 ## 8. Errors
 

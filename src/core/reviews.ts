@@ -717,19 +717,33 @@ export const reviewTables = <PromptView>(
     return Arr.map(prompts, (prompt) => prompt.id);
   };
 
-  /** `resolves` with every review id replaced by the annotations of that review. */
+  const reviewIdOf = (id: string): Option.Option<string> =>
+    isReviewId(id)
+      ? Option.some(id)
+      : Option.fromNullishOr(
+          db.get<{ readonly review_id: string | SqlNull }>(
+            "SELECT review_id FROM prompts WHERE id = ?",
+            id,
+          )?.review_id,
+        );
+
+  /**
+   * `resolves` with every review id — and every annotation id belonging to a review — replaced by
+   * all annotations of that review, enforcing the same review rules for both.
+   */
   const expandResolves = (
     sessionId: string,
     documentId: Option.Option<string>,
     ids: ReadonlyArray<string>,
   ) =>
-    Arr.some(ids, isReviewId)
-      ? Arr.dedupe(
-          Arr.flatMap(ids, (id) =>
-            isReviewId(id) ? annotationsOf(sessionId, documentId, id) : [id],
-          ),
-        )
-      : ids;
+    Arr.dedupe(
+      Arr.flatMap(ids, (id) =>
+        Option.match(reviewIdOf(id), {
+          onNone: () => [id],
+          onSome: (reviewId) => annotationsOf(sessionId, documentId, reviewId),
+        }),
+      ),
+    );
 
   /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
   const expandResolvesForReplay = (
@@ -737,17 +751,17 @@ export const reviewTables = <PromptView>(
     documentId: string,
     ids: ReadonlyArray<string>,
   ): Option.Option<ReadonlyArray<string>> => {
-    if (!Arr.some(ids, isReviewId)) return Option.some(ids);
-
     const expanded: Array<string> = [];
 
     for (const id of ids) {
-      if (!isReviewId(id)) {
+      const reviewId = reviewIdOf(id);
+
+      if (Option.isNone(reviewId)) {
         expanded.push(id);
         continue;
       }
 
-      const review = reviewRow(id);
+      const review = reviewRow(reviewId.value);
 
       if (
         review === undefined ||
@@ -758,7 +772,7 @@ export const reviewTables = <PromptView>(
       }
 
       const prompts = Arr.filter(
-        promptsOf(id),
+        promptsOf(reviewId.value),
         (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId,
       );
 
