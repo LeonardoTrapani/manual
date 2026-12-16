@@ -6,13 +6,13 @@ import type {
   SupernoteHostBridge,
 } from "./types";
 import { generateClientId, normalizeDevicePath } from "./crypto";
-import { inspectDocPageInk, isThreeByFourPage } from "./docInk";
+import { buildReviewInkJson, inspectDocPageInk, isThreeByFourPage } from "./docInk";
 import { getErrorMessage } from "./errors";
+import type { SentPages } from "./reviewFile";
 
 export interface ScannedReviewPage {
   page: number;
   strokes: DrawableStrokePayload[];
-  inkJson: string;
   fingerprint: string;
   pageWidth: number;
   pageHeight: number;
@@ -123,7 +123,7 @@ export async function scanReviewPages(params: {
   filePath: string;
   initialPage: number;
   pageCount: number;
-  sentFingerprints: Record<string, string>;
+  sentFingerprints: SentPages;
   queuedFingerprints: Map<number, string>;
   onProgress?: (done: number, total: number) => void;
 }): Promise<ReviewScanResult> {
@@ -170,7 +170,14 @@ export async function scanReviewPages(params: {
     }
 
     const pageSize = await queryPageSizeOrNull(params.host, expectedFilePath, page);
-    const inspection = await inspectDocPageInk(params.host, expectedFilePath, page, pageSize);
+
+    const inspection = await inspectDocPageInk(
+      params.host,
+      expectedFilePath,
+      page,
+      pageSize,
+      elemCount,
+    );
 
     if (inspection.status === "empty") {
       if (markedPages.has(page)) {
@@ -194,25 +201,33 @@ export async function scanReviewPages(params: {
       continue;
     }
 
-    const pageKey = String(page);
+    // A queued review is newer than anything sent: ink changed back to what was sent before it must
+    // go out again, or the agent would keep the queued version.
+    const queued = params.queuedFingerprints.get(page);
 
-    if (params.queuedFingerprints.get(page) === inspection.fingerprint) {
+    if (queued === inspection.fingerprint) {
       alreadyQueuedPages.push(page);
       continue;
     }
 
-    if (params.sentFingerprints[pageKey] === inspection.fingerprint) {
+    const sent = params.sentFingerprints[String(page)]?.fingerprint;
+
+    if (queued === undefined && sent === inspection.fingerprint) {
       alreadySentPages.push(page);
+      continue;
+    }
+
+    // A visible page always has a size: without one the inspection is "unreadable".
+    if (!pageSize) {
       continue;
     }
 
     readyPages.push({
       page,
       strokes: inspection.strokes,
-      inkJson: inspection.inkJson,
       fingerprint: inspection.fingerprint,
-      pageWidth: pageSize ? pageSize.width : 1404,
-      pageHeight: pageSize ? pageSize.height : 1872,
+      pageWidth: pageSize.width,
+      pageHeight: pageSize.height,
     });
   }
 
@@ -325,6 +340,9 @@ export async function captureReviewPagesToOutbox(params: {
           };
         }
 
+        // Listed before it is written, so a failed write leaves nothing behind.
+        createdRelPaths.push(imageRelPath);
+
         const composited = await params.storage.compositeDocInkPng(
           baseAbs,
           entry.strokes,
@@ -333,8 +351,6 @@ export async function captureReviewPagesToOutbox(params: {
           params.privateRoot,
           imageRelPath,
         );
-
-        createdRelPaths.push(imageRelPath);
 
         if (!isThreeByFourPage(composited.width, composited.height)) {
           await cleanupReviewFiles(params.storage, params.privateRoot, createdRelPaths);
@@ -353,8 +369,17 @@ export async function captureReviewPagesToOutbox(params: {
         await params.storage.deletePrivateFile(params.privateRoot, baseRel).catch(() => {});
       }
 
-      await params.storage.writePrivateText(params.privateRoot, inkRelPath, entry.inkJson);
       createdRelPaths.push(inkRelPath);
+
+      await params.storage.writePrivateText(
+        params.privateRoot,
+        inkRelPath,
+        buildReviewInkJson(
+          entry.strokes,
+          { width: entry.pageWidth, height: entry.pageHeight },
+          { width: compositedWidth, height: compositedHeight },
+        ),
+      );
 
       // Verify after EVERY page that the open file and page did not change during capture.
       if (!(await isOpenFileAndPageUnchanged(params.host, expectedFilePath, params.initialPage))) {

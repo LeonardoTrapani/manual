@@ -65,6 +65,22 @@ async function deleteReviewOutboxFiles(
   }
 }
 
+/**
+ * The server no longer knows this unfinished review: it expired, or the workspace was restored from
+ * a backup, which leaves unfinished reviews out. Beginning again with the same ids is safe.
+ */
+function mustBeginAgain(err: ManualApiError): boolean {
+  return err.status === 404 || err.code === "review_expired";
+}
+
+function forgetServerReview(item: ReviewOutboxItem): void {
+  item.reviewId = null;
+
+  for (const p of item.pages) {
+    p.uploaded = false;
+  }
+}
+
 function syncUploadedFlagsFromServer(item: ReviewOutboxItem, review: Review): void {
   const missingSet = new Set<number>(review.missing);
   const receivedSet = new Set<number>(review.received);
@@ -89,6 +105,14 @@ function buildCreateReviewBody(item: ReviewOutboxItem): CreateReviewRequest {
   }
 
   return body;
+}
+
+interface DeliverReviewParams {
+  auth: AuthState;
+  item: ReviewOutboxItem;
+  privateRoot: string;
+  persist: () => Promise<void>;
+  onProgress?: (progress: ReviewProgress) => void;
 }
 
 export class ReviewOutboxManager {
@@ -194,13 +218,27 @@ export class ReviewOutboxManager {
     return { alreadySubmittedReview: null };
   }
 
-  private async deliverSingleReview(params: {
-    auth: AuthState;
-    item: ReviewOutboxItem;
-    privateRoot: string;
-    persist: () => Promise<void>;
-    onProgress?: (progress: ReviewProgress) => void;
-  }): Promise<{ review: Review; replayed: boolean }> {
+  private async deliverSingleReview(
+    params: DeliverReviewParams,
+  ): Promise<{ review: Review; replayed: boolean }> {
+    const knownReviewId = params.item.reviewId;
+
+    try {
+      return await this.deliverOnce(params);
+    } catch (err) {
+      if (knownReviewId && isErrorValue(err) && isManualApiError(err) && mustBeginAgain(err)) {
+        forgetServerReview(params.item);
+
+        return this.deliverOnce(params);
+      }
+
+      throw err;
+    }
+  }
+
+  private async deliverOnce(
+    params: DeliverReviewParams,
+  ): Promise<{ review: Review; replayed: boolean }> {
     const { auth, item, privateRoot, persist, onProgress } = params;
 
     if (item.reviewId) {
@@ -211,11 +249,7 @@ export class ReviewOutboxManager {
       }
 
       if (existing.state === "expired") {
-        item.reviewId = null;
-
-        for (const p of item.pages) {
-          p.uploaded = false;
-        }
+        forgetServerReview(item);
       } else {
         syncUploadedFlagsFromServer(item, existing);
       }
@@ -310,37 +344,61 @@ export class ReviewOutboxManager {
     review: Review;
     persist: () => Promise<void>;
   }): Promise<void> {
-    const queue = params.state.reviewOutbox ?? [];
-    const liveIdx = queue.findIndex((x) => x.clientId === params.item.clientId);
-
-    if (liveIdx !== -1) {
-      queue.splice(liveIdx, 1);
-      params.state.reviewOutbox = queue;
-    }
-
     const sameAccountNow =
       params.state.auth !== null && isSameOriginAndDevice(params.item, params.state.auth);
 
     if (sameAccountNow) {
       const fpRel =
         params.state.reviewFiles?.[params.item.fileSha256]?.fingerprintsRelPath ??
-        reviewFingerprintsRelPath(params.item.fileSha256);
+        reviewFingerprintsRelPath(params.item, params.item.fileSha256);
 
-      const existingFps = await readReviewFingerprints(this.storage, params.privateRoot, fpRel);
+      const sentPages = await readReviewFingerprints(this.storage, params.privateRoot, fpRel);
 
       for (const p of params.item.pages) {
-        existingFps[String(p.page)] = p.fingerprint;
+        const known = sentPages[String(p.page)];
+
+        // An older review can arrive after a newer one; it must not hide what was sent last.
+        if (!known || known.reviewedAt <= params.item.createdAt) {
+          sentPages[String(p.page)] = {
+            fingerprint: p.fingerprint,
+            reviewedAt: params.item.createdAt,
+          };
+        }
       }
 
-      await writeReviewFingerprints(this.storage, params.privateRoot, fpRel, existingFps);
+      await writeReviewFingerprints(this.storage, params.privateRoot, fpRel, sentPages);
 
       for (const prompt of params.review.prompts) {
         params.state.activePrompts[prompt.id] = prompt;
       }
     }
 
-    await deleteReviewOutboxFiles(this.storage, params.privateRoot, params.item);
-    await params.persist();
+    // The item leaves the queue only once everything before it is stored: a failure up to here keeps
+    // it, and the next flush finds the review already submitted.
+    await this.removeItem(params.state, params.privateRoot, params.item, params.persist);
+  }
+
+  /**
+   * Takes an item out of the persisted queue, then deletes its copies. In this order a kill in
+   * between can only leave unused files, never a dismissed or refused review that is sent later.
+   */
+  private async removeItem(
+    state: PersistedState,
+    privateRoot: string,
+    item: ReviewOutboxItem,
+    persist: () => Promise<void>,
+  ): Promise<void> {
+    const before = state.reviewOutbox ?? [];
+    state.reviewOutbox = before.filter((x) => x.clientId !== item.clientId);
+
+    try {
+      await persist();
+    } catch (err) {
+      state.reviewOutbox = before;
+      throw err;
+    }
+
+    await deleteReviewOutboxFiles(this.storage, privateRoot, item);
   }
 
   private async flushUnlocked(
@@ -460,16 +518,7 @@ export class ReviewOutboxManager {
           continue;
         }
 
-        const liveQueue = state.reviewOutbox ?? [];
-        const liveIdx = liveQueue.findIndex((x) => x.clientId === clientId);
-
-        if (liveIdx !== -1) {
-          liveQueue.splice(liveIdx, 1);
-          state.reviewOutbox = liveQueue;
-        }
-
-        await deleteReviewOutboxFiles(this.storage, privateRoot, item);
-        await persist();
+        await this.removeItem(state, privateRoot, item, persist);
         dirty = false;
         result.dropped.push({ item, error: apiErr });
       }
@@ -488,22 +537,13 @@ export class ReviewOutboxManager {
     clientId: string,
     persist: () => Promise<void>,
   ): Promise<boolean> {
-    const queue = state.reviewOutbox ?? [];
-    const idx = queue.findIndex((x) => x.clientId === clientId);
+    const item = (state.reviewOutbox ?? []).find((x) => x.clientId === clientId);
 
-    if (idx === -1) {
+    if (!item) {
       return false;
     }
 
-    const removedList = queue.splice(idx, 1);
-    state.reviewOutbox = queue;
-    const removed = removedList[0];
-
-    if (removed) {
-      await deleteReviewOutboxFiles(this.storage, privateRoot, removed);
-    }
-
-    await persist();
+    await this.removeItem(state, privateRoot, item, persist);
 
     return true;
   }

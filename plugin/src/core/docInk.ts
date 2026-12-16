@@ -13,7 +13,8 @@ const EXPECTED_ASPECT_RATIO = 3 / 4;
 
 const MAX_ASPECT_RATIO_ERROR = 0.01;
 
-const REVIEW_POINT_MARGIN_PX = 16;
+// Rounding only: the SDK documents coordinates inside 0..width and 0..height.
+const REVIEW_POINT_MARGIN_PX = 2;
 
 const CHUNK_SIZE = 512;
 
@@ -57,7 +58,6 @@ export type ReviewPageInkInspection =
       strokeCount: number;
       segmentCount: number;
       erasedTrailCount: number;
-      inkJson: string;
       fingerprint: string;
     }
   | {
@@ -217,7 +217,7 @@ function describeUnsupportedElementType(elementType: number): string {
   }
 }
 
-export function computeStrokesFingerprint(strokes: DrawableStrokePayload[]): string {
+function computeStrokesFingerprint(strokes: DrawableStrokePayload[]): string {
   const canonical = strokes.map((s) => ({
     c: s.color,
     a: s.alpha,
@@ -430,6 +430,9 @@ async function extractVisibleReviewStrokes(
  * - erased page (elements exist, all strokes erased -> skip)
  * - unreadable page (unsupported elements, partial data, non-3:4 page, off-page coordinates -> ask)
  *
+ * `expectedCount` is what getElementCounts reported, or null when it is unknown. Fewer elements than
+ * that means strokes are missing, so the page is unreadable rather than empty.
+ *
  * Always recycles every native element on every path.
  */
 export async function inspectDocPageInk(
@@ -437,6 +440,7 @@ export async function inspectDocPageInk(
   filePath: string,
   page: number,
   pageSize: { width: number; height: number } | null,
+  expectedCount: number | null,
 ): Promise<ReviewPageInkInspection> {
   let elements: SdkElement[] = [];
 
@@ -452,6 +456,14 @@ export async function inspectDocPageInk(
     }
 
     elements = resp.result;
+
+    if (expectedCount !== null && elements.length < expectedCount) {
+      return {
+        status: "unreadable",
+        reason: "incomplete_elements",
+        message: "Some annotations on this page could not be read.",
+      };
+    }
 
     if (elements.length === 0) {
       return { status: "empty" };
@@ -506,7 +518,6 @@ export async function inspectDocPageInk(
       strokeCount: pass2.strokes.length,
       segmentCount: pass2.totalSegments,
       erasedTrailCount: pass1.erasedTrailNums.size,
-      inkJson: buildCompactInkJson(pass2.strokes),
       fingerprint: computeStrokesFingerprint(pass2.strokes),
     };
   } catch {
@@ -518,6 +529,33 @@ export async function inspectDocPageInk(
   } finally {
     await recycleElements(host, elements);
   }
+}
+
+/**
+ * Ink JSON in the pixels of the uploaded page image. Strokes are read in the pixels of getPageSize,
+ * which is not always the size of the image the device really rendered.
+ */
+export function buildReviewInkJson(
+  strokes: DrawableStrokePayload[],
+  pageSize: { width: number; height: number },
+  imageSize: { width: number; height: number },
+): string {
+  const scaleX = imageSize.width / pageSize.width;
+  const scaleY = imageSize.height / pageSize.height;
+  const clamp = (value: number, max: number) => Math.min(max, Math.max(0, value));
+
+  return buildCompactInkJson(
+    strokes.map((s) => ({
+      ...s,
+      width: (s.width * (scaleX + scaleY)) / 2,
+      segments: s.segments.map((seg) =>
+        seg.map(([x, y]): [number, number] => [
+          clamp(x * scaleX, imageSize.width),
+          clamp(y * scaleY, imageSize.height),
+        ]),
+      ),
+    })),
+  );
 }
 
 function buildCompactInkJson(strokes: DrawableStrokePayload[]): string {

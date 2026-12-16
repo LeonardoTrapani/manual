@@ -164,5 +164,7 @@ following Supernote firmware behaviors must be verified directly on physical Nom
    - Erased stroke representation on PDF pages (`eraseLineTrailNums` / `flagDraw`), the `.mark`
      sidecar's naming, and whether annotating a PDF ever rewrites the PDF file itself (plugin checks
      the PDF's SHA-256 and fails closed with `file_changed` if its bytes change).
+   - Whether `getElementCounts` counts erased strokes or elements that `getElements` leaves out. The
+     plugin asks for confirmation (`incomplete_elements`) when the list is shorter than the count.
    - Whether `plugin.permission.FILE:WRITE` covers subfolders of `Document/` (`Document/Manual/`)
      when creating downloaded plan PDFs without overwriting existing files.

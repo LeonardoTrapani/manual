@@ -426,6 +426,10 @@ export interface CreatedReviewPathRecord {
 export interface OpenPlanForReviewParams {
   documentId: string;
   revision?: number | "latest";
+  /**
+   * Asked for after `file_changed`. It needs no special path: a changed file is never reused, and an
+   * intact copy is always reopened, because it holds the user's ink.
+   */
   forceFreshCopy?: boolean;
 }
 

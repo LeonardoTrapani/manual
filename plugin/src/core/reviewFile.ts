@@ -18,15 +18,32 @@ const MAX_TITLE_CHARS = 48;
 
 const MAX_COLLISION_RETRIES = 6;
 
-export function reviewMetaRelPath(sha256: string): string {
-  return `reviews/meta_${sha256.slice(0, 32)}.json`;
+const MAX_FILENAME_COPIES = 500;
+
+interface ReviewAccount {
+  origin: string;
+  deviceId: string;
 }
 
-export function reviewFingerprintsRelPath(sha256: string): string {
-  return `reviews/fp_${sha256.slice(0, 32)}.json`;
+/**
+ * Private per-file records belong to one pairing. What an older pairing sent must never make the
+ * same PDF look "already sent" to a new one.
+ */
+function reviewRecordToken(account: ReviewAccount, sha256: string): string {
+  const owner = sha256Hex(`${account.origin}\n${account.deviceId}`).slice(0, 12);
+
+  return `${owner}_${sha256.slice(0, 32)}`;
 }
 
-export function formatReadableTitle(rawTitle: string): string {
+function reviewMetaRelPath(account: ReviewAccount, sha256: string): string {
+  return `reviews/meta_${reviewRecordToken(account, sha256)}.json`;
+}
+
+export function reviewFingerprintsRelPath(account: ReviewAccount, sha256: string): string {
+  return `reviews/fp_${reviewRecordToken(account, sha256)}.json`;
+}
+
+function formatReadableTitle(rawTitle: string): string {
   const cleaned = rawTitle
     .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ")
     .replace(/\s+/g, " ")
@@ -38,10 +55,11 @@ export function formatReadableTitle(rawTitle: string): string {
     return "Plan";
   }
 
-  return cleaned.slice(0, MAX_TITLE_CHARS).trim() || "Plan";
+  // Cut by code point: half a surrogate pair is not a valid file name.
+  return Array.from(cleaned).slice(0, MAX_TITLE_CHARS).join("").trim() || "Plan";
 }
 
-export function formatShortDocToken(documentId: string): string {
+function formatShortDocToken(documentId: string): string {
   const stripped = documentId.startsWith("doc_") ? documentId.slice(4) : documentId;
   const alnum = stripped.replace(/[^A-Za-z0-9_-]+/g, "");
 
@@ -52,7 +70,7 @@ export function formatShortDocToken(documentId: string): string {
   return sha256Hex(documentId).slice(0, 8);
 }
 
-export function buildReviewPdfFilename(
+function buildReviewPdfFilename(
   title: string,
   revision: number,
   documentId: string,
@@ -69,7 +87,7 @@ export function buildReviewPdfFilename(
   return `${base} (${copyNum}).pdf`;
 }
 
-export async function writeReviewPageMap(
+async function writeReviewPageMap(
   storage: NativeStorageBridge,
   privateRoot: string,
   relPath: string,
@@ -78,7 +96,7 @@ export async function writeReviewPageMap(
   await storage.writePrivateText(privateRoot, relPath, JSON.stringify(pages));
 }
 
-export async function readReviewPageMap(
+async function readReviewPageMap(
   storage: NativeStorageBridge,
   privateRoot: string,
   relPath: string,
@@ -103,11 +121,19 @@ export async function readReviewPageMap(
   }
 }
 
+/** The ink last sent from one page, and when that review was made. */
+export interface SentPageInk {
+  fingerprint: string;
+  reviewedAt: string;
+}
+
+export type SentPages = Record<string, SentPageInk>;
+
 export async function readReviewFingerprints(
   storage: NativeStorageBridge,
   privateRoot: string,
   relPath: string,
-): Promise<Record<string, string>> {
+): Promise<SentPages> {
   const raw = await storage.readPrivateText(privateRoot, relPath).catch(() => null);
 
   if (!raw) {
@@ -115,8 +141,8 @@ export async function readReviewFingerprints(
   }
 
   try {
-    // SAFETY: Parsed JSON is checked to be a plain object mapping page keys to hex digests.
-    const parsed = JSON.parse(raw) as Record<string, string>;
+    // SAFETY: only writeReviewFingerprints writes this private file; anything but an object is dropped.
+    const parsed = JSON.parse(raw) as SentPages;
 
     if (!parsed || Object.prototype.toString.call(parsed) !== "[object Object]") {
       return {};
@@ -132,12 +158,12 @@ export async function writeReviewFingerprints(
   storage: NativeStorageBridge,
   privateRoot: string,
   relPath: string,
-  fingerprints: Record<string, string>,
+  fingerprints: SentPages,
 ): Promise<void> {
   await storage.writePrivateText(privateRoot, relPath, JSON.stringify(fingerprints));
 }
 
-export function findLocalReviewFileForRevision(
+function findLocalReviewFileForRevision(
   state: PersistedState,
   auth: AuthState,
   documentId: string,
@@ -177,7 +203,7 @@ export function findLocalReviewFileForRevision(
   return matches[0] ?? null;
 }
 
-export function buildReviewFileBinding(params: {
+function buildReviewFileBinding(params: {
   reviewFile: ReviewFile;
   auth: AuthState;
   localPath: string;
@@ -197,8 +223,8 @@ export function buildReviewFileBinding(params: {
     pageWidth: params.reviewFile.pageWidth,
     pageHeight: params.reviewFile.pageHeight,
     localPath: normalizeDevicePath(params.localPath),
-    metaRelPath: reviewMetaRelPath(params.reviewFile.sha256),
-    fingerprintsRelPath: reviewFingerprintsRelPath(params.reviewFile.sha256),
+    metaRelPath: reviewMetaRelPath(params.auth, params.reviewFile.sha256),
+    fingerprintsRelPath: reviewFingerprintsRelPath(params.auth, params.reviewFile.sha256),
     createdAt: params.reviewFile.createdAt,
     updatedAt: params.nowIso,
   };
@@ -210,12 +236,11 @@ async function pickFreeReviewFilename(params: {
   title: string;
   revision: number;
   documentId: string;
-  startCopy?: number;
-}): Promise<{ relPath: string; absPath: string; copyNum: number }> {
+  startCopy: number;
+}): Promise<{ relPath: string; copyNum: number }> {
   const dir = `${normalizeDevicePath(params.externalRoot).replace(/\/+$/, "")}/Document/Manual`;
-  let copyNum = params.startCopy ?? 1;
 
-  for (;;) {
+  for (let copyNum = params.startCopy; copyNum <= MAX_FILENAME_COPIES; copyNum++) {
     const relPath = buildReviewPdfFilename(
       params.title,
       params.revision,
@@ -224,14 +249,14 @@ async function pickFreeReviewFilename(params: {
     );
 
     const absPath = `${dir}/${relPath}`;
-    const taken = await params.host.exists(absPath).catch(() => false);
 
-    if (!taken) {
-      return { relPath, absPath, copyNum };
+    // A failed check is not "taken": the native move refuses to replace a file either way.
+    if (!(await params.host.exists(absPath).catch(() => false))) {
+      return { relPath, copyNum };
     }
-
-    copyNum += 1;
   }
+
+  throw new Error("Document/Manual already has too many copies of this plan.");
 }
 
 async function tryReuseExistingLocalPdf(params: {
@@ -303,7 +328,8 @@ async function tryReuseExistingLocalPdf(params: {
   };
 }
 
-async function tryOpenOfflineLocalPdf(params: {
+/** Opens a recorded review PDF without any network call, or returns null when none is intact. */
+export async function openRecordedReviewPdf(params: {
   state: PersistedState;
   auth: AuthState;
   documentId: string;
@@ -366,7 +392,6 @@ export async function openPlanForReviewFile(params: {
   now: () => number;
   documentId: string;
   revision: number | "latest";
-  forceFreshCopy?: boolean;
 }): Promise<OpenPlanForReviewResult> {
   const nowIso = new Date(params.now()).toISOString();
   let reviewFile: ReviewFile;
@@ -381,8 +406,8 @@ export async function openPlanForReviewFile(params: {
         throw err;
       }
 
-      if (err.isRetryable && !params.forceFreshCopy) {
-        const offlineResult = await tryOpenOfflineLocalPdf({
+      if (err.isRetryable) {
+        const offlineResult = await openRecordedReviewPdf({
           state: params.state,
           auth: params.auth,
           documentId: params.documentId,
@@ -400,21 +425,20 @@ export async function openPlanForReviewFile(params: {
     throw err;
   }
 
-  if (!params.forceFreshCopy) {
-    const reused = await tryReuseExistingLocalPdf({
-      state: params.state,
-      auth: params.auth,
-      reviewFile,
-      host: params.host,
-      storage: params.storage,
-      privateRoot: params.privateRoot,
-      persist: params.persist,
-      nowIso,
-    });
+  // An intact copy holds the user's ink, so it always wins over a new download.
+  const reused = await tryReuseExistingLocalPdf({
+    state: params.state,
+    auth: params.auth,
+    reviewFile,
+    host: params.host,
+    storage: params.storage,
+    privateRoot: params.privateRoot,
+    persist: params.persist,
+    nowIso,
+  });
 
-    if (reused) {
-      return reused;
-    }
+  if (reused) {
+    return reused;
   }
 
   const docDir = `${normalizeDevicePath(params.externalRoot).replace(/\/+$/, "")}/Document/Manual`;
@@ -474,21 +498,19 @@ export async function openPlanForReviewFile(params: {
             { refresh: true },
           );
 
-          if (!params.forceFreshCopy) {
-            const reusedAfterRefresh = await tryReuseExistingLocalPdf({
-              state: params.state,
-              auth: params.auth,
-              reviewFile: activeFile,
-              host: params.host,
-              storage: params.storage,
-              privateRoot: params.privateRoot,
-              persist: params.persist,
-              nowIso,
-            });
+          const reusedAfterRefresh = await tryReuseExistingLocalPdf({
+            state: params.state,
+            auth: params.auth,
+            reviewFile: activeFile,
+            host: params.host,
+            storage: params.storage,
+            privateRoot: params.privateRoot,
+            persist: params.persist,
+            nowIso,
+          });
 
-            if (reusedAfterRefresh) {
-              return reusedAfterRefresh;
-            }
+          if (reusedAfterRefresh) {
+            return reusedAfterRefresh;
           }
 
           continue;
@@ -712,6 +734,13 @@ export async function identifyOpenReviewPdf(params: {
         status: "not_a_plan",
         message:
           "This PDF is not a Manual plan for this workspace. Use Send page or Lasso to send notes from other documents.",
+      };
+    }
+
+    if (remote.sha256 !== sha256) {
+      return {
+        status: "error",
+        message: "The server answered for a different PDF. Nothing was sent.",
       };
     }
 
