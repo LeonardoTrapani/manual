@@ -264,6 +264,7 @@ describe("SupernoteDevice simulator core", () => {
         net.mapOrigin("https://manual.sim.local", srv.baseUrl);
 
         const device = yield* SupernoteDevice.make({ name: "Nomad", network: net });
+        device.setPermission("plugin.permission.FILE:WRITE", "once");
         yield* device.start();
 
         const buttons = device.registeredButtons();
@@ -273,7 +274,19 @@ describe("SupernoteDevice simulator core", () => {
 
         yield* device.tap("Settings");
         yield* device.waitForText("Connect Manual server");
+        yield* device.waitForText("Always allowed");
+
+        const requests = () =>
+          Arr.filter(device.ui.findPressables(), (button) => button.label === "Request").length;
+
+        assert.equal(requests(), 1);
+        yield* device.tapWithin("Save plan PDFs and notes (FILE:WRITE)", "Request");
+        yield* device.waitForText("Allowed this time");
+        assert.equal(requests(), 0);
+
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "7K2M9Q-ABCD-EFGH");
         yield* device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
         yield* device.tap("Check HTTPS");
         yield* device.waitForText("Manual server reachable over HTTPS.");
 

@@ -118,7 +118,9 @@ input::placeholder { color: var(--quiet); }
 .manual-list li + li { margin-top: .375rem; }
 .manual-grants { list-style: none; padding: 0; margin: 0; }
 .manual-grant-item { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .375rem 0; }
-.manual-grant-item .manual-btn { padding: .625rem .875rem; }
+.manual-grant-item > span { min-width: 0; }
+.manual-grant-item > form { flex: none; }
+.manual-grant-item .manual-btn { padding: .625rem .875rem; white-space: nowrap; }
 .manual-nav, #connected-clients, #workspace-recovery, #consent-permissions {
   margin-top: 1.5rem;
   padding-top: 1.25rem;
@@ -629,6 +631,9 @@ type Replaced =
       readonly activeGrants: number;
     };
 
+const counted = (count: number, singular: string, plural: string) =>
+  `<strong>${count}</strong> ${count === 1 ? singular : plural}`;
+
 const replacedText = (replaced: Replaced): string => {
   switch (replaced.kind) {
     case "key_only":
@@ -637,14 +642,14 @@ const replacedText = (replaced: Replaced): string => {
     case "others_removed":
       // A new tab: leaving this page would lose the key.
       return `Your previous recovery key is now invalid.
-          <strong>${replaced.existingPasskeys}</strong> other passkey(s) were removed and every other browser was signed out.
-          <strong>${replaced.activeGrants}</strong> connected agent(s) stay connected. You can disconnect them on
+          ${counted(replaced.existingPasskeys, "other passkey was", "other passkeys were")} removed and every other browser was signed out.
+          ${counted(replaced.activeGrants, "agent remains", "agents remain")} connected. You can disconnect agents on
           <a id="recovery-agents-link" href="/#connected-clients" target="_blank" rel="noopener">your workspace page (opens in a new tab)</a>.
-          Paired tablets stay connected too: ask whoever runs this Manual to remove a lost one.`;
+          Paired tablets stay connected. Ask whoever runs this Manual to remove a lost one.`;
     case "recovered":
-      return `Your previous recovery key is now invalid. Nothing else was revoked automatically:
-          <strong>${replaced.existingPasskeys}</strong> previous passkey(s) and
-          <strong>${replaced.activeGrants}</strong> active client grant(s) remain active.
+      return `Your previous recovery key is now invalid. Nothing else was revoked automatically.
+          ${counted(replaced.existingPasskeys, "previous passkey", "previous passkeys")} and
+          ${counted(replaced.activeGrants, "client grant", "client grants")} remain active.
           You can revoke client grants from your workspace page if a device was lost.`;
   }
 };
@@ -770,9 +775,15 @@ export const renderConsentPage = (input: {
     <section id="consent-permissions" aria-label="Permissions">
       <p>This client can</p>
       <ul class="manual-list">
-        <li>Read handwritten notes and annotations from your Supernote</li>
-        <li>Publish and update documents in this workspace</li>
-        <li>List workspace projects, sessions and documents</li>
+        <li>View projects, sessions, documents and revision history</li>
+        <li>Read handwritten notes and view ink and full-page images</li>
+        <li>Publish and update documents and mark notes as seen or resolved</li>
+        <li>Export documents as PDFs or full archives</li>
+        <li>Download a backup of the entire workspace</li>
+        <li>Use a one-time upload link to restore a backup only if this workspace is empty</li>
+        <li>Check workspace status, see paired tablets and create one-time codes to pair new tablets</li>
+        <li>Subscribe to inbox updates for unread notes</li>
+        <li>Subscribe to activity notifications at approved sites if webhooks are enabled</li>
       </ul>
     </section>
     <form id="consent-form" class="manual-form" method="POST" action="/authorize">
@@ -834,7 +845,7 @@ export const renderWorkspacePage = (input: {
               <form method="POST" action="/grants/revoke">
                 <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
                 <input type="hidden" name="grantId" value="${escapeHtml(grant.id)}">
-                <button type="submit" class="manual-btn manual-btn-danger">Revoke</button>
+                <button type="submit" class="manual-btn manual-btn-danger" aria-label="Revoke ${escapeHtml(grant.clientName)}">Revoke</button>
               </form>
             </li>`,
           ),
@@ -851,7 +862,7 @@ export const renderWorkspacePage = (input: {
       <dd id="workspace-id">${escapeHtml(input.spaceId)}</dd>
       <dt>MCP server URL</dt>
       <dd><code id="workspace-mcp-url" class="manual-code">${escapeHtml(input.mcpUrl)}</code></dd>
-      <dt>Passkeys</dt>
+      <dt>${input.passkeyCount === 1 ? "Passkey" : "Passkeys"}</dt>
       <dd id="workspace-passkeys">${input.passkeyCount}</dd>
       ${pluginRow}
     </dl>
