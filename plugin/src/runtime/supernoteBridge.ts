@@ -85,6 +85,8 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
     closePluginView: () => PluginManager.closePluginView(),
     getCurrentFilePath: async () => asApiResponse<string>(await PluginCommAPI.getCurrentFilePath()),
     getCurrentPageNum: async () => asApiResponse<number>(await PluginCommAPI.getCurrentPageNum()),
+    getCurrentTotalPages: async () =>
+      asApiResponse<number>(await PluginDocAPI.getCurrentTotalPages()),
     getNoteTotalPageNum: async (notePath) =>
       asApiResponse<number>(await PluginFileAPI.getNoteTotalPageNum(notePath)),
     getPageSize: async (notePath, page) =>
@@ -96,6 +98,8 @@ export function createSupernoteHostBridge(): SupernoteHostBridge {
       asApiResponse<boolean>(await PluginFileAPI.generateNotePng(params)),
     generateCurrentDocImage: async (page, pngPath, size, type) =>
       asApiResponse<boolean>(await PluginDocAPI.generateCurrentDocImage(page, pngPath, size, type)),
+    getElementCounts: async (notePath, page) =>
+      asApiResponse<number>(await PluginFileAPI.getElementCounts(notePath, page)),
     getElements: async (page, notePath) =>
       asApiResponse<SdkElement[]>(await PluginFileAPI.getElements(page, notePath)),
     getMarkPages: async (filePath) =>
@@ -131,6 +135,7 @@ interface RawNativeStorageModule {
     width?: number;
     height?: number;
   }>;
+  sha256File(absPath: string): Promise<{ sha256: string; byteLength: number }>;
   downloadPngToPrivate(
     url: string,
     bearerToken: string,
@@ -138,6 +143,16 @@ interface RawNativeStorageModule {
     rootDir: string,
     relPath: string,
   ): Promise<{ path: string; width: number; height: number; byteLength: number }>;
+  downloadPdfToPublic(
+    url: string,
+    bearerToken: string,
+    expectedOrigin: string,
+    expectedSha256: string,
+    expectedByteLength: number,
+    externalRoot: string,
+    relPath: string,
+    timeoutMs: number,
+  ): Promise<{ path: string; sha256: string; byteLength: number }>;
   requestJson(
     method: "GET" | "POST",
     url: string,
@@ -204,6 +219,7 @@ export function createNativeStorageBridge(): NativeStorageBridge {
     copyFileToPrivate: (srcAbsPath, rootDir, relPath) =>
       requireNativeModule().copyFileToPrivate(srcAbsPath, rootDir, relPath),
     fileInfo: (absPath) => requireNativeModule().fileInfo(absPath),
+    sha256File: (absPath) => requireNativeModule().sha256File(absPath),
     downloadPngToPrivate: (url, bearerToken, expectedOrigin, rootDir, relPath) =>
       requireNativeModule().downloadPngToPrivate(
         url,
@@ -211,6 +227,17 @@ export function createNativeStorageBridge(): NativeStorageBridge {
         expectedOrigin,
         rootDir,
         relPath,
+      ),
+    downloadPdfToPublic: (params) =>
+      requireNativeModule().downloadPdfToPublic(
+        params.url,
+        params.bearerToken,
+        params.expectedOrigin,
+        params.expectedSha256,
+        params.expectedByteLength,
+        params.externalRoot,
+        params.relPath,
+        params.timeoutMs ?? 60_000,
       ),
     compositeDocInkPng: (basePngPath, strokes, pageWidth, pageHeight, outRootDir, outRelPath) =>
       requireNativeModule().compositeDocInkPng(

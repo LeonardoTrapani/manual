@@ -1,11 +1,21 @@
 package io.manual.plugin;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -25,8 +35,18 @@ public final class PathGuard {
     public static final String PRIVATE_DATA_DIR_NAME = "data";
 
     private static final Set<String> ALLOWED_PUBLIC_SUBDIRS = new HashSet<String>(
-        Arrays.asList("Note/Manual", "MyStyle/Manual")
+        Arrays.asList("Note/Manual", "MyStyle/Manual", "Document/Manual")
     );
+
+    public static final class FileHashResult {
+        public final String sha256;
+        public final long byteLength;
+
+        public FileHashResult(String sha256, long byteLength) {
+            this.sha256 = sha256;
+            this.byteLength = byteLength;
+        }
+    }
 
     private PathGuard() {}
 
@@ -144,7 +164,9 @@ public final class PathGuard {
             throw new SecurityException("Disallowed workspace subdir: " + allowedSubdir);
         }
         validateRelativePath(relPath);
-        File root = new File(externalRoot, allowedSubdir).getCanonicalFile();
+        File extCanon = new File(externalRoot).getCanonicalFile();
+        File root = new File(extCanon, allowedSubdir).getCanonicalFile();
+        assertInside(extCanon, root);
         File target = new File(root, relPath).getCanonicalFile();
         assertInside(root, target);
         return target;
@@ -267,6 +289,77 @@ public final class PathGuard {
                 tmp.delete();
             }
         }
+    }
+
+    /**
+     * Moves a completed temporary file into target ONLY if target does not already exist.
+     * Never overwrites or deletes an existing target file.
+     */
+    public static void moveIfAbsent(File source, File target) throws IOException {
+        if (source == null || target == null) {
+            throw new IOException("Source and target files are required");
+        }
+        Path srcPath = source.toPath();
+        Path dstPath = target.toPath();
+        if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw new FileAlreadyExistsException(target.getAbsolutePath());
+        }
+        try {
+            Files.createLink(dstPath, srcPath);
+            Files.deleteIfExists(srcPath);
+            return;
+        } catch (FileAlreadyExistsException e) {
+            throw e;
+        } catch (UnsupportedOperationException | FileSystemException | SecurityException fallback) {
+            // Hard links are not supported on Android external FUSE/sdcardfs volumes;
+            // fall back to non-overwriting Files.move without REPLACE_EXISTING or ATOMIC_MOVE.
+            if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw new FileAlreadyExistsException(target.getAbsolutePath());
+            }
+            Files.move(srcPath, dstPath);
+        }
+    }
+
+    /**
+     * Computes SHA-256 and exact byte length by streaming in fixed 8 KiB chunks.
+     * Never loads the whole file into memory.
+     */
+    public static FileHashResult sha256File(File file) throws IOException {
+        if (file == null || !file.exists() || !file.isFile()) {
+            throw new FileNotFoundException("File does not exist");
+        }
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 unavailable", e);
+        }
+        long total = 0L;
+        byte[] buf = new byte[8192];
+        InputStream in = new BufferedInputStream(new FileInputStream(file));
+        try {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    digest.update(buf, 0, n);
+                    total += n;
+                }
+            }
+        } finally {
+            in.close();
+        }
+        return new FileHashResult(toLowerHex(digest.digest()), total);
+    }
+
+    public static String toLowerHex(byte[] bytes) {
+        char[] hexChars = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hexChars[v >>> 4];
+            out[i * 2 + 1] = hexChars[v & 0x0F];
+        }
+        return new String(out);
     }
 
     public static void lockDownPrivateDir(File dir) {
