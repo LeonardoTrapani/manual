@@ -16,13 +16,19 @@ import {
   OAUTH_SCOPE,
   registerDynamicClient,
   validateAuthorizeParams,
+  type OAuthFailure,
 } from "../oauth/client.ts";
 import type {
   ExchangeCodeInput,
   ExchangeRefreshInput,
   RevokeTokenInput,
 } from "../space/contract.ts";
-import { SESSION_TTL_SECONDS, type SessionInfo } from "../space/identity.ts";
+import {
+  invalidRecovery,
+  SESSION_TTL_SECONDS,
+  unknownPasskey,
+  type SessionInfo,
+} from "../space/identity.ts";
 import {
   buildAuthenticationOptions,
   buildRegistrationOptions,
@@ -48,6 +54,7 @@ import {
   renderConsentPage,
   renderCreatePage,
   renderErrorPage,
+  renderNewRecoveryKeyPage,
   renderRecoveryPage,
   renderShowRecoveryKeyPage,
   renderSignInPage,
@@ -57,6 +64,10 @@ import { Spaces } from "./spaces.ts";
 
 const MAX_JSON_BYTES = 16 * 1024;
 
+const INVALID_CODE = "Authorization code is invalid";
+
+const INVALID_REFRESH_TOKEN = "Refresh token is invalid";
+
 const RegisterOptionsBody = Schema.Struct({
   invite: Schema.NonEmptyString,
   label: Schema.optionalKey(Schema.String),
@@ -64,6 +75,7 @@ const RegisterOptionsBody = Schema.Struct({
 
 const RecoverOptionsBody = Schema.Struct({
   recoveryKey: Schema.NonEmptyString,
+  removeOthers: Schema.optionalKey(Schema.Boolean),
 });
 
 interface ActiveSession {
@@ -89,6 +101,19 @@ const isOAuthErrorCode = (code: string) =>
 const isClientError = (error: AppError) => error.status < 500;
 
 const isSpaceMissing = (error: AppError) => error.code === "space_not_found";
+
+/** A workspace that does not exist answers as one that does not know the credential. */
+const orWhenMissing =
+  (same: () => AppError) =>
+  <A>(effect: Effect.Effect<A, AppError>) =>
+    Effect.catchIf(effect, isSpaceMissing, () => Effect.fail(same()));
+
+const invalidRequestPage = (failure: OAuthFailure) =>
+  renderErrorPage({
+    title: "Invalid authorization request",
+    message: failure.description,
+    status: 400,
+  });
 
 const clientResult = <A>(effect: Effect.Effect<A, AppError>) =>
   effect.pipe(
@@ -265,23 +290,7 @@ export class OAuth extends Context.Service<
       const url = new URL(request.url);
       const validated = validateAuthorizeParams(url.searchParams, info.resourceUrl);
 
-      if (Result.isFailure(validated)) {
-        const failure = validated.failure;
-
-        if (failure.kind === "page") {
-          return renderErrorPage({
-            title: "Invalid authorization request",
-            message: failure.description,
-            status: 400,
-          });
-        }
-
-        return oauthRedirect(failure.redirectUri, info.origin, {
-          error: Option.some(failure.error),
-          error_description: Option.some(failure.description),
-          state: failure.state,
-        });
-      }
+      if (Result.isFailure(validated)) return invalidRequestPage(validated.failure);
 
       const session = yield* loadSession(request, info);
       const csrf = ensureCsrf(request, info);
@@ -334,33 +343,9 @@ export class OAuth extends Context.Service<
 
       const validated = validateAuthorizeParams(form, info.resourceUrl);
 
-      if (Result.isFailure(validated)) {
-        const failure = validated.failure;
-
-        if (failure.kind === "page") {
-          return renderErrorPage({
-            title: "Invalid authorization request",
-            message: failure.description,
-            status: 400,
-          });
-        }
-
-        return oauthRedirect(failure.redirectUri, info.origin, {
-          error: Option.some(failure.error),
-          error_description: Option.some(failure.description),
-          state: failure.state,
-        });
-      }
+      if (Result.isFailure(validated)) return invalidRequestPage(validated.failure);
 
       const req = validated.success;
-
-      if (form.get("decision") !== "approve") {
-        return oauthRedirect(req.redirectUri, info.origin, {
-          error: Option.some("access_denied"),
-          error_description: Option.some("The workspace owner denied the request"),
-          state: req.state,
-        });
-      }
 
       const session = yield* loadSession(request, info);
 
@@ -369,6 +354,14 @@ export class OAuth extends Context.Service<
           title: "Session expired",
           message: "Your sign-in session expired. Restart authorization from your MCP client.",
           status: 401,
+        });
+      }
+
+      if (form.get("decision") !== "approve") {
+        return oauthRedirect(req.redirectUri, info.origin, {
+          error: Option.some("access_denied"),
+          error_description: Option.some("The workspace owner denied the request"),
+          state: req.state,
         });
       }
 
@@ -389,10 +382,9 @@ export class OAuth extends Context.Service<
 
     // ------------------------------------------------------------------ Token & Revoke
 
-    const mapSpaceTokenError = (error: AppError) => {
-      if (error.code === "space_not_found") {
-        return oauthJsonError("invalid_grant", "Grant is invalid or expired");
-      }
+    /** `unknown`: what a workspace says to a code or token that is not its own. */
+    const mapSpaceTokenError = (unknown: string) => (error: AppError) => {
+      if (isSpaceMissing(error)) return oauthJsonError("invalid_grant", unknown);
 
       if (isOAuthErrorCode(error.code)) {
         return oauthJsonError(error.code, error.message);
@@ -422,7 +414,7 @@ export class OAuth extends Context.Service<
       const routed = parseToken(codeParam);
 
       if (Option.isNone(routed)) {
-        return yield* oauthJsonError("invalid_grant", "Authorization code is invalid");
+        return yield* oauthJsonError("invalid_grant", INVALID_CODE);
       }
 
       const { secret, space } = routed.value;
@@ -442,7 +434,7 @@ export class OAuth extends Context.Service<
               scope: tokens.scope,
             }),
           ),
-          Effect.catch(mapSpaceTokenError),
+          Effect.catch(mapSpaceTokenError(INVALID_CODE)),
         );
     });
 
@@ -465,7 +457,7 @@ export class OAuth extends Context.Service<
       const routed = parseToken(refreshParam);
 
       if (Option.isNone(routed)) {
-        return yield* oauthJsonError("invalid_grant", "Refresh token is invalid");
+        return yield* oauthJsonError("invalid_grant", INVALID_REFRESH_TOKEN);
       }
 
       const { secret, space } = routed.value;
@@ -482,7 +474,7 @@ export class OAuth extends Context.Service<
               scope: tokens.scope,
             }),
           ),
-          Effect.catch(mapSpaceTokenError),
+          Effect.catch(mapSpaceTokenError(INVALID_REFRESH_TOKEN)),
         );
     });
 
@@ -584,24 +576,18 @@ export class OAuth extends Context.Service<
       }
 
       const verified = yield* clientResult(
-        spaces.verifyPasskeyLogin(spaceId.value, {
-          challenge: challenge.value,
-          expectedOrigin: info.origin,
-          expectedRPID: info.rpId,
-          credentialJson,
-        }),
+        spaces
+          .verifyPasskeyLogin(spaceId.value, {
+            challenge: challenge.value,
+            expectedOrigin: info.origin,
+            expectedRPID: info.rpId,
+            credentialJson,
+          })
+          .pipe(orWhenMissing(unknownPasskey)),
       );
 
       if (Result.isFailure(verified)) {
-        const message =
-          verified.failure.code === "space_not_found"
-            ? "Passkey is not recognized for any workspace."
-            : verified.failure.message;
-
-        return renderFailure(
-          message,
-          verified.failure.status === 404 ? 401 : verified.failure.status,
-        );
+        return renderFailure(verified.failure.message, verified.failure.status);
       }
 
       const sessionCookie = formatCookie(
@@ -743,18 +729,18 @@ export class OAuth extends Context.Service<
       const routed = parseToken(Str.trim(input.recoveryKey));
 
       if (Option.isNone(routed)) {
-        return yield* failWith(401, "invalid_recovery_key", "Recovery key is invalid");
+        return yield* invalidRecovery();
       }
 
       const { secret, space } = routed.value;
 
       const started = yield* spaces
-        .beginRecovery(space, { recoveryKey: secret, expectedRPID: info.rpId })
-        .pipe(
-          Effect.catchIf(isSpaceMissing, () =>
-            failWith(401, "invalid_recovery_key", "Recovery key is invalid"),
-          ),
-        );
+        .beginRecovery(space, {
+          recoveryKey: secret,
+          expectedRPID: info.rpId,
+          removeOthers: input.removeOthers ?? false,
+        })
+        .pipe(orWhenMissing(invalidRecovery));
 
       return yield* jsonResponse(started);
     });
@@ -772,6 +758,7 @@ export class OAuth extends Context.Service<
       const rawKey = Str.trim(form.get("recoveryKey") ?? "");
       const challengeId = form.get("challengeId") ?? "";
       const credentialJson = form.get("credential") ?? "";
+      const removeOthers = form.get("removeOthers") === "yes";
 
       const renderFailure = (message: string, status: number) =>
         renderRecoveryPage({
@@ -785,31 +772,26 @@ export class OAuth extends Context.Service<
       const routed = parseToken(rawKey);
 
       if (Option.isNone(routed) || challengeId === "" || credentialJson === "") {
-        return renderFailure("Recovery key is invalid.", 401);
+        return renderFailure(invalidRecovery().message, 401);
       }
 
       const { secret, space } = routed.value;
 
       const recovered = yield* clientResult(
-        spaces.completeRecovery(space, {
-          challengeId,
-          recoveryKey: secret,
-          expectedOrigin: info.origin,
-          expectedRPID: info.rpId,
-          credentialJson,
-        }),
+        spaces
+          .completeRecovery(space, {
+            challengeId,
+            recoveryKey: secret,
+            expectedOrigin: info.origin,
+            expectedRPID: info.rpId,
+            credentialJson,
+            removeOthers,
+          })
+          .pipe(orWhenMissing(invalidRecovery)),
       );
 
       if (Result.isFailure(recovered)) {
-        const message =
-          recovered.failure.code === "space_not_found"
-            ? "Recovery key is invalid."
-            : recovered.failure.message;
-
-        return renderFailure(
-          message,
-          recovered.failure.status === 404 ? 401 : recovered.failure.status,
-        );
+        return renderFailure(recovered.failure.message, recovered.failure.status);
       }
 
       const sessionCookie = formatCookie(
@@ -823,11 +805,91 @@ export class OAuth extends Context.Service<
         spaceId: space,
         recoveryKey: routedToken(recovered.success.recoveryKey, space),
         returnTo,
-        recovered: {
+        replaced: {
+          kind: removeOthers ? "others_removed" : "recovered",
           existingPasskeys: recovered.success.existingPasskeys,
           activeGrants: recovered.success.activeGrants,
         },
         cookies: [...csrf.setCookies, sessionCookie],
+      });
+    });
+
+    // ------------------------------------------------------------------ New recovery key
+
+    const newRecoveryKeyPage = Effect.fn("OAuth.newRecoveryKeyPage")(function* (
+      request: Request,
+      info: PublicOriginInfo,
+    ) {
+      const session = yield* loadSession(request, info);
+      const csrf = ensureCsrf(request, info);
+
+      if (Option.isNone(session)) return redirectResponse("/signin", csrf.setCookies);
+
+      return renderNewRecoveryKeyPage({
+        csrf: csrf.token,
+        error: Option.none(),
+        cookies: csrf.setCookies,
+      });
+    });
+
+    const newRecoveryKeyOptions = Effect.fn("OAuth.newRecoveryKeyOptions")(function* (
+      request: Request,
+      info: PublicOriginInfo,
+    ) {
+      yield* verifyCsrf(request, info, readHeaderCsrf(request));
+
+      const session = yield* loadSession(request, info);
+
+      if (Option.isNone(session)) return yield* failWith(401, "unauthorized", "Sign in required");
+
+      const started = yield* spaces.beginNewRecoveryKey(session.value.space, {
+        sessionSecret: session.value.secret,
+        expectedRPID: info.rpId,
+      });
+
+      return yield* jsonResponse(started);
+    });
+
+    const newRecoveryKeyComplete = Effect.fn("OAuth.newRecoveryKeyComplete")(function* (
+      request: Request,
+      info: PublicOriginInfo,
+    ) {
+      const form = yield* readForm(request);
+
+      yield* verifyCsrf(request, info, form.get("csrf") ?? "");
+
+      const session = yield* loadSession(request, info);
+
+      if (Option.isNone(session)) return redirectResponse("/signin");
+
+      const { secret, space } = session.value;
+
+      const replaced = yield* clientResult(
+        spaces.completeNewRecoveryKey(space, {
+          sessionSecret: secret,
+          challengeId: form.get("challengeId") ?? "",
+          expectedOrigin: info.origin,
+          expectedRPID: info.rpId,
+          credentialJson: form.get("credential") ?? "",
+        }),
+      );
+
+      if (Result.isFailure(replaced)) {
+        const csrf = ensureCsrf(request, info);
+
+        return renderNewRecoveryKeyPage({
+          csrf: csrf.token,
+          error: Option.some(replaced.failure.message),
+          cookies: csrf.setCookies,
+          status: replaced.failure.status,
+        });
+      }
+
+      return renderShowRecoveryKeyPage({
+        spaceId: space,
+        recoveryKey: routedToken(replaced.success.recoveryKey, space),
+        returnTo: Option.none(),
+        replaced: { kind: "key_only" },
       });
     });
 
@@ -978,6 +1040,12 @@ export class OAuth extends Context.Service<
           return Option.some(recoverOptions(request, info));
         case "POST /recover/complete":
           return Option.some(recoverComplete(request, info));
+        case "GET /recovery-key":
+          return Option.some(newRecoveryKeyPage(request, info));
+        case "POST /auth/recovery-key/options":
+          return Option.some(newRecoveryKeyOptions(request, info));
+        case "POST /recovery-key/complete":
+          return Option.some(newRecoveryKeyComplete(request, info));
         case "POST /signout":
           return Option.some(signOut(request, info));
         case "POST /grants/revoke":

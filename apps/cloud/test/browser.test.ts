@@ -901,6 +901,85 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       assert.equal(passkeyCount, "2");
 
+      // --- 8b. Create a new recovery key from the workspace page, confirmed with the passkey ---
+      const [newKeyResp] = yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation(), page.click("#link-new-recovery-key")]),
+      );
+
+      assert.ok(newKeyResp !== null);
+      assert.equal(new URL(page.url()).pathname, "/recovery-key");
+      capturedHeaders.push({
+        page: "GET /recovery-key",
+        headers: newKeyResp.headers(),
+        expect: { connectSelf: true, formAction: Option.some("'self'"), hasScript: true },
+      });
+
+      const [newKeyShownResp] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#new-recovery-key-btn"),
+        ]),
+      );
+
+      assert.ok(newKeyShownResp !== null);
+      assert.equal(newKeyShownResp.status(), 200);
+      capturedHeaders.push({
+        page: "POST /recovery-key/complete (show-recovery-key)",
+        headers: newKeyShownResp.headers(),
+        expect: { connectSelf: false, formAction: Option.some("'self'"), hasScript: true },
+      });
+
+      const chosenKey =
+        (yield* Effect.promise(() => page.locator("#recovery-key").textContent())) ?? "";
+
+      assert.ok(Str.startsWith("mnl_rec_")(chosenKey));
+      assert.notEqual(chosenKey, rotatedKey);
+
+      // --- 8c. A lost device: the option is off until chosen, and leaves one passkey ---
+      yield* Effect.promise(() => page.goto(`${url}/recover`));
+
+      const removeOthers = page.getByLabel("A device was lost or stolen", { exact: false });
+
+      const checkedAtFirst = yield* Effect.promise(() => removeOthers.isChecked());
+
+      assert.equal(checkedAtFirst, false);
+
+      yield* Effect.promise(() => page.fill("#recovery-key-input", chosenKey));
+      yield* Effect.promise(() => removeOthers.check());
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-recover-btn"),
+        ]),
+      );
+
+      const removedText =
+        (yield* Effect.promise(() => page.locator("#recovery-impact").textContent())) ?? "";
+
+      assert.match(removedText, /2 other passkey\(s\) were removed/u);
+
+      // Where agents are disconnected opens beside the page, which still shows the key.
+      const [workspaceTab] = yield* Effect.promise(() =>
+        Promise.all([context.waitForEvent("page"), page.click("#recovery-agents-link")]),
+      );
+
+      yield* Effect.promise(() => workspaceTab.waitForLoadState());
+
+      const remaining = yield* Effect.promise(() =>
+        workspaceTab.locator("#workspace-passkeys").textContent(),
+      );
+
+      const agentsListed = yield* Effect.promise(() =>
+        workspaceTab.locator("#connected-clients .manual-grant-item").count(),
+      );
+
+      assert.equal(remaining, "1");
+      assert.equal(agentsListed, 3);
+      const keyStillShown = yield* Effect.promise(() => page.locator("#recovery-key").isVisible());
+
+      assert.ok(keyStillShown);
+      yield* Effect.promise(() => workspaceTab.close());
+
       // --- 9. Protection stays: foreign Origin, Origin: null, and missing/wrong CSRF are rejected ---
       const cookies = yield* Effect.promise(() => context.cookies(url));
 

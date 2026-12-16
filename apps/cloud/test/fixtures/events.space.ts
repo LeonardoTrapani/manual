@@ -1,11 +1,14 @@
 // Test-only Space Durable Object for real workerd webhook tests: runs the exact production
 // SpaceHost and egress validator, injecting only the HTTP transport to reach a local loopback
-// receiver without weakening production code or adding any deployment flag.
+// receiver, and a storage failure when asked, without weakening production code or adding any
+// deployment flag.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Config, Context, Effect, FiberSet, Layer, Result, Scope } from "effect";
+import { Config, Context, Effect, FiberSet, Layer, Option, Result, Scope } from "effect";
 import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as Str from "effect/String";
+import type { DurableObjectStorageLike } from "manual/src/cloudflare/durableObjectSql.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { parseAllowedOrigins, type WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 
@@ -30,6 +33,25 @@ const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
 
 const receiverBase = Config.String("TEST_RECEIVER_URL").pipe(Effect.orDie);
 
+/** Every statement containing it fails. Unset, storage is the Durable Object's own. */
+const storageFault = Config.String("TEST_STORAGE_FAULT").pipe(Config.option, Effect.orDie);
+
+const failingStorage = (
+  storage: DurableObjectStorageLike,
+  fault: Option.Option<string>,
+): DurableObjectStorageLike => ({
+  sql: {
+    exec: (query, ...params) => {
+      if (Option.exists(fault, (text) => Str.includes(text)(query))) {
+        throw new Error("synthetic storage failure");
+      }
+
+      return storage.sql.exec(query, ...params);
+    },
+  },
+  transactionSync: (closure) => storage.transactionSync(closure),
+});
+
 const bindings = Effect.all(
   {
     images: Effect.flatMap(Layer.build(Cloudflare.R2.ReadWriteBucketBinding), (binding) =>
@@ -39,12 +61,13 @@ const bindings = Effect.all(
     state: Cloudflare.DurableObjectState,
     origins: eventOrigins,
     receiverUrl: receiverBase,
+    fault: storageFault,
   },
   { concurrency: 1 },
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ images, origins, receiverUrl, renderer, state }) =>
+  Effect.map(bindings, ({ fault, images, origins, receiverUrl, renderer, state }) =>
     Effect.gen(function* () {
       const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
       const baseFetch = yield* FetchHttpClient.Fetch;
@@ -60,7 +83,7 @@ export default Space.make(
       };
 
       const services = yield* SpaceHost.layer({
-        storage,
+        storage: failingStorage(storage, fault),
         alarm: storage,
         bucket,
         render: (job: RenderJob) => runPromise(renderer.render(job)),
@@ -77,6 +100,8 @@ export default Space.make(
         verifyPasskeyLogin: host.verifyPasskeyLogin,
         beginRecovery: host.beginRecovery,
         completeRecovery: host.completeRecovery,
+        beginNewRecoveryKey: host.beginNewRecoveryKey,
+        completeNewRecoveryKey: host.completeNewRecoveryKey,
         inspectSession: host.inspectSession,
         revokeSession: host.revokeSession,
         revokeGrantBySession: host.revokeGrantBySession,
