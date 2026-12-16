@@ -177,10 +177,8 @@ function App(): React.JSX.Element {
     setOpeningPlan(true);
     controller
       .openPlanForReview(params)
-      .catch(() => {
-        controller.setErrorBanner(
-          "Could not open the plan PDF. Check your connection and file permissions.",
-        );
+      .catch((err) => {
+        controller.setErrorBanner(getErrorMessage(err, "Could not open the plan PDF."));
       })
       .finally(() => setOpeningPlan(false));
   };

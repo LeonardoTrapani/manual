@@ -331,6 +331,10 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     server.revokeCurrentToken();
     const revokedRes = await controller.sendReview();
     assert.equal(revokedRes.outcome, "auth_required");
+    await assert.rejects(
+      controller.openPlanForReview({ documentId: "doc_ident01" }),
+      /Pair this device before opening a plan/,
+    );
 
     // Row 5b: unpaired -> auth_required
     await controller.unpairDevice();
