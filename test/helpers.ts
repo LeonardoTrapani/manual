@@ -42,6 +42,8 @@ export const startHarness = async (
     login?: boolean;
     /** The allowlist; a project without `t3Project` is read by polling only. */
     projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
+    /** Fills the data directory, which does not exist yet, before Manual first opens it. */
+    seed?: (dataDir: string) => Promise<void>;
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
@@ -77,6 +79,7 @@ export const startHarness = async (
     h.url = (await h.app.listen()).url;
   };
 
+  await opts.seed?.(config.dataDir);
   await boot();
   const { code } = h.app.store.createPairingCode();
 

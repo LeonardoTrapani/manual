@@ -5,6 +5,7 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Effect, Option, Predicate, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { decodePng } from "./pngDecode.ts";
@@ -27,10 +28,20 @@ export interface RenderedBitmap {
   readonly data: Uint8ClampedArray;
 }
 
+/** A piece of text and where its baseline starts, in points from the bottom left of the page. */
+interface ParsedTextRun {
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly size: number;
+}
+
 export interface ParsedPdfPage {
   readonly widthPt: number;
   readonly heightPt: number;
   readonly text: string;
+  readonly runs: ReadonlyArray<ParsedTextRun>;
   readonly images: ReadonlyArray<ExtractedPdfImage>;
   readonly renderRgba: (scale: number) => Effect.Effect<RenderedBitmap>;
 }
@@ -99,6 +110,18 @@ export const readPdfIndependent = (bytes: Uint8Array): Effect.Effect<ParsedPdf> 
               "str" in item ? `${item.str}${item.hasEOL ? "\n" : ""}` : "",
             ),
             "",
+          );
+
+          const runs = Arr.filterMap(textContent.items, (item) =>
+            "str" in item && Str.trim(item.str) !== ""
+              ? Result.succeed({
+                  text: item.str,
+                  x: Number(item.transform[4]),
+                  y: Number(item.transform[5]),
+                  width: item.width,
+                  size: Number(item.transform[3]),
+                })
+              : Result.failVoid,
           );
 
           const opList = yield* Effect.promise(() => page.getOperatorList());
@@ -189,6 +212,7 @@ export const readPdfIndependent = (bytes: Uint8Array): Effect.Effect<ParsedPdf> 
             widthPt: viewport.width,
             heightPt: viewport.height,
             text,
+            runs,
             images,
             renderRgba,
           } satisfies ParsedPdfPage;
