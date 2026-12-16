@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Order, Queue, Result, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Order, Queue, Result, Schema, type Scope } from "effect";
 import * as Rec from "effect/Record";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
@@ -1178,4 +1179,54 @@ describe("a whole-plan review", () => {
         assert.equal(reResolveBySecond.error, "review_already_resolved");
       }),
     ));
+
+  it("documents every error code raised in src/core/reviews.ts in docs/PROTOCOL.md", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+
+      const reviewsSource = yield* fs.readFileString(
+        `${import.meta.dirname}/../src/core/reviews.ts`,
+      );
+
+      const protocolDoc = yield* fs.readFileString(`${import.meta.dirname}/../docs/PROTOCOL.md`);
+      const errorsSectionStart = Str.indexOf("## 8. Errors")(protocolDoc);
+
+      assert.equal(
+        Option.isSome(errorsSectionStart),
+        true,
+        "docs/PROTOCOL.md must contain a '## 8. Errors' section",
+      );
+
+      const errorsSection = Str.slice(Option.getOrElse(errorsSectionStart, () => 0))(protocolDoc);
+      const codes = new Set<string>();
+
+      for (const match of Str.matchAll(
+        /\b(?:unprocessable|conflict|forbidden)\(\s*"([a-z0-9_]+)"/gu,
+      )(reviewsSource)) {
+        const code = match[1];
+
+        if (code !== undefined) codes.add(code);
+      }
+
+      for (const match of Str.matchAll(/\bcode:\s*"([a-z0-9_]+)"/gu)(reviewsSource)) {
+        const code = match[1];
+
+        if (code !== undefined) codes.add(code);
+      }
+
+      if (/\bnotFound\(/u.test(reviewsSource)) codes.add("not_found");
+
+      assert.ok(codes.size > 0, "expected to extract error codes from src/core/reviews.ts");
+
+      const missing = Arr.filter(
+        Arr.fromIterable(codes),
+        (code) => !Str.includes(`\`${code}\``)(errorsSection),
+      );
+
+      assert.deepEqual(
+        missing,
+        [],
+        `error codes raised in src/core/reviews.ts missing from docs/PROTOCOL.md ## 8. Errors: ${Arr.join(missing, ", ")}`,
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
 });
