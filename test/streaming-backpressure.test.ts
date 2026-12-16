@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
 import { Resvg } from "@resvg/resvg-js";
-import { Effect } from "effect";
+import { Effect, FileSystem, Layer, Option } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
+import { ManualApi } from "../src/api/handler.ts";
+import { ServiceLayer } from "../src/api/layer.ts";
+import { Blobs } from "../src/core/blobs.ts";
+import { ManualConfig } from "../src/core/config.ts";
+import { DispatchSettings } from "../src/core/dispatcher.ts";
+import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
+import { Repository } from "../src/core/store.ts";
+import { nodeDatabaseLayer } from "../src/db.ts";
+import { FileLinkRouter } from "../src/files/links.ts";
 import { streamPdf, type PdfPageSpec } from "../src/files/pdf.ts";
 import { streamZip, type ZipWriteEntry } from "../src/files/zip.ts";
+import { WebhookEvents } from "../src/mcp/events.ts";
+import { SetupEnvironment } from "../src/onboarding/mcp.ts";
+import { Rasterizer } from "../src/render/rasterizer.ts";
 
 /**
  * Downloads are made as the client reads them: a paused reader stops the reads from storage, and a
@@ -41,6 +56,12 @@ const settle = Effect.sleep("50 millis");
 
 const png = new Resvg(
   `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="32"/></svg>`,
+)
+  .render()
+  .asPng();
+
+const sectionPng = new Resvg(
+  `<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872"><rect width="1404" height="1872" fill="#fff"/></svg>`,
 )
   .render()
   .asPng();
@@ -118,4 +139,116 @@ describe("downloads follow the reader", () => {
         assert.deepEqual([source.seen.cancelled, source.seen.pulls], [true, pulls]);
       }),
     ));
+
+  it("streams review.pdf on demand as the reader pulls, and stops rendering on cancel", () => {
+    const SECTIONS = 24;
+    let rendered = 0;
+
+    const database = Layer.unwrap(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-review-bp-" });
+
+        return nodeDatabaseLayer(dir);
+      }),
+    );
+
+    const platform = Layer.mergeAll(
+      database,
+      Layer.succeed(ManualConfig, {
+        publicBaseUrl: Option.none(),
+        projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+      }),
+      Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
+      Layer.succeed(ThreadWaker, NoHost),
+      Layer.succeed(ThreadBinder, NoHost),
+      FileLinkRouter.localLayer,
+      SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
+      WebhookEvents.disabledLayer,
+      Blobs.inlineLayer,
+      Layer.succeed(Rasterizer, {
+        sectionPng: () =>
+          Effect.gen(function* () {
+            rendered += 1;
+            yield* Effect.sleep("5 millis");
+
+            return sectionPng;
+          }),
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+
+    const services = ManualApi.layer.pipe(
+      Layer.provideMerge(ServiceLayer),
+      Layer.provideMerge(platform),
+    );
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+
+      const published = store.publish({
+        binding: { projectKey: "locus", threadId: null, agentId: "agent" },
+        title: "Backpressure Plan",
+        sections: Arr.makeBy(SECTIONS, (index) => ({
+          id: `sec-${index + 1}`,
+          title: `Section ${index + 1}`,
+          body: `Body of section ${index + 1}.`,
+        })),
+        resolves: [],
+        note: null,
+      });
+
+      store.reviews.recordFile(published.documentId, 1, {
+        sha256: Str.repeat(64)("a"),
+        byteLength: 1024,
+        pageWidth: 1404,
+        pageHeight: 1872,
+        pages: Arr.makeBy(SECTIONS, (index) => ({
+          page: index,
+          sectionId: `sec-${index + 1}`,
+          sectionTitle: `Section ${index + 1}`,
+          sectionPage: 0,
+          sectionPages: 1,
+          sourceTop: 0,
+          sourceHeight: 1872,
+          pageTop: 0,
+        })),
+      });
+
+      const response = yield* api.handle(
+        new Request(
+          `https://manual.example/v1/device/documents/${published.documentId}/revisions/1/review.pdf`,
+          { headers: { authorization: `Bearer ${paired.token}` } },
+        ),
+      );
+
+      assert.equal(response.status, 200);
+      assert.ok(response.body !== null);
+
+      const reader = response.body.getReader();
+
+      // Pull until at least one page has been rendered and emitted, then pause as a slow reader.
+      while (rendered === 0) {
+        const chunk = yield* Effect.promise(() => reader.read());
+
+        assert.equal(chunk.done, false);
+      }
+
+      yield* Effect.sleep("100 millis");
+      assert.ok(
+        rendered <= 3,
+        `expected slow reader to hold backpressure, but ${rendered}/${SECTIONS} sections rendered`,
+      );
+
+      yield* Effect.promise(() => reader.cancel("client gone"));
+      yield* Effect.sleep("100 millis");
+      const afterCancel = rendered;
+
+      yield* Effect.sleep("100 millis");
+      assert.equal(rendered, afterCancel, "rendering continued after cancel");
+      assert.ok(rendered < SECTIONS, `expected cancel to stop before all ${SECTIONS} sections`);
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
 });
