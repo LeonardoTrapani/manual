@@ -6,7 +6,11 @@
  */
 
 import * as React from "react";
-import TestRenderer, { type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
+import TestRenderer, {
+  type ReactTestInstance,
+  type ReactTestRenderer,
+  type ReactTestRendererJSON,
+} from "react-test-renderer";
 import { Effect, Option, Order, Predicate, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
@@ -159,6 +163,11 @@ export class HeadlessReactHost {
 
   private requireRoot(): Option.Option<ReactTestInstance> {
     return Option.map(this.renderer, (r) => r.root);
+  }
+
+  /** The rendered host tree, for drawing it (`uiCapture.ts`). */
+  tree(): Option.Option<ReactTestRendererJSON | ReadonlyArray<ReactTestRendererJSON>> {
+    return Option.flatMap(this.renderer, (r) => Option.fromNullishOr(r.toJSON()));
   }
 
   textContent(): string {

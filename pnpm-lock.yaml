@@ -437,6 +437,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 'catalog:'
         version: 1.32.2(zod@4.6.7)
+      '@resvg/resvg-js':
+        specifier: 'catalog:'
+        version: 2.6.2
       effect:
         specifier: 'catalog:'
         version: 4.2.1
