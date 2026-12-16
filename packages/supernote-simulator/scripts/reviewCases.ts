@@ -521,7 +521,10 @@ export const runReviewCases = (params: {
     );
 
     yield* device.tap(/^Outbox/u);
-    yield* device.waitForText("A newer revision is available. Confirm before sending.", 10_000);
+    yield* device.waitForText(
+      "A newer version is available. Tap Retry now to open the next confirmation — this review won’t be sent until you confirm.",
+      10_000,
+    );
 
     const heldOutboxText = device.text();
 
@@ -539,6 +542,13 @@ export const runReviewCases = (params: {
     yield* device.tap("Retry now");
     yield* device.waitForText("Send this review of v1?", 30_000);
     yield* device.waitForText("v2 is available. Your notes apply to v1.");
+
+    const confirmBtn = device.ui.findPressable("Send review");
+
+    yield* check(
+      Option.isSome(confirmBtn) && !confirmBtn.value.disabled,
+      "Send review confirmation button is enabled immediately after Retry now opens the prompt",
+    );
     yield* device.tap("Send review");
     yield* device.waitForText("Review sent", 60_000);
 
