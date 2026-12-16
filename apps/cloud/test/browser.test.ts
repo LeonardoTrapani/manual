@@ -1,0 +1,740 @@
+import assert from "node:assert/strict";
+import { createSecureServer } from "node:http2";
+import { describe, it } from "node:test";
+import { NodeHttpServer, NodeServices } from "@effect/platform-node";
+import { Context, Effect, FileSystem, Layer, Match, Option, Path, Queue, Schema } from "effect";
+import * as Arr from "effect/Array";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
+import { ChildProcess } from "effect/process";
+import * as Str from "effect/String";
+import { randomBase64Url, sha256Base64Url } from "manual/src/core/ids.ts";
+import { jsonText } from "manual/src/core/json.ts";
+import { chromium } from "playwright-core";
+
+import { decoded, operator } from "./fixtures/clients.ts";
+import { browserSoftwareAuthenticatorInitScript } from "./fixtures/softwareAuthenticator.ts";
+import { runningStack, stateDirectory } from "./fixtures/stack.ts";
+
+/**
+ * Real headless Chromium end-to-end test against real workerd pages.
+ *
+ * Drives the actual HTML pages, buttons, forms, WebAuthn ceremonies (via
+ * `browserSoftwareAuthenticatorInitScript`), CSP directives, Referrer-Policy, and cross-origin
+ * OAuth redirects (loopback on a random port, cross-origin HTTPS over real TLS, and `cursor://`).
+ */
+
+const platform = Layer.merge(NodeServices.layer, FetchHttpClient.layer);
+
+const InviteCreated = Schema.Struct({
+  invite: Schema.Struct({ id: Schema.String, code: Schema.String }),
+});
+
+const RegisteredClient = Schema.Struct({
+  client_id: Schema.String,
+  client_name: Schema.String,
+});
+
+const TokenResponse = Schema.Struct({
+  access_token: Schema.String,
+  refresh_token: Schema.String,
+  token_type: Schema.Literal("Bearer"),
+  expires_in: Schema.Finite,
+  scope: Schema.String,
+});
+
+interface CallbackHit {
+  readonly url: URL;
+  readonly referer: Option.Option<string>;
+}
+
+const makePkce = () => {
+  const verifier = randomBase64Url(48);
+
+  return { verifier, challenge: sha256Base64Url(verifier) };
+};
+
+const portOf = (address: (typeof HttpServer.HttpServer)["Service"]["address"]) =>
+  Match.value(address).pipe(
+    Match.tag("InetAddressV4", (addr) => addr.port),
+    Match.tag("InetAddressV6", (addr) => addr.port),
+    Match.orElse(() => 0),
+  );
+
+const callbackApp = (baseOrigin: string, bodyText: string, hits: Queue.Queue<CallbackHit>) =>
+  Effect.interruptible(
+    Effect.gen(function* () {
+      const req = yield* HttpServerRequest.HttpServerRequest;
+      const target = new URL(req.url, baseOrigin);
+
+      yield* Queue.offer(hits, {
+        url: target,
+        referer: Option.fromUndefinedOr(req.headers.referer),
+      });
+
+      return HttpServerResponse.text(bodyText, { status: 200, contentType: "text/plain" });
+    }),
+  );
+
+const startHttpCallback = () =>
+  Effect.gen(function* () {
+    const hits = yield* Queue.unbounded<CallbackHit>();
+    const serverContext = yield* Layer.build(NodeHttpServer.layerTest);
+    const server = Context.get(serverContext, HttpServer.HttpServer);
+
+    yield* server.serve(callbackApp("http://127.0.0.1", "LOOPBACK_CALLBACK_OK", hits));
+    const port = portOf(server.address);
+
+    return { port, url: `http://127.0.0.1:${port}/cb`, hits };
+  });
+
+const startHttpsCallback = (host: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-tls-" });
+    const keyPath = path.join(dir, "key.pem");
+    const certPath = path.join(dir, "cert.pem");
+
+    const proc = yield* ChildProcess.make(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        `/CN=${host}`,
+      ],
+      { forceKillAfter: "5 seconds" },
+    );
+
+    const code = yield* proc.exitCode;
+
+    assert.equal(code, 0, "openssl self-signed cert generation failed");
+
+    const key = yield* fs.readFileString(keyPath);
+    const cert = yield* fs.readFileString(certPath);
+    const hits = yield* Queue.unbounded<CallbackHit>();
+
+    const server = yield* NodeHttpServer.make(
+      () => createSecureServer({ key, cert, allowHTTP1: true }),
+      { host: "127.0.0.1", port: 0 },
+    );
+
+    yield* server.serve(callbackApp(`https://${host}`, "HTTPS_CALLBACK_OK", hits));
+    const port = portOf(server.address);
+
+    return { port, url: `https://${host}:${port}/oauth/cb`, hits };
+  });
+
+const registerClient = (baseUrl: string, redirectUris: ReadonlyArray<string>, clientName: string) =>
+  Effect.gen(function* () {
+    const body = yield* jsonText({
+      client_name: clientName,
+      redirect_uris: [...redirectUris],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "manual",
+    });
+
+    const response = yield* HttpClient.execute(
+      HttpClientRequest.post(`${baseUrl}/register`).pipe(
+        HttpClientRequest.setHeader("content-type", "application/json"),
+        HttpClientRequest.bodyText(body),
+      ),
+    );
+
+    const text = yield* response.text;
+
+    assert.equal(response.status, 201, text);
+
+    return yield* Schema.decodeEffect(Schema.fromJsonString(RegisteredClient))(text);
+  });
+
+const exchangeCode = (
+  baseUrl: string,
+  params: {
+    readonly code: string;
+    readonly clientId: string;
+    readonly redirectUri: string;
+    readonly verifier: string;
+  },
+) =>
+  Effect.gen(function* () {
+    const response = yield* HttpClient.execute(
+      HttpClientRequest.post(`${baseUrl}/token`).pipe(
+        HttpClientRequest.bodyUrlParams(
+          new URLSearchParams({
+            grant_type: "authorization_code",
+            code: params.code,
+            client_id: params.clientId,
+            redirect_uri: params.redirectUri,
+            code_verifier: params.verifier,
+            resource: `${baseUrl}/mcp`,
+          }),
+        ),
+      ),
+    );
+
+    const text = yield* response.text;
+
+    assert.equal(response.status, 200, text);
+
+    return yield* Schema.decodeEffect(Schema.fromJsonString(TokenResponse))(text);
+  });
+
+const pingMcp = (baseUrl: string, accessToken: string) =>
+  Effect.gen(function* () {
+    const body = yield* jsonText({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "manual_list", arguments: {} },
+    });
+
+    const response = yield* HttpClient.execute(
+      HttpClientRequest.post(`${baseUrl}/mcp`).pipe(
+        HttpClientRequest.setHeader("authorization", `Bearer ${accessToken}`),
+        HttpClientRequest.setHeader("content-type", "application/json"),
+        HttpClientRequest.bodyText(body),
+      ),
+    );
+
+    return response.status;
+  });
+
+const buildAuthorizeUrl = (
+  baseUrl: string,
+  input: {
+    readonly clientId: string;
+    readonly redirectUri: string;
+    readonly challenge: string;
+    readonly state: string;
+  },
+) => {
+  const url = new URL(`${baseUrl}/authorize`);
+
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", input.clientId);
+  url.searchParams.set("redirect_uri", input.redirectUri);
+  url.searchParams.set("code_challenge", input.challenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("scope", "manual");
+  url.searchParams.set("resource", `${baseUrl}/mcp`);
+  url.searchParams.set("state", input.state);
+
+  return url.toString();
+};
+
+const assertPageSecurityHeaders = (
+  headers: Readonly<Record<string, string>>,
+  expect: { readonly connectSelf: boolean; readonly formAction: string },
+) => {
+  const csp = headers["content-security-policy"] ?? "";
+
+  assert.equal(headers["referrer-policy"], "same-origin");
+  assert.equal(headers["cache-control"], "no-store");
+  assert.equal(headers["x-frame-options"], "DENY");
+  assert.equal(headers["x-content-type-options"], "nosniff");
+  assert.match(csp, /default-src 'none'/u);
+  assert.match(csp, /frame-ancestors 'none'/u);
+  assert.match(csp, /base-uri 'none'/u);
+
+  if (expect.connectSelf) {
+    assert.match(csp, /connect-src 'self'/u);
+  } else {
+    assert.doesNotMatch(csp, /connect-src/u);
+  }
+
+  assert.ok(
+    Str.includes(`form-action ${expect.formAction}`)(csp),
+    `expected CSP form-action "${expect.formAction}" in: ${csp}`,
+  );
+};
+
+describe("Real Chromium walkthrough against workerd", () => {
+  it("completes create, long returnTo, loopback & https & cursor callbacks, deny, revoke, signout, signin, recover, and CSRF/Origin checks", () =>
+    Effect.gen(function* () {
+      const HTTPS_CLIENT_HOST = "oauth-client.test";
+      const dir = yield* stateDirectory;
+      const url = yield* runningStack(dir);
+      const loopbackCb = yield* startHttpCallback();
+      const httpsCb = yield* startHttpsCallback(HTTPS_CLIENT_HOST);
+
+      const inviteAnswer = yield* operator(url, "POST", "/invites", { label: "Browser Alice" });
+      const { invite } = yield* decoded(inviteAnswer, InviteCreated);
+
+      // Register loopback client with extra long redirect URLs so client_id is ~900 chars.
+      const paddingA = Str.repeat(160)("a");
+      const paddingB = Str.repeat(160)("b");
+
+      const loopbackClient = yield* registerClient(
+        url,
+        [
+          "http://127.0.0.1:1/cb",
+          `https://pad-one.example/${paddingA}`,
+          `https://pad-two.example/${paddingB}`,
+        ],
+        "Loopback Agent",
+      );
+
+      const httpsClient = yield* registerClient(url, [httpsCb.url], "Cloud Agent");
+
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          chromium.launch({
+            headless: true,
+            args: [`--host-resolver-rules=MAP ${HTTPS_CLIENT_HOST} 127.0.0.1`],
+          }),
+        ),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+
+      const context = yield* Effect.acquireRelease(
+        Effect.promise(() => browser.newContext({ ignoreHTTPSErrors: true })),
+        (ctx) => Effect.promise(() => ctx.close()),
+      );
+
+      yield* Effect.promise(() => context.addInitScript(browserSoftwareAuthenticatorInitScript()));
+
+      const page = yield* Effect.promise(() => context.newPage());
+      const consoleErrors: Array<string> = [];
+
+      const capturedHeaders: Array<{
+        readonly page: string;
+        readonly headers: Readonly<Record<string, string>>;
+        readonly expect: { readonly connectSelf: boolean; readonly formAction: string };
+      }> = [];
+
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      // --- 1. Start from a maximally long /authorize (> 2048 chars), create workspace with invite ---
+      const pkce1 = makePkce();
+      const longState = `st_${Str.repeat(509)("s")}`;
+      const longRedirect = `${loopbackCb.url}?p=${Str.repeat(460)("q")}`;
+
+      const longStateClient = yield* registerClient(
+        url,
+        [
+          `http://127.0.0.1:1/cb?p=${Str.repeat(460)("q")}`,
+          `https://pad-three.example/${Str.repeat(120)("c")}`,
+        ],
+        "Long ReturnTo Agent",
+      );
+
+      const veryLongAuthorizeUrl = buildAuthorizeUrl(url, {
+        clientId: longStateClient.client_id,
+        redirectUri: longRedirect,
+        challenge: pkce1.challenge,
+        state: longState,
+      });
+
+      const veryLongPathAndQuery = `${new URL(veryLongAuthorizeUrl).pathname}${new URL(veryLongAuthorizeUrl).search}`;
+
+      assert.ok(
+        veryLongPathAndQuery.length > 2048,
+        `expected >2048 char authorize URL, got ${veryLongPathAndQuery.length}`,
+      );
+
+      const signinResp = yield* Effect.promise(() => page.goto(veryLongAuthorizeUrl));
+
+      assert.ok(signinResp !== null);
+      assert.equal(new URL(page.url()).pathname, "/signin");
+      capturedHeaders.push({
+        page: "GET /signin",
+        headers: signinResp.headers(),
+        expect: { connectSelf: true, formAction: "'self'" },
+      });
+
+      // Click through to /create preserving returnTo
+      const [createResp] = yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation(), page.click("#link-create")]),
+      );
+
+      assert.ok(createResp !== null);
+      assert.equal(new URL(page.url()).pathname, "/create");
+      capturedHeaders.push({
+        page: "GET /create",
+        headers: createResp.headers(),
+        expect: { connectSelf: true, formAction: "'self'" },
+      });
+
+      yield* Effect.promise(() => page.fill("#invite-code", invite.code));
+      yield* Effect.promise(() => page.fill("#workspace-label", "Browser Studio"));
+
+      const [showRecoveryResp] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-create-btn"),
+        ]),
+      );
+
+      assert.ok(showRecoveryResp !== null);
+      assert.equal(showRecoveryResp.status(), 200);
+      capturedHeaders.push({
+        page: "POST /create/complete (show-recovery-key)",
+        headers: showRecoveryResp.headers(),
+        expect: { connectSelf: false, formAction: "'self'" },
+      });
+
+      const initialRecoveryKey =
+        (yield* Effect.promise(() => page.locator("#recovery-key").textContent())) ?? "";
+
+      assert.ok(Str.startsWith("mnl_rec_")(initialRecoveryKey));
+
+      yield* Effect.promise(() => page.check("#recovery-saved-checkbox"));
+
+      // Continuing from show-recovery-key MUST return to the >2048-char /authorize consent page!
+      const [consentResp] = yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#continue-btn")]),
+      );
+
+      assert.ok(consentResp !== null);
+      assert.equal(new URL(page.url()).pathname, "/authorize");
+      capturedHeaders.push({
+        page: "GET /authorize (loopback consent)",
+        headers: consentResp.headers(),
+        expect: {
+          connectSelf: false,
+          formAction: `'self' http://127.0.0.1:${loopbackCb.port}/cb`,
+        },
+      });
+
+      const consentClientText = yield* Effect.promise(() =>
+        page.locator("#consent-client-name").textContent(),
+      );
+
+      assert.equal(consentClientText, "Long ReturnTo Agent");
+
+      // --- 2. Approve loopback callback on random port ---
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const hit1 = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.ok(Option.isNone(hit1.referer), "no Referer may be sent to loopback callback");
+      assert.equal(hit1.url.searchParams.get("iss"), url);
+      assert.equal(hit1.url.searchParams.get("state"), longState);
+      const code1 = hit1.url.searchParams.get("code") ?? "";
+
+      assert.ok(Str.startsWith("mnl_cod_")(code1));
+
+      const tokens1 = yield* exchangeCode(url, {
+        code: code1,
+        clientId: longStateClient.client_id,
+        redirectUri: longRedirect,
+        verifier: pkce1.verifier,
+      });
+
+      const mcpStatus1 = yield* pingMcp(url, tokens1.access_token);
+
+      assert.equal(mcpStatus1, 200);
+
+      // --- 3. Deny an agent ---
+      const pkceDeny = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: loopbackClient.client_id,
+            redirectUri: loopbackCb.url,
+            challenge: pkceDeny.challenge,
+            state: "deny-state",
+          }),
+        ),
+      );
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#consent-deny-btn")]),
+      );
+
+      const deniedHit = yield* Queue.take(loopbackCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.ok(Option.isNone(deniedHit.referer));
+      assert.equal(deniedHit.url.searchParams.get("error"), "access_denied");
+      assert.equal(deniedHit.url.searchParams.get("iss"), url);
+      assert.equal(deniedHit.url.searchParams.get("state"), "deny-state");
+
+      // --- 4. Approve a cross-origin HTTPS callback over real TLS ---
+      const pkceHttps = makePkce();
+
+      const httpsAuthResp = yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: httpsClient.client_id,
+            redirectUri: httpsCb.url,
+            challenge: pkceHttps.challenge,
+            state: "https-state",
+          }),
+        ),
+      );
+
+      assert.ok(httpsAuthResp !== null);
+      capturedHeaders.push({
+        page: "GET /authorize (https consent)",
+        headers: httpsAuthResp.headers(),
+        expect: {
+          connectSelf: false,
+          formAction: `'self' https://${HTTPS_CLIENT_HOST}:${httpsCb.port}/oauth/cb`,
+        },
+      });
+
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      const httpsHit = yield* Queue.take(httpsCb.hits).pipe(Effect.timeout("10 seconds"));
+
+      assert.ok(Option.isNone(httpsHit.referer), "no Referer may be sent to cross-origin HTTPS");
+      assert.equal(httpsHit.url.searchParams.get("iss"), url);
+      assert.equal(httpsHit.url.searchParams.get("state"), "https-state");
+      const httpsCode = httpsHit.url.searchParams.get("code") ?? "";
+
+      const httpsTokens = yield* exchangeCode(url, {
+        code: httpsCode,
+        clientId: httpsClient.client_id,
+        redirectUri: httpsCb.url,
+        verifier: pkceHttps.verifier,
+      });
+
+      const httpsMcpStatus = yield* pingMcp(url, httpsTokens.access_token);
+
+      assert.equal(httpsMcpStatus, 200);
+
+      // --- 5. Approve a private-use custom scheme callback (cursor://) ---
+      const cursorUri = "cursor://anysphere.cursor-mcp/oauth/callback";
+      const cursorClient = yield* registerClient(url, [cursorUri], "Cursor");
+      const pkceCursor = makePkce();
+
+      const cursorConsentResp = yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: cursorClient.client_id,
+            redirectUri: cursorUri,
+            challenge: pkceCursor.challenge,
+            state: "cursor-state",
+          }),
+        ),
+      );
+
+      assert.ok(cursorConsentResp !== null);
+      capturedHeaders.push({
+        page: "GET /authorize (cursor consent)",
+        headers: cursorConsentResp.headers(),
+        expect: { connectSelf: false, formAction: "'self' cursor:" },
+      });
+
+      const cursorRedirectText = yield* Effect.promise(() =>
+        page.locator("#consent-redirect-uri").textContent(),
+      );
+
+      assert.equal(cursorRedirectText, cursorUri);
+
+      const [cursorAuthorizeRes] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForResponse(
+            (res) =>
+              res.request().method() === "POST" && new URL(res.url()).pathname === "/authorize",
+          ),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      assert.equal(cursorAuthorizeRes.status(), 302);
+      const cursorLocation = cursorAuthorizeRes.headers()["location"] ?? "";
+
+      assert.ok(Str.startsWith(`${cursorUri}?`)(cursorLocation), cursorLocation);
+      const cursorParsed = new URL(cursorLocation);
+
+      assert.equal(cursorParsed.searchParams.get("iss"), url);
+      assert.equal(cursorParsed.searchParams.get("state"), "cursor-state");
+
+      const cursorTokens = yield* exchangeCode(url, {
+        code: cursorParsed.searchParams.get("code") ?? "",
+        clientId: cursorClient.client_id,
+        redirectUri: cursorUri,
+        verifier: pkceCursor.verifier,
+      });
+
+      const cursorMcpStatus = yield* pingMcp(url, cursorTokens.access_token);
+
+      assert.equal(cursorMcpStatus, 200);
+
+      // --- 6. Workspace home: revoke a grant, verify token stops, then sign out ---
+      const homeResp = yield* Effect.promise(() => page.goto(`${url}/`));
+
+      assert.ok(homeResp !== null);
+      capturedHeaders.push({
+        page: "GET / (workspace home)",
+        headers: homeResp.headers(),
+        expect: { connectSelf: false, formAction: "'self'" },
+      });
+
+      const grantItemsBefore = yield* Effect.promise(() =>
+        page.locator("#workspace-grants .manual-grant-item").count(),
+      );
+
+      assert.equal(grantItemsBefore, 3);
+
+      const longGrantRevokeBtn = page
+        .locator(".manual-grant-item", { hasText: "Long ReturnTo Agent" })
+        .locator("button[type='submit']");
+
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), longGrantRevokeBtn.click()]),
+      );
+
+      const grantItemsAfter = yield* Effect.promise(() =>
+        page.locator("#workspace-grants .manual-grant-item").count(),
+      );
+
+      assert.equal(grantItemsAfter, 2);
+      const revokedStatus = yield* pingMcp(url, tokens1.access_token);
+
+      assert.equal(revokedStatus, 401);
+
+      // Sign out via the real form button
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#signout-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/signin");
+
+      // --- 7. Sign in with discoverable passkey ---
+      yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-signin-btn"),
+        ]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/");
+      const titleText = yield* Effect.promise(() => page.locator("#workspace-title").textContent());
+
+      assert.equal(titleText, "Browser Studio");
+
+      // Sign out again so we can test recovery from signed-out state
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#signout-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/signin");
+
+      // --- 8. Recover workspace with recovery key -> adds passkey #2 & rotates key ---
+      const [recoverResp] = yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation(), page.click("#link-recover")]),
+      );
+
+      assert.ok(recoverResp !== null);
+      assert.equal(new URL(page.url()).pathname, "/recover");
+      capturedHeaders.push({
+        page: "GET /recover",
+        headers: recoverResp.headers(),
+        expect: { connectSelf: true, formAction: "'self'" },
+      });
+
+      yield* Effect.promise(() => page.fill("#recovery-key-input", initialRecoveryKey));
+
+      const [recoveredResp] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForNavigation({ timeout: 10_000 }),
+          page.click("#passkey-recover-btn"),
+        ]),
+      );
+
+      assert.ok(recoveredResp !== null);
+      assert.equal(recoveredResp.status(), 200);
+
+      const rotatedKey =
+        (yield* Effect.promise(() => page.locator("#recovery-key").textContent())) ?? "";
+
+      assert.ok(Str.startsWith("mnl_rec_")(rotatedKey));
+      assert.notEqual(rotatedKey, initialRecoveryKey);
+
+      const impactText =
+        (yield* Effect.promise(() => page.locator("#recovery-impact").textContent())) ?? "";
+
+      assert.match(impactText, /Nothing else was revoked automatically/u);
+
+      yield* Effect.promise(() => page.check("#recovery-saved-checkbox"));
+      yield* Effect.promise(() =>
+        Promise.all([page.waitForNavigation({ timeout: 10_000 }), page.click("#continue-btn")]),
+      );
+      assert.equal(new URL(page.url()).pathname, "/");
+
+      const passkeyCount = yield* Effect.promise(() =>
+        page.locator("#workspace-passkeys").textContent(),
+      );
+
+      assert.equal(passkeyCount, "2");
+
+      // --- 9. Protection stays: foreign Origin, Origin: null, and missing/wrong CSRF are rejected ---
+      const cookies = yield* Effect.promise(() => context.cookies(url));
+
+      const cookieHeader = Arr.join(
+        Arr.map(cookies, (cookie) => `${cookie.name}=${cookie.value}`),
+        "; ",
+      );
+
+      const csrfCookie = Arr.findFirst(cookies, (cookie) => cookie.name === "manual_csrf");
+
+      const csrfValue = Option.getOrElse(
+        Option.map(csrfCookie, (cookie) => cookie.value),
+        () => "",
+      );
+
+      assert.ok(csrfValue.length >= 32);
+
+      const postSignout = (headers: Readonly<Record<string, string>>, csrf: string) =>
+        HttpClient.execute(
+          HttpClientRequest.post(`${url}/signout`).pipe(
+            HttpClientRequest.setHeaders({ cookie: cookieHeader, ...headers }),
+            HttpClientRequest.bodyUrlParams(new URLSearchParams({ csrf })),
+          ),
+        );
+
+      const foreignOriginRes = yield* postSignout({ origin: "https://evil.example" }, csrfValue);
+      const nullOriginRes = yield* postSignout({ origin: "null" }, csrfValue);
+      const wrongCsrfRes = yield* postSignout({ origin: url }, "wrong-csrf-token");
+      const emptyCsrfRes = yield* postSignout({ origin: url }, "");
+
+      assert.equal(foreignOriginRes.status, 403);
+      assert.equal(nullOriginRes.status, 403);
+      assert.equal(wrongCsrfRes.status, 403);
+      assert.equal(emptyCsrfRes.status, 403);
+
+      // Assert exact security headers captured across every visited page
+      for (const entry of capturedHeaders) {
+        assertPageSecurityHeaders(entry.headers, entry.expect);
+      }
+
+      // Zero CSP or runtime console errors across the entire real Chromium walkthrough
+      assert.deepEqual(
+        consoleErrors,
+        [],
+        `unexpected browser console errors: ${Arr.join(consoleErrors, " | ")}`,
+      );
+    }).pipe(Effect.scoped, Effect.provide(platform), Effect.runPromise));
+});

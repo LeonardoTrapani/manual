@@ -16,7 +16,9 @@ import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
+import { sanitizeReturnTo } from "../src/gateway/httpUtils.ts";
 import {
+  cspFormActionSource,
   decodeClientId,
   redirectUriMatches,
   registerDynamicClient,
@@ -429,5 +431,133 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Effect.provide(ServiceLayer.pipe(Layer.provideMerge(platform))),
       Effect.runPromise,
     );
+  });
+
+  it("supports safe private-use custom redirect schemes with exact match only and blocks dangerous schemes and CSP injection", () => {
+    const cursorUri = "cursor://anysphere.cursor-mcp/oauth/callback";
+    const reverseDnsUri = "com.example.app:/oauth/callback";
+
+    const registered = registerDynamicClient({
+      client_name: "Cursor",
+      redirect_uris: [
+        "http://localhost:8787/callback",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        cursorUri,
+        reverseDnsUri,
+      ],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      scope: "manual",
+    });
+
+    assert.ok(Result.isSuccess(registered));
+    assert.equal(redirectUriMatches(registered.success.redirectUris, cursorUri), true);
+    assert.equal(redirectUriMatches(registered.success.redirectUris, reverseDnsUri), true);
+    // Custom schemes require exact match only (no path/host/port/case flexibility)
+    assert.equal(
+      redirectUriMatches(
+        registered.success.redirectUris,
+        "cursor://anysphere.cursor-mcp/oauth/other",
+      ),
+      false,
+    );
+    assert.equal(
+      redirectUriMatches(registered.success.redirectUris, "cursor://evil/oauth/callback"),
+      false,
+    );
+    assert.equal(
+      redirectUriMatches(
+        registered.success.redirectUris,
+        "cursor://anysphere.cursor-mcp:9999/oauth/callback",
+      ),
+      false,
+    );
+
+    const dangerousUris = [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "blob:https://example.com/123",
+      "about:blank",
+      "chrome://settings",
+      "chrome-extension://abcdefghijklmnop/cb",
+      "moz-extension://1234/cb",
+      "intent://scan/#Intent;scheme=zxing;end",
+      "ws://evil.example/cb",
+      "ftp://evil.example/cb",
+      "mailto:user@example.com",
+      "cursor://anysphere.cursor-mcp/cb#frag",
+      "cursor://user:pass@anysphere.cursor-mcp/cb",
+      "cursor://",
+      "cursor://anysphere.cursor-mcp/cb with-space",
+    ];
+
+    for (const badUri of dangerousUris) {
+      const outcome = registerDynamicClient({ redirect_uris: [badUri] });
+
+      assert.ok(Result.isFailure(outcome), `expected ${badUri} to be rejected`);
+      assert.ok(Option.isNone(cspFormActionSource(badUri)), `no CSP source for ${badUri}`);
+    }
+
+    // CSP form-action building: exact path for safe HTTPS/loopback, scheme-source for custom schemes,
+    // and origin-only fallback when a path contains `;` or `,` so directives can never be injected.
+    assert.deepEqual(
+      cspFormActionSource("https://claude.ai/api/mcp/auth_callback"),
+      Option.some("https://claude.ai/api/mcp/auth_callback"),
+    );
+    assert.deepEqual(
+      cspFormActionSource("http://127.0.0.1:41234/cb?x=1"),
+      Option.some("http://127.0.0.1:41234/cb"),
+    );
+    assert.deepEqual(cspFormActionSource(cursorUri), Option.some("cursor:"));
+    assert.deepEqual(cspFormActionSource(reverseDnsUri), Option.some("com.example.app:"));
+
+    const semiCrafted = cspFormActionSource("https://evil.example/cb;script-src='unsafe-inline'");
+    const commaCrafted = cspFormActionSource("https://evil.example/a,b");
+
+    assert.deepEqual(semiCrafted, Option.some("https://evil.example"));
+    assert.ok(!Str.includes(";")(Option.getOrElse(semiCrafted, () => "")));
+    assert.ok(!Str.includes(",")(Option.getOrElse(commaCrafted, () => "")));
+  });
+
+  it("preserves the longest valid /authorize returnTo across sign-in while blocking open redirects", () => {
+    const prefix = "https://client.example/";
+    const maxRedirect = `${prefix}${Str.repeat(512 - prefix.length)("r")}`;
+    const maxState = Str.repeat(512)("s");
+    const maxClientId = `mc1_${Str.repeat(1020)("a")}`;
+    const challenge = Str.repeat(43)("c");
+
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: maxClientId,
+      redirect_uri: maxRedirect,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      scope: "manual",
+      resource: "https://manual.example.workers.dev/mcp",
+      state: maxState,
+    });
+
+    const maxReturnTo = `/authorize?${params.toString()}`;
+
+    assert.ok(maxReturnTo.length > 2048, `expected >2048 chars, got ${maxReturnTo.length}`);
+    assert.deepEqual(sanitizeReturnTo(Option.some(maxReturnTo)), Option.some(maxReturnTo));
+
+    // Open redirects and malformed paths remain blocked
+    const rejectedReturnTos = [
+      "https://evil.example/authorize?a=1",
+      "//evil.example/authorize?a=1",
+      "/signin?a=1",
+      "/authorize?a=1\r\nX-Injected: 1",
+    ];
+
+    for (const candidate of rejectedReturnTos) {
+      const sanitized = sanitizeReturnTo(Option.some(candidate));
+
+      assert.ok(Option.isNone(sanitized), `expected ${candidate} to be rejected`);
+    }
   });
 });

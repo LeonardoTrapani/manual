@@ -9,6 +9,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { randomBase64 } from "manual/src/core/ids.ts";
 
+import { cspFormActionSource } from "../oauth/client.ts";
 import type { WorkspaceGrantSummary } from "../space/identity.ts";
 import type { SpaceId } from "../spaceId.ts";
 
@@ -112,7 +113,32 @@ const prepareRequest = (opts) => ({
 interface PageResponseOptions {
   readonly status: number;
   readonly cookies: ReadonlyArray<string>;
+  readonly connectSelf?: boolean;
+  readonly formActionExtra?: Option.Option<string>;
 }
+
+const buildCsp = (
+  nonce: string,
+  hasScript: boolean,
+  options: Pick<PageResponseOptions, "connectSelf" | "formActionExtra">,
+): string => {
+  const formAction = Option.match(options.formActionExtra ?? Option.none(), {
+    onNone: () => "'self'",
+    onSome: (extra) => `'self' ${extra}`,
+  });
+
+  const directives: Array<string> = ["default-src 'none'"];
+
+  if (hasScript) directives.push(`script-src 'nonce-${nonce}'`);
+
+  directives.push(`style-src 'nonce-${nonce}'`);
+
+  if (options.connectSelf === true) directives.push("connect-src 'self'");
+
+  directives.push(`form-action ${formAction}`, "base-uri 'none'", "frame-ancestors 'none'");
+
+  return Arr.join(directives, "; ");
+};
 
 const renderDocument = (
   title: string,
@@ -121,7 +147,8 @@ const renderDocument = (
   options: PageResponseOptions,
 ): Response => {
   const nonce = randomBase64(16);
-  const scriptTag = script === "" ? "" : `<script nonce="${nonce}">\n${script}\n</script>`;
+  const hasScript = script !== "";
+  const scriptTag = hasScript ? `<script nonce="${nonce}">\n${script}\n</script>` : "";
 
   const html = `<!doctype html>
 <html lang="en">
@@ -143,10 +170,10 @@ const renderDocument = (
 
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    "Content-Security-Policy": buildCsp(nonce, hasScript, options),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
     "Cross-Origin-Opener-Policy": "same-origin",
   });
@@ -242,6 +269,7 @@ ${WEBAUTHN_CLIENT_JS}
   return renderDocument("Sign in", body, script, {
     status: input.status ?? 200,
     cookies: input.cookies ?? [],
+    connectSelf: true,
   });
 };
 
@@ -335,6 +363,7 @@ ${WEBAUTHN_CLIENT_JS}
   return renderDocument("Create workspace", body, script, {
     status: input.status ?? 200,
     cookies: input.cookies ?? [],
+    connectSelf: true,
   });
 };
 
@@ -424,6 +453,7 @@ ${WEBAUTHN_CLIENT_JS}
   return renderDocument("Recover workspace", body, script, {
     status: input.status ?? 200,
     cookies: input.cookies ?? [],
+    connectSelf: true,
   });
 };
 
@@ -583,6 +613,7 @@ export const renderConsentPage = (input: {
   return renderDocument("Approve access", body, "", {
     status: 200,
     cookies: input.cookies ?? [],
+    formActionExtra: cspFormActionSource(input.redirectUri),
   });
 };
 

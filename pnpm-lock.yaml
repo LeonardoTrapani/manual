@@ -243,6 +243,9 @@ catalogs:
     oxlint-plugin-effect:
       specifier: 0.32.4
       version: 0.32.4
+    playwright-core:
+      specifier: 1.64.0
+      version: 1.64.0
     standardwebhooks:
       specifier: 1.4.2
       version: 1.4.2
@@ -373,6 +376,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      playwright-core:
+        specifier: 'catalog:'
+        version: 1.64.0
       standardwebhooks:
         specifier: 'catalog:'
         version: 1.4.2
@@ -2898,6 +2904,11 @@ packages:
     resolution: {integrity: sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==}
     engines: {node: '>=16.20.0'}
 
+  playwright-core@1.64.0:
+    resolution: {integrity: sha512-T9r+MZkTECl2+oUcZ26YgZzTrYidTsIhYYkJix+6iDOymOb1FB2RLLSOxRGnZGv5DStt+aduIVbt+E8WygXYpg==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   pngjs@7.0.0:
     resolution: {integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==}
     engines: {node: '>=14.19.0'}
@@ -5349,6 +5360,8 @@ snapshots:
   picomatch@4.0.7: {}
 
   pkce-challenge@5.0.2: {}
+
+  playwright-core@1.64.0: {}
 
   pngjs@7.0.0: {}
 

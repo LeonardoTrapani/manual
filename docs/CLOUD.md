@@ -69,7 +69,8 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
 3. The client registers dynamically at `POST /register` (RFC 7591). Dynamic registration is stateless:
    it returns a self-contained, length-limited `client_id` (`mc1_…`) that is re-validated on every use,
    so nothing is stored for unauthenticated callers.
-4. The client opens `/authorize` in the browser (PKCE `S256` required, exact `redirect_uri` match with
+4. The client opens `/authorize` in the browser (PKCE `S256` required, exact `redirect_uri` match for
+   `https://` and safe private-use URI schemes such as `cursor://…` with dangerous schemes refused,
    RFC 8252 loopback port flexibility, `resource` checked against `https://<origin>/mcp`, scope `manual`).
 5. The person signs in with a discoverable passkey (`/signin`, user verification required) or creates a
    workspace with an operator invite (`/create`, which initializes one default project `"Notes"` so

@@ -38,6 +38,8 @@ catalog:
   eslint-plugin-ai-guard: 1.4.7
   knip: 6.48.0
   oxlint-plugin-effect: 0.32.4
+  # Headless Chromium browser tests against real workerd pages (matches cached chromium-1248).
+  playwright-core: 1.64.0
   standardwebhooks: 1.4.2
   tsrs: 7.1.0-beta.tsrs4
   # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.
