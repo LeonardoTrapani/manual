@@ -2,11 +2,16 @@ export const BUTTON_ID_MANUAL = 101;
 
 export const BUTTON_ID_SEND_PAGE = 102;
 
+export const BUTTON_ID_SEND_REVIEW = 103;
+
+export const BUTTON_ID_SEND_DOC_PAGE = 104;
+
 export const BUTTON_ID_SEND_LASSO = 201;
 
 export type HostAction =
   | { type: "open_panel"; timestamp: number }
   | { type: "send_page"; timestamp: number }
+  | { type: "send_review"; timestamp: number }
   | { type: "send_lasso"; timestamp: number }
   | { type: "open_settings"; timestamp: number }
   | { type: "life_state"; state: number; timestamp: number };
@@ -37,8 +42,10 @@ export class HostActionQueue {
     this.lastButtonKey = key;
     this.lastButtonAt = ts;
 
-    if (buttonId === BUTTON_ID_SEND_PAGE) {
+    if (buttonId === BUTTON_ID_SEND_PAGE || buttonId === BUTTON_ID_SEND_DOC_PAGE) {
       this.enqueue({ type: "send_page", timestamp: ts });
+    } else if (buttonId === BUTTON_ID_SEND_REVIEW) {
+      this.enqueue({ type: "send_review", timestamp: ts });
     } else if (buttonId === BUTTON_ID_SEND_LASSO) {
       this.enqueue({ type: "send_lasso", timestamp: ts });
     } else if (buttonId === BUTTON_ID_MANUAL) {

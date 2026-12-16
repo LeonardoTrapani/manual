@@ -352,12 +352,14 @@ export interface ReviewNotice {
   outcome: ReviewOutcome;
   message: string;
   pages: number[];
+  skippedPages?: number[];
 }
 
 export interface LocalPlanEntry {
   documentId: string;
   revision: number;
   path: string;
+  title?: string;
 }
 
 export interface ReviewOutboxPageItem {

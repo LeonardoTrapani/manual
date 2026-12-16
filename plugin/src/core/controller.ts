@@ -19,10 +19,14 @@ import type {
   RecentNoteEntry,
   Review,
   ReviewActionResult,
+  ReviewFileBinding,
   ReviewNotice,
   ReviewOutboxItem,
+  ReviewPage,
   ReviewProgress,
   ReviewPrompt,
+  ReviewPromptReason,
+  ReviewUnreadableDetail,
   RevisionView,
   SectionView,
   SessionView,
@@ -37,10 +41,24 @@ import {
   utf8ByteLength,
 } from "./crypto";
 import { extractDocPageInk, type DocInkExtractionBlocked } from "./docInk";
-import { getErrorMessage } from "./errors";
-import { ManualApiClient, ManualApiError } from "./apiClient";
+import { getErrorMessage, isErrorValue } from "./errors";
+import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
+import {
+  captureReviewPagesToOutbox,
+  cleanupReviewFiles,
+  scanReviewPages,
+  type ScannedReviewPage,
+} from "./reviewCapture";
+import {
+  findLocalReviewFileForRevision,
+  identifyOpenReviewPdf,
+  openPlanForReviewFile,
+  readReviewFingerprints,
+  readReviewPageMap,
+} from "./reviewFile";
+import { collectActiveQueuedFingerprints, ReviewOutboxManager } from "./reviewOutbox";
 
 export const PERM_INTERNET = "plugin.permission.INTERNET";
 
@@ -59,6 +77,22 @@ const MAX_PERSISTED_PROMPTS = 120;
 const MAX_CACHED_SECTION_PNGS = 100;
 
 const MAX_CACHED_PROMPT_IMAGES = 60;
+
+const MAX_PERSISTED_REVIEW_FILES = 60;
+
+const MAX_PERSISTED_REVIEW_PATHS = 120;
+
+interface PendingReviewConfirmation {
+  filePath: string;
+  initialPage: number;
+  fileSha256: string;
+  binding: ReviewFileBinding;
+  latestRevision: number;
+  readyPages: number[];
+  skippedPages: number[];
+  unreadablePages: ReviewUnreadableDetail[];
+  pageFingerprints: Map<number, string>;
+}
 
 export interface ActivePageContext {
   filePath: string;
@@ -641,14 +675,18 @@ export class ManualController {
   private pendingProjectPick: PendingProjectPick | null = null;
   private blockedDocNotice: DocInkExtractionBlocked | null = null;
   private reviewFile: ActiveReviewFile | null = null;
+  private activeReviewPages: ReviewPage[] = [];
   private reviewProgress: ReviewProgress | null = null;
   private reviewPrompt: ReviewPrompt | null = null;
+  private pendingReviewConfirmation: PendingReviewConfirmation | null = null;
   private reviewNotice: ReviewNotice | null = null;
   private reviews: Review[] = [];
+  private reviewInFlight = false;
   private banner: ControllerSnapshot["banner"] = null;
   private busy = false;
 
   private readonly outbox: OutboxManager;
+  private readonly reviewOutbox: ReviewOutboxManager;
   private readonly listeners = new Set<(snap: ControllerSnapshot) => void>();
 
   constructor(
@@ -658,6 +696,7 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
+    this.reviewOutbox = new ReviewOutboxManager(api, storage, now);
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -705,8 +744,24 @@ export class ManualController {
       blockedDocNotice: this.blockedDocNotice,
       reviewFile: this.reviewFile ? { ...this.reviewFile } : null,
       reviewProgress: this.reviewProgress ? { ...this.reviewProgress } : null,
-      reviewPrompt: this.reviewPrompt ? { ...this.reviewPrompt } : null,
-      reviewNotice: this.reviewNotice ? { ...this.reviewNotice } : null,
+      reviewPrompt: this.reviewPrompt
+        ? {
+            ...this.reviewPrompt,
+            reason: [...this.reviewPrompt.reason],
+            readyPages: [...this.reviewPrompt.readyPages],
+            skippedPages: [...this.reviewPrompt.skippedPages],
+            unreadablePages: this.reviewPrompt.unreadablePages.map((u) => ({ ...u })),
+          }
+        : null,
+      reviewNotice: this.reviewNotice
+        ? {
+            ...this.reviewNotice,
+            pages: [...this.reviewNotice.pages],
+            skippedPages: this.reviewNotice.skippedPages
+              ? [...this.reviewNotice.skippedPages]
+              : undefined,
+          }
+        : null,
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
         pages: item.pages.map((p) => ({ ...p })),
@@ -735,6 +790,7 @@ export class ManualController {
           documentId: entry.documentId,
           revision: entry.revision,
           path: entry.localPath,
+          title: entry.title,
         });
       }
     }
@@ -776,6 +832,12 @@ export class ManualController {
 
   cancelReview(): void {
     this.reviewPrompt = null;
+    this.pendingReviewConfirmation = null;
+
+    if (this.reviewNotice?.outcome === "needs_confirmation") {
+      this.reviewNotice = null;
+    }
+
     this.emit();
   }
 
@@ -791,6 +853,27 @@ export class ManualController {
       if (item.imageAbsPath) protectedPaths.add(normalizeDevicePath(item.imageAbsPath));
 
       if (item.pageAbsPath) protectedPaths.add(normalizeDevicePath(item.pageAbsPath));
+    }
+
+    for (const reviewItem of this.state.reviewOutbox ?? []) {
+      for (const p of reviewItem.pages) {
+        if (p.imageAbsPath) {
+          protectedPaths.add(normalizeDevicePath(p.imageAbsPath));
+        }
+
+        if (p.inkRelPath && this.privateRoot) {
+          protectedPaths.add(normalizeDevicePath(`${this.privateRoot}/${p.inkRelPath}`));
+        }
+      }
+
+      const binding = this.state.reviewFiles?.[reviewItem.fileSha256];
+
+      if (binding && this.privateRoot) {
+        protectedPaths.add(normalizeDevicePath(`${this.privateRoot}/${binding.metaRelPath}`));
+        protectedPaths.add(
+          normalizeDevicePath(`${this.privateRoot}/${binding.fingerprintsRelPath}`),
+        );
+      }
     }
 
     return protectedPaths;
@@ -946,6 +1029,85 @@ export class ManualController {
 
     if (this.state.recentNotes.length > 25) {
       this.state.recentNotes.length = 25;
+    }
+
+    // Cap reviewFiles while never evicting what a queued review or active file needs.
+    const reviewFilesMap = this.state.reviewFiles ?? {};
+    const reviewFileEntries = Object.entries(reviewFilesMap);
+
+    if (reviewFileEntries.length > MAX_PERSISTED_REVIEW_FILES) {
+      const protectedHashes = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+      }
+
+      if (this.pendingReviewConfirmation) {
+        protectedHashes.add(this.pendingReviewConfirmation.fileSha256);
+      }
+
+      const evictable = reviewFileEntries
+        .filter(
+          ([sha, b]) =>
+            !protectedHashes.has(sha) &&
+            b.localPath !== this.reviewFile?.path &&
+            b.localPath !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = reviewFileEntries.length - MAX_PERSISTED_REVIEW_FILES;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (!entry) {
+          continue;
+        }
+
+        const [sha, binding] = entry;
+        delete reviewFilesMap[sha];
+
+        if (this.privateRoot) {
+          await this.tryDeleteUnreferencedPrivateFile(
+            `${this.privateRoot}/${binding.metaRelPath}`,
+            protectedPaths,
+          );
+          await this.tryDeleteUnreferencedPrivateFile(
+            `${this.privateRoot}/${binding.fingerprintsRelPath}`,
+            protectedPaths,
+          );
+        }
+      }
+    }
+
+    const createdPathsMap = this.state.reviewCreatedPaths ?? {};
+    const createdPathEntries = Object.entries(createdPathsMap);
+
+    if (createdPathEntries.length > MAX_PERSISTED_REVIEW_PATHS) {
+      const protectedHashes = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+      }
+
+      const evictable = createdPathEntries
+        .filter(
+          ([path, rec]) =>
+            !protectedHashes.has(rec.sha256) &&
+            path !== this.reviewFile?.path &&
+            path !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = createdPathEntries.length - MAX_PERSISTED_REVIEW_PATHS;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (entry) {
+          delete createdPathsMap[entry[0]];
+        }
+      }
     }
   }
 
@@ -1126,11 +1288,26 @@ export class ManualController {
       await this.tryDeleteUnreferencedPrivateFile(imgPath, protectedPaths);
     }
 
+    for (const binding of Object.values(this.state.reviewFiles ?? {})) {
+      if (this.privateRoot) {
+        await this.tryDeleteUnreferencedPrivateFile(
+          `${this.privateRoot}/${binding.metaRelPath}`,
+          protectedPaths,
+        );
+        await this.tryDeleteUnreferencedPrivateFile(
+          `${this.privateRoot}/${binding.fingerprintsRelPath}`,
+          protectedPaths,
+        );
+      }
+    }
+
     this.state.bindings = {};
     this.state.activePrompts = {};
     this.state.cachedSectionPngs = {};
     this.state.cachedPromptImages = {};
     this.state.recentNotes = [];
+    this.state.reviewFiles = {};
+    this.state.reviewCreatedPaths = {};
 
     this.projects = [];
     this.documents = [];
@@ -1140,6 +1317,13 @@ export class ManualController {
     this.activeSession = null;
     this.pendingProjectPick = null;
     this.blockedDocNotice = null;
+    this.reviewFile = null;
+    this.activeReviewPages = [];
+    this.reviewPrompt = null;
+    this.pendingReviewConfirmation = null;
+    this.reviewProgress = null;
+    this.reviewNotice = null;
+    this.reviews = [];
 
     if (this.activePage) {
       this.activePage = { ...this.activePage, binding: null };
@@ -1175,6 +1359,14 @@ export class ManualController {
             item.state = "blocked_origin_mismatch";
             item.lastError =
               "Blocked: created before re-pairing or on another server/device. It will not be transferred to the new account: remove it from the outbox and re-send from the original sheet.";
+          }
+        }
+
+        for (const reviewItem of this.state.reviewOutbox ?? []) {
+          if (!isSameOriginAndDevice(reviewItem, auth)) {
+            reviewItem.state = "blocked_origin_mismatch";
+            reviewItem.lastError =
+              "Blocked: created before re-pairing or on another workspace. It will not be transferred to the new account: remove it from the outbox and send again from the PDF.";
           }
         }
 
@@ -1240,6 +1432,13 @@ export class ManualController {
       this.activeSession = null;
       this.pendingProjectPick = null;
       this.blockedDocNotice = null;
+      this.reviewFile = null;
+      this.activeReviewPages = [];
+      this.reviewPrompt = null;
+      this.pendingReviewConfirmation = null;
+      this.reviewProgress = null;
+      this.reviewNotice = null;
+      this.reviews = [];
 
       if (this.activePage) {
         this.activePage = { ...this.activePage, binding: null };
@@ -1282,6 +1481,8 @@ export class ManualController {
       typeof pageResp.result !== "number"
     ) {
       this.activePage = null;
+      this.reviewFile = null;
+      this.activeReviewPages = [];
       this.emit();
 
       return null;
@@ -1364,6 +1565,55 @@ export class ManualController {
       height,
       binding,
     };
+
+    if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
+      const passiveId = await identifyOpenReviewPdf({
+        auth: this.state.auth,
+        filePath,
+        storage: this.storage,
+        api: this.api,
+        state: this.state,
+        privateRoot: this.privateRoot,
+        persist: () => this.persist(),
+        now: this.now,
+        allowServerLookup: false,
+      }).catch(() => null);
+
+      if (passiveId && passiveId.status === "identified") {
+        const docSummary = this.documents.find((d) => d.id === passiveId.binding.documentId);
+
+        const latestRev = Math.max(
+          passiveId.binding.latestRevision,
+          docSummary?.latestRevision ?? passiveId.binding.latestRevision,
+        );
+
+        if (
+          this.activeDocumentDetail &&
+          this.activeDocumentDetail.id !== passiveId.binding.documentId
+        ) {
+          this.activeDocumentDetail = null;
+          this.activeRevisionView = null;
+          this.previousRevisionView = null;
+          this.reviews = [];
+        }
+
+        this.reviewFile = {
+          path: filePath,
+          title: passiveId.binding.title,
+          documentId: passiveId.binding.documentId,
+          revision: passiveId.binding.revision,
+          latestRevision: latestRev,
+          pageCount: passiveId.binding.pageCount,
+        };
+        this.activeReviewPages = passiveId.pages;
+      } else {
+        this.reviewFile = null;
+        this.activeReviewPages = [];
+      }
+    } else {
+      this.reviewFile = null;
+      this.activeReviewPages = [];
+    }
 
     this.recordRecentNote({
       notePath: filePath,
@@ -1517,6 +1767,62 @@ export class ManualController {
       return { outcome: "error", message: msg };
     }
 
+    let reviewPageBinding: {
+      documentId: string;
+      revision: number;
+      sectionId: string;
+      sessionId: string;
+      docTitle: string;
+      sectionTitle: string;
+      pageCount: number;
+    } | null = null;
+
+    if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
+      const idRes = await identifyOpenReviewPdf({
+        auth: this.state.auth,
+        filePath: ctx.filePath,
+        storage: this.storage,
+        api: this.api,
+        state: this.state,
+        privateRoot: this.privateRoot,
+        persist: () => this.persist(),
+        now: this.now,
+        allowServerLookup: true,
+      }).catch(() => null);
+
+      if (idRes && idRes.status === "auth_required") {
+        this.setBanner("error", idRes.message);
+
+        return { outcome: "auth_required", message: idRes.message };
+      }
+
+      if (idRes && idRes.status === "identified") {
+        this.reviewFile = {
+          path: ctx.filePath,
+          title: idRes.binding.title,
+          documentId: idRes.binding.documentId,
+          revision: idRes.binding.revision,
+          latestRevision: idRes.binding.latestRevision,
+          pageCount: idRes.binding.pageCount,
+        };
+        this.activeReviewPages = idRes.pages;
+
+        const pageEntry = idRes.pages.find((p) => p.page === ctx.page) ?? null;
+
+        if (pageEntry) {
+          reviewPageBinding = {
+            documentId: idRes.binding.documentId,
+            revision: idRes.binding.revision,
+            sectionId: pageEntry.sectionId,
+            sessionId: idRes.binding.sessionId,
+            docTitle: idRes.binding.title,
+            sectionTitle: pageEntry.sectionTitle,
+            pageCount: idRes.binding.pageCount,
+          };
+        }
+      }
+    }
+
     const binding = ctx.binding;
 
     if (opts.continueBinding) {
@@ -1535,8 +1841,9 @@ export class ManualController {
     }
 
     const needsDecision =
-      (!binding && !opts.projectKey) ||
-      (Boolean(binding) && ctx.bindingUncertain && !opts.projectKey && !opts.continueBinding);
+      !reviewPageBinding &&
+      ((!binding && !opts.projectKey) ||
+        (Boolean(binding) && ctx.bindingUncertain && !opts.projectKey && !opts.continueBinding));
 
     if (needsDecision) {
       try {
@@ -1758,9 +2065,21 @@ export class ManualController {
       // Any explicit projectKey choice starts a fresh opaque random pageKey (never reusing an old index key).
       const startingNewThread = Boolean(opts.projectKey);
 
+      const reuseReviewSlotKey =
+        reviewPageBinding &&
+        binding &&
+        binding.mode === "section" &&
+        binding.documentId === reviewPageBinding.documentId &&
+        binding.revision === reviewPageBinding.revision &&
+        binding.sectionId === reviewPageBinding.sectionId
+          ? binding.pageKey
+          : null;
+
       const effectivePageKey = startingNewThread
         ? generatePageKey()
-        : (binding?.pageKey ?? generatePageKey());
+        : reviewPageBinding
+          ? (reuseReviewSlotKey ?? generatePageKey())
+          : (binding?.pageKey ?? generatePageKey());
 
       const target: PromptMeta["target"] = {
         pageKey: effectivePageKey,
@@ -1768,6 +2087,10 @@ export class ManualController {
 
       if (startingNewThread && opts.projectKey) {
         target.projectKey = opts.projectKey;
+      } else if (reviewPageBinding) {
+        target.documentId = reviewPageBinding.documentId;
+        target.revision = reviewPageBinding.revision;
+        target.sectionId = reviewPageBinding.sectionId;
       } else if (
         binding?.mode === "section" &&
         binding.documentId &&
@@ -1813,6 +2136,24 @@ export class ManualController {
           projectKey: opts.projectKey,
           projectLabel: matchedProj?.label,
           noteTotalPages: ctx.totalPages,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+      } else if (reviewPageBinding) {
+        this.state.bindings[ctx.slotKey] = {
+          pageKey: effectivePageKey,
+          slotKey: ctx.slotKey,
+          mode: "section",
+          fileKind: "DOC",
+          page: ctx.page,
+          notePath: ctx.filePath,
+          sessionId: reviewPageBinding.sessionId,
+          documentId: reviewPageBinding.documentId,
+          revision: reviewPageBinding.revision,
+          sectionId: reviewPageBinding.sectionId,
+          docTitle: reviewPageBinding.docTitle,
+          sectionTitle: reviewPageBinding.sectionTitle,
+          pageIndex: ctx.page,
+          pageCount: reviewPageBinding.pageCount,
           updatedAt: new Date(this.now()).toISOString(),
         };
       } else if (opts.continueBinding && binding && binding.mode === "page") {
@@ -2104,21 +2445,35 @@ export class ManualController {
         forceAll,
       });
 
-      const firstDropped = res.dropped[0];
+      const reviewRes = await this.reviewOutbox.flush(
+        this.state,
+        this.privateRoot,
+        () => this.persist(),
+        { forceAll },
+      );
 
-      if (res.sent.length > 0) {
+      for (const sentReview of reviewRes.sent) {
+        this.upsertActiveDocumentReview(sentReview.review);
+      }
+
+      const totalSent = res.sent.length + reviewRes.sent.length;
+      const firstDropped = res.dropped[0] ?? reviewRes.dropped[0];
+      const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
+      const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
+
+      if (totalSent > 0) {
         this.setBanner(
           "ok",
-          `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
+          `${totalSent} ${totalSent === 1 ? "send" : "sends"} delivered from outbox.`,
         );
-      } else if (res.authRevoked) {
+      } else if (anyAuthRevoked) {
         this.setBanner(
           "error",
           "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
         );
       } else if (firstDropped) {
         this.setBanner("error", `Send rejected: ${firstDropped.error.message}`);
-      } else if (res.blockedOrigin.length > 0) {
+      } else if (anyBlockedOrigin) {
         this.setBanner(
           "warn",
           "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
@@ -2214,8 +2569,16 @@ export class ManualController {
       }
     }
 
-    // 1. Flush any ready outbox retries.
+    // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
     await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+
+    const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
+      this.persist(),
+    );
+
+    for (const sentReview of reviewFlush.sent) {
+      this.upsertActiveDocumentReview(sentReview.review);
+    }
 
     if (
       !this.state.auth ||
@@ -2249,6 +2612,18 @@ export class ManualController {
       const docs = await this.api.listDocuments(auth);
       this.documents = docs;
 
+      if (this.reviewFile) {
+        const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
+
+        if (matchedDoc) {
+          this.reviewFile = {
+            ...this.reviewFile,
+            title: matchedDoc.title,
+            latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
+          };
+        }
+      }
+
       // 4. Refresh session & active document scoped strictly to active page/session.
       const binding = this.activePage?.binding ?? null;
       const sessionId = binding?.sessionId;
@@ -2278,15 +2653,20 @@ export class ManualController {
 
       const targetDocId =
         binding?.documentId ??
+        this.reviewFile?.documentId ??
         (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
         existingActiveDoc;
 
       if (targetDocId) {
-        await this.loadDocumentUnlocked(targetDocId, binding?.revision);
+        await this.loadDocumentUnlocked(
+          targetDocId,
+          binding?.revision ?? this.reviewFile?.revision,
+        );
       } else {
         this.activeDocumentDetail = null;
         this.activeRevisionView = null;
         this.previousRevisionView = null;
+        this.reviews = [];
         await this.persist();
         this.emit();
       }
@@ -2427,6 +2807,17 @@ export class ManualController {
           if (err instanceof ManualApiError && err.isAuthRevoked) throw err;
         }
       }
+    }
+
+    // Refresh reviews list for the active document (newest first).
+    try {
+      this.reviews = await this.api.listReviews(auth, documentId);
+    } catch (err) {
+      if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+        throw err;
+      }
+
+      this.reviews = [];
     }
 
     await this.persist();
@@ -2833,64 +3224,806 @@ export class ManualController {
     });
   }
 
+  private upsertActiveDocumentReview(review: Review): void {
+    const activeDocId = this.activeDocumentDetail?.id ?? this.reviewFile?.documentId ?? null;
+
+    if (!activeDocId || review.documentId !== activeDocId) {
+      return;
+    }
+
+    const filtered = this.reviews.filter((r) => r.id !== review.id);
+    this.reviews = [review, ...filtered].slice(0, 20);
+  }
+
+  private setReviewOutcome(
+    outcome: ReviewActionResult["outcome"],
+    message: string,
+    pages: number[],
+    bannerKind?: "info" | "warn" | "error" | "ok",
+    skippedPages?: number[],
+  ): ReviewActionResult {
+    const notice: ReviewNotice = { outcome, message, pages: [...pages] };
+
+    if (skippedPages !== undefined) {
+      notice.skippedPages = [...skippedPages];
+    }
+
+    this.reviewNotice = notice;
+
+    if (bannerKind) {
+      this.banner = { kind: bannerKind, text: message };
+    }
+
+    this.emit();
+
+    return { outcome, message, pages: [...pages] };
+  }
+
   async openPlanForReview(params: OpenPlanForReviewParams): Promise<OpenPlanForReviewResult> {
     await this.init();
 
     return this.runSerialized(async () => {
-      if (!this.state.auth || this.state.auth.revoked) {
+      const auth = this.state.auth;
+
+      if (!auth || auth.revoked) {
         throw new Error("Pair this device before opening a plan.");
       }
 
-      throw new Error(`Plan review PDF ${params.documentId} is not yet downloaded.`);
+      const hasRead = await this.ensurePermission(
+        PERM_FILE_READ,
+        "Manual checks Document/Manual for an existing copy of this plan.",
+      );
+
+      const hasWrite = await this.ensurePermission(
+        PERM_FILE_WRITE,
+        "Manual saves a read-only plan PDF in Document/Manual without ever overwriting existing files.",
+      );
+
+      if (!hasRead || !hasWrite) {
+        throw new Error("FILE:READ and FILE:WRITE permissions are required to open the plan PDF.");
+      }
+
+      const hasNet = await this.ensurePermission(
+        PERM_INTERNET,
+        "Manual downloads the plan PDF over HTTPS.",
+      );
+
+      const revision = params.revision ?? "latest";
+      this.busy = true;
+      this.emit();
+
+      try {
+        if (!hasNet) {
+          const local = findLocalReviewFileForRevision(
+            this.state,
+            auth,
+            params.documentId,
+            revision,
+          );
+
+          if (local && local.localPath) {
+            const exists = await this.host.exists(local.localPath).catch(() => false);
+
+            const hashed = exists
+              ? await this.storage.sha256File(local.localPath).catch(() => null)
+              : null;
+
+            if (hashed && hashed.sha256 === local.sha256) {
+              const opened = await this.host.openFile(local.localPath, 0);
+
+              if (!opened?.success) {
+                throw new Error(opened?.error?.message || "Could not open the cached plan PDF.");
+              }
+
+              await this.host.closePluginView().catch(() => {});
+
+              this.reviewFile = {
+                path: local.localPath,
+                title: local.title,
+                documentId: local.documentId,
+                revision: local.revision,
+                latestRevision: local.latestRevision,
+                pageCount: local.pageCount,
+              };
+              this.activeReviewPages =
+                (await readReviewPageMap(this.storage, this.privateRoot, local.metaRelPath)) ?? [];
+
+              return {
+                path: local.localPath,
+                documentId: local.documentId,
+                revision: local.revision,
+                latestRevision: local.latestRevision,
+                pageCount: local.pageCount,
+                sha256: local.sha256,
+                reusedExisting: true,
+                offline: true,
+              };
+            }
+          }
+
+          throw new Error("INTERNET permission is required to download the plan PDF.");
+        }
+
+        const result = await openPlanForReviewFile({
+          auth,
+          host: this.host,
+          storage: this.storage,
+          api: this.api,
+          state: this.state,
+          privateRoot: this.privateRoot,
+          externalRoot: this.externalRoot,
+          persist: () => this.persist(),
+          now: this.now,
+          documentId: params.documentId,
+          revision,
+          forceFreshCopy: params.forceFreshCopy,
+        });
+
+        const stored = this.state.reviewFiles?.[result.sha256];
+
+        if (stored) {
+          this.reviewFile = {
+            path: result.path,
+            title: stored.title,
+            documentId: stored.documentId,
+            revision: stored.revision,
+            latestRevision: stored.latestRevision,
+            pageCount: stored.pageCount,
+          };
+          this.activeReviewPages =
+            (await readReviewPageMap(this.storage, this.privateRoot, stored.metaRelPath)) ?? [];
+        }
+
+        const bannerMsg = result.offline
+          ? `Opened cached plan v${result.revision} offline.`
+          : result.reusedExisting
+            ? `Reopened plan v${result.revision}.`
+            : `Downloaded and opened plan v${result.revision}.`;
+
+        this.setBanner("ok", bannerMsg);
+
+        return result;
+      } finally {
+        this.busy = false;
+        this.emit();
+      }
     });
   }
 
   async sendReview(): Promise<ReviewActionResult> {
-    await this.init();
+    if (this.reviewInFlight) {
+      return {
+        outcome: "already_queued",
+        message: "A review is already running.",
+        pages: [],
+      };
+    }
 
-    return this.runSerialized(async () => {
-      if (!this.state.auth || this.state.auth.revoked) {
-        const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
-        this.reviewNotice = { outcome: "auth_required", message: msg, pages: [] };
-        this.emit();
+    this.reviewInFlight = true;
 
-        return { outcome: "auth_required", message: msg, pages: [] };
-      }
+    try {
+      await this.init();
 
-      const msg = "Open a plan PDF before sending a review.";
-      this.reviewNotice = { outcome: "not_a_plan", message: msg, pages: [] };
-      this.emit();
-
-      return { outcome: "not_a_plan", message: msg, pages: [] };
-    });
+      return await this.runSerialized(() => this.sendReviewUnlocked());
+    } finally {
+      this.reviewInFlight = false;
+    }
   }
 
   async confirmReview(): Promise<ReviewActionResult> {
-    await this.init();
+    if (this.reviewInFlight) {
+      return {
+        outcome: "already_queued",
+        message: "A review is already running.",
+        pages: [],
+      };
+    }
 
-    return this.runSerialized(async () => {
-      const msg = "No review is waiting for confirmation.";
-      this.reviewNotice = { outcome: "error", message: msg, pages: [] };
+    this.reviewInFlight = true;
+
+    try {
+      await this.init();
+
+      return await this.runSerialized(() => this.confirmReviewUnlocked());
+    } finally {
+      this.reviewInFlight = false;
+    }
+  }
+
+  private async sendReviewUnlocked(): Promise<ReviewActionResult> {
+    this.reviewPrompt = null;
+    this.pendingReviewConfirmation = null;
+    this.reviewNotice = null;
+    this.emit();
+    this.reviewNotice = null;
+    this.emit();
+
+    const auth = this.state.auth;
+
+    if (!auth) {
+      return this.setReviewOutcome(
+        "auth_required",
+        "Pair Nomad with an HTTPS Manual server in Settings first.",
+        [],
+        "warn",
+      );
+    }
+
+    if (auth.revoked) {
+      return this.setReviewOutcome(
+        "auth_required",
+        "Token revoked: pair Nomad again in Settings, then send again from the PDF.",
+        [],
+        "error",
+      );
+    }
+
+    const hasRead = await this.ensurePermission(
+      PERM_FILE_READ,
+      "Manual reads the open plan PDF and its strokes to send your review.",
+    );
+
+    const hasNet = await this.ensurePermission(
+      PERM_INTERNET,
+      "Manual sends your review over HTTPS to the Manual server.",
+    );
+
+    if (!hasRead || !hasNet) {
+      return this.setReviewOutcome(
+        "permission_denied",
+        "FILE:READ and INTERNET permissions are required to send a review.",
+        [],
+        "error",
+      );
+    }
+
+    const pathResp = await this.host.getCurrentFilePath().catch(() => null);
+    const pageResp = await this.host.getCurrentPageNum().catch(() => null);
+
+    if (
+      !pathResp?.success ||
+      !pathResp.result ||
+      !pageResp?.success ||
+      !Number.isInteger(pageResp.result)
+    ) {
+      return this.setReviewOutcome(
+        "not_a_plan",
+        "Open a plan PDF before tapping Send review.",
+        [],
+        "warn",
+      );
+    }
+
+    const filePath = normalizeDevicePath(pathResp.result);
+    const initialPage = pageResp.result ?? 0;
+
+    if (detectFileKind(filePath) !== "DOC") {
+      return this.setReviewOutcome(
+        "not_a_plan",
+        "Send review works on plan PDFs. Use Send or Lasso on notebooks.",
+        [],
+        "warn",
+      );
+    }
+
+    this.busy = true;
+    this.reviewProgress = { step: "checking", done: 0, total: 1 };
+    this.emit();
+
+    try {
+      const identity = await identifyOpenReviewPdf({
+        auth,
+        filePath,
+        storage: this.storage,
+        api: this.api,
+        state: this.state,
+        privateRoot: this.privateRoot,
+        persist: () => this.persist(),
+        now: this.now,
+        allowServerLookup: true,
+        refreshLatestFromServer: true,
+      });
+
+      if (identity.status !== "identified") {
+        const bannerKind =
+          identity.status === "auth_required" || identity.status === "error" ? "error" : "warn";
+
+        return this.setReviewOutcome(identity.status, identity.message, [], bannerKind);
+      }
+
+      const { binding, pages: pageMap, sha256 } = identity;
+      const docSummary = this.documents.find((d) => d.id === binding.documentId);
+
+      const effectiveLatestRevision = Math.max(
+        binding.latestRevision,
+        docSummary?.latestRevision ?? binding.latestRevision,
+      );
+
+      this.reviewFile = {
+        path: filePath,
+        title: binding.title,
+        documentId: binding.documentId,
+        revision: binding.revision,
+        latestRevision: effectiveLatestRevision,
+        pageCount: binding.pageCount,
+      };
+      this.activeReviewPages = pageMap;
+
+      const sentFingerprints = await readReviewFingerprints(
+        this.storage,
+        this.privateRoot,
+        binding.fingerprintsRelPath,
+      );
+
+      const queuedFingerprints = collectActiveQueuedFingerprints(this.state, auth, sha256);
+
+      const scan = await scanReviewPages({
+        host: this.host,
+        filePath,
+        initialPage,
+        pageCount: binding.pageCount,
+        sentFingerprints,
+        queuedFingerprints,
+        onProgress: (done, total) => {
+          this.reviewProgress = { step: "checking", done, total };
+          this.emit();
+        },
+      });
+
+      if (scan.status === "file_changed") {
+        return this.setReviewOutcome("file_changed", scan.message, [], "warn");
+      }
+
+      const readyPageNums = scan.readyPages.map((p) => p.page);
+
+      if (scan.readyPages.length === 0) {
+        if (scan.unreadablePages.length > 0) {
+          const msg =
+            "The only marked pages contain annotations that cannot be read reliably. Use Lasso on those pages instead.";
+
+          return this.setReviewOutcome("nothing_to_send", msg, [], "warn", scan.skippedPages);
+        }
+
+        if (scan.alreadyQueuedPages.length > 0) {
+          this.reviewProgress = {
+            step: "sending",
+            done: 0,
+            total: scan.alreadyQueuedPages.length,
+          };
+          this.emit();
+
+          const retryFlush = await this.reviewOutbox.flush(
+            this.state,
+            this.privateRoot,
+            () => this.persist(),
+            { forceAll: true },
+          );
+
+          for (const sentItem of retryFlush.sent) {
+            this.upsertActiveDocumentReview(sentItem.review);
+          }
+
+          if (retryFlush.authRevoked) {
+            return this.setReviewOutcome(
+              "auth_required",
+              "Token revoked: pair Nomad again in Settings, then send again from the PDF.",
+              scan.alreadyQueuedPages,
+              "error",
+            );
+          }
+
+          const msg =
+            retryFlush.sent.length > 0
+              ? "Your queued review was retried and delivered."
+              : "These annotated pages are already queued to send. Retrying delivery now.";
+
+          return this.setReviewOutcome(
+            "already_queued",
+            msg,
+            scan.alreadyQueuedPages,
+            "info",
+            scan.skippedPages,
+          );
+        }
+
+        if (scan.alreadySentPages.length > 0) {
+          return this.setReviewOutcome(
+            "already_sent",
+            "All annotated pages on this plan have already been sent.",
+            scan.alreadySentPages,
+            "info",
+            scan.skippedPages,
+          );
+        }
+
+        const msg =
+          scan.skippedPages.length > 0
+            ? "No visible strokes left to send (erased pages were skipped)."
+            : "No handwritten notes found on this plan.";
+
+        return this.setReviewOutcome("nothing_to_send", msg, [], "info", scan.skippedPages);
+      }
+
+      const reasons: ReviewPromptReason[] = [];
+
+      if (effectiveLatestRevision > binding.revision) {
+        reasons.push("stale_revision");
+      }
+
+      if (scan.unreadablePages.length > 0) {
+        reasons.push("unreadable_pages");
+      }
+
+      if (reasons.length > 0) {
+        const prompt: ReviewPrompt = {
+          reason: reasons,
+          title: binding.title,
+          revision: binding.revision,
+          latestRevision: effectiveLatestRevision,
+          readyPages: readyPageNums,
+          skippedPages: scan.skippedPages,
+          unreadablePages: scan.unreadablePages,
+        };
+
+        const fpMap = new Map<number, string>();
+
+        for (const p of scan.readyPages) {
+          fpMap.set(p.page, p.fingerprint);
+        }
+
+        this.reviewPrompt = prompt;
+        this.pendingReviewConfirmation = {
+          filePath,
+          initialPage,
+          fileSha256: sha256,
+          binding,
+          latestRevision: effectiveLatestRevision,
+          readyPages: readyPageNums,
+          skippedPages: scan.skippedPages,
+          unreadablePages: scan.unreadablePages,
+          pageFingerprints: fpMap,
+        };
+
+        const msg =
+          reasons.includes("stale_revision") && reasons.includes("unreadable_pages")
+            ? `Plan v${binding.revision} is behind v${effectiveLatestRevision}, and ${scan.unreadablePages.length} marked page(s) cannot be read. Confirm to send ${readyPageNums.length} ready page(s).`
+            : reasons.includes("stale_revision")
+              ? `A newer revision (v${effectiveLatestRevision}) exists. Confirm to send your review of v${binding.revision}.`
+              : `${scan.unreadablePages.length} marked page(s) cannot be read reliably. Confirm to send ${readyPageNums.length} ready page(s) without them.`;
+
+        this.reviewNotice = { outcome: "needs_confirmation", message: msg, pages: readyPageNums };
+        this.emit();
+
+        return { outcome: "needs_confirmation", message: msg, pages: readyPageNums, prompt };
+      }
+
+      return await this.commitAndSendReview({
+        auth,
+        binding,
+        filePath,
+        initialPage,
+        fileSha256: sha256,
+        readyPages: scan.readyPages,
+        skippedPages: scan.skippedPages,
+        unreadablePages: scan.unreadablePages,
+      });
+    } finally {
+      this.reviewProgress = null;
+      this.busy = false;
+      this.emit();
+    }
+  }
+
+  private async confirmReviewUnlocked(): Promise<ReviewActionResult> {
+    const pending = this.pendingReviewConfirmation;
+
+    if (!pending) {
+      return this.setReviewOutcome("error", "No review is waiting for confirmation.", [], "warn");
+    }
+
+    this.reviewPrompt = null;
+    this.pendingReviewConfirmation = null;
+    this.reviewNotice = null;
+    this.emit();
+
+    const auth = this.state.auth;
+
+    if (!auth || auth.revoked) {
+      return this.setReviewOutcome(
+        "auth_required",
+        "Pair Nomad with an HTTPS Manual server in Settings first.",
+        [],
+        "error",
+      );
+    }
+
+    const hasRead = await this.ensurePermission(
+      PERM_FILE_READ,
+      "Manual reads the open plan PDF and its strokes to send your review.",
+    );
+
+    const hasNet = await this.ensurePermission(
+      PERM_INTERNET,
+      "Manual sends your review over HTTPS to the Manual server.",
+    );
+
+    if (!hasRead || !hasNet) {
+      return this.setReviewOutcome(
+        "permission_denied",
+        "FILE:READ and INTERNET permissions are required to send a review.",
+        [],
+        "error",
+      );
+    }
+
+    this.busy = true;
+    this.reviewProgress = { step: "checking", done: 0, total: pending.binding.pageCount };
+    this.emit();
+
+    try {
+      const pathResp = await this.host.getCurrentFilePath().catch(() => null);
+      const pageResp = await this.host.getCurrentPageNum().catch(() => null);
+
+      if (
+        !pathResp?.success ||
+        !pathResp.result ||
+        normalizeDevicePath(pathResp.result) !== pending.filePath ||
+        !pageResp?.success ||
+        pageResp.result !== pending.initialPage
+      ) {
+        return this.setReviewOutcome(
+          "file_changed",
+          "The open file or page changed before confirmation. Tap Send review again to start over.",
+          [],
+          "warn",
+        );
+      }
+
+      const currentHash = await this.storage.sha256File(pending.filePath).catch(() => null);
+
+      if (!currentHash || currentHash.sha256 !== pending.fileSha256) {
+        return this.setReviewOutcome(
+          "file_changed",
+          "The PDF bytes changed before confirmation. Tap Send review again to start over.",
+          [],
+          "warn",
+        );
+      }
+
+      const sentFingerprints = await readReviewFingerprints(
+        this.storage,
+        this.privateRoot,
+        pending.binding.fingerprintsRelPath,
+      );
+
+      const queuedFingerprints = collectActiveQueuedFingerprints(
+        this.state,
+        auth,
+        pending.fileSha256,
+      );
+
+      const scan = await scanReviewPages({
+        host: this.host,
+        filePath: pending.filePath,
+        initialPage: pending.initialPage,
+        pageCount: pending.binding.pageCount,
+        sentFingerprints,
+        queuedFingerprints,
+        onProgress: (done, total) => {
+          this.reviewProgress = { step: "checking", done, total };
+          this.emit();
+        },
+      });
+
+      if (scan.status === "file_changed") {
+        return this.setReviewOutcome("file_changed", scan.message, [], "warn");
+      }
+
+      const readyChanged =
+        scan.readyPages.length !== pending.readyPages.length ||
+        scan.readyPages.some(
+          (p, i) =>
+            p.page !== pending.readyPages[i] ||
+            pending.pageFingerprints.get(p.page) !== p.fingerprint,
+        );
+
+      const unreadableChanged =
+        scan.unreadablePages.length !== pending.unreadablePages.length ||
+        scan.unreadablePages.some(
+          (u, i) =>
+            u.page !== pending.unreadablePages[i]?.page ||
+            u.reason !== pending.unreadablePages[i]?.reason,
+        );
+
+      if (readyChanged || unreadableChanged) {
+        return this.setReviewOutcome(
+          "file_changed",
+          "Annotated pages changed before confirmation. Tap Send review again to start over.",
+          [],
+          "warn",
+        );
+      }
+
+      return await this.commitAndSendReview({
+        auth,
+        binding: pending.binding,
+        filePath: pending.filePath,
+        initialPage: pending.initialPage,
+        fileSha256: pending.fileSha256,
+        readyPages: scan.readyPages,
+        skippedPages: scan.skippedPages,
+        unreadablePages: scan.unreadablePages,
+      });
+    } finally {
+      this.reviewProgress = null;
+      this.busy = false;
+      this.emit();
+    }
+  }
+
+  private async commitAndSendReview(params: {
+    auth: AuthState;
+    binding: ReviewFileBinding;
+    filePath: string;
+    initialPage: number;
+    fileSha256: string;
+    readyPages: ScannedReviewPage[];
+    skippedPages: number[];
+    unreadablePages: ReviewUnreadableDetail[];
+  }): Promise<ReviewActionResult> {
+    const reviewClientId = generateClientId();
+    const pageNums = params.readyPages.map((p) => p.page);
+
+    this.reviewProgress = { step: "capturing", done: 0, total: params.readyPages.length };
+    this.emit();
+
+    const capture = await captureReviewPagesToOutbox({
+      host: this.host,
+      storage: this.storage,
+      privateRoot: this.privateRoot,
+      filePath: params.filePath,
+      initialPage: params.initialPage,
+      expectedSha256: params.fileSha256,
+      reviewClientId,
+      readyPages: params.readyPages,
+      onProgress: (done, total) => {
+        this.reviewProgress = { step: "capturing", done, total };
+        this.emit();
+      },
+    });
+
+    if (!capture.ok) {
+      return this.setReviewOutcome(
+        capture.outcome,
+        capture.message,
+        [],
+        capture.outcome === "file_changed" ? "warn" : "error",
+      );
+    }
+
+    this.reviewProgress = { step: "saving", done: 0, total: 1 };
+    this.emit();
+
+    const outboxItem: ReviewOutboxItem = {
+      clientId: reviewClientId,
+      reviewId: null,
+      origin: params.auth.origin,
+      deviceId: params.auth.deviceId,
+      documentId: params.binding.documentId,
+      title: params.binding.title,
+      revision: params.binding.revision,
+      fileSha256: params.fileSha256,
+      pageCount: params.binding.pageCount,
+      pages: capture.pages,
+      unreadable: params.unreadablePages.map((u) => ({ page: u.page, reason: u.reason })),
+      createdAt: new Date(this.now()).toISOString(),
+      attempts: 0,
+      nextRetryAt: this.now(),
+      state: "pending",
+    };
+
+    if (!this.state.reviewOutbox) {
+      this.state.reviewOutbox = [];
+    }
+
+    this.state.reviewOutbox.push(outboxItem);
+
+    try {
+      await this.persist();
+    } catch (persistErr) {
+      const idx = this.state.reviewOutbox.findIndex((x) => x.clientId === reviewClientId);
+
+      if (idx !== -1) {
+        this.state.reviewOutbox.splice(idx, 1);
+      }
+
+      await cleanupReviewFiles(this.storage, this.privateRoot, capture.createdRelPaths);
+
+      return this.setReviewOutcome(
+        "error",
+        getErrorMessage(persistErr, "Could not save review to outbox."),
+        [],
+        "error",
+      );
+    }
+
+    this.reviewProgress = { step: "sending", done: 0, total: capture.pages.length };
+    this.emit();
+
+    const flush = await this.reviewOutbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      {
+        forceAll: true,
+        onProgress: (progress) => {
+          this.reviewProgress = progress;
+          this.emit();
+        },
+      },
+    );
+
+    const delivered = flush.sent.find((s) => s.item.clientId === reviewClientId);
+
+    if (delivered) {
+      this.upsertActiveDocumentReview(delivered.review);
+
+      const msg =
+        pageNums.length === 1
+          ? "Review sent (1 page). Waiting for agent…"
+          : `Review sent (${pageNums.length} pages). Waiting for agent…`;
+
+      this.reviewNotice = {
+        outcome: "sent",
+        message: msg,
+        pages: [...pageNums],
+        skippedPages: [...params.skippedPages],
+      };
+      this.banner = { kind: "ok", text: msg };
       this.emit();
 
-      return { outcome: "error", message: msg, pages: [] };
-    });
+      return { outcome: "sent", message: msg, pages: [...pageNums], review: delivered.review };
+    }
+
+    if (flush.authRevoked) {
+      const msg =
+        "Token revoked: pair Nomad again in Settings and send again from the PDF (the queued review will not be transferred).";
+
+      this.reviewNotice = { outcome: "auth_required", message: msg, pages: [...pageNums] };
+      this.banner = { kind: "error", text: msg };
+      this.emit();
+
+      return { outcome: "auth_required", message: msg, pages: [...pageNums], outboxItem };
+    }
+
+    const dropped = flush.dropped.find((d) => d.item.clientId === reviewClientId);
+
+    if (dropped) {
+      const msg = `Review rejected (${dropped.error.code}): ${dropped.error.message}`;
+
+      return this.setReviewOutcome("error", msg, pageNums, "error");
+    }
+
+    const msg = "Server unreachable: review saved to private outbox and will retry automatically.";
+    this.reviewNotice = {
+      outcome: "queued_offline",
+      message: msg,
+      pages: [...pageNums],
+      skippedPages: [...params.skippedPages],
+    };
+    this.banner = { kind: "warn", text: msg };
+    this.emit();
+
+    return { outcome: "queued_offline", message: msg, pages: [...pageNums], outboxItem };
   }
 
   async dismissReviewOutboxItem(clientId: string): Promise<void> {
     await this.init();
 
     return this.runSerialized(async () => {
-      const items = this.state.reviewOutbox ?? [];
-      const idx = items.findIndex((item) => item.clientId === clientId);
-
-      if (idx === -1) {
-        return;
-      }
-
-      items.splice(idx, 1);
-      this.state.reviewOutbox = items;
-      await this.persist();
+      await this.reviewOutbox.dismissItem(this.state, this.privateRoot, clientId, () =>
+        this.persist(),
+      );
       this.emit();
     });
   }
