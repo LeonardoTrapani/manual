@@ -23,7 +23,8 @@
     "plugin:check": "pnpm --dir plugin check",
     "docker:build": "docker build --tag manual:smoke .",
     "docker:smoke": "node --test test/docker.smoke.ts",
-    "proof": "node scripts/export-proof.ts"
+    "proof": "node scripts/export-proof.ts",
+    "simulate": "pnpm --filter @manual/supernote-simulator simulate"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "catalog:",
