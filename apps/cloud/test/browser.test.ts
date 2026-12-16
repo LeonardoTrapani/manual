@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import { createSecureServer } from "node:http2";
 import { describe, it } from "node:test";
 import { NodeHttpServer, NodeServices } from "@effect/platform-node";
-import { Context, Effect, FileSystem, Layer, Match, Option, Path, Queue, Schema } from "effect";
+import {
+  Context,
+  Effect,
+  FileSystem,
+  Layer,
+  Match,
+  Option,
+  Path,
+  Queue,
+  Result,
+  Schema,
+} from "effect";
 import * as Arr from "effect/Array";
 import {
   FetchHttpClient,
@@ -94,7 +105,11 @@ const startHttpCallback = () =>
     return { port, url: `http://127.0.0.1:${port}/cb`, hits };
   });
 
-const startHttpsCallback = (host: string) =>
+const startHttpsCallback = (
+  host: string,
+  extraRoutes: (target: URL) => Option.Option<HttpServerResponse.HttpServerResponse> = () =>
+    Option.none(),
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -137,10 +152,34 @@ const startHttpsCallback = (host: string) =>
       { host: "127.0.0.1", port: 0 },
     );
 
-    yield* server.serve(callbackApp(`https://${host}`, "HTTPS_CALLBACK_OK", hits));
+    const app = Effect.interruptible(
+      Effect.gen(function* () {
+        const req = yield* HttpServerRequest.HttpServerRequest;
+        const target = new URL(req.url, `https://${host}`);
+
+        yield* Queue.offer(hits, {
+          url: target,
+          referer: Option.fromUndefinedOr(req.headers.referer),
+        });
+
+        return Option.getOrElse(extraRoutes(target), () =>
+          HttpServerResponse.text("HTTPS_CALLBACK_OK", {
+            status: 200,
+            contentType: "text/plain",
+          }),
+        );
+      }),
+    );
+
+    yield* server.serve(app);
     const port = portOf(server.address);
 
-    return { port, url: `https://${host}:${port}/oauth/cb`, hits };
+    return {
+      port,
+      origin: `https://${host}:${port}`,
+      url: `https://${host}:${port}/oauth/cb`,
+      hits,
+    };
   });
 
 const registerClient = (baseUrl: string, redirectUris: ReadonlyArray<string>, clientName: string) =>
@@ -245,7 +284,11 @@ const buildAuthorizeUrl = (
 
 const assertPageSecurityHeaders = (
   headers: Readonly<Record<string, string>>,
-  expect: { readonly connectSelf: boolean; readonly formAction: string },
+  expect: {
+    readonly connectSelf: boolean;
+    readonly formAction: Option.Option<string>;
+    readonly hasScript: boolean;
+  },
 ) => {
   const csp = headers["content-security-policy"] ?? "";
 
@@ -257,26 +300,64 @@ const assertPageSecurityHeaders = (
   assert.match(csp, /frame-ancestors 'none'/u);
   assert.match(csp, /base-uri 'none'/u);
 
+  if (expect.hasScript) {
+    assert.match(csp, /script-src 'nonce-[^']+'/u);
+  } else {
+    assert.doesNotMatch(csp, /script-src/u);
+  }
+
   if (expect.connectSelf) {
     assert.match(csp, /connect-src 'self'/u);
   } else {
     assert.doesNotMatch(csp, /connect-src/u);
   }
 
-  assert.ok(
-    Str.includes(`form-action ${expect.formAction}`)(csp),
-    `expected CSP form-action "${expect.formAction}" in: ${csp}`,
-  );
+  Option.match(expect.formAction, {
+    onNone: () => {
+      assert.doesNotMatch(csp, /form-action/u);
+    },
+    onSome: (expected) => {
+      assert.ok(
+        Str.includes(`form-action ${expected}`)(csp),
+        `expected CSP form-action "${expected}" in: ${csp}`,
+      );
+    },
+  });
 };
 
 describe("Real Chromium walkthrough against workerd", () => {
   it("completes create, long returnTo, loopback & https & cursor callbacks, deny, revoke, signout, signin, recover, and CSRF/Origin checks", () =>
     Effect.gen(function* () {
       const HTTPS_CLIENT_HOST = "oauth-client.test";
+      const HTTPS_HOP_HOST = "oauth-hop.test";
       const dir = yield* stateDirectory;
       const url = yield* runningStack(dir);
       const loopbackCb = yield* startHttpCallback();
-      const httpsCb = yield* startHttpsCallback(HTTPS_CLIENT_HOST);
+      const httpsHopCb = yield* startHttpsCallback(HTTPS_HOP_HOST);
+
+      const httpsCb = yield* startHttpsCallback(HTTPS_CLIENT_HOST, (target) => {
+        if (target.pathname === "/oauth/hop") {
+          return Option.some(
+            HttpServerResponse.empty({
+              status: 308,
+              headers: { location: `${httpsHopCb.origin}/oauth/done${target.search}` },
+            }),
+          );
+        }
+
+        if (target.pathname === "/oauth/to-cursor") {
+          return Option.some(
+            HttpServerResponse.empty({
+              status: 302,
+              headers: {
+                location: `cursor://anysphere.cursor-mcp/oauth/callback${target.search}`,
+              },
+            }),
+          );
+        }
+
+        return Option.none();
+      });
 
       const inviteAnswer = yield* operator(url, "POST", "/invites", { label: "Browser Alice" });
       const { invite } = yield* decoded(inviteAnswer, InviteCreated);
@@ -295,13 +376,22 @@ describe("Real Chromium walkthrough against workerd", () => {
         "Loopback Agent",
       );
 
-      const httpsClient = yield* registerClient(url, [httpsCb.url], "Cloud Agent");
+      const hopRedirectUri = `${httpsCb.origin}/oauth/hop`;
+      const toCursorRedirectUri = `${httpsCb.origin}/oauth/to-cursor`;
+
+      const httpsClient = yield* registerClient(
+        url,
+        [httpsCb.url, hopRedirectUri, toCursorRedirectUri],
+        "Cloud Agent",
+      );
 
       const browser = yield* Effect.acquireRelease(
         Effect.promise(() =>
           chromium.launch({
             headless: true,
-            args: [`--host-resolver-rules=MAP ${HTTPS_CLIENT_HOST} 127.0.0.1`],
+            args: [
+              `--host-resolver-rules=MAP ${HTTPS_CLIENT_HOST} 127.0.0.1, MAP ${HTTPS_HOP_HOST} 127.0.0.1`,
+            ],
           }),
         ),
         (launched) => Effect.promise(() => launched.close()),
@@ -320,7 +410,11 @@ describe("Real Chromium walkthrough against workerd", () => {
       const capturedHeaders: Array<{
         readonly page: string;
         readonly headers: Readonly<Record<string, string>>;
-        readonly expect: { readonly connectSelf: boolean; readonly formAction: string };
+        readonly expect: {
+          readonly connectSelf: boolean;
+          readonly formAction: Option.Option<string>;
+          readonly hasScript: boolean;
+        };
       }> = [];
 
       page.on("console", (msg) => {
@@ -362,7 +456,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /signin",
         headers: signinResp.headers(),
-        expect: { connectSelf: true, formAction: "'self'" },
+        expect: { connectSelf: true, formAction: Option.some("'self'"), hasScript: true },
       });
 
       // Click through to /create preserving returnTo
@@ -375,7 +469,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /create",
         headers: createResp.headers(),
-        expect: { connectSelf: true, formAction: "'self'" },
+        expect: { connectSelf: true, formAction: Option.some("'self'"), hasScript: true },
       });
 
       yield* Effect.promise(() => page.fill("#invite-code", invite.code));
@@ -393,7 +487,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "POST /create/complete (show-recovery-key)",
         headers: showRecoveryResp.headers(),
-        expect: { connectSelf: false, formAction: "'self'" },
+        expect: { connectSelf: false, formAction: Option.some("'self'"), hasScript: true },
       });
 
       const initialRecoveryKey =
@@ -413,10 +507,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /authorize (loopback consent)",
         headers: consentResp.headers(),
-        expect: {
-          connectSelf: false,
-          formAction: `'self' http://127.0.0.1:${loopbackCb.port}/cb`,
-        },
+        expect: { connectSelf: false, formAction: Option.none(), hasScript: false },
       });
 
       const consentClientText = yield* Effect.promise(() =>
@@ -495,10 +586,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /authorize (https consent)",
         headers: httpsAuthResp.headers(),
-        expect: {
-          connectSelf: false,
-          formAction: `'self' https://${HTTPS_CLIENT_HOST}:${httpsCb.port}/oauth/cb`,
-        },
+        expect: { connectSelf: false, formAction: Option.none(), hasScript: false },
       });
 
       yield* Effect.promise(() =>
@@ -526,6 +614,129 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       assert.equal(httpsMcpStatus, 200);
 
+      // --- 4b. Approve an HTTPS callback that 308-forwards to a second origin (like www.cursor.com -> cursor.com) ---
+      const pkceHop = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: httpsClient.client_id,
+            redirectUri: hopRedirectUri,
+            challenge: pkceHop.challenge,
+            state: "hop-state",
+          }),
+        ),
+      );
+
+      const hopNav = yield* Effect.tryPromise({
+        try: () =>
+          Promise.all([
+            page.waitForNavigation({ timeout: 5_000 }),
+            page.click("#consent-approve-btn"),
+          ]),
+        catch: String,
+      }).pipe(Effect.result);
+
+      assert.ok(
+        Result.isSuccess(hopNav),
+        `308 cross-origin hop failed (consoleErrors=${Arr.join(consoleErrors, " | ")})`,
+      );
+
+      const hopFirstHit = yield* Queue.take(httpsCb.hits).pipe(Effect.timeout("5 seconds"));
+
+      assert.equal(hopFirstHit.url.pathname, "/oauth/hop");
+      assert.ok(Option.isNone(hopFirstHit.referer));
+
+      const hopSecondHit = yield* Queue.take(httpsHopCb.hits).pipe(Effect.timeout("5 seconds"));
+
+      assert.equal(hopSecondHit.url.pathname, "/oauth/done");
+      assert.equal(hopSecondHit.url.searchParams.get("iss"), url);
+      assert.equal(hopSecondHit.url.searchParams.get("state"), "hop-state");
+
+      const hopTokens = yield* exchangeCode(url, {
+        code: hopSecondHit.url.searchParams.get("code") ?? "",
+        clientId: httpsClient.client_id,
+        redirectUri: hopRedirectUri,
+        verifier: pkceHop.verifier,
+      });
+
+      const hopMcpStatus = yield* pingMcp(url, hopTokens.access_token);
+
+      assert.equal(hopMcpStatus, 200);
+
+      // --- 4c. Approve an HTTPS callback that 302-forwards to a private-use scheme (cursor://) ---
+      const pkceForwardCursor = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: httpsClient.client_id,
+            redirectUri: toCursorRedirectUri,
+            challenge: pkceForwardCursor.challenge,
+            state: "forward-cursor-state",
+          }),
+        ),
+      );
+
+      const [forwardCursorRes] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForResponse(
+            (res) =>
+              res.request().method() === "GET" &&
+              new URL(res.url()).pathname === "/oauth/to-cursor",
+          ),
+          page.click("#consent-approve-btn"),
+        ]),
+      );
+
+      assert.equal(forwardCursorRes.status(), 302);
+      const forwardCursorHit = yield* Queue.take(httpsCb.hits).pipe(Effect.timeout("5 seconds"));
+
+      assert.equal(forwardCursorHit.url.pathname, "/oauth/to-cursor");
+      assert.ok(Option.isNone(forwardCursorHit.referer));
+      yield* Effect.sleep("200 millis");
+      assert.deepEqual(
+        consoleErrors,
+        [],
+        `unexpected CSP/console errors after forwarding to cursor://: ${Arr.join(consoleErrors, " | ")}`,
+      );
+
+      // --- 4d. Consent page renders HTML special chars in client_name and redirect_uri as plain text ---
+      const htmlClientName = `<b>Evil & "Agent"</b><script>window.__xss=1</script>`;
+      const htmlRedirectUri = `${httpsCb.url}?tag=<b>x</b>&q="1"&s='2'`;
+      const htmlClient = yield* registerClient(url, [htmlRedirectUri], htmlClientName);
+      const pkceHtml = makePkce();
+
+      yield* Effect.promise(() =>
+        page.goto(
+          buildAuthorizeUrl(url, {
+            clientId: htmlClient.client_id,
+            redirectUri: htmlRedirectUri,
+            challenge: pkceHtml.challenge,
+            state: "html-escape-state",
+          }),
+        ),
+      );
+
+      const renderedName = yield* Effect.promise(() =>
+        page.locator("#consent-client-name").textContent(),
+      );
+
+      const renderedUri = yield* Effect.promise(() =>
+        page.locator("#consent-redirect-uri").textContent(),
+      );
+
+      const injectedBoldCount = yield* Effect.promise(() =>
+        page.locator("#consent-client-name b, #consent-redirect-uri b").count(),
+      );
+
+      const injectedScriptCount = yield* Effect.promise(() => page.locator("script").count());
+
+      assert.equal(renderedName, htmlClientName);
+      assert.equal(renderedUri, htmlRedirectUri);
+      assert.equal(injectedBoldCount, 0);
+      assert.equal(injectedScriptCount, 0);
+
       // --- 5. Approve a private-use custom scheme callback (cursor://) ---
       const cursorUri = "cursor://anysphere.cursor-mcp/oauth/callback";
       const cursorClient = yield* registerClient(url, [cursorUri], "Cursor");
@@ -546,7 +757,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /authorize (cursor consent)",
         headers: cursorConsentResp.headers(),
-        expect: { connectSelf: false, formAction: "'self' cursor:" },
+        expect: { connectSelf: false, formAction: Option.none(), hasScript: false },
       });
 
       const cursorRedirectText = yield* Effect.promise(() =>
@@ -592,14 +803,14 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET / (workspace home)",
         headers: homeResp.headers(),
-        expect: { connectSelf: false, formAction: "'self'" },
+        expect: { connectSelf: false, formAction: Option.some("'self'"), hasScript: false },
       });
 
       const grantItemsBefore = yield* Effect.promise(() =>
         page.locator("#workspace-grants .manual-grant-item").count(),
       );
 
-      assert.equal(grantItemsBefore, 3);
+      assert.equal(grantItemsBefore, 4);
 
       const longGrantRevokeBtn = page
         .locator(".manual-grant-item", { hasText: "Long ReturnTo Agent" })
@@ -613,7 +824,7 @@ describe("Real Chromium walkthrough against workerd", () => {
         page.locator("#workspace-grants .manual-grant-item").count(),
       );
 
-      assert.equal(grantItemsAfter, 2);
+      assert.equal(grantItemsAfter, 3);
       const revokedStatus = yield* pingMcp(url, tokens1.access_token);
 
       assert.equal(revokedStatus, 401);
@@ -652,7 +863,7 @@ describe("Real Chromium walkthrough against workerd", () => {
       capturedHeaders.push({
         page: "GET /recover",
         headers: recoverResp.headers(),
-        expect: { connectSelf: true, formAction: "'self'" },
+        expect: { connectSelf: true, formAction: Option.some("'self'"), hasScript: true },
       });
 
       yield* Effect.promise(() => page.fill("#recovery-key-input", initialRecoveryKey));

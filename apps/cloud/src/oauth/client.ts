@@ -34,12 +34,6 @@ const CUSTOM_SCHEME = /^[a-z][a-z0-9+.-]{1,31}:$/u;
 /** Rejects whitespace and ASCII control characters in redirect URIs. */
 const CONTROL_OR_SPACE = /[\u0000-\u0020\u007F]/u;
 
-/** Characters safe in a CSP host-source path (never whitespace, `;`, `,`, quotes, or backslash). */
-const SAFE_CSP_PATH = /^\/[A-Za-z0-9._~:/@!$&()*+=-]*$/u;
-
-/** Defense-in-depth check that a CSP token can never inject another directive or source. */
-const CSP_INJECTION_CHARS = /[\u0000-\u0020\u007F;,'"`\\]/u;
-
 /**
  * Schemes that must never be accepted as private-use OAuth redirect URIs (executable, local file,
  * browser-internal, web, or messaging schemes).
@@ -132,36 +126,6 @@ const validateRedirectUri = (raw: string): Option.Option<URL> => {
   }
 
   return isCustomSchemeRedirectUrl(url) ? Option.some(url) : Option.none();
-};
-
-/**
- * Builds a single CSP `form-action` source token for an already-validated redirect URI.
- *
- * - For `https:` / loopback `http:`: exact `<origin><pathname>` when the path contains only
- *   CSP-safe characters, otherwise `<origin>` so a crafted path can never inject a directive.
- * - For private-use custom schemes (e.g. `cursor://…`): `<scheme>:` (CSP scheme-source), which
- *   Chromium requires for custom-scheme redirect targets.
- */
-export const cspFormActionSource = (redirectUri: string): Option.Option<string> => {
-  const parsed = validateRedirectUri(redirectUri);
-
-  if (Option.isNone(parsed)) return Option.none();
-
-  const url = parsed.value;
-
-  if (url.protocol === "https:" || isLoopbackRedirectUrl(url)) {
-    const candidate = SAFE_CSP_PATH.test(url.pathname)
-      ? `${url.origin}${url.pathname}`
-      : url.origin;
-
-    return CSP_INJECTION_CHARS.test(candidate) ? Option.none() : Option.some(candidate);
-  }
-
-  if (isCustomSchemeRedirectUrl(url)) {
-    return CSP_INJECTION_CHARS.test(url.protocol) ? Option.none() : Option.some(url.protocol);
-  }
-
-  return Option.none();
 };
 
 const redirectDisplayHost = (url: URL, raw: string): string => {

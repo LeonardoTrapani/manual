@@ -17,14 +17,15 @@ import { Rasterizer } from "manual/src/render/rasterizer.ts";
 
 import { DevPublicUrl, GatewayConfig, PluginUrl, PublicUrl, WorkerName } from "../src/config.ts";
 import { sanitizeReturnTo } from "../src/gateway/httpUtils.ts";
+import { renderConsentPage } from "../src/gateway/pages.ts";
 import {
-  cspFormActionSource,
   decodeClientId,
   redirectUriMatches,
   registerDynamicClient,
   validateAuthorizeParams,
   verifyPkceS256,
 } from "../src/oauth/client.ts";
+import { SpaceId } from "../src/spaceId.ts";
 import { browserSoftwareAuthenticatorInitScript } from "./fixtures/softwareAuthenticator.ts";
 
 const isDecoded = <S extends Schema.Top & Schema.Decoder<string, never>>(
@@ -433,7 +434,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
     );
   });
 
-  it("supports safe private-use custom redirect schemes with exact match only and blocks dangerous schemes and CSP injection", () => {
+  it("supports safe private-use custom redirect schemes with exact match only and blocks dangerous schemes", () => {
     const cursorUri = "cursor://anysphere.cursor-mcp/oauth/callback";
     const reverseDnsUri = "com.example.app:/oauth/callback";
 
@@ -499,29 +500,54 @@ describe("Stateless OAuth client metadata and config validation", () => {
       const outcome = registerDynamicClient({ redirect_uris: [badUri] });
 
       assert.ok(Result.isFailure(outcome), `expected ${badUri} to be rejected`);
-      assert.ok(Option.isNone(cspFormActionSource(badUri)), `no CSP source for ${badUri}`);
     }
-
-    // CSP form-action building: exact path for safe HTTPS/loopback, scheme-source for custom schemes,
-    // and origin-only fallback when a path contains `;` or `,` so directives can never be injected.
-    assert.deepEqual(
-      cspFormActionSource("https://claude.ai/api/mcp/auth_callback"),
-      Option.some("https://claude.ai/api/mcp/auth_callback"),
-    );
-    assert.deepEqual(
-      cspFormActionSource("http://127.0.0.1:41234/cb?x=1"),
-      Option.some("http://127.0.0.1:41234/cb"),
-    );
-    assert.deepEqual(cspFormActionSource(cursorUri), Option.some("cursor:"));
-    assert.deepEqual(cspFormActionSource(reverseDnsUri), Option.some("com.example.app:"));
-
-    const semiCrafted = cspFormActionSource("https://evil.example/cb;script-src='unsafe-inline'");
-    const commaCrafted = cspFormActionSource("https://evil.example/a,b");
-
-    assert.deepEqual(semiCrafted, Option.some("https://evil.example"));
-    assert.ok(!Str.includes(";")(Option.getOrElse(semiCrafted, () => "")));
-    assert.ok(!Str.includes(",")(Option.getOrElse(commaCrafted, () => "")));
   });
+
+  it("escapes HTML in client names and redirect URIs on the consent page and omits form-action cleanly", () =>
+    Effect.gen(function* () {
+      const evilName = `<form action="https://evil.example"><script>alert('x')</script>&"ok"`;
+      const evilRedirect = `https://client.example/cb?a=1&b=<b>x</b>&c="q"&d='s'`;
+
+      const response = renderConsentPage({
+        csrf: "csrf-token-value",
+        spaceId: SpaceId.make("7K2M9Q"),
+        workspaceLabel: "Studio",
+        clientId: "mc1_test",
+        clientName: evilName,
+        redirectUri: evilRedirect,
+        redirectHost: "client.example",
+        codeChallenge: Str.repeat(43)("c"),
+        scope: "manual",
+        resource: "https://manual.example/mcp",
+        state: Option.some("st_1"),
+      });
+
+      const csp = response.headers.get("content-security-policy") ?? "";
+
+      assert.match(csp, /default-src 'none'/u);
+      assert.match(csp, /style-src 'nonce-[^']+'/u);
+      assert.match(csp, /base-uri 'none'/u);
+      assert.match(csp, /frame-ancestors 'none'/u);
+      assert.doesNotMatch(csp, /script-src/u);
+      assert.doesNotMatch(csp, /connect-src/u);
+      assert.doesNotMatch(csp, /form-action/u);
+      assert.equal(response.headers.get("referrer-policy"), "same-origin");
+
+      const html = yield* Effect.promise(() => response.text());
+
+      assert.doesNotMatch(html, /<script>/u);
+      assert.doesNotMatch(html, /<form action="https:\/\/evil\.example"/u);
+      assert.ok(
+        Str.includes(
+          "&lt;form action=&quot;https://evil.example&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;ok&quot;",
+        )(html),
+      );
+      assert.ok(
+        Str.includes(
+          "https://client.example/cb?a=1&amp;b=&lt;b&gt;x&lt;/b&gt;&amp;c=&quot;q&quot;&amp;d=&#39;s&#39;",
+        )(html),
+      );
+    }).pipe(Effect.runPromise));
 
   it("preserves the longest valid /authorize returnTo across sign-in while blocking open redirects", () => {
     const prefix = "https://client.example/";

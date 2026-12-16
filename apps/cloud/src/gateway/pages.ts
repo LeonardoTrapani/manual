@@ -9,7 +9,6 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { randomBase64 } from "manual/src/core/ids.ts";
 
-import { cspFormActionSource } from "../oauth/client.ts";
 import type { WorkspaceGrantSummary } from "../space/identity.ts";
 import type { SpaceId } from "../spaceId.ts";
 
@@ -114,19 +113,14 @@ interface PageResponseOptions {
   readonly status: number;
   readonly cookies: ReadonlyArray<string>;
   readonly connectSelf?: boolean;
-  readonly formActionExtra?: Option.Option<string>;
+  readonly omitFormAction?: boolean;
 }
 
 const buildCsp = (
   nonce: string,
   hasScript: boolean,
-  options: Pick<PageResponseOptions, "connectSelf" | "formActionExtra">,
+  options: Pick<PageResponseOptions, "connectSelf" | "omitFormAction">,
 ): string => {
-  const formAction = Option.match(options.formActionExtra ?? Option.none(), {
-    onNone: () => "'self'",
-    onSome: (extra) => `'self' ${extra}`,
-  });
-
   const directives: Array<string> = ["default-src 'none'"];
 
   if (hasScript) directives.push(`script-src 'nonce-${nonce}'`);
@@ -135,7 +129,9 @@ const buildCsp = (
 
   if (options.connectSelf === true) directives.push("connect-src 'self'");
 
-  directives.push(`form-action ${formAction}`, "base-uri 'none'", "frame-ancestors 'none'");
+  if (options.omitFormAction !== true) directives.push("form-action 'self'");
+
+  directives.push("base-uri 'none'", "frame-ancestors 'none'");
 
   return Arr.join(directives, "; ");
 };
@@ -610,10 +606,14 @@ export const renderConsentPage = (input: {
     </form>
   `;
 
+  // Omit `form-action` on consent only: Chromium enforces `form-action` on every redirect hop after
+  // `POST /authorize` (e.g. a client callback forwarding 308 to another origin or a private-use
+  // scheme), which we cannot predict. This page has no script, escapes all dynamic values, and
+  // `POST /authorize` validates the registered `redirect_uri`, CSRF token and `Origin` server-side.
   return renderDocument("Approve access", body, "", {
     status: 200,
     cookies: input.cookies ?? [],
-    formActionExtra: cspFormActionSource(input.redirectUri),
+    omitFormAction: true,
   });
 };
 
