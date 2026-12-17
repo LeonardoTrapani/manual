@@ -29,6 +29,7 @@ const services = Layer.merge(
         CloudflareD1(AuthDb),
         Cloudflare.D1.QueryDatabaseBinding,
         Cloudflare.RateLimitBinding,
+        Cloudflare.Workers.CronEventSourceLive,
       ),
     ),
   ),

@@ -93,6 +93,15 @@ export const DCR_RATE_LIMIT_NAMESPACE = 7301;
 /** Default age before unconsented dynamically registered clients are pruned (24 hours). */
 export const DEFAULT_DCR_CLEANUP_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** Rows one auth cleanup run deletes at most, per table. */
+export const AUTH_CLEANUP_BATCH = 100;
+
+/**
+ * When the Gateway prunes dynamically registered clients that never got a consent (or lost it) and
+ * are past their TTL. Every 30 minutes, at most `AUTH_CLEANUP_BATCH` rows per table.
+ */
+export const AUTH_CLEANUP_CRON = "*/30 * * * *";
+
 /** Positive integer read from an env string (e.g. `MANUAL_MAX_SIGNUPS`). */
 export const PositiveIntEnv = Schema.FiniteFromString.pipe(
   Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),

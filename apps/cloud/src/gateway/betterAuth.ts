@@ -32,6 +32,8 @@ import { AuthDb } from "../authDb.ts";
 import {
   BetterAuthSecret,
   DCR_RATE_LIMIT_NAMESPACE,
+  AUTH_CLEANUP_BATCH,
+  AUTH_CLEANUP_CRON,
   DEFAULT_DCR_CLEANUP_TTL_MS,
   DEFAULT_DCR_RATE_LIMIT,
   DEFAULT_MAX_SIGNUPS,
@@ -263,6 +265,11 @@ const countUserSpaces = (db: D1Database): Promise<number> =>
     .first<{ readonly n: number }>()
     .then((row) => Number(row?.n ?? 0));
 
+/**
+ * Deletes dynamically registered clients past their TTL that hold no consent and no tokens, signed-in
+ * owner or not. DCR is the only way clients get created (every other client endpoint is
+ * disabled), so these are exactly the abandoned registrations. Each run deletes a bounded batch.
+ */
 const cleanupStaleDcrClients = (
   db: D1Database,
   ttlMs: number,
@@ -275,13 +282,15 @@ const cleanupStaleDcrClients = (
       db
         .prepare(
           `DELETE FROM oauthClient
-            WHERE createdAt <= ?
-              AND userId IS NULL
-              AND NOT EXISTS (SELECT 1 FROM oauthConsent c WHERE c.clientId = oauthClient.clientId)
-              AND NOT EXISTS (SELECT 1 FROM oauthRefreshToken r WHERE r.clientId = oauthClient.clientId)
-              AND NOT EXISTS (SELECT 1 FROM oauthAccessToken a WHERE a.clientId = oauthClient.clientId)`,
+            WHERE clientId IN (
+              SELECT cl.clientId FROM oauthClient cl
+               WHERE cl.createdAt <= ?
+                 AND NOT EXISTS (SELECT 1 FROM oauthConsent c WHERE c.clientId = cl.clientId)
+                 AND NOT EXISTS (SELECT 1 FROM oauthRefreshToken r WHERE r.clientId = cl.clientId)
+                 AND NOT EXISTS (SELECT 1 FROM oauthAccessToken a WHERE a.clientId = cl.clientId)
+               LIMIT ?)`,
         )
-        .bind(cutoffIso)
+        .bind(cutoffIso, AUTH_CLEANUP_BATCH)
         .run(),
     );
 
@@ -289,8 +298,12 @@ const cleanupStaleDcrClients = (
       db
         .prepare(
           `DELETE FROM oauthClientResource
-            WHERE NOT EXISTS (SELECT 1 FROM oauthClient c WHERE c.clientId = oauthClientResource.clientId)`,
+            WHERE rowid IN (
+              SELECT r.rowid FROM oauthClientResource r
+               WHERE NOT EXISTS (SELECT 1 FROM oauthClient c WHERE c.clientId = r.clientId)
+               LIMIT ?)`,
         )
+        .bind(AUTH_CLEANUP_BATCH)
         .run(),
     );
 
@@ -586,11 +599,6 @@ export class BetterAuthRuntime extends Context.Service<
           });
 
           if (!success) return yield* dcrRateLimitResponse(DCR_RATE_LIMIT_PERIOD_SECONDS);
-
-          // Registrations are the only way rows get here, so pruning on each one keeps up.
-          const nowMs = yield* Clock.currentTimeMillis;
-
-          yield* cleanupStaleDcrClients(d1, dcrCleanupTtlMs, nowMs);
         }
 
         const response = yield* Effect.tryPromise({
@@ -1098,6 +1106,19 @@ export class BetterAuthRuntime extends Context.Service<
         deleteUserById,
       } satisfies AuthGateway;
     });
+
+    // The Gateway's Cron Trigger prunes abandoned dynamic clients; a failed run waits for the next.
+    yield* Cloudflare.Workers.cron(AUTH_CLEANUP_CRON, () =>
+      Effect.gen(function* () {
+        const d1 = yield* d1Client.raw;
+        const nowMs = yield* Clock.currentTimeMillis;
+
+        yield* cleanupStaleDcrClients(d1, dcrCleanupTtlMs, nowMs);
+      }).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("Auth cleanup failed", cause)),
+        Effect.withSpan("BetterAuthRuntime.cleanup"),
+      ),
+    );
 
     return { forRequest };
   }),

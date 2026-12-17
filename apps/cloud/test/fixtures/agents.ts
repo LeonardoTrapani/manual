@@ -8,6 +8,7 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { randomBase64Url, sha256Base64Url } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
 
+import { AUTH_CLEANUP_CRON } from "../../src/config.ts";
 import { approveConsentInBrowser, type BrowserJar } from "./browser.ts";
 
 const RegisteredClient = Schema.Struct({ client_id: Schema.String });
@@ -151,4 +152,16 @@ export const mcpPing = (
     const text = yield* res.text;
 
     return { status: res.status, text };
+  });
+
+/** Fires the Gateway's auth cleanup Cron Trigger through local dev's manual trigger route. */
+export const fireAuthCleanup = (url: string) =>
+  Effect.gen(function* () {
+    const trigger = new URL(`${url}/cdn-cgi/handler/scheduled`);
+
+    trigger.searchParams.set("cron", AUTH_CLEANUP_CRON);
+
+    const res = yield* HttpClient.execute(HttpClientRequest.get(trigger.toString()));
+
+    assert.ok(res.status < 400, `scheduled trigger answered ${res.status}`);
   });

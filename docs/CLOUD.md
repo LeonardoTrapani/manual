@@ -79,7 +79,10 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
    `/.well-known/oauth-authorization-server/api/auth` (issuer `https://<origin>/api/auth`).
 3. The client registers dynamically at `POST /api/auth/oauth2/register` (RFC 7591). Registrations are
    rows in D1, so they are limited per client address (`MANUAL_DCR_RATE_LIMIT` a minute, by a Cloudflare
-   rate limit binding), and registrations nobody consented to are deleted after 24 hours.
+   rate limit binding). A Cron Trigger on the Gateway (`*/30 * * * *`) deletes registrations older than
+   `MANUAL_DCR_CLEANUP_TTL_MS` (24 hours) that hold no consent and no tokens, whether or not someone
+   was signed in when registering, at most 100 per run. Cron Triggers cost nothing on Workers; each run
+   makes two bounded D1 writes.
 4. The client opens `/api/auth/oauth2/authorize` in the browser (PKCE `S256` required, `resource`
    `https://<origin>/mcp`). A person who is not signed in goes to `/signin`, and **Continue with Google**
    takes them to Google and back to `https://<origin>/api/auth/callback/google`.
@@ -108,7 +111,7 @@ same for an OAuth client.
 | `GOOGLE_CLIENT_SECRET`         | Always (secret)   | The Google OAuth client's secret. Deployed as a Worker secret.                                                                                                                                                                                                   |
 | `MANUAL_MAX_SIGNUPS`           | Optional          | Positive integer, default `25`: Google sign-ups allowed. Operator-created spaces do not count.                                                                                                                                                                   |
 | `MANUAL_DCR_RATE_LIMIT`        | Optional          | Positive integer, default `5`: dynamic client registrations per client address per minute.                                                                                                                                                                       |
-| `MANUAL_DCR_CLEANUP_TTL_MS`    | Optional          | Non-negative integer, default `86400000` (24 hours): age after which unconsented registrations are deleted.                                                                                                                                                      |
+| `MANUAL_DCR_CLEANUP_TTL_MS`    | Optional          | Non-negative integer, default `86400000` (24 hours): age after which the cleanup cron deletes registrations with no consent.                                                                                                                                     |
 | `MANUAL_WORKER_NAME`           | Optional (opt-in) | Stable Cloudflare Worker script name (`^[a-z0-9](?:[a-z0-9-]{0,52}[a-z0-9])?$`), e.g. `manual` gives `https://manual.<account>.workers.dev`.                                                                                                                     |
 | `MANUAL_PLUGIN_URL`            | Optional          | `https://` download link for `Manual.snplg`, shown on workspace and onboarding surfaces.                                                                                                                                                                         |
 

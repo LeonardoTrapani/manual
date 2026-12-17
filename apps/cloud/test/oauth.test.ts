@@ -28,6 +28,7 @@ import {
   Paired,
   pairingCode,
 } from "./fixtures/clients.ts";
+import { fireAuthCleanup } from "./fixtures/agents.ts";
 import { run, runningStack, stateDirectory, withAuthD1 } from "./fixtures/stack.ts";
 
 const SetupResult = Schema.Struct({
@@ -660,7 +661,7 @@ describe("Better Auth Google sign-in + MCP OAuth 2.1 on workerd", () => {
       }),
     ));
 
-  it("rate-limits DCR per client address and cleans up stale unconsented clients while keeping consented clients", () =>
+  it("rate-limits DCR per client address, and the cleanup cron prunes stale unconsented clients while keeping consented clients", () =>
     run(
       Effect.gen(function* () {
         const dir = yield* stateDirectory;
@@ -727,7 +728,9 @@ describe("Better Auth Google sign-in + MCP OAuth 2.1 on workerd", () => {
           );
         });
 
-        // 3. 3rd DCR call triggers cleanup and succeeds (at rate limit 3 per minute).
+        // 3. The cleanup Cron Trigger fires; then a 3rd DCR call succeeds (at rate limit 3 per minute).
+        yield* fireAuthCleanup(url);
+
         const regC = yield* dcrRegister(url, "Fresh Client", "http://127.0.0.1:46003/cb", {
           "cf-connecting-ip": "198.51.100.10",
         });
