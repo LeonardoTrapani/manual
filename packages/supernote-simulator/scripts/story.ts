@@ -377,6 +377,21 @@ const reroute = (credential: string, from: string, to: string, separator: "." | 
       ? `${to}${Str.slice(from.length)(credential)}`
       : "";
 
+/** The JWT with the first character of its signature changed, or "" without a signature. */
+const forgeSignature = (jwt: string) =>
+  Option.match(Str.lastIndexOf(".")(jwt), {
+    onNone: () => "",
+    onSome: (dot) => {
+      const signature = Str.slice(dot + 1)(jwt);
+
+      if (signature === "") return "";
+
+      const first = Str.startsWith("A")(signature) ? "B" : "A";
+
+      return `${Str.slice(0, dot + 1)(jwt)}${first}${Str.slice(1)(signature)}`;
+    },
+  });
+
 export interface SimulationOptions {
   readonly outputDir?: string;
 }
@@ -1093,16 +1108,17 @@ export const runSimulationStory = (
       `Revoking Workspace A's tablet in Workspace B answered HTTP ${foreignRevoke.status}`,
     );
 
-    // Workspace A's tokens and pairing code, routed to Workspace B: each is unknown there, and
-    // still works in Workspace A.
+    // Workspace A's tablet token and pairing code, routed to Workspace B: each is unknown there, and
+    // still works in Workspace A. An agent's OAuth token names its user, not a space, so it cannot be
+    // routed; a forged one is refused.
     const tabletTokenInB = reroute(auth1.token, wsA.spaceId, wsB.spaceId, ".");
-    const agentTokenInB = reroute(wsA.agentToken, wsA.spaceId, wsB.spaceId, ".");
+    const forgedAgentToken = forgeSignature(wsA.agentToken);
     const codeInA = yield* wsA.createPairingCode;
     const codeInB = reroute(codeInA, wsA.spaceId, wsB.spaceId, "-");
 
     yield* assertStory(
-      tabletTokenInB !== "" && agentTokenInB !== "" && codeInB !== "",
-      "Workspace A's credentials do not name their space as expected",
+      tabletTokenInB !== "" && forgedAgentToken !== "" && codeInB !== "",
+      "Workspace A's credentials do not have the expected shape",
     );
 
     const tabletInB = yield* http(deviceGet(stackUrl, tabletTokenInB, rolloutSectionPath));
@@ -1113,17 +1129,17 @@ export const runSimulationStory = (
       `Workspace A's tablet token in B: HTTP ${tabletInB.status}; in A: HTTP ${tabletInA.status}`,
     );
 
-    const mcpInB = yield* http(
+    const mcpForged = yield* http(
       request(`${stackUrl}/mcp`, {
         method: "POST",
-        token: agentTokenInB,
+        token: forgedAgentToken,
         body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
       }),
     );
 
     yield* assertStory(
-      mcpInB.status === 401,
-      `Workspace A's agent token in B: HTTP ${mcpInB.status}`,
+      mcpForged.status === 401,
+      `Workspace A's agent token with a forged signature: HTTP ${mcpForged.status}`,
     );
 
     const pairedInB = yield* http(pair(stackUrl, codeInB));
