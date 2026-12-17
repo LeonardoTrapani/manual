@@ -250,8 +250,8 @@ export function SheetView({
             <Text style={sharedStyles.mutedText}>
               {binding.mode === "section"
                 ? page?.structureChanged
-                  ? `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision} (structure changed: confirmation required)`
-                  : `Section: ${binding.sectionTitle || binding.sectionId} · rev v${binding.revision}`
+                  ? `Section: ${binding.sectionTitle || binding.sectionId} · v${binding.revision} (structure changed: confirmation required)`
+                  : `Section: ${binding.sectionTitle || binding.sectionId} · v${binding.revision}`
                 : page?.fileKind === "NOTE"
                   ? `Previous project: ${binding.projectLabel || binding.projectKey || "linked"} · confirm destination on each Send`
                   : `Project: ${binding.projectLabel || binding.projectKey || "linked"} · same session each time you send this page`}
@@ -363,8 +363,8 @@ export function SheetView({
           </Text>
           <Text style={sharedStyles.bodyText}>
             Section "{sectionSelection.removedSectionTitle || sectionSelection.removedSectionId}" is
-            no longer in revision v{sectionSelection.removedInRevision} of {latestRevision.title}.
-            Open the Plans tab to choose another section.
+            no longer in v{sectionSelection.removedInRevision} of {latestRevision.title}. Open the
+            Plans tab to choose another section.
           </Text>
         </View>
       ) : null}
@@ -374,7 +374,7 @@ export function SheetView({
           <View style={sharedStyles.rowBetween}>
             <View style={styles.flex1}>
               <Text style={sharedStyles.eyebrow}>
-                {hasNewerRevision ? "NEW REVISION RETURNED" : "SECTION REVISION"}
+                {hasNewerRevision ? "NEW VERSION AVAILABLE" : "SECTION VERSION"}
               </Text>
               <Text style={sharedStyles.sectionTitle}>
                 {currentSection.title} · v{latestRevision.revision}
@@ -451,9 +451,7 @@ export function SheetView({
                 </Text>
               </View>
             ) : (
-              <Text style={sharedStyles.mutedText}>
-                This is the first version (v1): no previous revision.
-              </Text>
+              <Text style={sharedStyles.mutedText}>This is the first version (v1).</Text>
             )
           ) : null}
 
@@ -476,7 +474,7 @@ export function SheetView({
               {(snap.activeDocumentDetail?.revisions ?? []).map((rev) => (
                 <View key={rev.revision} style={sharedStyles.subtleCard}>
                   <View style={sharedStyles.rowBetween}>
-                    <Text style={sharedStyles.bodyText}>Revision v{rev.revision}</Text>
+                    <Text style={sharedStyles.bodyText}>v{rev.revision}</Text>
                     <Text style={sharedStyles.mutedText}>
                       {rev.resolves.length}{" "}
                       {rev.resolves.length === 1 ? "note resolved" : "notes resolved"}

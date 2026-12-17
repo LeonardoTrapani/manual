@@ -138,6 +138,7 @@ async function mount(t, extra) {
 
   return {
     text: () => text(tree.root),
+    label: (value) => tree.root.findAllByType("Text").find((node) => text(node) === value),
     press: async (label) =>
       React.act(async () => {
         const button = tree.root.findAllByType("Pressable").find((node) => text(node) === label);
@@ -245,4 +246,31 @@ it("dismisses a multi-review rejection summary together with its refusals", asyn
 
   await ui.press("Dismiss refusals");
   assert.doesNotMatch(ui.text(), /Plan archived|reviews rejected|Review rejected/);
+});
+
+it("gives Dismiss a full button target and clears the banner", async (t) => {
+  const ui = await mount(t, { banner: { kind: "error", text: "Refresh failed" } });
+  const button = ui.label("Dismiss").parent;
+  assert.equal(button.type, "Pressable");
+  assert.ok(button.props.style?.minHeight >= 46);
+  assert.ok(button.props.style.paddingHorizontal >= 14);
+  await ui.press("Dismiss");
+  assert.equal(ui.snapshot().banner, null);
+});
+
+it("shows awaiting confirmation as plain status text in the Outbox", async (t) => {
+  const ui = await mount(t, {});
+  await ui.press("Outbox (2)");
+  const status = ui.label("Awaiting confirmation");
+  assert.ok(status);
+  assert.equal(status.parent.type, "View");
+  assert.ok(!status.parent.props.style.borderWidth && !status.props.style.borderWidth);
+});
+
+it("uses version language for section history and bindings", () => {
+  const sheet = readFileSync(new URL("../src/ui/SheetView.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(
+    sheet,
+    /\b(?:revision|rev) (?:v\{|RETURNED)|SECTION REVISION|previous revision\./i,
+  );
 });
