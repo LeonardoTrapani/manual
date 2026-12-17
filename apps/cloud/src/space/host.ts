@@ -1,4 +1,4 @@
-// One space: the same service as a local Manual (devices, MCP, documents), on a Durable Object's
+// One space: Manual's service (devices, MCP, documents), on a Durable Object's
 // SQLite and R2, plus the workspace's passkey, recovery key and OAuth 2.1 authority. It starts
 // only once an operator or an invite has provisioned it.
 //

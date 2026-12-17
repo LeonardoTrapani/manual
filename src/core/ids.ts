@@ -6,9 +6,9 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const newId = (prefix: string): string =>
   `${prefix}_${randomBytes(9).toString("base64url")}`;
 
-/** A tablet's token, an agent's, a file link's, or (Manual Cloud only) an operator, connector, invite, OAuth, recovery or session secret. */
+/** A tablet's token, an agent's, a file link's, or an operator, invite, OAuth, recovery or session secret. */
 export const newToken = (
-  kind: "dev" | "agt" | "con" | "opr" | "fil" | "inv" | "cod" | "oat" | "ort" | "rec" | "ses",
+  kind: "dev" | "agt" | "opr" | "fil" | "inv" | "cod" | "oat" | "ort" | "rec" | "ses",
 ): string => `mnl_${kind}_${randomBytes(32).toString("base64url")}`;
 
 /** `length` random Crockford base32 characters, 5 bits each. */

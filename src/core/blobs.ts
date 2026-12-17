@@ -1,6 +1,6 @@
 // Where the bytes of stored images live. The database row of an image is always in SQLite, written
-// in the same transaction as whatever refers to it; its bytes are in that row (a local or self-hosted
-// Manual) or in an object store (a Worker, whose SQLite refuses large values: src/cloudflare/r2Blobs.ts).
+// in the same transaction as whatever refers to it; its bytes are in an object store (a Worker, whose
+// SQLite refuses large values: src/cloudflare/r2Blobs.ts), or in that row (the tests' Node composition).
 //
 // The store stays synchronous, so bytes are staged before its transaction and read after it. A staged
 // image no row refers to when its scope closes was never stored: its bytes are dropped.
