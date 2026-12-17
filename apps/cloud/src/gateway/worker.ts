@@ -4,7 +4,7 @@ import { Context, Effect, Layer, Option } from "effect";
 import * as Str from "effect/String";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
-import { optionalConfig, PublicUrl, WorkerName } from "../config.ts";
+import { DevPublicUrl, LOOPBACK_HOSTS, optionalConfig, WorkerName } from "../config.ts";
 import RegistryLive from "../registry/object.ts";
 import SpaceLive from "../space/object.ts";
 import { COMPATIBILITY, OBSERVABILITY } from "../worker.ts";
@@ -18,9 +18,12 @@ const services = Gateway.layer.pipe(
 );
 
 const customDomainOf = (publicUrl: string): Option.Option<string> => {
-  const { hostname } = new URL(publicUrl);
+  const { hostname, protocol } = new URL(publicUrl);
 
-  return hostname === "workers.dev" || Str.endsWith(".workers.dev")(hostname)
+  return protocol !== "https:" ||
+    LOOPBACK_HOSTS.has(hostname) ||
+    hostname === "workers.dev" ||
+    Str.endsWith(".workers.dev")(hostname)
     ? Option.none()
     : Option.some(hostname);
 };
@@ -32,7 +35,7 @@ export const gatewayWorkerProps = Effect.gen(function* () {
 
   const publicUrl = isDev
     ? Option.none<string>()
-    : yield* optionalConfig(PublicUrl, "MANUAL_PUBLIC_URL");
+    : yield* optionalConfig(DevPublicUrl, "MANUAL_PUBLIC_URL");
 
   const domain = Option.flatMap(publicUrl, customDomainOf);
 

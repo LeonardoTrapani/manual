@@ -295,5 +295,13 @@ describe("Gateway worker props", () => {
       );
 
       assert.equal("domain" in devMode, false);
+
+      // Inside workerd at runtime AlchemyContext is absent, so a loopback MANUAL_PUBLIC_URL must
+      // still decode cleanly and omit domain.
+      const loopbackRuntime = yield* resolveProps({
+        MANUAL_PUBLIC_URL: "http://localhost:1338",
+      });
+
+      assert.equal("domain" in loopbackRuntime, false);
     }).pipe(Effect.runPromise));
 });
