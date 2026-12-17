@@ -52,7 +52,21 @@ import {
 } from "./reviewOutbox";
 import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
-export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+/** Manual Cloud, pre-filled on a tablet that has never saved a server. */
+export const MANUAL_CLOUD_ORIGIN = "https://manual.leotrapani.com";
+
+/**
+ * Manual Cloud's first address, pre-filled by 0.1.0-alpha.1. It still serves tablets, so a tablet
+ * that saved it keeps it: nothing rewrites a saved server.
+ */
+export const LEGACY_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+
+/** Whether `origin` is Manual Cloud, at its current address or its first one. */
+export const isManualCloudOrigin = (origin: string): boolean => {
+  const trimmed = origin.trim();
+
+  return trimmed === MANUAL_CLOUD_ORIGIN || trimmed === LEGACY_CLOUD_ORIGIN;
+};
 
 export const PREPARING_PLAN_PDF_MESSAGE = "Preparing plan PDF…";
 

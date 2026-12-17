@@ -28,6 +28,7 @@ import {
   describePromptStatus,
   evaluateBindingCertainty,
   getLatestSectionAnnotation,
+  isManualCloudOrigin,
   ManualController,
   PERM_FILE_WRITE,
   PERM_INTERNET,
@@ -600,7 +601,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
       };
 
       const fresh = await start();
-      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
       await assert.rejects(() => api.pair("http://manual.example.org", "TEST", "Nomad"), /HTTPS/);
 
       assert.deepEqual(requests, []);
@@ -613,6 +614,55 @@ describe("state resilience, section ink isolation & service status mapping", () 
       const restarted = await start();
       assert.equal(restarted.getSnapshot().auth, null);
       assert.equal(restarted.getSnapshot().pairingOrigin, origin);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a saved Manual Cloud address of 0.1.0-alpha.1 as it is, across restart and unpair", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "manual-legacy-origin-"));
+
+    try {
+      const storage = new NodeNativeStorage(join(tmp, "files"), join(tmp, "external"));
+      const host = new FakeSupernoteHost(storage.pluginDir);
+      const legacy = "https://manual.ciao-d0a.workers.dev";
+      const requests: string[] = [];
+
+      const api = new ManualApiClient({
+        fetchImpl: async (url) => {
+          requests.push(url);
+
+          return Response.json({
+            deviceId: "dev_test",
+            token: "synthetic",
+            projects: [],
+            documents: [],
+          });
+        },
+      });
+
+      const start = async () => {
+        const controller = new ManualController(host, storage, api);
+        await controller.init();
+
+        return controller;
+      };
+
+      const fresh = await start();
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
+      await fresh.pairDevice(legacy, "TEST", "Nomad");
+      assert.equal(requests[0], `${legacy}/v1/pair`);
+
+      const paired = await start();
+      assert.equal(paired.getSnapshot().auth?.origin, legacy);
+      assert.equal(paired.getSnapshot().pairingOrigin, legacy);
+      await paired.unpairDevice();
+
+      const restarted = await start();
+      assert.equal(restarted.getSnapshot().pairingOrigin, legacy);
+      assert.ok(isManualCloudOrigin(legacy));
+      assert.ok(isManualCloudOrigin(" https://manual.leotrapani.com "));
+      assert.ok(!isManualCloudOrigin("https://manual.example.org"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -636,7 +686,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
       ctrl.clearBanner();
       assert.equal(ctrl.getSnapshot().stateLoadFailed, true);
       assert.equal(ctrl.getSnapshot().initialized, false);
-      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
+      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
       // Original file must remain intact (never overwritten with emptyState!)
       assert.equal(readFileSync(stateFile, "utf8"), "{corrupted_json");
 

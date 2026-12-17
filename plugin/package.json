@@ -1,6 +1,6 @@
 {
   "name": "Manual",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "private": true,
   "description": "Handwritten visual prompts for coding agents on Supernote",
   "license": "UNLICENSED",

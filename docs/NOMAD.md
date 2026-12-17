@@ -51,7 +51,7 @@ outside its InkHub: install only this file.
 ## 4. Pair
 
 1. Open a notebook and tap **Plugins → Manual → Settings**.
-2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings** to `https://manual.leotrapani.com`).
+2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (`https://manual.leotrapani.com` from `v0.1.0-alpha.2`; the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings**).
 3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
 
 Allow network access when Manual asks.

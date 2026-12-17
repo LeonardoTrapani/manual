@@ -123,8 +123,9 @@ Setting `MANUAL_PUBLIC_URL` to your own hostname on a Cloudflare zone in the sam
 the Worker as a custom domain. Passkeys and OAuth follow that hostname, so existing passkeys created on
 another hostname stop working. The `workers.dev` address keeps serving the tablet and file API
 (`/v1/health`, `/v1/pair`, `/v1/device/*`, `/v1/files/*`) and redirects everything else (`308`) to the
-canonical origin; a plugin installed from `v0.1.0-alpha.1` is pre-filled with the `workers.dev` address,
-which keeps working for the tablet and is editable in **Settings**.
+canonical origin. The plugin from `v0.1.0-alpha.2` is pre-filled with `https://manual.leotrapani.com`; one
+installed from `v0.1.0-alpha.1` is pre-filled with the `workers.dev` address, which keeps working for the
+tablet and is editable in **Settings**. Updating the plugin never rewrites a saved address.
 
 > **Changing `MANUAL_WORKER_NAME` on an existing deployment**: Alchemy identifies the Worker by its
 > script name, and Cloudflare attaches Durable Object storage (`Space` and `Registry`) to that Worker
