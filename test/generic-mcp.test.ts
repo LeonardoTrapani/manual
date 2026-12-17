@@ -54,6 +54,11 @@ type ToolArgs = Readonly<Record<string, Schema.Json>>;
 
 const ErrorBody = Schema.Struct({ error: Schema.String });
 
+/** A tool answer that may or may not be an error. */
+const MaybeError = Schema.Struct({ error: Schema.optionalKey(Schema.String) });
+
+const SessionDocuments = Schema.Struct({ documents: Schema.Array(Schema.Unknown) });
+
 const harness = (options: Parameters<typeof startHarness>[0]) =>
   Effect.acquireRelease(
     Effect.promise(() => startHarness(options)),
@@ -300,5 +305,30 @@ describe("a generic MCP client (official SDK)", () => {
       const listed = yield* call(client, "manual_list", {}, Listed);
 
       assert.deepEqual(listed.data.sessions, []);
+
+      // A session does not make threadId acceptable: it is refused on every path.
+      const note = yield* prompt(h, pageNote("generic-thread", "locus"), locusWireframePng());
+      const { sessionId } = note.body.prompt;
+
+      const refusals = yield* Effect.forEach(
+        [
+          { sessionId, threadId: "thread-1", title: "Plan", sections: sections("Total") },
+          { sessionId, projectKey: "locus", threadId: "thread-1", title: "Plan", sections: [] },
+        ],
+        (args) =>
+          call(client, "manual_publish", args, MaybeError).pipe(
+            Effect.map(({ data, output }) => [output.isError, data.error]),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(refusals, [
+        [true, "thread_binding_removed"],
+        [true, "thread_binding_removed"],
+      ]);
+
+      const session = yield* call(client, "manual_list", { sessionId }, SessionDocuments);
+
+      assert.deepEqual(session.data.documents, []);
     }).pipe(Effect.scoped, Effect.runPromise));
 });

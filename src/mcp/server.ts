@@ -448,15 +448,6 @@ type BlobPort = (typeof Blobs)["Service"];
 
 /** The allowlisted project a sessionless publish names. */
 const projectFor = Effect.fnUntraced(function* (store: Store, input: PublishArgs) {
-  if (Predicate.isNotNullish(input.threadId)) {
-    return yield* new AppError({
-      status: 422,
-      code: "thread_binding_removed",
-      message:
-        "T3 connector support was removed in 0.1.0-alpha.2, and with it thread binding: omit threadId and publish with projectKey alone.",
-    });
-  }
-
   const projectKey = asText(input.projectKey);
 
   if (Option.isNone(projectKey)) {
@@ -578,6 +569,17 @@ const makeTools = (
 
   const publish = Effect.fnUntraced(function* (args: ToolArgs, agentId: string) {
     const input = yield* decodeArgs(PublishArgs, args);
+
+    // Before anything else, on every path: with a session, a project or neither.
+    if (Predicate.isNotNullish(input.threadId)) {
+      return yield* new AppError({
+        status: 422,
+        code: "thread_binding_removed",
+        message:
+          "T3 connector support was removed in 0.1.0-alpha.2, and with it thread binding: omit threadId and publish with projectKey alone.",
+      });
+    }
+
     const sessionId = Option.fromNullishOr(input.sessionId);
 
     if (Option.isSome(sessionId) && Predicate.isNotNullish(input.projectKey)) {
