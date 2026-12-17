@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
-import type { PersistedState } from "../src/core/types";
+import type { PersistedState, Review } from "../src/core/types";
 import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
 import {
   makeErasedPageElements,
@@ -447,6 +447,129 @@ describe("review round 2: P3 replaced-file safety across re-pairing", () => {
       const afterPrune = readState(plan);
       assert.ok(Object.keys(afterPrune.localWrittenPdfs ?? {}).length <= 200);
       assert.ok(afterPrune.localWrittenPdfs?.[plan.path]);
+    });
+  });
+});
+
+describe("review round 2: P4 strict submitted response verification", () => {
+  it("R2-05: rejects non-submitted submit response, mismatched status read, and mismatched begin replay as outcome unknown", async () => {
+    await withPlan(async (plan) => {
+      let mode: "submit_uploading" | "status_mismatch" | "begin_mismatch" | "normal" =
+        "submit_uploading";
+
+      const api = new ManualApiClient({
+        allowLoopbackHttp: true,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+        fetchImpl: async (input, init) => {
+          const url = new URL(input);
+          const method = init?.method ?? "GET";
+
+          if (
+            mode === "submit_uploading" &&
+            method === "POST" &&
+            /^\/v1\/device\/reviews\/([^/]+)\/submit$/u.test(url.pathname)
+          ) {
+            // Substitute the GET status response (state: "uploading") without submitting.
+            const getUrl = input.replace(/\/submit$/u, "");
+
+            return fetch(getUrl, { method: "GET", headers: init?.headers });
+          }
+
+          const res = await fetch(input, init);
+
+          if (
+            mode === "status_mismatch" &&
+            method === "GET" &&
+            /^\/v1\/device\/reviews\/[^/]+$/u.test(url.pathname)
+          ) {
+            // SAFETY: test inspects fake server Review JSON.
+            const body = (await res.json()) as { review?: Review };
+
+            if (body.review) {
+              body.review.state = "submitted";
+              body.review.clientId = "wrong-client-id";
+            }
+
+            return new Response(JSON.stringify(body), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+
+          if (
+            mode === "begin_mismatch" &&
+            method === "POST" &&
+            url.pathname === "/v1/device/reviews"
+          ) {
+            // SAFETY: test inspects fake server Review JSON.
+            const body = (await res.json()) as { review?: Review };
+
+            if (body.review) {
+              body.review.state = "submitted";
+              body.review.expected = [99];
+              body.review.received = [99];
+              body.review.missing = [];
+            }
+
+            return new Response(JSON.stringify(body), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+
+          return res;
+        },
+      });
+
+      const ctrl = new ManualController(plan.host, plan.storage, api);
+      await ctrl.init();
+
+      // Case 1: POST /submit returns a 200 with state: "uploading" -> outcome unknown, keep queued.
+      plan.draw(0, 200);
+      const first = await ctrl.sendReview();
+      assert.equal(first.outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+
+      // Outbox page files must still exist on disk.
+      const queuedAfterSubmit = readState(plan).reviewOutbox?.[0];
+      assert.ok(queuedAfterSubmit);
+      assert.equal(queuedAfterSubmit.pages.length, 1);
+      assert.ok(
+        existsSync(queuedAfterSubmit.pages[0]?.imageAbsPath ?? ""),
+        "queued image file must be kept on outcome unknown",
+      );
+
+      // Case 2: GET /reviews/:id returns state: "submitted" with wrong clientId -> keep queued.
+      mode = "status_mismatch";
+      await ctrl.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+
+      // Also verify reconcileSubmitAttempted on a new sendReview tap ignores mismatched status read.
+      const onTap = await ctrl.sendReview();
+      assert.equal(onTap.outcome, "already_queued");
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+
+      // Now let the genuine submit finish on Retry now.
+      mode = "normal";
+      await ctrl.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 0);
+
+      // Case 3: POST /reviews begin replay returns state: "submitted" with wrong expected pages -> keep queued.
+      plan.draw(1, 300);
+      mode = "begin_mismatch";
+      const second = await ctrl.sendReview();
+      assert.equal(second.outcome, "queued_offline");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 1);
+
+      mode = "normal";
+      await ctrl.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 2);
+      assert.equal(ctrl.getSnapshot().reviewOutbox.length, 0);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
     });
   });
 });

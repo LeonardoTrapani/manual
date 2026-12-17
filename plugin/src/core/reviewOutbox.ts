@@ -183,6 +183,77 @@ function forgetServerReview(item: ReviewOutboxItem): void {
   }
 }
 
+function sameSortedPages(actual: number[], expectedSorted: number[]): boolean {
+  if (!Array.isArray(actual) || actual.length !== expectedSorted.length) {
+    return false;
+  }
+
+  const sortedActual = [...actual].sort((a, b) => a - b);
+
+  for (let i = 0; i < expectedSorted.length; i++) {
+    if (sortedActual[i] !== expectedSorted[i]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function matchesReviewIdentity(
+  item: ReviewOutboxItem,
+  review: Review,
+  expectedReviewId: string | null,
+): boolean {
+  if (!review.id) {
+    return false;
+  }
+
+  if (expectedReviewId && review.id !== expectedReviewId) {
+    return false;
+  }
+
+  return (
+    review.clientId === item.clientId &&
+    review.fileSha256 === item.fileSha256 &&
+    review.documentId === item.documentId &&
+    review.revision === item.revision
+  );
+}
+
+function isVerifiedSubmittedReview(
+  item: ReviewOutboxItem,
+  review: Review,
+  expectedReviewId: string | null,
+): boolean {
+  if (review.state !== "submitted") {
+    return false;
+  }
+
+  if (!matchesReviewIdentity(item, review, expectedReviewId)) {
+    return false;
+  }
+
+  if (!Array.isArray(review.missing) || review.missing.length > 0) {
+    return false;
+  }
+
+  const expectedPages = item.pages.map((p) => p.page).sort((a, b) => a - b);
+
+  return (
+    sameSortedPages(review.expected, expectedPages) &&
+    sameSortedPages(review.received, expectedPages)
+  );
+}
+
+function unexpectedReviewResponseError(detail: string): ManualApiError {
+  return new ManualApiError({
+    status: 200,
+    code: "invalid_json",
+    message: detail,
+    isNetworkError: true,
+  });
+}
+
 function syncUploadedFlagsFromServer(item: ReviewOutboxItem, review: Review): void {
   const missingSet = new Set<number>(review.missing);
   const receivedSet = new Set<number>(review.received);
@@ -264,7 +335,7 @@ export class ReviewOutboxManager {
         try {
           const existing = await this.api.getReview(auth, item.reviewId);
 
-          if (existing.state === "submitted") {
+          if (isVerifiedSubmittedReview(item, existing, item.reviewId)) {
             await this.finalizeSubmittedReview({
               state,
               privateRoot,
@@ -368,11 +439,23 @@ export class ReviewOutboxManager {
           },
         );
 
+        if (!matchesReviewIdentity(params.item, uploadRes.review, params.reviewId)) {
+          throw unexpectedReviewResponseError(
+            "Server returned an unexpected review during page upload; keeping review queued.",
+          );
+        }
+
         pageItem.uploaded = true;
         syncUploadedFlagsFromServer(params.item, uploadRes.review);
         await params.persist();
 
         if (uploadRes.review.state === "submitted") {
+          if (!isVerifiedSubmittedReview(params.item, uploadRes.review, params.reviewId)) {
+            throw unexpectedReviewResponseError(
+              "Server reported submitted review with mismatched pages or identity; keeping review queued.",
+            );
+          }
+
           return { alreadySubmittedReview: uploadRes.review };
         }
       } catch (err) {
@@ -383,6 +466,12 @@ export class ReviewOutboxManager {
           err.code === "review_submitted"
         ) {
           const submitted = await this.api.getReview(params.auth, params.reviewId);
+
+          if (!isVerifiedSubmittedReview(params.item, submitted, params.reviewId)) {
+            throw unexpectedReviewResponseError(
+              "Server status read did not confirm submitted review; keeping review queued.",
+            );
+          }
 
           return { alreadySubmittedReview: submitted };
         }
@@ -418,7 +507,19 @@ export class ReviewOutboxManager {
     if (item.reviewId) {
       const existing = await this.api.getReview(auth, item.reviewId);
 
+      if (!matchesReviewIdentity(item, existing, item.reviewId)) {
+        throw unexpectedReviewResponseError(
+          "Server status read returned an unexpected review; keeping review queued.",
+        );
+      }
+
       if (existing.state === "submitted") {
+        if (!isVerifiedSubmittedReview(item, existing, item.reviewId)) {
+          throw unexpectedReviewResponseError(
+            "Server status read did not match expected review pages; keeping review queued.",
+          );
+        }
+
         return { status: "submitted", review: existing, replayed: true };
       }
 
@@ -448,13 +549,30 @@ export class ReviewOutboxManager {
 
     if (!item.reviewId) {
       const created = await this.api.createReview(auth, buildCreateReviewBody(item));
+
+      if (!matchesReviewIdentity(item, created.review, null)) {
+        throw unexpectedReviewResponseError(
+          "Server returned an unexpected review on begin; keeping review queued.",
+        );
+      }
+
+      if (created.review.state === "submitted") {
+        if (!isVerifiedSubmittedReview(item, created.review, created.review.id)) {
+          throw unexpectedReviewResponseError(
+            "Server begin replay did not match expected review pages; keeping review queued.",
+          );
+        }
+
+        item.reviewId = created.review.id;
+        syncUploadedFlagsFromServer(item, created.review);
+        await persist();
+
+        return { status: "submitted", review: created.review, replayed: true };
+      }
+
       item.reviewId = created.review.id;
       syncUploadedFlagsFromServer(item, created.review);
       await persist();
-
-      if (created.review.state === "submitted") {
-        return { status: "submitted", review: created.review, replayed: true };
-      }
     }
 
     const reviewId = item.reviewId;
@@ -490,6 +608,12 @@ export class ReviewOutboxManager {
 
       const submitted = await this.api.submitReview(auth, reviewId);
 
+      if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
+        throw unexpectedReviewResponseError(
+          "Server submit response did not confirm submitted review; keeping review queued.",
+        );
+      }
+
       return { status: "submitted", review: submitted.review, replayed: submitted.replayed };
     } catch (err) {
       if (
@@ -510,6 +634,13 @@ export class ReviewOutboxManager {
           }
         } else {
           const current = await this.api.getReview(auth, reviewId);
+
+          if (!matchesReviewIdentity(item, current, reviewId)) {
+            throw unexpectedReviewResponseError(
+              "Server status read returned an unexpected review; keeping review queued.",
+            );
+          }
+
           syncUploadedFlagsFromServer(item, current);
         }
 
@@ -536,6 +667,12 @@ export class ReviewOutboxManager {
         }
 
         const submitted = await this.api.submitReview(auth, reviewId);
+
+        if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
+          throw unexpectedReviewResponseError(
+            "Server submit response did not confirm submitted review; keeping review queued.",
+          );
+        }
 
         return { status: "submitted", review: submitted.review, replayed: submitted.replayed };
       }
