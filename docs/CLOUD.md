@@ -42,18 +42,26 @@ operator     ──HTTPS──▶    /v1/admin
 
 - **One workspace per Google account**: the first sign-in creates a workspace for that account and records
   it in `user_spaces` (one row per person, one person per workspace). Later sign-ins open the same one.
-- **Sign-up cap**: at most `MANUAL_MAX_SIGNUPS` (default 25) Google sign-ups. The cap is enforced by one
-  conditional insert that counts `user_spaces`, so two sign-ups at the same moment can not both take the
-  last slot. Spaces the operator creates are not in `user_spaces` and do not count. A new sign-up past the
-  cap stores nothing and lands on "Manual is full for now"; people who already have a workspace sign in
-  as usual. Deleting a workspace frees its slot.
+  A person is their Google account id (`sub`), never their email: accounts are never linked by email,
+  so a Google account that now holds an address someone else signed up with is refused, not given
+  their workspace.
+- **Sign-up cap**: at most `MANUAL_MAX_SIGNUPS` (default 25) Google sign-ups. Before Better Auth stores a
+  new user, one conditional insert that counts `user_spaces` reserves the person's row, so two sign-ups
+  at the same moment can not both take the last slot. Spaces the operator creates are not in
+  `user_spaces` and do not count. A new sign-up past the cap stores no user, account or session and lands
+  on "Manual is full for now"; people who already have a workspace sign in as usual. Deleting a workspace
+  frees its slot, and the cleanup cron frees a reserved slot whose user was never stored.
 - **What is stored about a person**: Google's account id, name, email and picture URL. Manual asks Google
   for `openid email profile` only, online (no refresh token), and stores no Google access, refresh or ID
   token, and no IP address or user agent on browser sessions.
 - **Routing**: static tokens, device tokens and file links end with the workspace id, as before; the Space
   Durable Object verifies them against its own SHA-256 digests. OAuth access tokens are verified by the
   Gateway (signature, issuer, audience `https://<origin>/mcp`, scope `manual`), then the consent is looked
-  up in D1 on every request, so a revoked client stops at once even with an unexpired token. An unknown
+  up in D1 on every request, so a revoked client stops at once even with an unexpired token; a token
+  issued before the client's current consent (`iat` earlier than its creation second) is refused too.
+  Only `mnl_agt_` tokens are routed straight to a workspace; tokens of the retired OAuth server open
+  nothing (their rows stay, unused). Gateway-authenticated MCP requests pass the same browser `Origin`
+  check as static tokens. An unknown
   workspace answers the same status, code and message as a wrong credential. One exception: after ten
   wrong pairing codes an existing workspace answers `429 pairing_locked`.
 - **Digests only**: the Worker stores the SHA-256 of the operator token, and Spaces store SHA-256 digests
@@ -96,9 +104,11 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
 `set-auth-jwt` header, the endpoints that would use or link provider tokens are disabled, and Google
 sign-in starts only from `/signin/google` (a direct `POST /api/auth/sign-in/social` is refused).
 
-**Revoking** a client on the workspace page (`/`) deletes its consent, revokes its refresh tokens and
-revokes the shadow grant, which ends its event streams. `pnpm operator revoke <space> <credential>` does the
-same for an OAuth client.
+**Revoking** a client on the workspace page (`/`) first revokes its shadow grant, which ends its event
+streams, then deletes its consent and its access and refresh token rows; if a step fails, revoking again
+finishes it. `pnpm operator revoke <space> <credential>` takes the same path for an OAuth client. Better
+Auth's own client, consent and account management endpoints are disabled; a client may still revoke its
+own token at `/api/auth/oauth2/revoke`.
 
 ## Deployment variables
 
