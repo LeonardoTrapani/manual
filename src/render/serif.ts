@@ -1,7 +1,7 @@
 // A section of a serif document: Source Serif 4 for reading, DejaVu Sans Mono for code and for what
 // the serif has no glyph for. Every measurement is in SERIF, in integer page pixels.
 
-import { Result } from "effect";
+import { Predicate, Result } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -383,7 +383,7 @@ export const layoutSerifSection = (
   rule(SERIF.titleRule.width);
   gap = SERIF.titleRule.after;
 
-  if (input.section.figure !== undefined) placeFigure(input.section.figure);
+  if (Predicate.isNotNullish(input.section.figure)) placeFigure(input.section.figure);
 
   for (const block of parseBody(input.section.body)) {
     if (truncated) break;

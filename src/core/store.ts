@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option } from "effect";
+import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -345,7 +345,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     );
 
   // SAFETY: source_json is written only from a normalized source (publish and revise here), and a
-  // restore checks each one with normalizeSource before it writes it.
+  // restore checks each one with normalizeSource before it writes it. A restore keeps the JSON it
+  // was given, so a section may hold `"figure": null`: readers treat it as no figure.
   const sourceOf = (row: RevisionRow): DocSource => JSON.parse(row.source_json) as DocSource;
 
   const requireRevision = (documentId: string, revision?: number) => {
@@ -657,7 +658,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const sectionAsSeen = (section: Section) => {
     const shown = { title: section.title, body: section.body };
 
-    return section.figure === undefined ? shown : { ...shown, figure: section.figure };
+    return Predicate.isNotNullish(section.figure) ? { ...shown, figure: section.figure } : shown;
   };
 
   const annotationView = (p: PromptRow) => {

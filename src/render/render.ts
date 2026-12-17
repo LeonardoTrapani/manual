@@ -1,4 +1,4 @@
-import { Result } from "effect";
+import { Predicate, Result } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { Base64 } from "effect/encoding";
@@ -202,7 +202,7 @@ export const layoutSection = (
 
   const figure = input.section.figure;
 
-  if (figure !== undefined) {
+  if (Predicate.isNotNullish(figure)) {
     y += 24;
     drawing = {
       top: y,
