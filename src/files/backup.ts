@@ -1393,7 +1393,9 @@ export class WorkspaceBackup extends Context.Service<
 
                   const last = Arr.last(rows);
 
-                  if (Option.isNone(last)) return;
+                  if (Option.isNone(last)) return undefined;
+
+                  const nextOrd = last.value.ord;
 
                   yield* Effect.forEach(
                     rows,
@@ -1414,8 +1416,8 @@ export class WorkspaceBackup extends Context.Service<
                     { concurrency: 1, discard: true },
                   );
 
-                  return yield* Effect.suspend(() => step(last.value.ord));
-                });
+                  return nextOrd;
+                }).pipe(Effect.flatMap((next) => (next === undefined ? Effect.void : step(next))));
 
           return step(0);
         };
