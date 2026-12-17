@@ -309,7 +309,7 @@ describe("Manual Cloud whole-plan review on workerd", () => {
       }),
     ));
 
-  it("finishes and records review metadata on workerd after the first client disconnects", () =>
+  it("finishes and records review metadata on workerd after a timed-out first tap (aborts do not reach the DO in local workerd)", () =>
     run(
       Effect.gen(function* () {
         const directory = yield* stateDirectory;
@@ -325,7 +325,7 @@ describe("Manual Cloud whole-plan review on workerd", () => {
           Published,
         );
 
-        // Tap 1 disconnects after 250 ms while the Durable Object is still measuring.
+        // Tap 1 times out on the client after 250 ms while the Durable Object is still measuring.
         const tap1 = yield* tablet.file(doc.documentId, 1).pipe(Effect.timeoutOption("250 millis"));
 
         assert.equal(
@@ -334,7 +334,10 @@ describe("Manual Cloud whole-plan review on workerd", () => {
           "first client request should time out while measuring",
         );
 
-        // Wait with no client connected so workerd must rely on Durable Object waitUntil to finish.
+        // In local workerd, client aborts do not propagate to the Durable Object, so this verifies
+        // that the measurement finishes and records end-to-end and that tap 2 hits the recorded
+        // file. Actual abort survival is proved on Node in test/review-pdf-cold-cancel.test.ts;
+        // Durable Object waitUntil stays wired in SpaceHost as protection for deploys.
         yield* Effect.sleep("8 seconds");
 
         const t0 = yield* Clock.currentTimeMillis;
@@ -357,6 +360,75 @@ describe("Manual Cloud whole-plan review on workerd", () => {
         );
 
         assert.equal(byHash.reviewFile.sha256, reviewFile.sha256);
+      }),
+    ));
+
+  it("handles concurrent cold requests for the same plan and two distinct plans on workerd", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* provisioned(url, "Concurrent Space");
+        const agent = yield* mcpClient(url, space.agent);
+        const tablet = reviewRoutes(overHttp(url, space.device));
+
+        const { data: planA } = yield* call(
+          agent,
+          "manual_publish",
+          { ...LONG_PLAN, title: "Workerd Plan A", projectKey: "locus" },
+          Published,
+        );
+
+        const { data: planB } = yield* call(
+          agent,
+          "manual_publish",
+          {
+            projectKey: "locus",
+            title: "Workerd Plan B",
+            sections: [
+              { id: "b-1", title: "Short One", body: "First short section." },
+              { id: "b-2", title: "Short Two", body: "Second short section." },
+            ],
+          },
+          Published,
+        );
+
+        // Concurrent cold requests for Plan A (single-flight) alongside distinct Plan B (serialized
+        // to one measurement at a time per space on Cloudflare).
+        const [a1, a2, b1] = yield* Effect.all(
+          [
+            Effect.flatMap(tablet.file(planA.documentId, 1), (answer) =>
+              parsed(answer, FileAnswer),
+            ),
+            Effect.flatMap(tablet.file(planA.documentId, 1), (answer) =>
+              parsed(answer, FileAnswer),
+            ),
+            Effect.flatMap(tablet.file(planB.documentId, 1), (answer) =>
+              parsed(answer, FileAnswer),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+
+        assert.equal(a1.reviewFile.pageCount, 12);
+        assert.equal(a2.reviewFile.sha256, a1.reviewFile.sha256);
+        assert.equal(a2.reviewFile.byteLength, a1.reviewFile.byteLength);
+        assert.equal(b1.reviewFile.pageCount, 2);
+
+        const [byHashA, byHashB] = yield* Effect.all(
+          [
+            Effect.flatMap(tablet.fileByHash(a1.reviewFile.sha256), (answer) =>
+              parsed(answer, FileAnswer),
+            ),
+            Effect.flatMap(tablet.fileByHash(b1.reviewFile.sha256), (answer) =>
+              parsed(answer, FileAnswer),
+            ),
+          ],
+          ONE,
+        );
+
+        assert.equal(byHashA.reviewFile.documentId, planA.documentId);
+        assert.equal(byHashB.reviewFile.documentId, planB.documentId);
       }),
     ));
 });

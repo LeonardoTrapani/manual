@@ -39,7 +39,7 @@ import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
-import { ReviewPdfKeepAlive } from "manual/src/files/reviewPdf.ts";
+import { ReviewPdfKeepAlive, ReviewPdfOptions } from "manual/src/files/reviewPdf.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
@@ -178,6 +178,8 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     blobs,
     events,
     keepAlive,
+    // One plan at a time per space: the Durable Object isolate has a 128 MB memory limit.
+    Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
   );
 
   return ConnectorApi.layer(id).pipe(

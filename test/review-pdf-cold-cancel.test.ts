@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
 import { Resvg } from "@resvg/resvg-js";
-import { Deferred, Effect, Fiber, FileSystem, Layer, Option } from "effect";
+import { Clock, Deferred, Effect, Fiber, FileSystem, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { ManualApi } from "../src/api/handler.ts";
@@ -14,7 +14,7 @@ import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
 import { nodeDatabaseLayer } from "../src/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
-import { ReviewPdf } from "../src/files/reviewPdf.ts";
+import { ReviewPdf, ReviewPdfOptions } from "../src/files/reviewPdf.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
 import { SetupEnvironment } from "../src/onboarding/mcp.ts";
 import { Rasterizer } from "../src/render/rasterizer.ts";
@@ -37,13 +37,18 @@ interface Probe {
   readonly started: () => number;
   readonly completed: () => number;
   readonly interrupted: () => number;
+  readonly maxActive: () => number;
+  readonly startedFor: (documentId: string) => number;
   readonly atSection: (n: number) => Effect.Effect<void>;
 }
 
-const makeHarness = (delayMs: number) => {
+const makeHarness = (delayMs: number, maxConcurrentMeasurements?: number) => {
   let started = 0;
   let completed = 0;
   let interrupted = 0;
+  let active = 0;
+  let maxActive = 0;
+  const startedByDoc = new Map<string, number>();
   const gates = new Map<number, Deferred.Deferred<void>>();
 
   const gateFor = (n: number) => {
@@ -80,10 +85,16 @@ const makeHarness = (delayMs: number) => {
     SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
     WebhookEvents.disabledLayer,
     Blobs.inlineLayer,
+    maxConcurrentMeasurements === undefined
+      ? Layer.empty
+      : Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements }),
     Layer.succeed(Rasterizer, {
-      sectionPng: () =>
+      sectionPng: (input) =>
         Effect.gen(function* () {
           started += 1;
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          startedByDoc.set(input.documentId, (startedByDoc.get(input.documentId) ?? 0) + 1);
           const current = started;
           const gate = gates.get(current);
 
@@ -99,6 +110,11 @@ const makeHarness = (delayMs: number) => {
               interrupted += 1;
             }),
           ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              active -= 1;
+            }),
+          ),
         ),
     }),
   ).pipe(Layer.provide(NodeServices.layer));
@@ -112,17 +128,23 @@ const makeHarness = (delayMs: number) => {
     started: () => started,
     completed: () => completed,
     interrupted: () => interrupted,
+    maxActive: () => maxActive,
+    startedFor: (documentId: string) => startedByDoc.get(documentId) ?? 0,
     atSection: (n: number) => Deferred.await(gateFor(n)),
   };
 
   return { services, probe };
 };
 
-const publishPlan = (store: (typeof Repository)["Service"]) =>
+const publishPlan = (
+  store: (typeof Repository)["Service"],
+  sections = SECTIONS,
+  title = "Single Flight Plan",
+) =>
   store.publish({
     binding: { projectKey: "locus", threadId: null, agentId: "agent" },
-    title: "Single Flight Plan",
-    sections: Arr.makeBy(SECTIONS, (index) => ({
+    title,
+    sections: Arr.makeBy(sections, (index) => ({
       id: `sec-${index + 1}`,
       title: `Section ${index + 1}`,
       body: `Body of section ${index + 1}.`,
@@ -387,6 +409,198 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
       assert.equal(probe.interrupted(), 0);
 
       yield* Effect.promise(() => inner.cancel("cleanup"));
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("measures a second plan opened 1 s after a long one in about its own time, while keeping same-(document, revision) single-flight", () => {
+    const { probe, services } = makeHarness(40);
+    const LONG_SECTIONS = 35;
+    const SHORT_SECTIONS = 4;
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      // Baseline: measure a cold short plan alone to know its own time.
+      const baselinePlan = publishPlan(store, SHORT_SECTIONS, "Baseline Short Plan");
+      const baseStart = yield* Clock.currentTimeMillis;
+
+      const baseRes = yield* api.handle(
+        new Request(
+          `https://manual.example/v1/device/documents/${baselinePlan.documentId}/revisions/1/review`,
+          { headers },
+        ),
+      );
+
+      const baselineMs = (yield* Clock.currentTimeMillis) - baseStart;
+
+      assert.equal(baseRes.status, 200);
+
+      const longPlan = publishPlan(store, LONG_SECTIONS, "Long Plan");
+      const shortPlan = publishPlan(store, SHORT_SECTIONS, "Second Short Plan");
+      const longUrl = `https://manual.example/v1/device/documents/${longPlan.documentId}/revisions/1/review`;
+      const shortUrl = `https://manual.example/v1/device/documents/${shortPlan.documentId}/revisions/1/review`;
+
+      let longFinishedAt = 0;
+      const longStart = yield* Clock.currentTimeMillis;
+
+      // Two concurrent callers for the long plan: must run only once.
+      const longFiber = yield* Effect.forkChild(
+        Effect.all(
+          [
+            api.handle(new Request(longUrl, { headers })),
+            api.handle(new Request(longUrl, { headers })),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(
+          Effect.tap(() =>
+            Clock.currentTimeMillis.pipe(
+              Effect.tap((now) =>
+                Effect.sync(() => {
+                  longFinishedAt = now;
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Open the second plan ~1 s after the long plan started.
+      yield* Effect.sleep("1000 millis");
+      assert.equal(longFinishedAt, 0, "long plan must still be measuring at 1 s");
+
+      const shortStart = yield* Clock.currentTimeMillis;
+
+      // Two concurrent callers for the second plan: must also run only once.
+      const shortResponses = yield* Effect.all(
+        [
+          api.handle(new Request(shortUrl, { headers })),
+          api.handle(new Request(shortUrl, { headers })),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      const shortFinishedAt = yield* Clock.currentTimeMillis;
+      const shortMs = shortFinishedAt - shortStart;
+
+      assert.deepEqual(
+        Arr.map(shortResponses, (res) => res.status),
+        [200, 200],
+      );
+      assert.equal(
+        longFinishedAt,
+        0,
+        `second plan (${shortMs} ms) queued behind long plan instead of finishing while long plan still ran`,
+      );
+
+      const longResponses = yield* Fiber.join(longFiber);
+      const longMs = longFinishedAt - longStart;
+
+      assert.deepEqual(
+        Arr.map(longResponses, (res) => res.status),
+        [200, 200],
+      );
+      assert.ok(
+        shortMs < Math.max(baselineMs * 2.5, baselineMs + 400),
+        `expected second plan (${shortMs} ms) to finish in about its own time (baseline ${baselineMs} ms, long plan ${longMs} ms)`,
+      );
+      assert.equal(
+        probe.startedFor(longPlan.documentId),
+        LONG_SECTIONS,
+        "long plan must run once across concurrent callers",
+      );
+      assert.equal(
+        probe.startedFor(shortPlan.documentId),
+        SHORT_SECTIONS,
+        "second plan must run once across concurrent callers",
+      );
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("caps global concurrent measurements at 2 across three distinct plans", () => {
+    const { probe, services } = makeHarness(40);
+    const PLAN_SECTIONS = 8;
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      const plans = [
+        publishPlan(store, PLAN_SECTIONS, "Plan 1"),
+        publishPlan(store, PLAN_SECTIONS, "Plan 2"),
+        publishPlan(store, PLAN_SECTIONS, "Plan 3"),
+      ];
+
+      const responses = yield* Effect.all(
+        Arr.map(plans, (plan) =>
+          api.handle(
+            new Request(
+              `https://manual.example/v1/device/documents/${plan.documentId}/revisions/1/review`,
+              { headers },
+            ),
+          ),
+        ),
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual(
+        Arr.map(responses, (res) => res.status),
+        [200, 200, 200],
+      );
+      assert.equal(
+        probe.maxActive(),
+        2,
+        `expected exactly 2 concurrent measurements across 3 distinct plans, got ${probe.maxActive()}`,
+      );
+
+      for (const plan of plans) {
+        assert.equal(probe.startedFor(plan.documentId), PLAN_SECTIONS);
+      }
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("honors ReviewPdfOptions.maxConcurrentMeasurements = 1 while keeping per-revision single-flight", () => {
+    const { probe, services } = makeHarness(40, 1);
+    const PLAN_SECTIONS = 6;
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      const planA = publishPlan(store, PLAN_SECTIONS, "Serialized Plan A");
+      const planB = publishPlan(store, PLAN_SECTIONS, "Serialized Plan B");
+      const urlA = `https://manual.example/v1/device/documents/${planA.documentId}/revisions/1/review`;
+      const urlB = `https://manual.example/v1/device/documents/${planB.documentId}/revisions/1/review`;
+
+      const responses = yield* Effect.all(
+        [
+          api.handle(new Request(urlA, { headers })),
+          api.handle(new Request(urlA, { headers })),
+          api.handle(new Request(urlB, { headers })),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual(
+        Arr.map(responses, (res) => res.status),
+        [200, 200, 200],
+      );
+      assert.equal(
+        probe.maxActive(),
+        1,
+        `expected limit 1 to serialize distinct plans, got ${probe.maxActive()}`,
+      );
+      assert.equal(probe.startedFor(planA.documentId), PLAN_SECTIONS);
+      assert.equal(probe.startedFor(planB.documentId), PLAN_SECTIONS);
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 });
