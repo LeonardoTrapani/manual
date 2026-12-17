@@ -6,7 +6,7 @@ Add this folder to an agent that supports [Agent Plugins 1.0.0](https://agent-pl
 Help me set up Manual.
 ```
 
-**Private alpha, invite only.** [`mcp.json`](mcp.json) connects to `https://manual.leotrapani.com/mcp`. Creating a workspace takes a single-use invite.
+**Private alpha.** [`mcp.json`](mcp.json) connects to `https://manual.leotrapani.com/mcp`. You sign in with Google, and sign-ups are limited.
 
 To [self-host Manual](../docs/SETUP.md), change `mcpServers.manual.url` in that file.
 

@@ -1,9 +1,9 @@
 # Set up Manual
 
-You need a Supernote Nomad with **Settings → Apps → Plugins**, an invite, and an AI agent that can add a remote MCP
-server and read images. No Mac, Tailscale or build is needed.
+You need a Supernote Nomad with **Settings → Apps → Plugins**, a Google account, and an AI agent that can add a remote
+MCP server and read images. No Mac, Tailscale or build is needed.
 
-> **Private alpha, invite only.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
+> **Private alpha, limited sign-ups.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
 > Start with a test notebook.
 
 ## 1. Connect your agent
@@ -25,14 +25,13 @@ Ask your agent:
 Help me set up Manual.
 ```
 
-A browser opens on **Sign in to Manual**. If you already have a workspace, sign in with your passkey. If you are new:
+A browser opens on **Sign in to Manual**:
 
-1. Tap **Create with an invite**, not the passkey button: you have no passkey yet.
-2. On **Create your workspace**, enter the **Invite code** and tap **Create workspace with passkey**.
-3. **Save your recovery key.** It is shown once, and it is how you get back in if you lose the passkey.
-4. On **Approve access**, approve your agent.
+1. Tap **Continue with Google** and sign in. Your first sign-in creates your private workspace; later ones open it.
+2. On **Approve access**, approve your agent.
 
-Keep the invite code and the recovery key in the browser or a password manager. Never paste them into the agent chat.
+If the page says **Manual is full for now**, the alpha has no free places left; people who already have a workspace
+still sign in. Never paste a password or sign-in code into the agent chat.
 
 The agent then tells you the next step, and gives you a different, short **Device code** for the tablet (like
 `7K2M9Q-ABCD-EFGH`). Ask again after each step, or whenever you need a new code.

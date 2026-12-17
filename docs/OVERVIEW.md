@@ -24,7 +24,7 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 
 ## Try it
 
-1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers the invite, the plugin and pairing.
+1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers signing in, the plugin and pairing.
 2. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
 3. **On the Nomad**, open **Plans**, tap **Open plan PDF**, write on it by hand, and tap **Plugins → Send review**.
 4. **Back in chat**, ask the agent: "Read my notes and revise the plan." Then open **Plans**, tap **Refresh**, and tap **Open v2 PDF**. Your old ink stays on v1.
@@ -93,15 +93,15 @@ To run Manual yourself. The hosted alpha needs only an MCP client and the plugin
 
 ## Choosing a setup
 
-| Setup                         | Where Manual runs                       | `agentHost`            | Who picks up a note                                       |
-| ----------------------------- | --------------------------------------- | ---------------------- | --------------------------------------------------------- |
-| [Hosted alpha](NOMAD.md)      | Manual Cloud, run for you (invite only) | `none`                 | Any MCP client, over public HTTPS                         |
-| [Mac, no T3](#setup)          | `pnpm start` on the Mac                 | `none`                 | Any MCP client, when you ask it to read Manual            |
-| [Mac with T3](#setup)         | `pnpm start` next to T3                 | `t3`                   | The T3 thread, woken by Manual                            |
-| [Mixed](#mixed-projects)      | `pnpm start` next to T3                 | `t3`                   | T3 for projects with a `t3Project`, MCP clients otherwise |
-| [VPS](#vps-docker)            | A container, always on                  | `none`                 | Any MCP client in your tailnet                            |
-| [Cloud](CLOUD.md)             | Cloudflare, for several separate spaces | `none`                 | Any MCP client, over public HTTPS                         |
-| [Cloud with T3](CONNECTOR.md) | Cloudflare, and a connector next to T3  | `t3`, in the connector | The T3 thread, woken by the connector                     |
+| Setup                         | Where Manual runs                                   | `agentHost`            | Who picks up a note                                       |
+| ----------------------------- | --------------------------------------------------- | ---------------------- | --------------------------------------------------------- |
+| [Hosted alpha](NOMAD.md)      | Manual Cloud, run for you (Google sign-in, limited) | `none`                 | Any MCP client, over public HTTPS                         |
+| [Mac, no T3](#setup)          | `pnpm start` on the Mac                             | `none`                 | Any MCP client, when you ask it to read Manual            |
+| [Mac with T3](#setup)         | `pnpm start` next to T3                             | `t3`                   | The T3 thread, woken by Manual                            |
+| [Mixed](#mixed-projects)      | `pnpm start` next to T3                             | `t3`                   | T3 for projects with a `t3Project`, MCP clients otherwise |
+| [VPS](#vps-docker)            | A container, always on                              | `none`                 | Any MCP client in your tailnet                            |
+| [Cloud](CLOUD.md)             | Cloudflare, for several separate spaces             | `none`                 | Any MCP client, over public HTTPS                         |
+| [Cloud with T3](CONNECTOR.md) | Cloudflare, and a connector next to T3              | `t3`, in the connector | The T3 thread, woken by the connector                     |
 
 All of them can serve several MCP clients at once, each with its own token. A client that stays connected can
 ask for [events](EVENTS.md) instead of polling.

@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "manual",
   "version": "0.1.0-alpha.1",
-  "description": "Publish documents to a Supernote tablet and read the handwritten notes that come back. Private alpha: the hosted server needs an invite. To use your own, change the url in mcp.json.",
+  "description": "Publish documents to a Supernote tablet and read the handwritten notes that come back. Private alpha: sign in with Google, limited sign-ups. To use your own, change the url in mcp.json.",
   "homepage": "https://github.com/LeonardoTrapani/manual",
   "repository": "https://github.com/LeonardoTrapani/manual",
   "keywords": ["supernote", "e-ink", "handwriting", "mcp", "manual"]

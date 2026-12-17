@@ -12,7 +12,7 @@ step, or whenever you need a new code.
 
 | You want                                             | Follow                                                                    |
 | ---------------------------------------------------- | ------------------------------------------------------------------------- |
-| The hosted Manual, with an invite                    | [Hosted Manual](#hosted-manual-private-alpha) ([short version](NOMAD.md)) |
+| The hosted Manual, with a Google account             | [Hosted Manual](#hosted-manual-private-alpha) ([short version](NOMAD.md)) |
 | To self-host on a Mac, over your own private network | [Self-hosted on a Mac](#self-hosted-on-a-mac)                             |
 | To self-host on your own Cloudflare account          | [Manual Cloud](CLOUD.md), then the hosted steps with your own address     |
 
@@ -25,16 +25,14 @@ Already set up? [Everyday use](#everyday-use), [troubleshooting](#troubleshootin
 
 ## Hosted Manual (private alpha)
 
-The alpha address is `https://manual.leotrapani.com/mcp`. Creating a workspace takes a single-use invite; there is
-no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` everywhere instead.
+The alpha address is `https://manual.leotrapani.com/mcp`. You sign in with Google, and sign-ups are limited. On your
+own Manual Cloud, use `https://<your-worker>/mcp` everywhere instead.
 
 1. **Connect your agent.** Add the address as a Streamable HTTP MCP server, or add the
    [`agent-plugin`](../agent-plugin/README.md) folder, which also brings the skill.
-2. **Sign in** when the browser opens on **Sign in to Manual**. New here? Tap **Create with an invite** first, then on
-   **Create your workspace** enter the **Invite code** and tap **Create workspace with passkey**. Save the recovery key,
-   then approve the agent on **Approve access**. Keep the invite code and recovery key in the browser or a password
-   manager, never in the agent chat: the code the agent gives you is a different, short **Device code** for the
-   tablet (like `7K2M9Q-ABCD-EFGH`).
+2. **Sign in** when the browser opens on **Sign in to Manual**: tap **Continue with Google**. Your first sign-in
+   creates your workspace. Then approve the agent on **Approve access**. Never paste a password into the agent chat:
+   the code the agent gives you is a short **Device code** for the tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 10 minutes. On the hosted alpha the link is the
    [v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).

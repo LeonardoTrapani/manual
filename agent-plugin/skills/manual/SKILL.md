@@ -29,7 +29,7 @@ trigger: do not call Manual tools.
 
 The server sees paired tablets only: never say that the plugin is installed.
 If no plugin download link is configured, say so; do not guess one. Never ask
-the user to paste their invite code or recovery key into chat.
+the user to paste a password or sign-in code into chat.
 `sampleDocument` is the user's first review: in **Plans** they tap **Refresh**,
 tap **Open plan PDF** under the sample, write on it and tap
 **Plugins > Send review**; you read the notes and publish v2 so they can tap
