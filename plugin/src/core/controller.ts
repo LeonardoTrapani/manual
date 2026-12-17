@@ -48,6 +48,8 @@ import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
 export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
 
+export const PREPARING_PLAN_PDF_MESSAGE = "Preparing plan PDF…";
+
 export const PERM_INTERNET = "plugin.permission.INTERNET";
 
 export const PERM_FILE_READ = "plugin.permission.FILE:READ";
@@ -3534,7 +3536,7 @@ export class ManualController {
       );
 
       const releaseBusy = this.beginBusy(false);
-      this.emit();
+      this.setBanner("info", PREPARING_PLAN_PDF_MESSAGE);
 
       try {
         const source = {
@@ -3580,6 +3582,12 @@ export class ManualController {
         );
 
         return result;
+      } catch (err) {
+        if (this.banner?.text === PREPARING_PLAN_PDF_MESSAGE) {
+          this.banner = null;
+        }
+
+        throw err;
       } finally {
         releaseBusy(false);
         this.emit();

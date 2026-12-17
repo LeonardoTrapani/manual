@@ -1288,3 +1288,130 @@ describe("review round 2: P12 mutant-killing guards (A2b, A6c)", () => {
     });
   });
 });
+
+describe("review round 2: P13 long-plan review metadata timeout and progress text", () => {
+  it("Opus R2-5 (plugin): gives getReviewFile a 120s timeout and shows preparing-plan progress while opening", async () => {
+    // 1. Native HTTP timeout check: getReviewFile gets 120_000 ms while regular JSON keeps 20_000 ms.
+    const seenTimeouts: Array<{ url: string; timeoutMs: number }> = [];
+
+    const stubNativeHttp = {
+      async requestJson(
+        _method: "GET" | "POST",
+        url: string,
+        _expectedOrigin: string,
+        _bearerToken: string | null,
+        _jsonBody: string | null,
+        timeoutMs: number,
+      ) {
+        seenTimeouts.push({ url, timeoutMs });
+
+        if (url.endsWith("/review")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              reviewFile: {
+                documentId: "doc_1",
+                sessionId: "ses_1",
+                title: "Long Plan",
+                revision: 1,
+                latestRevision: 1,
+                sha256: "a".repeat(64),
+                byteLength: 100,
+                pageCount: 1,
+                pageWidth: 1404,
+                pageHeight: 1872,
+                pages: [{ page: 0, sectionId: "s0", sectionTitle: "S0" }],
+                pdf: "/v1/device/documents/doc_1/revisions/1/review.pdf",
+                createdAt: "2026-12-16T10:00:00Z",
+              },
+            }),
+          };
+        }
+
+        return { status: 200, body: JSON.stringify({ documents: [] }) };
+      },
+      async uploadPromptMultipart() {
+        return { status: 200, body: "{}" };
+      },
+    };
+
+    const nativeApi = new ManualApiClient({
+      allowLoopbackHttp: false,
+      nativeHttp: stubNativeHttp,
+    });
+
+    const auth = {
+      origin: "https://manual.example.test",
+      deviceId: "dev_1",
+      token: "tok_1",
+      deviceName: "Nomad",
+      pairedAt: "2026-12-16T10:00:00Z",
+      revoked: false,
+    };
+
+    await nativeApi.listDocuments(auth);
+    await nativeApi.getReviewFile(auth, "doc_1", 1);
+
+    assert.equal(seenTimeouts[0]?.timeoutMs, 20_000);
+    assert.equal(seenTimeouts[1]?.timeoutMs, 120_000);
+
+    // 2. Fetch transport: getReviewFile outlives a short default JSON timeout, and openPlanForReview
+    // reports "Preparing plan PDF…" while metadata is being prepared.
+    await withPlan(async (plan) => {
+      let releaseMeta!: () => void;
+
+      const metaGate = new Promise<void>((resolve) => {
+        releaseMeta = resolve;
+      });
+
+      let metaStarted!: () => void;
+
+      const metaStartedPromise = new Promise<void>((resolve) => {
+        metaStarted = resolve;
+      });
+
+      const slowApi = new ManualApiClient({
+        allowLoopbackHttp: true,
+        timeoutMs: 40,
+        buildMultipartFile: makeNodeMultipartBuilder(),
+        fetchImpl: async (input, init) => {
+          const url = new URL(input);
+
+          if (/\/revisions\/[^/]+\/review$/u.test(url.pathname)) {
+            metaStarted();
+            await metaGate;
+          }
+
+          return fetch(input, init);
+        },
+      });
+
+      const ctrl = new ManualController(plan.host, plan.storage, slowApi);
+      await ctrl.init();
+
+      plan.server.registerRevision({
+        documentId: "doc_slow_p13",
+        sessionId: "ses_slow_p13",
+        title: "Long Plan",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: makeFakePdfBytes("Long Plan P13"),
+      });
+
+      const openPromise = ctrl.openPlanForReview({ documentId: "doc_slow_p13", revision: 1 });
+      await metaStartedPromise;
+
+      const duringOpen = ctrl.getSnapshot();
+      assert.equal(duringOpen.busy, true);
+      assert.equal(duringOpen.banner?.kind, "info");
+      assert.equal(duringOpen.banner?.text, "Preparing plan PDF…");
+
+      // Wait longer than the 40 ms default JSON timeout so getReviewFile proves it uses its own 120s timeout.
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      releaseMeta();
+
+      const opened = await openPromise;
+      assert.equal(opened.documentId, "doc_slow_p13");
+    });
+  });
+});

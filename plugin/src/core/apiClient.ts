@@ -68,6 +68,8 @@ export type MultipartFileBuilder = (
   fileName: string,
 ) => Promise<unknown> | unknown;
 
+export const REVIEW_FILE_TIMEOUT_MS = 120_000;
+
 export interface ApiClientOptions extends OriginOptions {
   /** Native redirect-blocked HTTPS bridge (required in production Android builds). */
   nativeHttp?: NativeHttpBridge;
@@ -75,6 +77,7 @@ export interface ApiClientOptions extends OriginOptions {
   fetchImpl?: FetchLike;
   buildMultipartFile?: MultipartFileBuilder;
   timeoutMs?: number;
+  reviewFileTimeoutMs?: number;
 }
 
 function defaultRnFilePart(filePath: string, fileName: string): unknown {
@@ -257,6 +260,7 @@ export class ManualApiClient {
   private readonly fetchImpl: FetchLike | null;
   private readonly buildMultipartFile: MultipartFileBuilder;
   private readonly timeoutMs: number;
+  private readonly reviewFileTimeoutMs: number;
   private readonly originOpts: OriginOptions;
 
   constructor(opts: ApiClientOptions = {}) {
@@ -278,6 +282,8 @@ export class ManualApiClient {
 
     this.buildMultipartFile = opts.buildMultipartFile ?? defaultRnFilePart;
     this.timeoutMs = opts.timeoutMs ?? 20_000;
+    this.reviewFileTimeoutMs =
+      opts.reviewFileTimeoutMs ?? Math.max(this.timeoutMs, REVIEW_FILE_TIMEOUT_MS);
   }
 
   get usesNativeHttp(): boolean {
@@ -288,8 +294,10 @@ export class ManualApiClient {
     expectedOrigin: string,
     url: string,
     method: "GET" | "POST",
-    opts: { body?: string; token?: string } = {},
+    opts: { body?: string; token?: string; timeoutMs?: number } = {},
   ): Promise<{ status: number; data: T }> {
+    const reqTimeoutMs = opts.timeoutMs ?? this.timeoutMs;
+
     if (this.nativeHttp) {
       try {
         const res = await this.nativeHttp.requestJson(
@@ -298,7 +306,7 @@ export class ManualApiClient {
           expectedOrigin,
           opts.token ?? null,
           opts.body ?? null,
-          this.timeoutMs,
+          reqTimeoutMs,
         );
 
         return parseNativeHttpJson<T>(res, opts.token);
@@ -325,6 +333,7 @@ export class ManualApiClient {
         ...(opts.body !== undefined ? { body: opts.body } : {}),
       },
       opts.token,
+      reqTimeoutMs,
     );
   }
 
@@ -332,6 +341,7 @@ export class ManualApiClient {
     url: string,
     init: RequestInit,
     token?: string,
+    timeoutMs?: number,
   ): Promise<{ status: number; data: T }> {
     if (!this.fetchImpl) {
       throw new ManualApiError({
@@ -341,8 +351,9 @@ export class ManualApiClient {
       });
     }
 
+    const effectiveTimeoutMs = timeoutMs ?? this.timeoutMs;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
 
     try {
       const reqInit: FetchRequestInit = {
@@ -630,6 +641,7 @@ export class ManualApiClient {
 
     const { data } = await this.requestJson<{ reviewFile: ReviewFile }>(auth.origin, url, "GET", {
       token: auth.token,
+      timeoutMs: this.reviewFileTimeoutMs,
     });
 
     return data.reviewFile;

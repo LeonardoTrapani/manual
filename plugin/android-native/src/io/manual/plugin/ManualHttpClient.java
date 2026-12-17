@@ -40,7 +40,7 @@ public final class ManualHttpClient {
     public static final long MAX_TOTAL_UPLOAD_BYTES = 24L * 1024L * 1024L;
     public static final long MAX_PDF_DOWNLOAD_BYTES = 64L * 1024L * 1024L;
     public static final int MIN_TIMEOUT_MS = 1_000;
-    public static final int MAX_TIMEOUT_MS = 60_000;
+    public static final int MAX_TIMEOUT_MS = 120_000;
     public static final int DEFAULT_JSON_TIMEOUT_MS = 20_000;
     public static final int DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
     public static final int DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;

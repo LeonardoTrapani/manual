@@ -1267,7 +1267,10 @@ public class ReviewNativeCheck {
       unrelatedTmp.delete();
       symlinkTmp.delete();
 
-      // 9. Bodyless POST /submit sends 0 bytes and says so
+      // 9. Bodyless POST /submit sends 0 bytes and says so, and MAX_TIMEOUT_MS allows 120s metadata requests
+      if (ManualHttpClient.MAX_TIMEOUT_MS < 120_000) {
+        throw new AssertionError("MAX_TIMEOUT_MS must allow 120s review metadata requests: " + ManualHttpClient.MAX_TIMEOUT_MS);
+      }
       ManualHttpClient.HttpResult submitRes = ManualHttpClient.requestJson(
         "POST", pinnedOrigin + "/v1/device/reviews/rvw_1/submit", pinnedOrigin, "tok_123", null, 5000, loopbackFactory
       );
