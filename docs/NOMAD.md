@@ -65,8 +65,9 @@ Every new workspace starts with the sample document **Welcome to Manual**. On th
 3. On the card, cross out **3** and write **5**.
 4. Tap **Plugins → Send review**. Nothing is sent before you do.
 
-Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead. Open Manual again
-once you are online and it sends the review.
+Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead. Removing a saved
+review from **Outbox** stops the retries, but it cannot recall notes that may already have reached the server. Open
+Manual again once you are online and it sends the review.
 
 Then tell your agent:
 

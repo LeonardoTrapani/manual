@@ -385,8 +385,9 @@ That is the whole loop.
 - **Start from a blank page.** Draw in a notebook, tap **Send** and choose a project. On your own notebooks Manual
   asks where the page should go each time, because pages can move.
 - **Offline.** Unsent reviews and pages wait in **Outbox** and are retried while Manual is open. Tap **Retry now** to
-  send them at once. If a newer version of the plan has arrived, Manual asks you to confirm the review first. Do not
-  send a page again: that makes a second note.
+  send them at once. If a newer version of the plan has arrived, Manual asks you to confirm the review first. **Remove
+  from outbox** stops the retries, but it cannot recall notes that may already have reached the server. Do not send a
+  page again: that makes a second note.
 - **Status.** In **Outbox**, a plan review shows **Sent**, then **Read by agent**; **Plans** tells you when your agent
   has answered it. A page or selection shows **Delivered**, **Seen by agent**, then **Resolved in v2**.
 - **Handwriting only edits documents.** The skill tells the agent not to run commands or change project
