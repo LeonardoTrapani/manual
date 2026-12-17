@@ -25,6 +25,7 @@ function parseOriginStrict(raw: string): ParsedOrigin {
     throw new Error("Enter a valid HTTPS URL, e.g. https://manual.example.com");
   }
 
+  // SAFETY: the pattern only matches http or https (any case), lowercased here.
   const protocol = `${match[1].toLowerCase()}:` as "https:" | "http:";
   const authority = match[2];
   const trailing = match[3] ?? "";

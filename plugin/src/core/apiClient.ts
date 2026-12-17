@@ -80,7 +80,14 @@ export interface ApiClientOptions extends OriginOptions {
   reviewFileTimeoutMs?: number;
 }
 
-function defaultRnFilePart(filePath: string, fileName: string): unknown {
+/** A file part as React Native's FormData takes it: a local file by URI. */
+interface RnFilePart {
+  readonly uri: string;
+  readonly type: string;
+  readonly name: string;
+}
+
+function defaultRnFilePart(filePath: string, fileName: string): RnFilePart {
   const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
 
   return { uri, type: "image/png", name: fileName };
@@ -144,6 +151,7 @@ function mapNativeHttpError(err: unknown, token?: string): ManualApiError {
     return err;
   }
 
+  // SAFETY: `code` is read only after `"code" in err`, and taken as a string only after its typeof.
   const code =
     err &&
     typeof err === "object" &&
@@ -203,10 +211,13 @@ function mapNativeHttpError(err: unknown, token?: string): ManualApiError {
   });
 }
 
-function parseNativeHttpJson<T>(
-  res: NativeHttpResponse,
-  token?: string,
-): { status: number; data: T } {
+/** A decoded answer and its HTTP status. */
+interface JsonAnswer<T> {
+  readonly status: number;
+  readonly data: T;
+}
+
+function parseNativeHttpJson<T>(res: NativeHttpResponse, token?: string): JsonAnswer<T> {
   if (res.status >= 300 && res.status < 400) {
     throw new ManualApiError({
       status: res.status,
@@ -295,7 +306,7 @@ export class ManualApiClient {
     url: string,
     method: "GET" | "POST",
     opts: { body?: string; token?: string; timeoutMs?: number } = {},
-  ): Promise<{ status: number; data: T }> {
+  ): Promise<JsonAnswer<T>> {
     const reqTimeoutMs = opts.timeoutMs ?? this.timeoutMs;
 
     if (this.nativeHttp) {
@@ -327,11 +338,7 @@ export class ManualApiClient {
 
     return this.fetchJson<T>(
       url,
-      {
-        method,
-        headers,
-        ...(opts.body !== undefined ? { body: opts.body } : {}),
-      },
+      opts.body === undefined ? { method, headers } : { method, headers, body: opts.body },
       opts.token,
       reqTimeoutMs,
     );
@@ -342,7 +349,7 @@ export class ManualApiClient {
     init: RequestInit,
     token?: string,
     timeoutMs?: number,
-  ): Promise<{ status: number; data: T }> {
+  ): Promise<JsonAnswer<T>> {
     if (!this.fetchImpl) {
       throw new ManualApiError({
         status: 0,
@@ -512,10 +519,12 @@ export class ManualApiClient {
     form.append("meta", JSON.stringify(payload.meta));
 
     const imagePart = await this.buildMultipartFile(payload.imagePath, imageFileName);
+    // SAFETY: React Native's FormData takes a file part object, which the DOM's types do not know.
     form.append("image", imagePart as never);
 
     if (payload.pagePath) {
       const pagePart = await this.buildMultipartFile(payload.pagePath, "context-page.png");
+      // SAFETY: React Native's FormData takes a file part object, which the DOM's types do not know.
       form.append("page", pagePart as never);
     }
 

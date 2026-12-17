@@ -53,6 +53,7 @@ export function attachSupernoteListeners(): void {
 
   PluginManager.registerPluginLifeListener({
     onMsg(msg: unknown) {
+      // SAFETY: `state` is read as unknown, and taken as a number only after its typeof.
       const state =
         typeof msg === "number"
           ? msg
@@ -197,6 +198,8 @@ interface RawNativeStorageModule {
 }
 
 function requireNativeModule(): RawNativeStorageModule {
+  // SAFETY: ManualNativeStorage is the module this plugin's own native package registers; a missing
+  // module is checked below.
   const mod = NativeModules.ManualNativeStorage as RawNativeStorageModule | undefined;
 
   if (!mod) {

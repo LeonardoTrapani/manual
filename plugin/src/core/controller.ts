@@ -52,6 +52,12 @@ import {
 } from "./reviewOutbox";
 import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
+/** Whether a page's binding still holds, and whether the note's structure changed under it. */
+export interface BindingCertainty {
+  readonly bindingUncertain: boolean;
+  readonly structureChanged: boolean;
+}
+
 /** Manual Cloud, pre-filled on a tablet that has never saved a server. */
 export const MANUAL_CLOUD_ORIGIN = "https://manual.leotrapani.com";
 
@@ -244,7 +250,13 @@ export function basenameOf(filePath: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
-export function targetScreenPixels(deviceType: number): { width: number; height: number } {
+/** A device's screen, in pixels. */
+export interface ScreenPixels {
+  readonly width: number;
+  readonly height: number;
+}
+
+export function targetScreenPixels(deviceType: number): ScreenPixels {
   // 5 = A5X2 (Manta): 1920x2560; 4 = A6X2 (Nomad) & others: 1404x1872
   if (deviceType === 5) {
     return { width: 1920, height: 2560 };
@@ -443,7 +455,7 @@ export function evaluateBindingCertainty(
   page: number,
   totalPages: number | undefined,
   binding: PageBinding | null,
-): { bindingUncertain: boolean; structureChanged: boolean } {
+): BindingCertainty {
   if (!binding) {
     return { bindingUncertain: false, structureChanged: false };
   }
@@ -901,8 +913,7 @@ export class ManualController {
       const evictable = sectionPngEntries.filter(([url]) => !activeUrls.has(url));
       const excess = sectionPngEntries.length - MAX_CACHED_SECTION_PNGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        const [url, info] = evictable[i]!;
+      for (const [url, info] of evictable.slice(0, Math.max(0, excess))) {
         delete this.state.cachedSectionPngs[url];
         await this.tryDeleteUnreferencedPrivateFile(info.path, protectedPaths);
       }
@@ -934,8 +945,8 @@ export class ManualController {
 
       const excess = bindingEntries.length - MAX_PERSISTED_BINDINGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        delete this.state.bindings[evictable[i]![0]];
+      for (const [slotKey] of evictable.slice(0, Math.max(0, excess))) {
+        delete this.state.bindings[slotKey];
       }
     }
 
@@ -2183,22 +2194,16 @@ export class ManualController {
         target.projectKey = binding.projectKey;
       }
 
-      const pageMeta: PromptMeta["page"] = {
-        fileKind: ctx.fileKind,
-        page: ctx.page,
-        ...(capturedWidth && capturedHeight
-          ? { width: capturedWidth, height: capturedHeight }
-          : {}),
-      };
+      const pageAt = { fileKind: ctx.fileKind, page: ctx.page };
 
-      const meta: PromptMeta = {
-        clientId,
-        kind,
-        createdAt: new Date(this.now()).toISOString(),
-        target,
-        page: pageMeta,
-        ...(rect ? { rect } : {}),
-      };
+      const pageMeta: PromptMeta["page"] =
+        capturedWidth && capturedHeight
+          ? { ...pageAt, width: capturedWidth, height: capturedHeight }
+          : pageAt;
+
+      const createdAt = new Date(this.now()).toISOString();
+      const unmarked = { clientId, kind, createdAt, target, page: pageMeta };
+      const meta: PromptMeta = rect ? { ...unmarked, rect } : unmarked;
 
       // Update local slot binding (rolled back if persist fails).
       const previousSlotBinding = this.state.bindings[ctx.slotKey];
@@ -2270,7 +2275,7 @@ export class ManualController {
         pageRelPath,
         pageAbsPath,
         inkRelPath,
-        createdAt: meta.createdAt!,
+        createdAt,
         attempts: 0,
         nextRetryAt: this.now(),
         state: "pending",
@@ -2854,11 +2859,13 @@ export class ManualController {
         this.activeSession = null;
       }
 
+      const activeDetail = this.activeDocumentDetail;
+
       const existingActiveDoc =
-        this.activeDocumentDetail &&
-        docs.some((d) => d.id === this.activeDocumentDetail!.id) &&
-        (!sessionId || this.activeDocumentDetail.sessionId === sessionId)
-          ? this.activeDocumentDetail.id
+        activeDetail &&
+        docs.some((d) => d.id === activeDetail.id) &&
+        (!sessionId || activeDetail.sessionId === sessionId)
+          ? activeDetail.id
           : undefined;
 
       const targetDocId =
@@ -3131,7 +3138,7 @@ export class ManualController {
   }): Promise<{ notePath: string; pageCount: number } | null> {
     const pageZeroCandidates = Object.values(this.state.bindings)
       .filter(
-        (b) =>
+        (b): b is PageBinding & { pageCount: number } =>
           b.mode === "section" &&
           b.page === 0 &&
           b.documentId === params.documentId &&
@@ -3145,7 +3152,7 @@ export class ManualController {
 
     for (const candidate of pageZeroCandidates) {
       const { notePath } = candidate;
-      const expectedPages = candidate.pageCount!;
+      const expectedPages = candidate.pageCount;
 
       const fileExists = await this.host.exists(notePath).catch(() => false);
 
@@ -3332,13 +3339,16 @@ export class ManualController {
         tilePrefix,
       );
 
-      if (!tilesRes.tiles || tilesRes.tiles.length === 0) {
+      // The native module may answer without tiles at all: that is no tiles too.
+      const [firstTile, ...moreTiles] = tilesRes.tiles ?? [];
+
+      if (firstTile === undefined) {
         throw new Error("Could not prepare template PNGs.");
       }
 
       const created = await this.host.createNote({
         notePath,
-        template: tilesRes.tiles[0]!,
+        template: firstTile,
         mode: 0,
         isPortrait: true,
       });
@@ -3350,16 +3360,20 @@ export class ManualController {
         );
       }
 
-      for (let i = 1; i < tilesRes.tiles.length; i++) {
+      let pageIndex = 0;
+
+      for (const template of moreTiles) {
+        pageIndex += 1;
+
         const inserted = await this.host.insertNotePage({
           notePath,
-          page: i,
-          template: tilesRes.tiles[i]!,
+          page: pageIndex,
+          template,
         });
 
         if (!inserted?.success || !inserted.result) {
           throw new Error(
-            inserted?.error?.message || `Could not insert page ${i + 1} of the section.`,
+            inserted?.error?.message || `Could not insert page ${pageIndex + 1} of the section.`,
           );
         }
       }
