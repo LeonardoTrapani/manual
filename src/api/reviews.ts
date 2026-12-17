@@ -57,25 +57,14 @@ const aborted = (signal: AbortSignal) =>
 const withSignal = <A, E, R>(signal: AbortSignal, effect: Effect.Effect<A, E, R>) =>
   Effect.raceFirst(effect, aborted(signal));
 
-/** The review PDF recorded last for a revision; made and recorded if there is none, or on `refresh`. */
+/** The review PDF recorded last for a revision; prepared single-flight if missing, or on `refresh`. */
 const reviewFile = (
-  { reviewPdf, store }: Services,
+  { reviewPdf }: Services,
   signal: AbortSignal,
   documentId: string,
   revision: number,
   refresh: boolean,
-) =>
-  Effect.gen(function* () {
-    const recorded = refresh
-      ? Option.none()
-      : yield* attempt(() => store.reviews.latestFile(documentId, revision));
-
-    if (Option.isSome(recorded)) return recorded.value;
-
-    const built = yield* withSignal(signal, reviewPdf.measure(documentId, revision));
-
-    return yield* attempt(() => store.reviews.recordFile(documentId, revision, built));
-  });
+) => withSignal(signal, reviewPdf.prepare(documentId, revision, refresh));
 
 /**
  * The PDF, made again from the stored renders. The headers say what was recorded: a tablet that gets

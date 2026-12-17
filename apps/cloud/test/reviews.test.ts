@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { sha256 } from "manual/src/core/ids.ts";
 import { readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
@@ -306,6 +306,57 @@ describe("Manual Cloud whole-plan review on workerd", () => {
         const { data: rev3AfterRev4 } = yield* call(agent, "manual_update", mergedArgs, Updated);
 
         assert.deepEqual(rev3AfterRev4, rev3);
+      }),
+    ));
+
+  it("finishes and records review metadata on workerd after the first client disconnects", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* provisioned(url, "Disconnect Space");
+        const agent = yield* mcpClient(url, space.agent);
+        const tablet = reviewRoutes(overHttp(url, space.device));
+
+        const { data: doc } = yield* call(
+          agent,
+          "manual_publish",
+          { ...LONG_PLAN, projectKey: "locus" },
+          Published,
+        );
+
+        // Tap 1 disconnects after 250 ms while the Durable Object is still measuring.
+        const tap1 = yield* tablet.file(doc.documentId, 1).pipe(Effect.timeoutOption("250 millis"));
+
+        assert.equal(
+          Option.isNone(tap1),
+          true,
+          "first client request should time out while measuring",
+        );
+
+        // Wait with no client connected so workerd must rely on Durable Object waitUntil to finish.
+        yield* Effect.sleep("8 seconds");
+
+        const t0 = yield* Clock.currentTimeMillis;
+
+        const { reviewFile } = yield* Effect.flatMap(tablet.file(doc.documentId, 1), (answer) =>
+          parsed(answer, FileAnswer),
+        );
+
+        const tap2Ms = (yield* Clock.currentTimeMillis) - t0;
+
+        assert.equal(reviewFile.pageCount, 12);
+        assert.ok(
+          tap2Ms < 2000,
+          `expected tap 2 to hit the recorded review file (or join nearly-done work), took ${tap2Ms} ms`,
+        );
+
+        // Confirm the file is recorded by hash lookup as well.
+        const byHash = yield* Effect.flatMap(tablet.fileByHash(reviewFile.sha256), (answer) =>
+          parsed(answer, FileAnswer),
+        );
+
+        assert.equal(byHash.reviewFile.sha256, reviewFile.sha256);
       }),
     ));
 });

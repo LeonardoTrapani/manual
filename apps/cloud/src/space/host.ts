@@ -39,6 +39,7 @@ import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
 import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
+import { ReviewPdfKeepAlive } from "manual/src/files/reviewPdf.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
@@ -109,6 +110,7 @@ export interface SpacePorts {
   readonly webhookFetch?: WebhookFetch;
   readonly pluginUrl?: Option.Option<string>;
   readonly publicOrigin?: Option.Option<string>;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
@@ -120,11 +122,15 @@ const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
  * out: their downloads follow the client's pace and hold about one entry, and their restores one
  * entry and one at a time, so a slow transfer must not hold this permit or meet its timeout.
  */
-const HEAVY =
-  /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review|review\.pdf)$|\.png$/u;
+const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review\.pdf)$|\.png$/u;
+
+const REVIEW_META = /\/revisions\/(?:\d+|latest)\/review$/u;
 
 /** Past it the caller gives up too (the tablet after 30 s), and the next one must not wait. */
 const HEAVY_TIMEOUT = Duration.seconds(60);
+
+/** Long plans can take over a minute to prepare; matches the plugin's review-file timeout. */
+const REVIEW_META_TIMEOUT = Duration.seconds(120);
 
 const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
   const blobs = R2Blobs.blobsLayer({ prefix: imagePrefix(id), alarm: ports.alarm }).pipe(
@@ -147,6 +153,11 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     webhookFetch: Option.fromUndefinedOr(ports.webhookFetch),
   }).pipe(Layer.provide(blobs));
 
+  const keepAlive =
+    ports.waitUntil === undefined
+      ? Layer.empty
+      : Layer.succeed(ReviewPdfKeepAlive, { waitUntil: ports.waitUntil });
+
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
     Layer.succeed(DispatchSettings, PULL_ONLY),
@@ -166,6 +177,7 @@ const serviceLayer = (ports: SpacePorts, { id, settings }: StoredSpace) => {
     remoteRasterizerLayer(ports.render),
     blobs,
     events,
+    keepAlive,
   );
 
   return ConnectorApi.layer(id).pipe(
@@ -244,8 +256,20 @@ export class SpaceHost extends Context.Service<
     const heavy = yield* Semaphore.make(1);
     const provisioning = yield* Semaphore.make(1);
 
-    const serve = (handle: Handle, request: Request) =>
-      HEAVY.test(new URL(request.url).pathname)
+    const serve = (handle: Handle, request: Request) => {
+      const pathname = new URL(request.url).pathname;
+
+      if (REVIEW_META.test(pathname)) {
+        return handle(request).pipe(
+          Effect.timeoutOrElse({
+            duration: REVIEW_META_TIMEOUT,
+            orElse: () => Effect.fail(timedOut()),
+          }),
+          Effect.catchCause((cause) => errorResponse(cause, request)),
+        );
+      }
+
+      return HEAVY.test(pathname)
         ? handle(request).pipe(
             Effect.timeoutOrElse({
               duration: HEAVY_TIMEOUT,
@@ -255,6 +279,7 @@ export class SpaceHost extends Context.Service<
             Effect.catchCause((cause) => errorResponse(cause, request)),
           )
         : handle(request);
+    };
 
     const fetch = Effect.fn("Space.fetch")((request: Request) =>
       Effect.flatMap(

@@ -20,8 +20,9 @@ import { SetupEnvironment } from "../src/onboarding/mcp.ts";
 import { Rasterizer } from "../src/render/rasterizer.ts";
 
 /**
- * Cold-cache review.pdf measurement and warm-cache review.pdf streaming must both cancel
- * upstream section rendering promptly when the client aborts or cancels the reader.
+ * S4 (Opus R2-5): review PDF metadata measurement runs single-flight per (documentId, revision) and
+ * finishes + records even after a requesting client disconnects, so subsequent taps join the in-flight
+ * work or hit the recorded file immediately. Streaming PDF bytes still stops immediately on cancel.
  */
 
 const SECTIONS = 24;
@@ -60,7 +61,7 @@ const makeHarness = (delayMs: number) => {
   const database = Layer.unwrap(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-review-cold-" });
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-review-s4-" });
 
       return nodeDatabaseLayer(dir);
     }),
@@ -120,7 +121,7 @@ const makeHarness = (delayMs: number) => {
 const publishPlan = (store: (typeof Repository)["Service"]) =>
   store.publish({
     binding: { projectKey: "locus", threadId: null, agentId: "agent" },
-    title: "Cold Cancel Plan",
+    title: "Single Flight Plan",
     sections: Arr.makeBy(SECTIONS, (index) => ({
       id: `sec-${index + 1}`,
       title: `Section ${index + 1}`,
@@ -130,9 +131,9 @@ const publishPlan = (store: (typeof Repository)["Service"]) =>
     note: null,
   });
 
-describe("review.pdf cancellation on cold and warm cache", () => {
-  it("cancels cold-cache review.pdf measurement on request abort and runs the rasterizer finalizer", () => {
-    const { probe, services } = makeHarness(40);
+describe("review.pdf single-flight measurement and streaming cancellation", () => {
+  it("finishes and records review metadata after client abort, and lets a second tap join without restarting", () => {
+    const { probe, services } = makeHarness(20);
     const controller = new AbortController();
 
     return Effect.gen(function* () {
@@ -141,51 +142,85 @@ describe("review.pdf cancellation on cold and warm cache", () => {
       const { code } = store.createPairingCode();
       const paired = store.redeemPairingCode(code, "Nomad");
       const published = publishPlan(store);
+      const url = `https://manual.example/v1/device/documents/${published.documentId}/revisions/1/review`;
+      const headers = { authorization: `Bearer ${paired.token}` };
 
-      // Cold cache: no review_files row exists yet.
       assert.equal(Option.isNone(store.reviews.latestFile(published.documentId, 1)), true);
 
-      const request = new Request(
-        `https://manual.example/v1/device/documents/${published.documentId}/revisions/1/review.pdf`,
-        {
-          headers: { authorization: `Bearer ${paired.token}` },
-          signal: controller.signal,
-        },
+      // Tap 1 starts measuring, then disconnects while section 2 is rendering.
+      const tap1 = yield* Effect.forkChild(
+        api.handle(new Request(url, { headers, signal: controller.signal })),
       );
 
-      const inFlight = yield* Effect.forkChild(api.handle(request));
-
-      // Wait until section 2 has actually begun rasterizing, then abort the request.
       yield* probe.atSection(2);
       controller.abort();
 
-      const response = yield* Fiber.join(inFlight);
+      const r1 = yield* Fiber.join(tap1);
 
-      assert.equal(response.status, 499);
-      yield* Effect.sleep("150 millis");
+      assert.equal(r1.status, 499);
 
-      const afterAbort = probe.started();
+      // Tap 2 arrives while the single-flight measurement is still running and joins it.
+      const r2 = yield* api.handle(new Request(url, { headers }));
 
-      assert.ok(
-        probe.interrupted() >= 1,
-        "expected in-flight section rasterizer to be interrupted",
-      );
-      assert.ok(
-        afterAbort < SECTIONS,
-        `expected cancel before all ${SECTIONS} sections, got ${afterAbort}`,
+      assert.equal(r2.status, 200);
+      assert.equal(
+        probe.interrupted(),
+        0,
+        "client abort must not interrupt background measurement",
       );
       assert.equal(
-        Option.isNone(store.reviews.latestFile(published.documentId, 1)),
+        probe.started(),
+        SECTIONS,
+        `expected single-flight measurement of exactly ${SECTIONS} sections, got ${probe.started()}`,
+      );
+      assert.equal(
+        Option.isSome(store.reviews.latestFile(published.documentId, 1)),
         true,
-        "aborted cold measurement must not persist a review_files row",
+        "measurement must record review_files even after first client disconnected",
       );
 
-      yield* Effect.sleep("150 millis");
-      assert.equal(probe.started(), afterAbort, "rendering continued after abort");
+      // Tap 3 hits the recorded file with zero extra renders.
+      const r3 = yield* api.handle(new Request(url, { headers }));
+
+      assert.equal(r3.status, 200);
+      assert.equal(probe.started(), SECTIONS);
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 
-  it("cancels ReviewPdf.measure directly on fiber interruption", () => {
+  it("runs measurement at most once per (document, revision) across concurrent cold requests", () => {
+    const { probe, services } = makeHarness(15);
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const published = publishPlan(store);
+      const url = `https://manual.example/v1/device/documents/${published.documentId}/revisions/1/review`;
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      const responses = yield* Effect.all(
+        [
+          api.handle(new Request(url, { headers })),
+          api.handle(new Request(url, { headers })),
+          api.handle(new Request(url, { headers })),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual(
+        Arr.map(responses, (res) => res.status),
+        [200, 200, 200],
+      );
+      assert.equal(
+        probe.started(),
+        SECTIONS,
+        `expected 3 concurrent requests to rasterize ${SECTIONS} sections once, got ${probe.started()}`,
+      );
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("cancels ReviewPdf.measure directly on fiber interruption (such as service shutdown)", () => {
     const { probe, services } = makeHarness(40);
 
     return Effect.gen(function* () {
@@ -215,7 +250,7 @@ describe("review.pdf cancellation on cold and warm cache", () => {
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 
-  it("cancels an active warm-cache review.pdf render when the reader cancels and runs upstream finalizer", () => {
+  it("cancels an active warm-cache review.pdf stream when the reader cancels and runs upstream finalizer", () => {
     const { probe, services } = makeHarness(80);
 
     return Effect.gen(function* () {
@@ -254,7 +289,6 @@ describe("review.pdf cancellation on cold and warm cache", () => {
 
       const reader = response.body.getReader();
 
-      // Pull chunks actively until section 2 has begun rasterizing (still in-flight).
       const pumping = Effect.gen(function* () {
         for (;;) {
           const next = yield* Effect.promise(() => reader.read());
@@ -324,7 +358,6 @@ describe("review.pdf cancellation on cold and warm cache", () => {
 
       const inner = response.body.getReader();
 
-      // Wrapper whose cancel() does nothing: mimics the bug that slipped past weak assertions.
       const brokenWrapper = new ReadableStream<Uint8Array>({
         pull: (controller) =>
           inner.read().then((chunk) => {
@@ -351,10 +384,8 @@ describe("review.pdf cancellation on cold and warm cache", () => {
       yield* Fiber.join(pumpFiber);
       yield* Effect.sleep("120 millis");
 
-      // With cancel swallowed, the upstream rasterizer finalizer never ran.
       assert.equal(probe.interrupted(), 0);
 
-      // Cleanly cancel the real inner reader before closing the test scope.
       yield* Effect.promise(() => inner.cancel("cleanup"));
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
