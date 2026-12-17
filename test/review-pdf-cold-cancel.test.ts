@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
 import { Resvg } from "@resvg/resvg-js";
-import { Clock, Deferred, Effect, Fiber, FileSystem, Layer, Option } from "effect";
+import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
+import { makeApp } from "../src/app.ts";
+import { resolveConfig } from "../src/config.ts";
 import { ManualApi } from "../src/api/handler.ts";
 import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs } from "../src/core/blobs.ts";
@@ -412,161 +415,8 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 
-  it("measures a second plan opened 1 s after a long one in about its own time, while keeping same-(document, revision) single-flight", () => {
+  it("defaults to one concurrent measurement across distinct plans while keeping per-(document, revision) single-flight", () => {
     const { probe, services } = makeHarness(40);
-    const LONG_SECTIONS = 35;
-    const SHORT_SECTIONS = 4;
-
-    return Effect.gen(function* () {
-      const store = yield* Repository;
-      const api = yield* ManualApi;
-      const { code } = store.createPairingCode();
-      const paired = store.redeemPairingCode(code, "Nomad");
-      const headers = { authorization: `Bearer ${paired.token}` };
-
-      // Baseline: measure a cold short plan alone to know its own time.
-      const baselinePlan = publishPlan(store, SHORT_SECTIONS, "Baseline Short Plan");
-      const baseStart = yield* Clock.currentTimeMillis;
-
-      const baseRes = yield* api.handle(
-        new Request(
-          `https://manual.example/v1/device/documents/${baselinePlan.documentId}/revisions/1/review`,
-          { headers },
-        ),
-      );
-
-      const baselineMs = (yield* Clock.currentTimeMillis) - baseStart;
-
-      assert.equal(baseRes.status, 200);
-
-      const longPlan = publishPlan(store, LONG_SECTIONS, "Long Plan");
-      const shortPlan = publishPlan(store, SHORT_SECTIONS, "Second Short Plan");
-      const longUrl = `https://manual.example/v1/device/documents/${longPlan.documentId}/revisions/1/review`;
-      const shortUrl = `https://manual.example/v1/device/documents/${shortPlan.documentId}/revisions/1/review`;
-
-      let longFinishedAt = 0;
-      const longStart = yield* Clock.currentTimeMillis;
-
-      // Two concurrent callers for the long plan: must run only once.
-      const longFiber = yield* Effect.forkChild(
-        Effect.all(
-          [
-            api.handle(new Request(longUrl, { headers })),
-            api.handle(new Request(longUrl, { headers })),
-          ],
-          { concurrency: "unbounded" },
-        ).pipe(
-          Effect.tap(() =>
-            Clock.currentTimeMillis.pipe(
-              Effect.tap((now) =>
-                Effect.sync(() => {
-                  longFinishedAt = now;
-                }),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      // Open the second plan ~1 s after the long plan started.
-      yield* Effect.sleep("1000 millis");
-      assert.equal(longFinishedAt, 0, "long plan must still be measuring at 1 s");
-
-      const shortStart = yield* Clock.currentTimeMillis;
-
-      // Two concurrent callers for the second plan: must also run only once.
-      const shortResponses = yield* Effect.all(
-        [
-          api.handle(new Request(shortUrl, { headers })),
-          api.handle(new Request(shortUrl, { headers })),
-        ],
-        { concurrency: "unbounded" },
-      );
-
-      const shortFinishedAt = yield* Clock.currentTimeMillis;
-      const shortMs = shortFinishedAt - shortStart;
-
-      assert.deepEqual(
-        Arr.map(shortResponses, (res) => res.status),
-        [200, 200],
-      );
-      assert.equal(
-        longFinishedAt,
-        0,
-        `second plan (${shortMs} ms) queued behind long plan instead of finishing while long plan still ran`,
-      );
-
-      const longResponses = yield* Fiber.join(longFiber);
-      const longMs = longFinishedAt - longStart;
-
-      assert.deepEqual(
-        Arr.map(longResponses, (res) => res.status),
-        [200, 200],
-      );
-      assert.ok(
-        shortMs < Math.max(baselineMs * 2.5, baselineMs + 400),
-        `expected second plan (${shortMs} ms) to finish in about its own time (baseline ${baselineMs} ms, long plan ${longMs} ms)`,
-      );
-      assert.equal(
-        probe.startedFor(longPlan.documentId),
-        LONG_SECTIONS,
-        "long plan must run once across concurrent callers",
-      );
-      assert.equal(
-        probe.startedFor(shortPlan.documentId),
-        SHORT_SECTIONS,
-        "second plan must run once across concurrent callers",
-      );
-    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
-  });
-
-  it("caps global concurrent measurements at 2 across three distinct plans", () => {
-    const { probe, services } = makeHarness(40);
-    const PLAN_SECTIONS = 8;
-
-    return Effect.gen(function* () {
-      const store = yield* Repository;
-      const api = yield* ManualApi;
-      const { code } = store.createPairingCode();
-      const paired = store.redeemPairingCode(code, "Nomad");
-      const headers = { authorization: `Bearer ${paired.token}` };
-
-      const plans = [
-        publishPlan(store, PLAN_SECTIONS, "Plan 1"),
-        publishPlan(store, PLAN_SECTIONS, "Plan 2"),
-        publishPlan(store, PLAN_SECTIONS, "Plan 3"),
-      ];
-
-      const responses = yield* Effect.all(
-        Arr.map(plans, (plan) =>
-          api.handle(
-            new Request(
-              `https://manual.example/v1/device/documents/${plan.documentId}/revisions/1/review`,
-              { headers },
-            ),
-          ),
-        ),
-        { concurrency: "unbounded" },
-      );
-
-      assert.deepEqual(
-        Arr.map(responses, (res) => res.status),
-        [200, 200, 200],
-      );
-      assert.equal(
-        probe.maxActive(),
-        2,
-        `expected exactly 2 concurrent measurements across 3 distinct plans, got ${probe.maxActive()}`,
-      );
-
-      for (const plan of plans) {
-        assert.equal(probe.startedFor(plan.documentId), PLAN_SECTIONS);
-      }
-    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
-  });
-
-  it("honors ReviewPdfOptions.maxConcurrentMeasurements = 1 while keeping per-revision single-flight", () => {
-    const { probe, services } = makeHarness(40, 1);
     const PLAN_SECTIONS = 6;
 
     return Effect.gen(function* () {
@@ -586,21 +436,189 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
           api.handle(new Request(urlA, { headers })),
           api.handle(new Request(urlA, { headers })),
           api.handle(new Request(urlB, { headers })),
+          api.handle(new Request(urlB, { headers })),
         ],
         { concurrency: "unbounded" },
       );
 
       assert.deepEqual(
         Arr.map(responses, (res) => res.status),
-        [200, 200, 200],
+        [200, 200, 200, 200],
       );
       assert.equal(
         probe.maxActive(),
         1,
-        `expected limit 1 to serialize distinct plans, got ${probe.maxActive()}`,
+        `expected default limit 1 to serialize distinct plans, got ${probe.maxActive()}`,
       );
-      assert.equal(probe.startedFor(planA.documentId), PLAN_SECTIONS);
-      assert.equal(probe.startedFor(planB.documentId), PLAN_SECTIONS);
+      assert.equal(
+        probe.startedFor(planA.documentId),
+        PLAN_SECTIONS,
+        "plan A must run once across concurrent callers",
+      );
+      assert.equal(
+        probe.startedFor(planB.documentId),
+        PLAN_SECTIONS,
+        "plan B must run once across concurrent callers",
+      );
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("honors ReviewPdfOptions.maxConcurrentMeasurements = 2 across distinct plans while keeping per-(document, revision) single-flight", () => {
+    const { probe, services } = makeHarness(40, 2);
+    const PLAN_SECTIONS = 8;
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      const plan1 = publishPlan(store, PLAN_SECTIONS, "Plan 1");
+      const plan2 = publishPlan(store, PLAN_SECTIONS, "Plan 2");
+      const plan3 = publishPlan(store, PLAN_SECTIONS, "Plan 3");
+      const plans = [plan1, plan2, plan3];
+
+      const requestOf = (documentId: string) =>
+        api.handle(
+          new Request(
+            `https://manual.example/v1/device/documents/${documentId}/revisions/1/review`,
+            { headers },
+          ),
+        );
+
+      // Two concurrent callers for Plan 1 alongside Plan 2 and Plan 3.
+      const responses = yield* Effect.all(
+        [
+          requestOf(plan1.documentId),
+          requestOf(plan1.documentId),
+          requestOf(plan2.documentId),
+          requestOf(plan3.documentId),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual(
+        Arr.map(responses, (res) => res.status),
+        [200, 200, 200, 200],
+      );
+      assert.equal(
+        probe.maxActive(),
+        2,
+        `expected configured limit 2 across 3 distinct plans, got ${probe.maxActive()}`,
+      );
+
+      for (const plan of plans) {
+        assert.equal(
+          probe.startedFor(plan.documentId),
+          PLAN_SECTIONS,
+          `${plan.documentId} must run once across concurrent callers`,
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("wires the Node app (makeApp) to prepare one plan at a time while keeping per-(document, revision) single-flight", () => {
+    const ReviewFileBody = Schema.Struct({
+      reviewFile: Schema.Struct({
+        documentId: Schema.String,
+        revision: Schema.Finite,
+        sha256: Schema.String,
+        pageCount: Schema.Finite,
+      }),
+    });
+
+    const PLAN_SECTIONS = 6;
+
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const client = yield* HttpClient.HttpClient;
+      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-node-app-w1-" });
+
+      const app = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          makeApp(
+            resolveConfig({
+              port: 0,
+              host: "127.0.0.1",
+              dataDir,
+              projects: [{ key: "locus", label: "Locus" }],
+              agentHost: { kind: "none" },
+              dispatch: { intervalMs: 0 },
+            }),
+          ),
+        ),
+        (running) => Effect.promise(() => running.close()),
+      );
+
+      const { url } = yield* Effect.promise(() => app.listen());
+      const { code } = app.store.createPairingCode();
+      const paired = app.store.redeemPairingCode(code, "Nomad");
+
+      const planA = publishPlan(app.store, PLAN_SECTIONS, "Node App Plan A");
+      const planB = publishPlan(app.store, PLAN_SECTIONS, "Node App Plan B");
+
+      const fetchReview = (documentId: string) =>
+        HttpClientRequest.get(`${url}/v1/device/documents/${documentId}/revisions/1/review`).pipe(
+          HttpClientRequest.bearerToken(paired.token),
+          client.execute,
+          Effect.flatMap((res) =>
+            Effect.map(
+              Effect.flatMap(res.json, Schema.decodeUnknownEffect(ReviewFileBody)),
+              (body) => ({ status: res.status, body }),
+            ),
+          ),
+        );
+
+      const [resA1, resA2, resB] = yield* Effect.all(
+        [
+          fetchReview(planA.documentId),
+          fetchReview(planA.documentId),
+          fetchReview(planB.documentId),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual([resA1.status, resA2.status, resB.status], [200, 200, 200]);
+      assert.equal(resA1.body.reviewFile.sha256, resA2.body.reviewFile.sha256);
+      assert.equal(resA1.body.reviewFile.pageCount, PLAN_SECTIONS);
+      assert.equal(resB.body.reviewFile.pageCount, PLAN_SECTIONS);
+
+      // With maxConcurrentMeasurements = 1, one plan renders all of its sections before the other starts.
+      const renderOrder = app.db.all<{ readonly document_id: string }>(
+        "SELECT document_id FROM renders WHERE document_id IN (?, ?) ORDER BY rowid",
+        planA.documentId,
+        planB.documentId,
+      );
+
+      assert.equal(renderOrder.length, PLAN_SECTIONS * 2);
+
+      const { transitions } = Arr.reduce(
+        renderOrder,
+        { prev: Option.none<string>(), transitions: 0 },
+        (acc, row) => ({
+          prev: Option.some(row.document_id),
+          transitions:
+            Option.isSome(acc.prev) && acc.prev.value !== row.document_id
+              ? acc.transitions + 1
+              : acc.transitions,
+        }),
+      );
+
+      const renderedDocs = Arr.join(
+        Arr.map(renderOrder, (r) => r.document_id),
+        ", ",
+      );
+
+      assert.equal(
+        transitions,
+        1,
+        `expected Node app to serialize distinct plan measurements without interleaving sections, got ${transitions} transitions (${renderedDocs})`,
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),
+      Effect.runPromise,
+    );
   });
 });

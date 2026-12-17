@@ -45,7 +45,8 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     nodeDatabaseLayer(config.dataDir),
     Blobs.inlineLayer,
     FileLinkRouter.localLayer,
-    Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 2 }),
+    // Measuring is CPU-bound on one thread, so preparing one plan at a time avoids slowing both.
+    Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
     SetupEnvironment.localLayer(config),
     WebhookEvents.disabledLayer,
   );
