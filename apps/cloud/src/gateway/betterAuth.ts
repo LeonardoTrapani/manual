@@ -42,7 +42,9 @@ import {
   optionalConfig,
   PositiveIntEnv,
 } from "../config.ts";
+import type { ExternalOAuthGrantInput } from "../space/externalGrants.ts";
 import { SpaceId } from "../spaceId.ts";
+import { revokeInOrder } from "./grantRevocation.ts";
 import { installMockGoogleFetch } from "./mockGoogle.ts";
 
 const MANUAL_FULL_MESSAGE = "Manual is full for now";
@@ -77,6 +79,16 @@ export interface ActiveAgentGrant {
   readonly clientName: string;
   readonly scopes: string;
 }
+
+interface ConsentRow {
+  readonly id: string;
+  readonly client_id: string;
+  readonly scopes: string;
+  readonly client_name: string;
+}
+
+/** Revokes the Space Durable Object's shadow grant for a consent. */
+export type ShadowRevoker = (grant: ExternalOAuthGrantInput) => Effect.Effect<void, AppError>;
 
 interface OAuthClientInfo {
   readonly clientId: string;
@@ -129,13 +141,16 @@ export interface AuthGateway {
   readonly listUserGrants: (
     userId: string,
   ) => Effect.Effect<ReadonlyArray<ActiveAgentGrant>, AppError>;
+  /** Revokes a consent: `revokeShadow` first (it must be idempotent), then D1's rows. */
   readonly revokeUserGrant: (
     userId: string,
     consentId: string,
+    revokeShadow: ShadowRevoker,
   ) => Effect.Effect<Option.Option<string>, AppError>;
   readonly revokeGrantBySpace: (
     spaceId: SpaceId,
     consentId: string,
+    revokeShadow: ShadowRevoker,
   ) => Effect.Effect<boolean, AppError>;
   readonly deleteUserForSpace: (spaceId: SpaceId) => Effect.Effect<boolean, AppError>;
   readonly deleteUserById: (userId: string) => Effect.Effect<void, AppError>;
@@ -943,46 +958,69 @@ export class BetterAuthRuntime extends Context.Service<
         }));
       });
 
-      const revokeConsentAndRefreshTokens = (
+      const revokeConsent = (
         userId: string,
         consentId: string,
+        revokeShadow: ShadowRevoker,
       ): Effect.Effect<Option.Option<string>, AppError> =>
-        Effect.gen(function* () {
-          const consent = yield* d1Try("Could not look up OAuth consent", () =>
-            d1
-              .prepare("SELECT id, clientId FROM oauthConsent WHERE id = ? AND userId = ?")
-              .bind(consentId, userId)
-              .first<{ readonly id: string; readonly clientId: string }>(),
-          );
-
-          if (consent === null) return Option.none();
-
-          // Token rows are deleted, not marked revoked: the refresh grant replays a rotated
-          // response for a `revoked` row within its reuse window.
-          yield* d1Try("Could not revoke OAuth grant", () =>
-            d1.batch([
-              d1
-                .prepare("DELETE FROM oauthConsent WHERE id = ? AND userId = ?")
-                .bind(consentId, userId),
-              d1
-                .prepare("DELETE FROM oauthAccessToken WHERE userId = ? AND clientId = ?")
-                .bind(userId, consent.clientId),
-              d1
-                .prepare("DELETE FROM oauthRefreshToken WHERE userId = ? AND clientId = ?")
-                .bind(userId, consent.clientId),
-            ]),
-          );
-
-          return Option.some(consent.id);
-        });
+        Effect.map(
+          revokeInOrder<ConsentRow, AppError, never>({
+            find: Effect.map(
+              d1Try("Could not look up OAuth consent", () =>
+                d1
+                  .prepare(
+                    `SELECT c.id AS id,
+                            c.clientId AS client_id,
+                            c.scopes AS scopes,
+                            COALESCE(cl.name, c.clientId) AS client_name
+                       FROM oauthConsent c
+                       LEFT JOIN oauthClient cl ON cl.clientId = c.clientId
+                      WHERE c.id = ? AND c.userId = ?`,
+                  )
+                  .bind(consentId, userId)
+                  .first<ConsentRow>(),
+              ),
+              (row) => Option.fromNullishOr(row),
+            ),
+            revokeShadow: (consent) =>
+              revokeShadow({
+                id: consent.id,
+                clientId: consent.client_id,
+                clientName: consent.client_name,
+                scope: consent.scopes,
+                resource: resourceUrl,
+              }),
+            // Token rows are deleted, not marked revoked: the refresh grant replays a rotated
+            // response for a `revoked` row within its reuse window.
+            deleteRows: (consent) =>
+              Effect.asVoid(
+                d1Try("Could not revoke OAuth grant", () =>
+                  d1.batch([
+                    d1
+                      .prepare("DELETE FROM oauthConsent WHERE id = ? AND userId = ?")
+                      .bind(consent.id, userId),
+                    d1
+                      .prepare("DELETE FROM oauthAccessToken WHERE userId = ? AND clientId = ?")
+                      .bind(userId, consent.client_id),
+                    d1
+                      .prepare("DELETE FROM oauthRefreshToken WHERE userId = ? AND clientId = ?")
+                      .bind(userId, consent.client_id),
+                  ]),
+                ),
+              ),
+          }),
+          Option.map((consent) => consent.id),
+        );
 
       const revokeUserGrant = Effect.fn("AuthService.revokeUserGrant")(
-        (userId: string, consentId: string) => revokeConsentAndRefreshTokens(userId, consentId),
+        (userId: string, consentId: string, revokeShadow: ShadowRevoker) =>
+          revokeConsent(userId, consentId, revokeShadow),
       );
 
       const revokeGrantBySpace = Effect.fn("AuthService.revokeGrantBySpace")(function* (
         spaceId: SpaceId,
         consentId: string,
+        revokeShadow: ShadowRevoker,
       ) {
         const mapping = yield* d1Try("Could not look up workspace owner", () =>
           d1
@@ -993,7 +1031,7 @@ export class BetterAuthRuntime extends Context.Service<
 
         if (mapping === null) return false;
 
-        const revoked = yield* revokeConsentAndRefreshTokens(mapping.user_id, consentId);
+        const revoked = yield* revokeConsent(mapping.user_id, consentId, revokeShadow);
 
         return Option.isSome(revoked);
       });

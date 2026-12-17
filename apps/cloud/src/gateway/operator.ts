@@ -19,6 +19,7 @@ import { sha256 } from "manual/src/core/ids.ts";
 import { CredentialName, SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, SpaceId } from "../spaceId.ts";
 import { AuthService } from "./betterAuth.ts";
+import { revokeShadowGrant } from "./grantRevocation.ts";
 import { Spaces } from "./spaces.ts";
 
 export const OPERATOR_PATH = "/v1/admin/";
@@ -118,10 +119,18 @@ export class Operator extends Context.Service<
       ),
       "DELETE credentials/": Effect.gen(function* () {
         const auth = yield* AuthService;
-        const revokedInSpace = yield* spaces.revokeCredential(space, item);
-        const revokedInAuth = yield* auth.revokeGrantBySpace(space, item);
 
-        return revokedInSpace || revokedInAuth
+        // An OAuth agent goes through the one complete revoke (shadow grant, then D1); anything
+        // else is a static credential the space revokes alone.
+        const revokedInAuth = yield* auth.revokeGrantBySpace(
+          space,
+          item,
+          revokeShadowGrant(spaces, space),
+        );
+
+        const revoked = revokedInAuth || (yield* spaces.revokeCredential(space, item));
+
+        return revoked
           ? emptyResponse(204)
           : yield* failWith(404, "credential_not_found", "No such active credential");
       }),

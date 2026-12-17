@@ -8,6 +8,7 @@ import type { AppError } from "manual/src/core/errors.ts";
 
 import { GatewayConfig, LOOPBACK_HOSTS, type PublicOriginInfo } from "../config.ts";
 import { AuthService } from "./betterAuth.ts";
+import { revokeShadowGrant } from "./grantRevocation.ts";
 import { ensureCsrf, readForm, redirectResponse, verifyCsrf } from "./httpUtils.ts";
 import {
   renderConsentPage,
@@ -293,20 +294,17 @@ export class AuthPages extends Context.Service<
       const grantId = form.get("grantId") ?? "";
 
       if (grantId !== "") {
-        const revoked = yield* auth.revokeUserGrant(session.value.userId, grantId);
+        const space = yield* auth.lookupUserSpace(session.value.userId);
 
-        if (Option.isSome(revoked)) {
-          const space = yield* auth.lookupUserSpace(session.value.userId);
-
-          if (Option.isSome(space)) {
-            yield* spaces.revokeCredential(space.value, revoked.value).pipe(
-              Effect.catchIf(
-                (err) => err.code === "space_not_found",
-                () => Effect.succeed(false),
-              ),
-            );
-          }
-        }
+        // The Space's shadow grant goes first, D1 last, so a failed revoke can be retried.
+        yield* auth.revokeUserGrant(
+          session.value.userId,
+          grantId,
+          Option.match(space, {
+            onNone: () => () => Effect.void,
+            onSome: (spaceId) => revokeShadowGrant(spaces, spaceId),
+          }),
+        );
       }
 
       return redirectResponse("/");
