@@ -432,6 +432,13 @@ const MIGRATIONS: ReadonlyArray<string> = [
   ALTER TABLE revisions ADD COLUMN request_hash TEXT;
   CREATE UNIQUE INDEX revisions_request_hash ON revisions(document_id, request_hash) WHERE request_hash IS NOT NULL;
   `,
+  // Grants of the retired OAuth server (`grt_…` ids; Better Auth shadow grants have plain
+  // alphanumeric ids) are revoked, not deleted: their tokens no longer authenticate, and nothing
+  // keyed on them (event subscriptions, inbox, file links) may stay live.
+  `
+  UPDATE oauth_grants SET revoked_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+   WHERE id LIKE 'grt!_%' ESCAPE '!' AND revoked_at IS NULL;
+  `,
 ];
 
 interface VersionRow {
