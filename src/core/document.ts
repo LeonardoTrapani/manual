@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { Option, Result } from "effect";
+import { Option, pipe, Predicate, Result } from "effect";
 import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
+import * as Str from "effect/String";
 import { unprocessable } from "./errors.ts";
 import { canonicalJson } from "./ids.ts";
 
@@ -147,19 +149,17 @@ export const FIGURE_LIMITS = {
   maxFontSize: 96,
 } as const;
 
-const PAINTS = new Set<Paint>(["black", "gray", "white", "none"]);
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  v !== null && typeof v === "object" && !Array.isArray(v);
+const PAINTS: ReadonlyArray<Paint> = ["black", "gray", "white", "none"];
 
 /** Validates a figure: closed set of shapes and keys, finite in-bounds numbers, short plain text. */
 export const normalizeFigure = (raw: unknown, field: string): Figure => {
-  const bad = (msg: string): never => unprocessable("invalid_figure", `${field}: ${msg}`);
+  // Typed explicitly, so that TypeScript narrows after a check that calls it.
+  const bad: (msg: string) => never = (msg) => unprocessable("invalid_figure", `${field}: ${msg}`);
 
-  if (!isRecord(raw)) return bad("must be an object");
+  if (!Predicate.isObject(raw)) return bad("must be an object");
 
   const only = (o: Record<string, unknown>, keys: readonly string[], where: string) => {
-    for (const k of Object.keys(o)) if (!keys.includes(k)) bad(`${where} has unknown key "${k}"`);
+    for (const k of Rec.keys(o)) if (!keys.includes(k)) bad(`${where} has unknown key "${k}"`);
   };
 
   only(raw, ["width", "height", "caption", "shapes"], "figure");
@@ -167,9 +167,9 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
 
   const int = (v: unknown, where: string, min: number, max: number): number => {
     if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)
-      bad(`${where} must be an integer in [${min}, ${max}]`);
+      return bad(`${where} must be an integer in [${min}, ${max}]`);
 
-    return v as number;
+    return v;
   };
 
   const width = int(raw.width, "width", L.minSide, L.maxWidth);
@@ -177,9 +177,9 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
 
   const num = (v: unknown, where: string, min: number, max: number): number => {
     if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max)
-      bad(`${where} must be a number in [${min}, ${max}]`);
+      return bad(`${where} must be a number in [${min}, ${max}]`);
 
-    return Math.round((v as number) * 10) / 10;
+    return Math.round(v * 10) / 10;
   };
 
   const X = (v: unknown, where: string) => num(v, where, 0, width);
@@ -188,10 +188,10 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
   const paint = (v: unknown, where: string): Paint | undefined => {
     if (v === undefined) return undefined;
 
-    if (typeof v !== "string" || !PAINTS.has(v as Paint))
-      bad(`${where} must be one of black, gray, white, none`);
-
-    return v as Paint;
+    return Option.getOrElse(
+      Arr.findFirst(PAINTS, (p) => p === v),
+      () => bad(`${where} must be one of black, gray, white, none`),
+    );
   };
 
   const optBool = (v: unknown, where: string) => {
@@ -199,20 +199,24 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
 
     if (typeof v !== "boolean") bad(`${where} must be a boolean`);
 
-    return v as boolean;
+    return v;
   };
 
+  /** One of `values`, or none when the key is left out. */
   const optEnum = <T extends string>(
     v: unknown,
     where: string,
     values: readonly T[],
-  ): T | undefined => {
-    if (v === undefined) return undefined;
+  ): Option.Option<T> => {
+    if (v === undefined) return Option.none();
 
-    if (typeof v !== "string" || !values.includes(v as T))
-      bad(`${where} must be one of ${values.join(", ")}`);
-
-    return v as T;
+    return Option.match(
+      Arr.findFirst(values, (value) => value === v),
+      {
+        onNone: () => bad(`${where} must be one of ${Arr.join(values, ", ")}`),
+        onSome: Option.some,
+      },
+    );
   };
 
   const optId = (v: unknown, where: string) => {
@@ -220,25 +224,26 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
 
     if (typeof v !== "string" || !SECTION_ID.test(v)) bad(`${where} must match ${SECTION_ID}`);
 
-    return v as string;
+    return v;
   };
 
   const text = (v: unknown, where: string, max: number) => {
     if (typeof v !== "string" || v.length === 0 || v.length > max)
-      bad(`${where} must be 1-${max} characters`);
+      return bad(`${where} must be 1-${max} characters`);
 
     // Plain single-line text only: control characters would break the layout.
-    if (/[\u0000-\u001f\u007f]/.test(v as string))
-      bad(`${where} must not contain control characters`);
+    if (/[\u0000-\u001f\u007f]/.test(v)) bad(`${where} must not contain control characters`);
 
-    return v as string;
+    return v;
   };
 
   const strokeW = (v: unknown, where: string) =>
     v === undefined ? undefined : num(v, where, 0, L.maxStrokeWidth);
 
   const drop = <T extends Record<string, unknown>>(o: T): T =>
-    Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+    // SAFETY: only members whose value is undefined go, and every such member is optional in the
+    // figure and shape types `drop` builds, so what remains is still a T.
+    Rec.fromEntries(Arr.filter(Rec.toEntries(o), ([, v]) => v !== undefined)) as T;
 
   if (!Array.isArray(raw.shapes)) return bad("shapes must be an array");
 
@@ -248,7 +253,7 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
   const shapes = raw.shapes.map((s, i): Shape => {
     const w = `shapes[${i}]`;
 
-    if (!isRecord(s)) return bad(`${w} must be an object`);
+    if (!Predicate.isObject(s)) return bad(`${w} must be an object`);
 
     switch (s.type) {
       case "rect": {
@@ -329,7 +334,9 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
           stroke: paint(s.stroke, `${w}.stroke`),
           strokeWidth: strokeW(s.strokeWidth, `${w}.strokeWidth`),
           dashed: optBool(s.dashed, `${w}.dashed`),
-          arrow: optEnum(s.arrow, `${w}.arrow`, ["none", "start", "end", "both"] as const),
+          arrow: Option.getOrUndefined(
+            optEnum(s.arrow, `${w}.arrow`, ["none", "start", "end", "both"] as const),
+          ),
         });
       case "text": {
         only(s, ["type", "id", "x", "y", "text", "size", "weight", "anchor", "fill"], w);
@@ -349,8 +356,12 @@ export const normalizeFigure = (raw: unknown, field: string): Figure => {
             s.size === undefined
               ? undefined
               : num(s.size, `${w}.size`, L.minFontSize, L.maxFontSize),
-          weight: optEnum(s.weight, `${w}.weight`, ["normal", "bold"] as const),
-          anchor: optEnum(s.anchor, `${w}.anchor`, ["start", "middle", "end"] as const),
+          weight: Option.getOrUndefined(
+            optEnum(s.weight, `${w}.weight`, ["normal", "bold"] as const),
+          ),
+          anchor: Option.getOrUndefined(
+            optEnum(s.anchor, `${w}.anchor`, ["start", "middle", "end"] as const),
+          ),
           fill: paint(s.fill, `${w}.fill`),
         });
       }
@@ -376,11 +387,11 @@ const asString = (v: unknown, field: string, max: number): string => {
 
 /** Validates agent input and assigns ids to new sections. Existing ids are kept verbatim. */
 export const normalizeSource = (title: unknown, sections: unknown): DocSource => {
-  const t = asString(title, "title", MAX_TITLE).trim();
+  const t = Str.trim(asString(title, "title", MAX_TITLE));
 
   if (t.length === 0) unprocessable("invalid_source", "title must not be empty");
 
-  if (!Array.isArray(sections) || sections.length === 0) {
+  if (!Arr.isArray(sections) || sections.length === 0) {
     return unprocessable("invalid_source", "sections must be a non-empty array");
   }
 
@@ -388,9 +399,12 @@ export const normalizeSource = (title: unknown, sections: unknown): DocSource =>
     unprocessable("invalid_source", `at most ${MAX_SECTIONS} sections`);
   const seen = new Set<string>();
 
-  const out = sections.map((raw, i): Section => {
+  const out = Arr.map(sections, (raw, i): Section => {
     if (raw === null || typeof raw !== "object")
       return unprocessable("invalid_source", `sections[${i}] must be an object`);
+
+    // SAFETY: `raw` is a non-null object (checked above); an array reads as an object of its
+    // indexes, as it always has. The checks below read its members as unknown values.
     const s = raw as Record<string, unknown>;
     let id: string;
 
@@ -406,13 +420,13 @@ export const normalizeSource = (title: unknown, sections: unknown): DocSource =>
     if (seen.has(id)) unprocessable("invalid_source", `duplicate section id ${id}`);
     seen.add(id);
 
-    for (const k of Object.keys(s)) {
+    for (const k of Rec.keys(s)) {
       if (!["id", "title", "body", "figure"].includes(k))
         unprocessable("invalid_source", `sections[${i}] has unknown key "${k}"`);
     }
 
     const body = asString(s.body ?? "", `sections[${i}].body`, MAX_BODY);
-    const images = parseBody(body).filter((b) => b.type === "image").length;
+    const images = Arr.filter(parseBody(body), (b) => b.type === "image").length;
 
     if (images > MAX_IMAGES_PER_SECTION) {
       unprocessable(
@@ -436,62 +450,72 @@ export const normalizeSource = (title: unknown, sections: unknown): DocSource =>
 };
 
 const stripInline = (s: string): string =>
-  s
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .trim();
+  pipe(s, Str.replace(/\*\*(.+?)\*\*/g, "$1"), Str.replace(/`([^`]+)`/g, "$1"), Str.trim);
+
+/** The list `parseBody` is building, until a line that is not an item ends it. */
+interface OpenList {
+  readonly ordered: boolean;
+  readonly items: string[];
+}
 
 export const parseBody = (body: string): Block[] => {
   const blocks: Block[] = [];
-  const lines = body.replace(/\r\n?/g, "\n").split("\n");
+  const lines = Str.split(Str.replace(body, /\r\n?/g, "\n"), "\n");
   let para: string[] = [];
-  let list: { ordered: boolean; items: string[] } | null = null;
+  let list: Option.Option<OpenList> = Option.none();
 
   const flush = () => {
-    if (para.length > 0) blocks.push({ type: "paragraph", text: stripInline(para.join(" ")) });
+    if (para.length > 0) blocks.push({ type: "paragraph", text: stripInline(Arr.join(para, " ")) });
 
-    if (list) blocks.push({ type: "list", ordered: list.ordered, items: list.items });
+    if (Option.isSome(list))
+      blocks.push({ type: "list", ordered: list.value.ordered, items: list.value.items });
     para = [];
-    list = null;
+    list = Option.none();
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
+  /** The line at `i`, which the loops below only ask for while `i` is in range. */
+  const at = (i: number): string => lines[i] ?? "";
 
-    if (/^```/.test(line.trim())) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = at(i);
+
+    if (/^```/.test(Str.trim(line))) {
       flush();
       const code: string[] = [];
 
-      for (i++; i < lines.length && !/^```/.test(lines[i]!.trim()); i++) code.push(lines[i]!);
-      blocks.push({ type: "code", text: code.join("\n") });
+      for (i++; i < lines.length && !/^```/.test(Str.trim(at(i))); i++) code.push(at(i));
+      blocks.push({ type: "code", text: Arr.join(code, "\n") });
       continue;
     }
 
     const heading = /^(#{1,3})\s+(.*)$/.exec(line);
-    const image = /^!\[([^\]]*)\]\(annotation:([A-Za-z0-9_-]+)\)\s*$/.exec(line.trim());
+    const image = /^!\[([^\]]*)\]\(annotation:([A-Za-z0-9_-]+)\)\s*$/.exec(Str.trim(line));
     const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
     const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    const item = bullet ?? numbered;
 
-    if (line.trim() === "") flush();
-    else if (heading) {
+    if (Str.trim(line) === "") flush();
+    else if (heading !== null) {
       flush();
       blocks.push({
         type: "heading",
-        level: heading[1]!.length as 1 | 2 | 3,
-        text: stripInline(heading[2]!),
+        // SAFETY: the pattern matches one to three hashes, so the length is 1, 2 or 3.
+        level: (heading[1] ?? "#").length as 1 | 2 | 3,
+        text: stripInline(heading[2] ?? ""),
       });
-    } else if (image) {
+    } else if (image !== null) {
       flush();
-      blocks.push({ type: "image", alt: image[1]!, annotationId: image[2]! });
-    } else if (bullet || numbered) {
-      const ordered = Boolean(numbered);
+      blocks.push({ type: "image", alt: image[1] ?? "", annotationId: image[2] ?? "" });
+    } else if (item !== null) {
+      const ordered = numbered !== null;
 
-      if (para.length > 0 || (list && list.ordered !== ordered)) flush();
-      list ??= { ordered, items: [] };
-      list.items.push(stripInline((bullet ?? numbered)![1]!));
+      if (para.length > 0 || Option.exists(list, (open) => open.ordered !== ordered)) flush();
+      const open = Option.getOrElse(list, (): OpenList => ({ ordered, items: [] }));
+      open.items.push(stripInline(item[1] ?? ""));
+      list = Option.some(open);
     } else {
-      if (list) flush();
-      para.push(line.trim());
+      if (Option.isSome(list)) flush();
+      para.push(Str.trim(line));
     }
   }
 
@@ -529,9 +553,9 @@ export const merge3 = (
 ):
   | { readonly ok: true; readonly source: DocSource }
   | { readonly ok: false; readonly conflicts: Conflict[] } => {
-  const B = new Map(base.sections.map((s) => [s.id, s]));
-  const C = new Map(current.sections.map((s) => [s.id, s]));
-  const U = new Map(ours.sections.map((s) => [s.id, s]));
+  const B = new Map(Arr.map(base.sections, (s) => [s.id, s] as const));
+  const C = new Map(Arr.map(current.sections, (s) => [s.id, s] as const));
+  const U = new Map(Arr.map(ours.sections, (s) => [s.id, s] as const));
   const result = new Map<string, Section>();
   const conflicts: Conflict[] = [];
   const ids = new Set([...U.keys(), ...C.keys(), ...B.keys()]);
@@ -541,15 +565,15 @@ export const merge3 = (
     const c = C.get(id);
     const u = U.get(id);
 
-    if (u && c) {
-      if (same(u, c) || (b && same(c, b))) result.set(id, u);
-      else if (b && same(u, b)) result.set(id, c);
+    if (u !== undefined && c !== undefined) {
+      if (same(u, c) || (b !== undefined && same(c, b))) result.set(id, u);
+      else if (b !== undefined && same(u, b)) result.set(id, c);
       else conflicts.push({ sectionId: id, reason: "both_changed" });
-    } else if (u && !c) {
-      if (!b) result.set(id, u);
+    } else if (u !== undefined) {
+      if (b === undefined) result.set(id, u);
       else if (!same(u, b)) conflicts.push({ sectionId: id, reason: "changed_here_deleted_there" });
-    } else if (!u && c) {
-      if (!b) result.set(id, c);
+    } else if (c !== undefined) {
+      if (b === undefined) result.set(id, c);
       else if (!same(c, b)) conflicts.push({ sectionId: id, reason: "deleted_here_changed_there" });
     }
   }
@@ -558,15 +582,22 @@ export const merge3 = (
 
   // Order follows whichever side reordered; if only `current` moved sections, keep its order.
   const common = (d: DocSource) =>
-    d.sections
-      .map((s) => s.id)
-      .filter((id) => B.has(id) && U.has(id))
-      .join("\n");
+    Arr.join(
+      Arr.filter(
+        Arr.map(d.sections, (s) => s.id),
+        (id) => B.has(id) && U.has(id),
+      ),
+      "\n",
+    );
 
   const oursReordered = common(ours) !== common(base);
   const primary = oursReordered ? ours : current;
   const secondary = oursReordered ? current : ours;
-  const order = primary.sections.map((s) => s.id).filter((id) => result.has(id));
+
+  const order = Arr.filter(
+    Arr.map(primary.sections, (s) => s.id),
+    (id) => result.has(id),
+  );
 
   for (const s of secondary.sections)
     if (result.has(s.id) && !order.includes(s.id)) order.push(s.id);

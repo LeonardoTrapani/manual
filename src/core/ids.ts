@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
+import { pipe } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -22,11 +24,13 @@ export const newCrockford = (length: number): string =>
 export const newPairingCode = (): string => `${newCrockford(4)}-${newCrockford(4)}`;
 
 export const normalizePairingCode = (code: string): string =>
-  code
-    .toUpperCase()
-    .replace(/[^0-9A-Z]/g, "")
-    .replace(/O/g, "0")
-    .replace(/[IL]/g, "1");
+  pipe(
+    code,
+    Str.toUpperCase,
+    Str.replace(/[^0-9A-Z]/g, ""),
+    Str.replace(/O/g, "0"),
+    Str.replace(/[IL]/g, "1"),
+  );
 
 export const sha256 = (data: string | Uint8Array): string =>
   createHash("sha256").update(data).digest("hex");
@@ -46,8 +50,14 @@ export const randomBase64 = (byteLength: number): string =>
 export const canonicalJson = (value: unknown): string => {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
 
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (Arr.isArray(value))
+    return `[${Arr.join(
+      Arr.map(value, (item) => canonicalJson(item)),
+      ",",
+    )}]`;
 
+  // SAFETY: `value` is an object that is neither null nor an array (checked above), so it reads as
+  // the record of its own keys.
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
