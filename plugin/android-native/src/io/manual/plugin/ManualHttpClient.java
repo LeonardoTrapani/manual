@@ -48,6 +48,8 @@ public final class ManualHttpClient {
 
     private static final String DOWNLOAD_TEMP_PREFIX = ".manual_dl_";
     private static final String DOWNLOAD_TEMP_SUFFIX = ".tmp";
+    private static final int DOWNLOAD_TEMP_RANDOM_BYTES = 16;
+    private static final int DOWNLOAD_TEMP_HEX_LENGTH = DOWNLOAD_TEMP_RANDOM_BYTES * 2;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] CRLF = "\r\n".getBytes(UTF8);
@@ -506,10 +508,7 @@ public final class ManualHttpClient {
                 throw new IOException("SHA-256 unavailable", e);
             }
 
-            tmp = new File(
-                parent,
-                DOWNLOAD_TEMP_PREFIX + System.nanoTime() + "_" + Thread.currentThread().getId() + DOWNLOAD_TEMP_SUFFIX
-            );
+            tmp = new File(parent, generateDownloadTempName());
             if (!tmp.createNewFile()) {
                 throw new IOException("Unable to create temporary download file");
             }
@@ -591,9 +590,37 @@ public final class ManualHttpClient {
         }
     }
 
+    public static String generateDownloadTempName() {
+        byte[] bytes = new byte[DOWNLOAD_TEMP_RANDOM_BYTES];
+        RANDOM.nextBytes(bytes);
+        return DOWNLOAD_TEMP_PREFIX + PathGuard.toLowerHex(bytes) + DOWNLOAD_TEMP_SUFFIX;
+    }
+
+    public static boolean isGeneratedDownloadTempName(String name) {
+        if (name == null) {
+            return false;
+        }
+        int prefixLen = DOWNLOAD_TEMP_PREFIX.length();
+        int suffixLen = DOWNLOAD_TEMP_SUFFIX.length();
+        if (name.length() != prefixLen + DOWNLOAD_TEMP_HEX_LENGTH + suffixLen) {
+            return false;
+        }
+        if (!name.startsWith(DOWNLOAD_TEMP_PREFIX) || !name.endsWith(DOWNLOAD_TEMP_SUFFIX)) {
+            return false;
+        }
+        for (int i = prefixLen; i < prefixLen + DOWNLOAD_TEMP_HEX_LENGTH; i++) {
+            char c = name.charAt(i);
+            boolean isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isLowerHex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
-     * Deletes orphaned .manual_dl_*.tmp files older than 1 hour left behind by killed downloads.
-     * Guarded by PathGuard and never follows symlinks.
+     * Deletes orphaned .manual_dl_<32 lowercase hex>.tmp files older than 1 hour left behind by
+     * killed downloads. Guarded by PathGuard and never follows symlinks.
      */
     public static void cleanupStaleDownloadTemps(File parentDir) {
         if (parentDir == null) {
@@ -619,7 +646,7 @@ public final class ManualHttpClient {
                 continue;
             }
             String name = entry.getName();
-            if (!name.startsWith(DOWNLOAD_TEMP_PREFIX) || !name.endsWith(DOWNLOAD_TEMP_SUFFIX)) {
+            if (!isGeneratedDownloadTempName(name)) {
                 continue;
             }
             try {
