@@ -16,7 +16,7 @@ jobs:
   ready:
     name: Ready
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       # The lint ratchet and integrity compare with the merge base of HEAD and BASE (a pull request's
       # base, or main before the push), or with the bootstrap commit while BASE has no lint config.
