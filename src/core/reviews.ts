@@ -774,45 +774,6 @@ export const reviewTables = <PromptView>(
       ),
     );
 
-  /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
-  const expandResolvesForReplay = (
-    sessionId: string,
-    documentId: string,
-    ids: ReadonlyArray<string>,
-  ): Option.Option<ReadonlyArray<string>> => {
-    const expanded: Array<string> = [];
-
-    for (const id of ids) {
-      const reviewId = reviewIdOf(id);
-
-      if (Option.isNone(reviewId)) {
-        expanded.push(id);
-        continue;
-      }
-
-      const review = reviewRow(reviewId.value);
-
-      if (
-        review === undefined ||
-        review.session_id !== sessionId ||
-        review.document_id !== documentId
-      ) {
-        return Option.none();
-      }
-
-      const prompts = Arr.filter(
-        promptsOf(reviewId.value),
-        (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId,
-      );
-
-      if (prompts.length === 0 || Arr.some(prompts, isUnread)) return Option.none();
-
-      for (const prompt of prompts) expanded.push(prompt.id);
-    }
-
-    return Option.some(Arr.dedupe(expanded));
-  };
-
   /** Warnings for any mentioned review whose full page set is not present in this answer. */
   const incompleteWarnings = (
     answered: ReadonlyArray<Pick<PromptRow, "id" | "review_id" | "review_page">>,
@@ -900,6 +861,5 @@ export const reviewTables = <PromptView>(
     summaries,
     incompleteWarnings,
     expandResolves,
-    expandResolvesForReplay,
   };
 };

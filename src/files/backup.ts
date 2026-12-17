@@ -182,6 +182,10 @@ const RevisionRecordSchema = Schema.Struct({
   resolves_json: Schema.String,
   merged: Schema.Literals([0, 1]),
   created_at: Schema.Finite,
+  request_hash: Schema.String.check(Schema.isPattern(SHA256_HEX)).pipe(
+    Schema.NullOr,
+    Schema.optionalKey,
+  ),
 });
 
 const RenderRecordSchema = Schema.Struct({
@@ -391,7 +395,7 @@ const queryDocumentPage = (db: Db, offset: number): ReadonlyArray<DocumentRecord
 
 const queryRevisionPage = (db: Db, offset: number): ReadonlyArray<RevisionRecord> =>
   db.all<RevisionRecord>(
-    "SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at FROM revisions ORDER BY document_id, revision LIMIT ? OFFSET ?",
+    "SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash FROM revisions ORDER BY document_id, revision LIMIT ? OFFSET ?",
     PAGE_SIZE,
     offset,
   );
@@ -1487,6 +1491,7 @@ export class WorkspaceBackup extends Context.Service<
         );
 
         const revisionKeys = new Set<string>();
+        const revisionRequestHashes = new Set<string>();
 
         yield* eachStaged("revisions", RevisionRecordSchema, (row) =>
           Effect.gen(function* () {
@@ -1504,6 +1509,19 @@ export class WorkspaceBackup extends Context.Service<
             }
 
             revisionKeys.add(key);
+
+            if (row.request_hash !== undefined && row.request_hash !== null) {
+              const hashKey = `${row.document_id}#${row.request_hash}`;
+
+              if (revisionRequestHashes.has(hashKey)) {
+                return yield* restoreError(
+                  "invalid_backup",
+                  `Duplicate revision request_hash for ${row.document_id}`,
+                );
+              }
+
+              revisionRequestHashes.add(hashKey);
+            }
           }),
         );
 
@@ -1682,8 +1700,8 @@ export class WorkspaceBackup extends Context.Service<
             );
 
             db.run(
-              `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
-               SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at"])}
+              `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash)
+               SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at", "request_hash"])}
                ${fromStaged("revisions")}`,
               restoreId,
             );
