@@ -178,7 +178,22 @@ const McpClaims = Schema.Struct({
   sub: Schema.optional(Schema.String),
   azp: Schema.optional(Schema.String),
   client_id: Schema.optional(Schema.String),
+  iat: Schema.optional(Schema.Finite),
 });
+
+/**
+ * Whether a token was issued under the consent on record, not an earlier one since revoked: JWT
+ * `iat` has whole seconds, so it must be no earlier than the consent's creation second. Only a
+ * token issued in the same second the consent was re-created could pass; a missing `iat` or an
+ * unreadable creation time fails closed.
+ */
+const issuedUnderConsent = (iat: Option.Option<number>, consentCreatedAt: string | number) =>
+  Option.exists(iat, (issued) =>
+    Option.exists(
+      DateTime.make(consentCreatedAt),
+      (created) => issued >= Math.floor(DateTime.toEpochMillis(created) / 1000),
+    ),
+  );
 
 type McpClaimsValue = typeof McpClaims.Type;
 
@@ -824,6 +839,7 @@ export class BetterAuthRuntime extends Context.Service<
                             c.id AS consent_id,
                             c.clientId AS client_id,
                             c.scopes AS scopes,
+                            c.createdAt AS consent_created_at,
                             COALESCE(cl.name, c.clientId) AS client_name
                        FROM user u
                        JOIN user_spaces us ON us.user_id = u.id
@@ -840,6 +856,7 @@ export class BetterAuthRuntime extends Context.Service<
                     readonly consent_id: string;
                     readonly client_id: string;
                     readonly scopes: string;
+                    readonly consent_created_at: string | number;
                     readonly client_name: string;
                   }>(),
               );
@@ -847,7 +864,13 @@ export class BetterAuthRuntime extends Context.Service<
         const decodedSpace =
           row === null ? Option.none<SpaceId>() : Schema.decodeOption(SpaceId)(row.space_id);
 
-        if (row === null || Option.isNone(decodedSpace)) {
+        // A token from a revoked consent stays signed and unexpired; it must not ride on the
+        // client's newer consent.
+        if (
+          row === null ||
+          Option.isNone(decodedSpace) ||
+          !issuedUnderConsent(Option.fromUndefinedOr(extracted.claims.iat), row.consent_created_at)
+        ) {
           const body = yield* encodeJson({
             jsonrpc: "2.0",
             error: { code: -32000, message: "OAuth consent revoked or workspace missing" },
