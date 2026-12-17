@@ -39,9 +39,13 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
         <Text style={sharedStyles.eyebrow}>
           Review · v{review.revision} · {count} {count === 1 ? "page" : "pages"}
         </Text>
-        <View style={sharedStyles.pill}>
-          <Text style={sharedStyles.pillText}>{formatOutboxState(review.state)}</Text>
-        </View>
+        {review.state === "needs_confirmation" ? (
+          <Text style={sharedStyles.bodyText}>Awaiting confirmation</Text>
+        ) : (
+          <View style={sharedStyles.pill}>
+            <Text style={sharedStyles.pillText}>{formatOutboxState(review.state)}</Text>
+          </View>
+        )}
       </View>
       <Text style={sharedStyles.sectionTitle}>{review.title}</Text>
       {review.state === "needs_confirmation" ? (

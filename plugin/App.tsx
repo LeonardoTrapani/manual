@@ -317,8 +317,12 @@ function App(): React.JSX.Element {
               ? `${snap.reviewNotice.title} · ${snap.banner.text}`
               : snap.banner.text}
           </Text>
-          <Pressable onPress={() => controller.clearBanner()}>
-            <Text style={styles.bannerDismiss}>Dismiss</Text>
+          <Pressable
+            accessibilityRole="button"
+            style={sharedStyles.primaryBtn}
+            onPress={() => controller.clearBanner()}
+          >
+            <Text style={sharedStyles.primaryBtnText}>Dismiss</Text>
           </Pressable>
         </View>
       ) : null}
@@ -562,12 +566,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
     color: EINK.fg,
-  },
-  bannerDismiss: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: EINK.fg,
-    textDecorationLine: "underline",
   },
   content: {
     flex: 1,
