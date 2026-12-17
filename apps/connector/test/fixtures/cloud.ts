@@ -236,14 +236,7 @@ export const localCloud = Effect.gen(function* () {
   };
 
   const { listener } = yield* Layer.build(
-    NodeRequests.layer.pipe(
-      Layer.provide(
-        Layer.succeed(ManualApi, {
-          handle,
-          handleMcpForAgent: (incoming) => handle(incoming),
-        }),
-      ),
-    ),
+    NodeRequests.layer.pipe(Layer.provide(Layer.succeed(ManualApi, { handle }))),
   ).pipe(Effect.flatMap((context) => Effect.provide(NodeRequests, context)));
 
   const server = nodeServer(listener);
