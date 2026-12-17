@@ -446,6 +446,10 @@ export class BetterAuthRuntime extends Context.Service<
       account: {
         // Returning Google sign-ins never rewrite the account row.
         updateAccountOnSignIn: false,
+        // A person is their Google account id (`sub`), never their email: an address given to
+        // another Google account (a reassigned Workspace email) is refused, not handed the
+        // previous owner's user and workspace.
+        accountLinking: { enabled: false, disableImplicitLinking: true },
       },
       socialProviders: {
         google: {

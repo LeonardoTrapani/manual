@@ -221,8 +221,11 @@ export const installMockGoogleFetch = (expectedClientId: string, expectedClientS
 
         const payloadPart = Str.slice("mock_code_".length)(code);
         const [userKey = "alice", noncePart] = Str.split("__nonce_")(payloadPart);
-        const rawName = decodeURIComponent(userKey);
+        // `Name#variant` is the same email under another Google account id (`sub`), as when a
+        // Workspace address is given to someone else.
+        const [rawName = "alice", variant = ""] = Str.split("#")(decodeURIComponent(userKey));
         const slug = slugOf(rawName);
+        const sub = variant === "" ? `google-sub-${slug}` : `google-sub-${slug}-${slugOf(variant)}`;
 
         return getKeys().then(({ privateKey }) => {
           const nowSec = Math.floor(DateTime.toEpochMillis(DateTime.nowUnsafe()) / 1000);
@@ -232,7 +235,7 @@ export const installMockGoogleFetch = (expectedClientId: string, expectedClientS
             aud: expectedClientId,
             iat: nowSec,
             exp: nowSec + 3600,
-            sub: `google-sub-${slug}`,
+            sub,
             email: `${slug}@synthetic.invalid`,
             email_verified: true,
             name: rawName,
