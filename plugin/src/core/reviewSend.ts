@@ -51,7 +51,7 @@ const NOT_PAIRED = "Pair Nomad with an HTTPS Manual server in Settings first.";
 const REVOKED = "Token revoked: pair Nomad again in Settings, then send again from the PDF.";
 
 const QUEUED_OFFLINE_MESSAGE =
-  "Server unreachable: the review is saved on this device and will retry automatically. To take something back, erase it and tap Send review again, or remove it from Outbox.";
+  "Delivery unconfirmed: this review is saved on this device and Manual will retry while it is open. Removing it from Outbox stops the retries, but can't recall pages that may already have been sent.";
 
 /** Server limit on pages (and unreadable entries) per whole-plan review (src/protocol/device.ts:92). */
 export const MAX_REVIEW_PAGES = 200;

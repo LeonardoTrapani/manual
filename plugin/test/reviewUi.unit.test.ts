@@ -285,7 +285,7 @@ it("renders core messages for erased waiting reviews, outbox notices, refusals, 
       outcome: "queued_offline",
       banner: "warn",
       message:
-        "Server unreachable: the review is saved on this device and will retry automatically. To take something back, erase it and tap Send review again, or remove it from Outbox.",
+        "Delivery unconfirmed: this review is saved on this device and Manual will retry while it is open. Removing it from Outbox stops the retries, but can't recall pages that may already have been sent.",
       pages: [0, 1],
     },
     {
