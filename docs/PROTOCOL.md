@@ -289,6 +289,12 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
 - The same revision gives the same bytes. If the downloaded bytes do not match
   `sha256` (renders lost and drawn again by a newer renderer), ask the `review`
   route with `?refresh=1`: it records another file. Older files stay valid.
+- Because `review.pdf` sends `ETag` and `X-Manual-SHA256` in its response
+  headers before the first body byte, a direct cold-cache request (before any
+  `review` record exists for that revision) measures every section incrementally
+  with bounded memory and cancels on client abort before streaming. The plugin
+  always asks the `review` route first, so normal `review.pdf` downloads find
+  that record already stored and stream lazily on reader pull.
 - Every request may be repeated with the same ids: after a lost answer, a kill
   or a server restart. A page already stored answers `200` from its row.
 - Until `submit` the review is invisible: no notes, no wake-up, no event. `submit`

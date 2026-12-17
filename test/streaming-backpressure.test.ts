@@ -140,7 +140,7 @@ describe("downloads follow the reader", () => {
       }),
     ));
 
-  it("streams review.pdf on demand as the reader pulls, and stops rendering on cancel", () => {
+  it("streams review.pdf on demand once its review file record exists, and stops rendering on cancel", () => {
     const SECTIONS = 24;
     let rendered = 0;
 
