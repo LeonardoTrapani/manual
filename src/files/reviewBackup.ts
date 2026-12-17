@@ -45,8 +45,12 @@ export type ReviewRecord = typeof ReviewRecord.Type;
 
 interface ReviewedPrompt extends Schema.Schema.Type<typeof ReviewOfPrompt> {
   readonly id: string;
+  readonly device_id: string;
+  readonly client_id: string;
   readonly session_id: string;
   readonly document_id: string | SqlNull;
+  readonly revision: number | SqlNull;
+  readonly section_id: string | SqlNull;
 }
 
 /** One batch of the records to back up, always in the same order. */
@@ -75,7 +79,12 @@ const ReviewJson = Schema.Struct({
   ),
 });
 
-/** The pages a review must have an annotation for, once its JSON columns are known to be sound. */
+interface ExpectedPageSpec {
+  readonly clientId: string;
+  readonly sectionId: string;
+}
+
+/** The expected per-page contract (clientId + sectionId) for each page of a review. */
 const pagesOf = (row: ReviewRecord) =>
   Effect.gen(function* () {
     const json = yield* Schema.decodeEffect(ReviewJson)(row).pipe(
@@ -83,6 +92,7 @@ const pagesOf = (row: ReviewRecord) =>
     );
 
     const expected = Arr.map(json.expected_json, ({ page }) => page);
+    const expectedClientIds = Arr.map(json.expected_json, ({ clientId }) => clientId);
     const mapped = Arr.map(json.pages_map_json, ({ page }) => page);
     const expectedSet = new Set(expected);
     const mappedSet = new Set(mapped);
@@ -91,6 +101,10 @@ const pagesOf = (row: ReviewRecord) =>
 
     if (expectedSet.size !== expected.length) {
       return yield* invalid(`Review ${row.id} lists duplicate expected pages`);
+    }
+
+    if (new Set(expectedClientIds).size !== expectedClientIds.length) {
+      return yield* invalid(`Review ${row.id} lists duplicate page clientIds`);
     }
 
     if (
@@ -105,18 +119,41 @@ const pagesOf = (row: ReviewRecord) =>
       return yield* invalid(`Review ${row.id} names a page outside page_count`);
     }
 
-    return expected;
+    const sectionByPage = new Map<number, string>(
+      Arr.map(json.pages_map_json, ({ page, sectionId }) => [page, sectionId] as const),
+    );
+
+    const pages = new Map<number, ExpectedPageSpec>();
+
+    for (const { clientId, page } of json.expected_json) {
+      const sectionId = sectionByPage.get(page);
+
+      if (sectionId === undefined) {
+        return yield* invalid(`Review ${row.id} maps other pages than it expects`);
+      }
+
+      pages.set(page, { clientId, sectionId });
+    }
+
+    return pages;
   });
 
 /**
  * Validates restored reviews one row at a time: each is of a revision in the backup, and has
- * exactly one annotation for each of its pages, in its own document and session.
+ * exactly one annotation for each of its pages, matching its announced client id, mapped section,
+ * revision, document, session and device.
  */
 export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
   /** The pages no annotation was seen for yet, by review. */
   const waiting = new Map<
     string,
-    { readonly session: string; readonly document: string; readonly pages: Set<number> }
+    {
+      readonly session: string;
+      readonly document: string;
+      readonly revision: number;
+      readonly device: string;
+      readonly pages: Map<number, ExpectedPageSpec>;
+    }
   >();
 
   const addReview = (row: ReviewRecord) =>
@@ -127,12 +164,14 @@ export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
         return yield* invalid(`Review ${row.id} is of a revision that is not in the backup`);
       }
 
-      const expected = yield* pagesOf(row);
+      const pages = yield* pagesOf(row);
 
       waiting.set(row.id, {
         session: row.session_id,
         document: row.document_id,
-        pages: new Set(expected),
+        revision: row.revision,
+        device: row.device_id,
+        pages,
       });
     });
 
@@ -143,14 +182,21 @@ export const createReviewChecker = (revisionKeys: ReadonlySet<string>) => {
     if (reviewId === null && page === null) return Effect.void;
 
     const review = waiting.get(reviewId ?? "");
+    const expected = page === null ? undefined : review?.pages.get(page);
 
     if (
       review === undefined ||
+      expected === undefined ||
       review.session !== row.session_id ||
       review.document !== row.document_id ||
-      !review.pages.delete(page ?? -1)
+      review.revision !== row.revision ||
+      review.device !== row.device_id ||
+      expected.clientId !== row.client_id ||
+      expected.sectionId !== row.section_id ||
+      page === null ||
+      !review.pages.delete(page)
     ) {
-      return Effect.fail(invalid(`Prompt ${row.id} is not a page its review still needs`));
+      return Effect.fail(invalid(`Prompt ${row.id} does not match its review page`));
     }
 
     return Effect.void;

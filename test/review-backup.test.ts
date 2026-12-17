@@ -516,6 +516,73 @@ describe("reviews across versions of Manual", () => {
         const status3 = yield* restore(target3, dupMappedZip);
 
         assert.equal(status3, 422);
+
+        // Case 4 (R2-12): swapped review_page values between the two prompts.
+        const swappedPagesZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row) => ({
+              ...row,
+              review_page: row["review_page"] === 0 ? 1 : 0,
+            })),
+          ),
+        });
+
+        const target4 = yield* started();
+        const status4 = yield* restore(target4, swappedPagesZip);
+
+        assert.equal(status4, 422);
+
+        // Case 5 (R2-12): wrong section_id on a review prompt.
+        const wrongSectionZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) => (index === 0 ? { ...row, section_id: "s1" } : row)),
+          ),
+        });
+
+        const target5 = yield* started();
+        const status5 = yield* restore(target5, wrongSectionZip);
+
+        assert.equal(status5, 422);
+
+        // Case 6 (R2-12): wrong client_id on a review prompt.
+        const wrongClientZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, client_id: "wrong-client-id" } : row,
+            ),
+          ),
+        });
+
+        const target6 = yield* started();
+        const status6 = yield* restore(target6, wrongClientZip);
+
+        assert.equal(status6, 422);
+
+        // Case 7 (R2-12): wrong device_id on a review prompt.
+        const wrongDeviceZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, device_id: "dev_other_tablet" } : row,
+            ),
+          ),
+        });
+
+        const target7 = yield* started();
+        const status7 = yield* restore(target7, wrongDeviceZip);
+
+        assert.equal(status7, 422);
+
+        // Case 8 (R2-12): wrong revision on a review prompt.
+        const wrongRevisionZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) => (index === 0 ? { ...row, revision: 99 } : row)),
+          ),
+        });
+
+        const target8 = yield* started();
+        const status8 = yield* restore(target8, wrongRevisionZip);
+
+        assert.equal(status8, 422);
       }),
     ));
 });
