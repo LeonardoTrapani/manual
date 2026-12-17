@@ -1,7 +1,9 @@
 import type {
   AuthState,
+  CreateReviewRequest,
   DocumentDetail,
   DocumentSummary,
+  DownloadedPdfResult,
   DownloadedPngResult,
   NativeHttpBridge,
   NativeHttpResponse,
@@ -9,11 +11,14 @@ import type {
   ProjectItem,
   PromptMeta,
   PromptRecord,
+  Review,
+  ReviewFile,
+  ReviewPageUploadMeta,
   RevisionView,
   SessionView,
 } from "./types";
 import { normalizeOrigin, resolvePinnedUrl, type OriginOptions } from "./origin";
-import { getErrorMessage } from "./errors";
+import { getErrorMessage, isErrorValue } from "./errors";
 
 export class ManualApiError extends Error {
   readonly status: number;
@@ -21,8 +26,15 @@ export class ManualApiError extends Error {
   readonly isNetworkError: boolean;
   readonly isAuthRevoked: boolean;
   readonly isRetryable: boolean;
+  readonly missingPages?: number[];
 
-  constructor(params: { status: number; code: string; message: string; isNetworkError?: boolean }) {
+  constructor(params: {
+    status: number;
+    code: string;
+    message: string;
+    isNetworkError?: boolean;
+    missingPages?: number[];
+  }) {
     super(params.message);
     this.name = "ManualApiError";
     this.status = params.status;
@@ -30,8 +42,21 @@ export class ManualApiError extends Error {
     this.isNetworkError = Boolean(params.isNetworkError);
     this.isAuthRevoked = params.status === 401;
     this.isRetryable =
-      this.isNetworkError || params.status === 429 || params.status >= 500 || params.status === 408;
+      this.isNetworkError ||
+      params.status === 429 ||
+      params.status >= 500 ||
+      params.status === 408 ||
+      (params.status >= 200 && params.status < 300);
+    this.missingPages = params.missingPages;
   }
+}
+
+export function isManualApiError(value: Error | null | undefined): value is ManualApiError {
+  if (!value) {
+    return false;
+  }
+
+  return ManualApiError.prototype.isPrototypeOf(value);
 }
 
 export type FetchRequestInit = RequestInit & { redirect?: "follow" | "error" | "manual" };
@@ -43,6 +68,8 @@ export type MultipartFileBuilder = (
   fileName: string,
 ) => Promise<unknown> | unknown;
 
+export const REVIEW_FILE_TIMEOUT_MS = 120_000;
+
 export interface ApiClientOptions extends OriginOptions {
   /** Native redirect-blocked HTTPS bridge (required in production Android builds). */
   nativeHttp?: NativeHttpBridge;
@@ -50,6 +77,7 @@ export interface ApiClientOptions extends OriginOptions {
   fetchImpl?: FetchLike;
   buildMultipartFile?: MultipartFileBuilder;
   timeoutMs?: number;
+  reviewFileTimeoutMs?: number;
 }
 
 function defaultRnFilePart(filePath: string, fileName: string): unknown {
@@ -69,17 +97,28 @@ function redactToken(text: string, token?: string): string {
 interface HttpErrorBody {
   code: string;
   message: string;
+  missingPages?: number[];
 }
 
 function parseErrorBodyText(status: number, bodyText: string): HttpErrorBody {
   if (bodyText) {
     try {
-      const json = JSON.parse(bodyText) as { error?: { code?: string; message?: string } };
+      // SAFETY: JSON.parse output is validated field-by-field before returning.
+      const json = JSON.parse(bodyText) as {
+        error?: { code?: string; message?: string; details?: { missing?: number[] } };
+      };
 
       if (json?.error?.code) {
+        const rawMissing = json.error.details?.missing;
+
+        const missingPages = Array.isArray(rawMissing)
+          ? rawMissing.filter((n) => Number.isInteger(n) && n >= 0)
+          : undefined;
+
         return {
           code: String(json.error.code),
           message: String(json.error.message || json.error.code),
+          missingPages,
         };
       }
     } catch {
@@ -129,11 +168,28 @@ function mapNativeHttpError(err: unknown, token?: string): ManualApiError {
     code === "HTTP_SECURITY_ERROR" ||
     code === "PAYLOAD_TOO_LARGE" ||
     code === "INVALID_PNG" ||
+    code === "INVALID_PDF" ||
+    code === "PDF_LENGTH_MISMATCH" ||
+    code === "PDF_HASH_MISMATCH" ||
+    code === "FILE_ALREADY_EXISTS" ||
     code === "FILE_NOT_FOUND"
   ) {
     return new ManualApiError({
-      status: code === "PAYLOAD_TOO_LARGE" ? 413 : 400,
+      status: code === "PAYLOAD_TOO_LARGE" ? 413 : code === "FILE_ALREADY_EXISTS" ? 409 : 400,
       code: code.toLowerCase(),
+      message: safeMsg,
+      isNetworkError: false,
+    });
+  }
+
+  const httpMatch = /^HTTP_(\d{3})$/.exec(code);
+
+  if (httpMatch) {
+    const httpStatus = Number(httpMatch[1]);
+
+    return new ManualApiError({
+      status: httpStatus,
+      code: `http_${httpStatus}`,
       message: safeMsg,
       isNetworkError: false,
     });
@@ -165,6 +221,7 @@ function parseNativeHttpJson<T>(
       status: res.status,
       code: err.code,
       message: redactToken(err.message, token),
+      missingPages: err.missingPages,
     });
   }
 
@@ -177,8 +234,25 @@ function parseNativeHttpJson<T>(
       status: res.status,
       code: "invalid_json",
       message: "Invalid JSON response from server",
+      isNetworkError: true,
     });
   }
+}
+
+function requireReviewFromBody(
+  status: number,
+  data: { review?: Review } | null | undefined,
+): Review {
+  if (!data?.review?.id) {
+    throw new ManualApiError({
+      status,
+      code: "invalid_json",
+      message: "Incomplete review response from server",
+      isNetworkError: true,
+    });
+  }
+
+  return data.review;
 }
 
 export class ManualApiClient {
@@ -186,6 +260,7 @@ export class ManualApiClient {
   private readonly fetchImpl: FetchLike | null;
   private readonly buildMultipartFile: MultipartFileBuilder;
   private readonly timeoutMs: number;
+  private readonly reviewFileTimeoutMs: number;
   private readonly originOpts: OriginOptions;
 
   constructor(opts: ApiClientOptions = {}) {
@@ -207,6 +282,8 @@ export class ManualApiClient {
 
     this.buildMultipartFile = opts.buildMultipartFile ?? defaultRnFilePart;
     this.timeoutMs = opts.timeoutMs ?? 20_000;
+    this.reviewFileTimeoutMs =
+      opts.reviewFileTimeoutMs ?? Math.max(this.timeoutMs, REVIEW_FILE_TIMEOUT_MS);
   }
 
   get usesNativeHttp(): boolean {
@@ -217,8 +294,10 @@ export class ManualApiClient {
     expectedOrigin: string,
     url: string,
     method: "GET" | "POST",
-    opts: { body?: string; token?: string } = {},
+    opts: { body?: string; token?: string; timeoutMs?: number } = {},
   ): Promise<{ status: number; data: T }> {
+    const reqTimeoutMs = opts.timeoutMs ?? this.timeoutMs;
+
     if (this.nativeHttp) {
       try {
         const res = await this.nativeHttp.requestJson(
@@ -227,7 +306,7 @@ export class ManualApiClient {
           expectedOrigin,
           opts.token ?? null,
           opts.body ?? null,
-          this.timeoutMs,
+          reqTimeoutMs,
         );
 
         return parseNativeHttpJson<T>(res, opts.token);
@@ -254,6 +333,7 @@ export class ManualApiClient {
         ...(opts.body !== undefined ? { body: opts.body } : {}),
       },
       opts.token,
+      reqTimeoutMs,
     );
   }
 
@@ -261,6 +341,7 @@ export class ManualApiClient {
     url: string,
     init: RequestInit,
     token?: string,
+    timeoutMs?: number,
   ): Promise<{ status: number; data: T }> {
     if (!this.fetchImpl) {
       throw new ManualApiError({
@@ -270,8 +351,9 @@ export class ManualApiClient {
       });
     }
 
+    const effectiveTimeoutMs = timeoutMs ?? this.timeoutMs;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
 
     try {
       const reqInit: FetchRequestInit = {
@@ -296,6 +378,7 @@ export class ManualApiClient {
           status: res.status,
           code: err.code,
           message: redactToken(err.message, token),
+          missingPages: err.missingPages,
         });
       }
 
@@ -539,5 +622,211 @@ export class ManualApiClient {
     const url = resolvePinnedUrl(auth.origin, relativePngPath, this.originOpts);
 
     return storage.downloadPngToPrivate(url, auth.token, auth.origin, privateRoot, destRelPath);
+  }
+
+  async getReviewFile(
+    auth: AuthState,
+    documentId: string,
+    revision: number | "latest",
+    opts: { refresh?: boolean } = {},
+  ): Promise<ReviewFile> {
+    const revToken = revision === "latest" ? "latest" : String(revision);
+    const query = opts.refresh ? "?refresh=1" : "";
+
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/documents/${encodeURIComponent(documentId)}/revisions/${revToken}/review${query}`,
+      this.originOpts,
+    );
+
+    const { data } = await this.requestJson<{ reviewFile: ReviewFile }>(auth.origin, url, "GET", {
+      token: auth.token,
+      timeoutMs: this.reviewFileTimeoutMs,
+    });
+
+    return data.reviewFile;
+  }
+
+  async lookupReviewFileByHash(auth: AuthState, sha256: string): Promise<ReviewFile | null> {
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/review-files/${encodeURIComponent(sha256)}`,
+      this.originOpts,
+    );
+
+    try {
+      const { data } = await this.requestJson<{ reviewFile: ReviewFile }>(auth.origin, url, "GET", {
+        token: auth.token,
+      });
+
+      return data.reviewFile;
+    } catch (err) {
+      if (isErrorValue(err) && isManualApiError(err) && err.status === 404) {
+        return null;
+      }
+
+      throw err;
+    }
+  }
+
+  async downloadReviewPdf(
+    auth: AuthState,
+    params: {
+      relativePdfPath: string;
+      expectedSha256: string;
+      expectedByteLength: number;
+      storage: NativeStorageBridge;
+      externalRoot: string;
+      relPath: string;
+    },
+  ): Promise<DownloadedPdfResult> {
+    const url = resolvePinnedUrl(auth.origin, params.relativePdfPath, this.originOpts);
+
+    try {
+      return await params.storage.downloadPdfToPublic({
+        url,
+        bearerToken: auth.token,
+        expectedOrigin: auth.origin,
+        expectedSha256: params.expectedSha256,
+        expectedByteLength: params.expectedByteLength,
+        externalRoot: params.externalRoot,
+        relPath: params.relPath,
+        timeoutMs: Math.max(this.timeoutMs, 60_000),
+      });
+    } catch (err) {
+      throw mapNativeHttpError(err, auth.token);
+    }
+  }
+
+  async createReview(
+    auth: AuthState,
+    request: CreateReviewRequest,
+  ): Promise<{ review: Review; status: number; replayed: boolean }> {
+    const url = resolvePinnedUrl(auth.origin, "/v1/device/reviews", this.originOpts);
+
+    const { status, data } = await this.requestJson<{ review?: Review }>(auth.origin, url, "POST", {
+      token: auth.token,
+      body: JSON.stringify(request),
+    });
+
+    return { review: requireReviewFromBody(status, data), status, replayed: status === 200 };
+  }
+
+  async uploadReviewPage(
+    auth: AuthState,
+    reviewId: string,
+    page: number,
+    payload: {
+      meta: ReviewPageUploadMeta;
+      imagePath: string;
+      inkPath?: string;
+      inkJson?: string;
+    },
+  ): Promise<{ review: Review; status: number; replayed: boolean }> {
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/reviews/${encodeURIComponent(reviewId)}/pages/${page}`,
+      this.originOpts,
+    );
+
+    if (this.nativeHttp) {
+      try {
+        const res = await this.nativeHttp.uploadPromptMultipart(
+          url,
+          auth.origin,
+          auth.token,
+          JSON.stringify(payload.meta),
+          payload.imagePath,
+          "page.png",
+          null,
+          payload.inkPath ?? null,
+          Math.max(this.timeoutMs, 30_000),
+        );
+
+        const parsed = parseNativeHttpJson<{ review?: Review }>(res, auth.token);
+
+        return {
+          review: requireReviewFromBody(parsed.status, parsed.data),
+          status: parsed.status,
+          replayed: parsed.status === 200,
+        };
+      } catch (err) {
+        throw mapNativeHttpError(err, auth.token);
+      }
+    }
+
+    const form = new FormData();
+    form.append("meta", JSON.stringify(payload.meta));
+    const imagePart = await this.buildMultipartFile(payload.imagePath, "page.png");
+    // SAFETY: React Native / Node FormData accepts File or RN multipart descriptor from buildMultipartFile.
+    form.append("image", imagePart as never);
+
+    if (payload.inkJson) {
+      form.append("ink", payload.inkJson);
+    }
+
+    const { status, data } = await this.fetchJson<{ review?: Review }>(
+      url,
+      {
+        method: "POST",
+        headers: this.authHeaders(auth, { Accept: "application/json" }),
+        body: form,
+      },
+      auth.token,
+    );
+
+    return { review: requireReviewFromBody(status, data), status, replayed: status === 200 };
+  }
+
+  async submitReview(
+    auth: AuthState,
+    reviewId: string,
+  ): Promise<{ review: Review; replayed: boolean; status: number }> {
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/reviews/${encodeURIComponent(reviewId)}/submit`,
+      this.originOpts,
+    );
+
+    const { status, data } = await this.requestJson<{ review?: Review; replayed?: boolean }>(
+      auth.origin,
+      url,
+      "POST",
+      { token: auth.token },
+    );
+
+    return {
+      review: requireReviewFromBody(status, data),
+      replayed: Boolean(data?.replayed),
+      status,
+    };
+  }
+
+  async getReview(auth: AuthState, reviewId: string): Promise<Review> {
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/reviews/${encodeURIComponent(reviewId)}`,
+      this.originOpts,
+    );
+
+    const { status, data } = await this.requestJson<{ review?: Review }>(auth.origin, url, "GET", {
+      token: auth.token,
+    });
+
+    return requireReviewFromBody(status, data);
+  }
+
+  async listReviews(auth: AuthState, documentId: string): Promise<Review[]> {
+    const url = resolvePinnedUrl(
+      auth.origin,
+      `/v1/device/reviews?documentId=${encodeURIComponent(documentId)}`,
+      this.originOpts,
+    );
+
+    const { data } = await this.requestJson<{ reviews: Review[] }>(auth.origin, url, "GET", {
+      token: auth.token,
+    });
+
+    return Array.isArray(data.reviews) ? data.reviews : [];
   }
 }

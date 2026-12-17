@@ -402,7 +402,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Effect.runPromise,
     ));
 
-  it("migrates a v5 database to v7 while keeping existing mnl_agt_ tokens working", () => {
+  it("migrates a v5 database to v8 while keeping existing mnl_agt_ tokens working", () => {
     const { legacyToken, raw } = createV5Database();
 
     const platform = Layer.mergeAll(
@@ -424,6 +424,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
         load: () => Effect.succeedNone,
         storedSize: () => Option.none(),
         fitting: (items) => items.length,
+        scheduleSweep: Effect.void,
       }),
       Layer.succeed(Rasterizer, {
         sectionPng: () => Effect.die("unused"),
@@ -439,7 +440,7 @@ describe("Stateless OAuth client metadata and config validation", () => {
         "SELECT max(version) AS version FROM schema_version",
       );
 
-      assert.equal(Number(version?.version), 7);
+      assert.equal(Number(version?.version), 8);
 
       const rpcBody = yield* jsonText({
         jsonrpc: "2.0",

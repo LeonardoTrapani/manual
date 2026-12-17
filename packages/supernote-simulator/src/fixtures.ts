@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Effect, FileSystem, Path, Schema } from "effect";
 import * as Arr from "effect/Array";
 
-import type { HandwritingSheet, Rect } from "./types.ts";
+import type { HandwritingSheet, PageSize, Rect, StrokeInput, StrokePoint } from "./types.ts";
 
 interface RectPrimitive {
   readonly type: "rect";
@@ -424,6 +424,32 @@ export const loadHandwritingFixture = (
 
     return decoded;
   }).pipe(Effect.mapError((cause) => FixtureError.make({ message: String(cause) })));
+
+/**
+ * Scales a sheet from its own `width x height` to fit `targetSize`, top-left aligned and without
+ * changing its proportions.
+ */
+export function scaleHandwritingSheet(
+  sheet: HandwritingSheet,
+  targetSize: PageSize,
+): ReadonlyArray<StrokeInput> {
+  const scaleX = sheet.width > 0 ? targetSize.width / sheet.width : 1;
+  const scaleY = sheet.height > 0 ? targetSize.height / sheet.height : scaleX;
+  const scale = Math.min(scaleX, scaleY);
+
+  return Arr.map(sheet.strokes, (stroke): StrokeInput => ({
+    id: stroke.id,
+    points: Arr.map(stroke.points, ([x, y, pressure, tMs]): StrokePoint => ({
+      x: x * scale,
+      y: y * scale,
+      pressure,
+      tMs,
+    })),
+    thickness: (stroke.thickness ?? 7) * scale,
+    penColor: stroke.penColor ?? 0x00,
+    penType: stroke.penType ?? 1,
+  }));
+}
 
 /** Loads the 12-section long plan fixture (v1 or v2) from fixtures/longplan/v<rev>.json. */
 export const loadLongPlanFixture = (

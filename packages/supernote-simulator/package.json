@@ -10,13 +10,16 @@
   },
   "scripts": {
     "simulate": "node scripts/simulate.ts",
+    "simulate:review": "node scripts/simulateReview.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
+    "@resvg/resvg-js": "catalog:",
     "effect": "catalog:",
+    "pdfjs-dist": "catalog:",
     "react": "catalog:",
     "react-test-renderer": "catalog:",
     "typescript": "catalog:"

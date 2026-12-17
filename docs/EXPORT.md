@@ -55,8 +55,13 @@ not the reason.)
   `manifest.json` with SHA-256 and byte length per entry.
 - **Workspace backup** (`manual-workspace-backup` v1): `manifest.json` first (version, counts,
   SHA-256 and byte size per entry), `data/*.ndjson` tables (`sessions`, `page_bindings`,
-  `documents`, `revisions`, `renders`, `prompts`, `blobs`), `ink/<promptId>.json` byte for byte,
-  and `blobs/<blobId>.png` streamed one blob at a time.
+  `documents`, `revisions`, `renders`, `prompts`, `blobs`, `reviews`), `ink/<promptId>.json` byte
+  for byte, and `blobs/<blobId>.png` streamed one blob at a time.
+- **Whole-plan reviews**: submitted reviews are kept in `data/reviews.ndjson`, and each prompt keeps
+  its `review_id` and `review_page`, so the agent still reads the review as one set. Reviews still
+  being uploaded, their staged pages, and the record of review PDFs (`review_files`, made again on
+  demand) are left out. A backup made before reviews existed has neither file nor fields and
+  restores as before. Review PDFs are not exports: they are served to the tablet only.
 - **No secrets, sign-in state or event logs**: backups never export or restore credentials, tokens,
   pairing codes, passkeys, WebAuthn challenges, recovery keys, browser sessions, OAuth codes, OAuth
   grants, OAuth access/refresh tokens, connector state, delivery queues, or the event tables

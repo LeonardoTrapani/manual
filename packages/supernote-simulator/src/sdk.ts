@@ -1,14 +1,38 @@
 /**
- * In-memory Supernote device core + sn-plugin-lib module implementation.
- * Matches sn-plugin-lib@0.2.5 API signatures, parameter validation, ElementDataAccessor
- * (including its real `size() === -1` quirk when empty), permissions, notebooks/docs,
- * `.mark` ink, lasso selection, registered buttons, and lifecycle events.
+ * Supernote device core + sn-plugin-lib module implementation.
+ * Matches sn-plugin-lib@0.2.5 API signatures, parameter validation, element shapes, permissions,
+ * notebooks, lasso selection, buttons by open file type, and lifecycle events.
+ * DOC files keep no state in memory: every read goes to the PDF and its `.mark` sidecar on disk.
  */
 
-import { Effect, FiberSet, FileSystem, Option, Path, Result, Schema } from "effect";
+import { Effect, FiberSet, FileSystem, Option, Order, Path, Result, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
+import {
+  appendElements,
+  applyErasePage,
+  applyEraseStroke,
+  applyEraseStrokePart,
+  buildNonStrokeElement,
+  collectErasedState,
+  loadMarkSidecar,
+  MarkError,
+  markSidecarPathFor,
+  maxNumInPage,
+  normalizeStrokes,
+  pageHasVisibleElements,
+  saveMarkSidecar,
+  StoredElementSchema,
+} from "./marks.ts";
+import {
+  fitPdfPageToScreen,
+  inspectPdfBytes,
+  isPdfBytes,
+  PdfError,
+  renderPdfPageBytes,
+  sha256Hex,
+} from "./pdf.ts";
 import {
   cloneRgba,
   createBlankRgba,
@@ -19,66 +43,40 @@ import {
   mapSupernotePenStyle,
   scaleRgba,
 } from "./png.ts";
-import {
-  isHandwritingSheet,
-  type DeviceType,
-  type PageSize,
-  type PermissionName,
-  type PermissionPolicy,
-  type Rect,
-  type RegisteredButton,
-  type RgbaImage,
-  type StoredElement,
-  type StoredPage,
-  type StrokeInput,
-  type StrokePoint,
-  type WritableStrokes,
+import { NativeElementCache, type SdkElement } from "./sdkElement.ts";
+import type {
+  DeviceType,
+  EraseRepresentation,
+  FileAppType,
+  NonStrokeElementInput,
+  PageSize,
+  PermissionName,
+  PermissionPolicy,
+  Rect,
+  RegisteredButton,
+  RgbaImage,
+  StoredElement,
+  StoredPage,
+  StrokePartRange,
+  StrokePoint,
+  WritableStrokes,
 } from "./types.ts";
+
+/** The file an SDK call or a person's action names is not on the device. */
+class FileMissingError extends Schema.TaggedError<
+  FileMissingError,
+  { readonly brand: unique symbol }
+>()("FileMissingError", {
+  message: Schema.String,
+}) {}
+
+type DocError = FileMissingError | PdfError | MarkError;
 
 interface ApiResponse<T> {
   readonly success: boolean;
   readonly result?: T;
   readonly error?: { readonly code: number; readonly message: string };
 }
-
-interface SdkDataAccessor<T> {
-  size(): Promise<number>;
-  getRange(startIndex: number, count: number): Promise<ReadonlyArray<T>>;
-}
-
-interface SdkElement {
-  readonly uuid: string;
-  readonly type: number;
-  readonly numInPage: number;
-  readonly thickness: number;
-  readonly stroke: {
-    readonly penColor: number;
-    readonly penType: number;
-    readonly points: SdkDataAccessor<{ readonly x: number; readonly y: number }>;
-    readonly flagDraw: SdkDataAccessor<boolean>;
-    readonly eraseLineTrailNums: SdkDataAccessor<number>;
-  };
-  recycle(): void;
-}
-
-const StrokePointSchema = Schema.Struct({
-  x: Schema.Finite,
-  y: Schema.Finite,
-  pressure: Schema.optionalKey(Schema.Finite),
-  tMs: Schema.optionalKey(Schema.Finite),
-});
-
-const StoredElementSchema = Schema.Struct({
-  uuid: Schema.String,
-  type: Schema.Finite,
-  numInPage: Schema.Finite,
-  thickness: Schema.Finite,
-  penColor: Schema.Finite,
-  penType: Schema.Finite,
-  points: Schema.Array(StrokePointSchema),
-  flagDraw: Schema.Array(Schema.Boolean),
-  eraseLineTrailNums: Schema.Array(Schema.Finite),
-});
 
 const PersistedNotePageSchema = Schema.Struct({
   width: Schema.Finite,
@@ -94,9 +92,18 @@ const PersistedNoteFileSchema = Schema.Struct({
 
 const PersistedNoteJson = Schema.fromJsonString(PersistedNoteFileSchema);
 
+const DocPageSchema = Schema.Struct({
+  width: Schema.Finite,
+  height: Schema.Finite,
+  basePngPath: Schema.optionalKey(Schema.String),
+});
+
+/** The stand-in file that `createDocument` writes for tests that need no real PDF. */
 const PersistedDocJson = Schema.fromJsonString(
-  Schema.Struct({ kind: Schema.Literal("DOC"), pageCount: Schema.Finite }),
+  Schema.Struct({ kind: Schema.Literal("DOC"), pages: Schema.Array(DocPageSchema) }),
 );
+
+type DocPage = typeof DocPageSchema.Type;
 
 interface ButtonListener {
   onButtonPress(event: { readonly id: number }): void;
@@ -108,6 +115,11 @@ interface ConfigButtonListener {
 
 interface PluginLifeListener {
   onMsg(msg: { readonly state: number }): void;
+}
+
+interface LoadedDoc {
+  readonly pages: ReadonlyArray<DocPage>;
+  readonly pdfBytes: Option.Option<Uint8Array>;
 }
 
 const ALLOWED_APP_TYPES = new Set(["NOTE", "DOC"]);
@@ -124,16 +136,8 @@ export function screenSizeForDevice(deviceType: DeviceType): PageSize {
   return deviceType === 5 ? { width: 1920, height: 2560 } : { width: 1404, height: 1872 };
 }
 
-function makeAccessor<T>(items: ReadonlyArray<T>): SdkDataAccessor<T> {
-  return {
-    size() {
-      // Matches sn-plugin-lib@0.2.5 ElementDataAccessor.size(): returns -1 when empty.
-      return Promise.resolve(items.length === 0 ? -1 : items.length);
-    },
-    getRange(startIndex, count) {
-      return Promise.resolve(items.slice(startIndex, startIndex + count));
-    },
-  };
+function isNotePath(filePath: string): boolean {
+  return Str.endsWith(".note")(Str.toLowerCase(filePath));
 }
 
 function ok<T>(result: T): ApiResponse<T> {
@@ -144,68 +148,81 @@ function fail<T>(code: number, message: string): ApiResponse<T> {
   return { success: false, error: { code, message } };
 }
 
-function normalizeStrokes(
-  input: WritableStrokes,
-  targetPage: PageSize,
-  nextNumStart: number,
-  uuidPrefix: string,
-): ReadonlyArray<StoredElement> {
-  if (isHandwritingSheet(input)) {
-    // Top-left aligned uniform width scaling: 1404x1426 ink fits 1:1 on top of a 1404x1872 template page.
-    const scale = input.width > 0 ? targetPage.width / input.width : 1;
+/** `APIError` code of sn-plugin-lib@0.2.5 for a parameter that `verifyParams` rejects. */
+const PARAM_ERROR = 107;
 
-    return Arr.map(input.strokes, (stroke, idx): StoredElement => {
-      const points = Arr.map(stroke.points, ([x, y, pressure, tMs]): StrokePoint => ({
-        x: x * scale,
-        y: y * scale,
-        pressure,
-        tMs,
-      }));
+function pathProblem(param: string, value: string): Option.Option<string> {
+  return Str.trim(value).length === 0
+    ? Option.some(`${param} cannot be an empty string`)
+    : Option.none();
+}
 
-      return {
-        uuid: stroke.id.length > 0 ? `${uuidPrefix}_${stroke.id}` : `${uuidPrefix}_${idx}`,
-        type: 0,
-        numInPage: nextNumStart + idx,
-        thickness: (stroke.thickness ?? 7) * scale,
-        penColor: stroke.penColor ?? 0x00,
-        penType: stroke.penType ?? 1,
-        points,
-        flagDraw: Arr.map(points, () => true),
-        eraseLineTrailNums: [],
-      };
-    });
-  }
+function integerProblem(
+  param: string,
+  value: number,
+  min: number,
+  max = Number.POSITIVE_INFINITY,
+): Option.Option<string> {
+  if (!Number.isFinite(value)) return Option.some(`${param} must be a valid number`);
 
-  return Arr.map(input, (stroke: StrokeInput, idx): StoredElement => ({
-    uuid: stroke.id ?? `${uuidPrefix}_${idx}`,
-    type: 0,
-    numInPage: nextNumStart + idx,
-    thickness: stroke.thickness ?? 7,
-    penColor: stroke.penColor ?? 0x00,
-    penType: stroke.penType ?? 1,
-    points: stroke.points,
-    flagDraw: stroke.flagDraw ?? Arr.map(stroke.points, () => true),
-    eraseLineTrailNums: stroke.eraseLineTrailNums ?? [],
-  }));
+  if (!Number.isInteger(value)) return Option.some(`${param} must be an integer`);
+
+  if (value < min) return Option.some(`${param} must be >= ${min}`);
+
+  return value > max ? Option.some(`${param} must be <= ${max}`) : Option.none();
+}
+
+/** Answers like the library: the first rejected parameter, else the result or the host's error. */
+function respond<A, R>(
+  problems: ReadonlyArray<Option.Option<string>>,
+  run: Effect.Effect<A, DocError, R>,
+): Effect.Effect<ApiResponse<A>, never, R> {
+  const problem = Option.firstSomeOf(problems);
+
+  if (Option.isSome(problem)) return Effect.succeed(fail(PARAM_ERROR, problem.value));
+
+  return run.pipe(
+    Effect.map((result): ApiResponse<A> => ok(result)),
+    Effect.catchTag("FileMissingError", (error) => Effect.succeed(fail<A>(404, error.message))),
+    Effect.catch((error) => Effect.succeed(fail<A>(500, error.message))),
+  );
+}
+
+function readBytesStream(
+  filePath: string,
+): Effect.Effect<Uint8Array, PdfError, FileSystem.FileSystem> {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+
+    return yield* fs.stream(filePath).pipe(
+      Stream.runFold(
+        (): Array<Uint8Array> => [],
+        (acc, chunk) => {
+          acc.push(chunk);
+
+          return acc;
+        },
+      ),
+      Effect.mapBoth({
+        onSuccess: (chunks): Uint8Array => Buffer.concat(chunks),
+        onFailure: (cause) =>
+          PdfError.make({ message: `Failed to read "${filePath}": ${String(cause)}` }),
+      }),
+    );
+  });
+}
+
+interface PageLayers {
+  readonly blank: RgbaImage;
+  readonly marked: RgbaImage;
 }
 
 function renderElementsOnImage(base: RgbaImage, elements: ReadonlyArray<StoredElement>): RgbaImage {
   const out = cloneRgba(base);
-  const erased = new Set<number>();
-  const eraserUuids = new Set<string>();
+  const { erasedNums, eraserUuids } = collectErasedState(elements);
 
   for (const el of elements) {
-    if (el.eraseLineTrailNums.length > 0) {
-      eraserUuids.add(el.uuid);
-
-      for (const num of el.eraseLineTrailNums) {
-        erased.add(num);
-      }
-    }
-  }
-
-  for (const el of elements) {
-    if (eraserUuids.has(el.uuid) || erased.has(el.numInPage)) continue;
+    if (el.type !== 0 || eraserUuids.has(el.uuid) || erasedNums.has(el.numInPage)) continue;
 
     const style = mapSupernotePenStyle(el.penColor, el.penType, el.thickness);
     let segment: Array<StrokePoint> = [];
@@ -238,35 +255,20 @@ function makeStoredPage(params: {
   readonly width: number;
   readonly height: number;
   readonly templatePath?: string;
-  readonly basePngPath?: string;
   readonly savedElements?: ReadonlyArray<StoredElement>;
 }): StoredPage {
-  if (params.templatePath !== undefined) {
-    return {
+  const saved = params.savedElements ?? [];
+
+  return Object.assign(
+    {},
+    {
       width: params.width,
       height: params.height,
-      templatePath: params.templatePath,
-      savedElements: params.savedElements ?? [],
-      unsavedElements: [],
-    };
-  }
-
-  if (params.basePngPath !== undefined) {
-    return {
-      width: params.width,
-      height: params.height,
-      basePngPath: params.basePngPath,
-      savedElements: params.savedElements ?? [],
-      unsavedElements: [],
-    };
-  }
-
-  return {
-    width: params.width,
-    height: params.height,
-    savedElements: params.savedElements ?? [],
-    unsavedElements: [],
-  };
+      savedElements: saved,
+      canvasElements: saved,
+    } satisfies StoredPage,
+    params.templatePath === undefined ? undefined : { templatePath: params.templatePath },
+  );
 }
 
 export interface CurrentFileRef {
@@ -283,16 +285,20 @@ export class SupernoteDeviceCore {
   readonly requestedPermissions: Array<string> = [];
 
   private readonly notebooks = new Map<string, Array<StoredPage>>();
-  private readonly docs = new Map<string, Array<StoredPage>>();
+  /** Page sizes by the SHA-256 of the PDF, so replaced bytes are always inspected again. */
+  private readonly pdfPagesBySha = new Map<string, ReadonlyArray<DocPage>>();
+  private readonly elementCache = new NativeElementCache();
+  private readonly lastViewedPages = new Map<string, number>();
+
   private readonly permissionPolicies = new Map<string, PermissionPolicy>(DEFAULT_PERMISSIONS);
   private readonly sessionGrantedOnce = new Set<string>();
   private readonly customPermissionHandlers = new Map<string, (desc?: string) => number>();
 
+  private markPagesListsErasedPages: boolean;
   private currentFilePath = "";
   private currentPage = 0;
   private activeLasso: Option.Option<Rect> = Option.none();
   private pluginViewVisible = false;
-  private strokeSeq = 0;
 
   private readonly registeredButtons = new Map<number, RegisteredButton>();
   private configButtonRegistered = false;
@@ -310,10 +316,20 @@ export class SupernoteDeviceCore {
     readonly pluginDir: string;
     readonly externalStorageDir: string;
     readonly deviceType?: DeviceType;
+    readonly markPagesListsErasedPages?: boolean;
   }) {
     this.pluginDir = params.pluginDir;
     this.externalStorageDir = params.externalStorageDir;
     this.deviceType = params.deviceType ?? 4;
+    this.markPagesListsErasedPages = params.markPagesListsErasedPages ?? false;
+  }
+
+  setMarkPagesListsErasedPages(enabled: boolean): void {
+    this.markPagesListsErasedPages = enabled;
+  }
+
+  getMarkPagesListsErasedPages(): boolean {
+    return this.markPagesListsErasedPages;
   }
 
   onStateChange(listener: () => void): () => void {
@@ -341,6 +357,28 @@ export class SupernoteDeviceCore {
     this.lastLifeEvent = Option.none();
     this.pluginViewVisible = false;
     this.sessionGrantedOnce.clear();
+    this.elementCache.clear();
+  }
+
+  /** Forgets the canvas of a note whose file was written from outside. */
+  onFileWritten(filePath: string): void {
+    this.notebooks.delete(filePath);
+  }
+
+  onFileMoved(fromPath: string, toPath: string): void {
+    const note = this.notebooks.get(fromPath);
+
+    if (note !== undefined) {
+      this.notebooks.delete(fromPath);
+      this.notebooks.set(toPath, note);
+    }
+
+    const lastPage = this.lastViewedPages.get(fromPath);
+
+    if (lastPage !== undefined) {
+      this.lastViewedPages.delete(fromPath);
+      this.lastViewedPages.set(toPath, lastPage);
+    }
   }
 
   setPermission(permission: PermissionName, policy: PermissionPolicy): void {
@@ -408,6 +446,28 @@ export class SupernoteDeviceCore {
 
   getRegisteredButtons(): ReadonlyArray<RegisteredButton> {
     return [...this.registeredButtons.values()];
+  }
+
+  currentFileType(): Option.Option<FileAppType> {
+    if (this.currentFilePath.length === 0) return Option.none();
+
+    return Option.some(isNotePath(this.currentFilePath) ? "NOTE" : "DOC");
+  }
+
+  getVisibleButtons(buttonType?: 1 | 2 | 3): ReadonlyArray<RegisteredButton> {
+    const fileTypeOpt = this.currentFileType();
+
+    if (Option.isNone(fileTypeOpt)) return [];
+
+    const fileType = fileTypeOpt.value;
+
+    return Arr.filter(
+      [...this.registeredButtons.values()],
+      (b) =>
+        b.enabled &&
+        b.appTypes.includes(fileType) &&
+        (buttonType === undefined || b.type === buttonType),
+    );
   }
 
   isConfigButtonRegistered(): boolean {
@@ -495,6 +555,105 @@ export class SupernoteDeviceCore {
     }).pipe(Effect.withSpan("SupernoteCore.loadNotePages"));
   }
 
+  /** Reads a DOC from disk: a real PDF, or the stand-in file that `createDocument` writes. */
+  loadDoc(
+    filePath: string,
+  ): Effect.Effect<LoadedDoc, FileMissingError | PdfError, FileSystem.FileSystem> {
+    const { deviceType, pdfPagesBySha } = this;
+
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false));
+
+      if (!exists) {
+        return yield* FileMissingError.make({ message: `File not found: ${filePath}` });
+      }
+
+      const bytes = yield* readBytesStream(filePath);
+
+      if (!isPdfBytes(bytes)) {
+        const stored = yield* Schema.decodeEffect(PersistedDocJson)(
+          new TextDecoder().decode(bytes),
+        ).pipe(
+          Effect.mapError((cause) =>
+            PdfError.make({
+              message: `"${filePath}" is not a PDF (no %PDF- header): ${String(cause)}`,
+            }),
+          ),
+        );
+
+        return { pages: stored.pages, pdfBytes: Option.none() } satisfies LoadedDoc;
+      }
+
+      const sha256 = yield* sha256Hex(bytes);
+      const known = pdfPagesBySha.get(sha256);
+
+      if (known !== undefined) {
+        return { pages: known, pdfBytes: Option.some(bytes) } satisfies LoadedDoc;
+      }
+
+      const info = yield* inspectPdfBytes(bytes);
+      const screen = screenSizeForDevice(deviceType);
+
+      const pages: ReadonlyArray<DocPage> = Arr.map(info.pages, (p) =>
+        fitPdfPageToScreen(p.widthPt, p.heightPt, screen),
+      );
+
+      pdfPagesBySha.set(sha256, pages);
+
+      return { pages, pdfBytes: Option.some(bytes) } satisfies LoadedDoc;
+    }).pipe(Effect.withSpan("SupernoteCore.loadDoc"));
+  }
+
+  private loadDocPage(filePath: string, pageIndex: number) {
+    return Effect.flatMap(this.loadDoc(filePath), (doc) => {
+      const page = doc.pages[pageIndex];
+
+      return page === undefined
+        ? Effect.fail(
+            PdfError.make({
+              message: `Page ${pageIndex} out of range ("${filePath}" has ${doc.pages.length} pages)`,
+            }),
+          )
+        : Effect.succeed({ page, pdfBytes: doc.pdfBytes });
+    });
+  }
+
+  /** The saved elements of a page, as the SDK's file APIs see them. */
+  private loadSavedElements(
+    filePath: string,
+    pageIndex: number,
+  ): Effect.Effect<ReadonlyArray<StoredElement>, DocError, FileSystem.FileSystem> {
+    const core = this;
+
+    return Effect.gen(function* () {
+      if (isNotePath(filePath)) {
+        const pagesOpt = yield* core.loadNotePages(filePath);
+
+        return Option.isSome(pagesOpt) ? (pagesOpt.value[pageIndex]?.savedElements ?? []) : [];
+      }
+
+      yield* core.loadDocPage(filePath, pageIndex);
+      const marks = yield* loadMarkSidecar(filePath);
+
+      return marks.get(pageIndex)?.elements ?? [];
+    });
+  }
+
+  private loadPageCount(
+    filePath: string,
+  ): Effect.Effect<number, FileMissingError | PdfError, FileSystem.FileSystem> {
+    if (!isNotePath(filePath)) {
+      return Effect.map(this.loadDoc(filePath), (doc) => doc.pages.length);
+    }
+
+    return Effect.flatMap(this.loadNotePages(filePath), (pagesOpt) =>
+      Option.isSome(pagesOpt)
+        ? Effect.succeed(pagesOpt.value.length)
+        : Effect.fail(FileMissingError.make({ message: `File not found: ${filePath}` })),
+    );
+  }
+
   createNotebook(
     filePath: string,
     pages: ReadonlyArray<{ readonly templatePath?: string; readonly size?: PageSize }>,
@@ -528,93 +687,176 @@ export class SupernoteDeviceCore {
     filePath: string,
     pages: ReadonlyArray<{ readonly basePngPath?: string; readonly size?: PageSize }>,
   ) {
-    const { deviceType, docs } = this;
+    const { deviceType } = this;
 
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const fallback = screenSizeForDevice(deviceType);
 
-      const list: Array<StoredPage> = Arr.map(pages, (p) =>
-        makeStoredPage(
-          p.basePngPath === undefined
-            ? { width: p.size?.width ?? fallback.width, height: p.size?.height ?? fallback.height }
-            : {
-                width: p.size?.width ?? fallback.width,
-                height: p.size?.height ?? fallback.height,
-                basePngPath: p.basePngPath,
-              },
-        ),
-      );
-
-      docs.set(filePath, list);
       yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
 
       const text = yield* Schema.encodeEffect(PersistedDocJson)({
         kind: "DOC",
-        pageCount: list.length,
+        pages: Arr.map(pages, ({ size = fallback, basePngPath }): DocPage =>
+          basePngPath === undefined
+            ? { width: size.width, height: size.height }
+            : { width: size.width, height: size.height, basePngPath },
+        ),
       });
 
       yield* fs.writeFileString(filePath, text);
+      // A new document has no ink, even where an older file of that name had some.
+      yield* fs.remove(markSidecarPathFor(filePath), { force: true });
     }).pipe(Effect.withSpan("SupernoteCore.createDocument"));
   }
 
   openFile(filePath: string, page = 0): void {
     this.currentFilePath = filePath;
-    this.currentPage = Math.max(0, page);
+    const resolvedPage = page < 0 ? (this.lastViewedPages.get(filePath) ?? 0) : page;
+    this.currentPage = Math.max(0, resolvedPage);
+    this.lastViewedPages.set(filePath, this.currentPage);
     this.activeLasso = Option.none();
   }
 
-  writeOn(filePath: string, pageIndex: number, input: WritableStrokes) {
-    const { deviceType, notebooks, docs } = this;
-    const loadNote = (fp: string) => this.loadNotePages(fp);
-
-    const nextStrokeSeq = () => {
-      this.strokeSeq += 1;
-
-      return this.strokeSeq;
-    };
+  goToPage(page: number): Effect.Effect<number, DocError, FileSystem.FileSystem> {
+    const core = this;
 
     return Effect.gen(function* () {
-      const isNote = Str.endsWith(".note")(Str.toLowerCase(filePath));
-
-      const existingOpt = isNote
-        ? yield* loadNote(filePath)
-        : Option.fromUndefinedOr(docs.get(filePath));
-
-      const fallback = screenSizeForDevice(deviceType);
-
-      const targetPages: Array<StoredPage> = Option.isSome(existingOpt)
-        ? existingOpt.value
-        : [makeStoredPage({ width: fallback.width, height: fallback.height })];
-
-      if (Option.isNone(existingOpt)) {
-        if (isNote) notebooks.set(filePath, targetPages);
-        else docs.set(filePath, targetPages);
+      if (core.currentFilePath.length === 0) {
+        return yield* MarkError.make({ message: "No file is open on the device" });
       }
 
-      while (targetPages.length <= pageIndex) {
-        targetPages.push(makeStoredPage({ width: fallback.width, height: fallback.height }));
+      const total = yield* core.loadPageCount(core.currentFilePath);
+
+      if (!Number.isInteger(page) || page < 0 || page >= total) {
+        return yield* MarkError.make({
+          message: `Page ${page} out of range (total pages: ${total})`,
+        });
       }
 
-      const page = targetPages[pageIndex];
+      core.currentPage = page;
+      core.lastViewedPages.set(core.currentFilePath, page);
+      core.activeLasso = Option.none();
+      core.notifyStateChange();
 
-      if (page === undefined) return;
+      return page;
+    }).pipe(Effect.withSpan("SupernoteCore.goToPage"));
+  }
 
-      const seq = nextStrokeSeq();
-      const existingCount = page.savedElements.length + page.unsavedElements.length;
+  /** Writing on a notebook that does not exist yet starts it, and adds pages up to `pageIndex`. */
+  private growNotebook(filePath: string, pageIndex: number) {
+    const { deviceType, notebooks } = this;
 
-      const added = normalizeStrokes(
-        input,
-        { width: page.width, height: page.height },
-        existingCount + 1,
-        `st_${seq}`,
-      );
+    return Effect.map(this.loadNotePages(filePath), (pagesOpt) => {
+      const pages = Option.getOrElse(pagesOpt, (): Array<StoredPage> => []);
 
-      targetPages[pageIndex] = isNote
-        ? { ...page, unsavedElements: [...page.unsavedElements, ...added] }
-        : { ...page, savedElements: [...page.savedElements, ...added] };
-    }).pipe(Effect.withSpan("SupernoteCore.writeOn"));
+      while (pages.length <= pageIndex) {
+        pages.push(makeStoredPage(screenSizeForDevice(deviceType)));
+      }
+
+      notebooks.set(filePath, pages);
+    });
+  }
+
+  /**
+   * Applies a person's change to the elements of one page. On a DOC it goes straight to the
+   * sidecar and never to the PDF; on a NOTE it stays on the canvas until `saveCurrentNote`.
+   */
+  private updatePage(
+    filePath: string,
+    pageIndex: number,
+    change: (
+      elements: ReadonlyArray<StoredElement>,
+      pageSize: PageSize,
+    ) => Effect.Effect<ReadonlyArray<StoredElement>, MarkError>,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    const core = this;
+
+    return Effect.gen(function* () {
+      if (isNotePath(filePath)) {
+        const pagesOpt = yield* core.loadNotePages(filePath);
+        const pages = Option.getOrElse(pagesOpt, (): Array<StoredPage> => []);
+        const page = pages[pageIndex];
+
+        if (page === undefined) {
+          return yield* MarkError.make({
+            message: `Note page ${pageIndex} not found in "${filePath}"`,
+          });
+        }
+
+        pages[pageIndex] = { ...page, canvasElements: yield* change(page.canvasElements, page) };
+
+        return;
+      }
+
+      const { page } = yield* core.loadDocPage(filePath, pageIndex);
+      const marks = yield* loadMarkSidecar(filePath);
+      const before = marks.get(pageIndex);
+      const elements = yield* change(before?.elements ?? [], page);
+
+      // Erasing a page that never had a mark leaves it unmarked.
+      if (before === undefined && elements.length === 0) return;
+
+      marks.set(pageIndex, { elements, hadMarks: true });
+      yield* saveMarkSidecar(filePath, marks);
+    });
+  }
+
+  writeOn(
+    filePath: string,
+    pageIndex: number,
+    input: WritableStrokes,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    const grow = isNotePath(filePath) ? this.growNotebook(filePath, pageIndex) : Effect.void;
+
+    return Effect.andThen(grow, () =>
+      this.updatePage(filePath, pageIndex, (elements, pageSize) =>
+        appendElements(elements, normalizeStrokes(input, pageSize, maxNumInPage(elements) + 1)),
+      ),
+    ).pipe(Effect.withSpan("SupernoteCore.writeOn"));
+  }
+
+  addNonStrokeElement(
+    filePath: string,
+    pageIndex: number,
+    input: NonStrokeElementInput,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    return this.updatePage(filePath, pageIndex, (elements) =>
+      appendElements(elements, [buildNonStrokeElement(input, maxNumInPage(elements) + 1)]),
+    ).pipe(Effect.withSpan("SupernoteCore.addNonStrokeElement"));
+  }
+
+  eraseStroke(
+    filePath: string,
+    pageIndex: number,
+    strokeSelector: number | string,
+    mode: EraseRepresentation,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    return this.updatePage(filePath, pageIndex, (elements) =>
+      applyEraseStroke(elements, strokeSelector, mode),
+    ).pipe(Effect.withSpan("SupernoteCore.eraseStroke"));
+  }
+
+  eraseStrokePart(
+    filePath: string,
+    pageIndex: number,
+    strokeSelector: number | string,
+    range: StrokePartRange,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    return this.updatePage(filePath, pageIndex, (elements) =>
+      applyEraseStrokePart(elements, strokeSelector, range),
+    ).pipe(Effect.withSpan("SupernoteCore.eraseStrokePart"));
+  }
+
+  erasePage(
+    filePath: string,
+    pageIndex: number,
+    mode: EraseRepresentation,
+  ): Effect.Effect<void, DocError, FileSystem.FileSystem | Path.Path> {
+    return this.updatePage(filePath, pageIndex, (elements) =>
+      Effect.succeed(applyErasePage(elements, mode)),
+    ).pipe(Effect.withSpan("SupernoteCore.erasePage"));
   }
 
   setLasso(rect: Rect): void {
@@ -628,7 +870,9 @@ export class SupernoteDeviceCore {
   emitButtonPress(buttonId: number): void {
     const event = { id: buttonId };
     this.lastButtonEvent = Option.some(event);
-    this.pluginViewVisible = true;
+
+    // `showType` 0 runs the button without the plugin's view; the default is 1.
+    if (this.registeredButtons.get(buttonId)?.showType !== 0) this.pluginViewVisible = true;
 
     for (const listener of this.buttonListeners.values()) {
       listener.onButtonPress(event);
@@ -663,72 +907,95 @@ export class SupernoteDeviceCore {
     this.notifyStateChange();
   }
 
-  renderPageRgba(filePath: string, pageIndex: number, includeUnsaved: boolean) {
-    const { deviceType, docs } = this;
-    const loadNote = (fp: string) => this.loadNotePages(fp);
-
-    return Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const isNote = Str.endsWith(".note")(Str.toLowerCase(filePath));
-
-      const pagesOpt = isNote
-        ? yield* loadNote(filePath)
-        : Option.fromUndefinedOr(docs.get(filePath));
-
-      const page = Option.isSome(pagesOpt) ? pagesOpt.value[pageIndex] : undefined;
-      const fallback = screenSizeForDevice(deviceType);
-      const width = page?.width ?? fallback.width;
-      const height = page?.height ?? fallback.height;
-
-      let base = createBlankRgba(width, height, 255);
-      const bgPath = isNote ? page?.templatePath : page?.basePngPath;
-
-      if (
-        bgPath !== undefined &&
-        (yield* fs.exists(bgPath).pipe(Effect.orElseSucceed(() => false)))
-      ) {
-        const rawOpt = yield* fs.readFile(bgPath).pipe(Effect.option);
-
-        if (Option.isSome(rawOpt)) {
-          const decoded = decodePng(rawOpt.value);
-
-          base =
-            decoded.width === width && decoded.height === height
-              ? decoded
-              : scaleRgba(decoded, width, height);
-        }
-      }
-
-      if (page === undefined) return base;
-
-      const elements = includeUnsaved
-        ? [...page.savedElements, ...page.unsavedElements]
-        : page.savedElements;
-
-      return renderElementsOnImage(base, elements);
-    }).pipe(Effect.withSpan("SupernoteCore.renderPageRgba"));
+  renderPageRgba(
+    filePath: string,
+    pageIndex: number,
+    includeUnsaved: boolean,
+  ): Effect.Effect<RgbaImage, DocError, FileSystem.FileSystem> {
+    return this.renderPageLayers(filePath, pageIndex, includeUnsaved).pipe(
+      Effect.map(({ marked }) => marked),
+    );
   }
 
-  renderCleanDocRgba(filePath: string, pageIndex: number, targetSize: PageSize) {
-    const { docs } = this;
+  /** Draws a page without its ink and with it. Only strokes are drawn, no other elements. */
+  renderPageLayers(
+    filePath: string,
+    pageIndex: number,
+    includeUnsaved: boolean,
+  ): Effect.Effect<PageLayers, DocError, FileSystem.FileSystem> {
+    const core = this;
 
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const pages = docs.get(filePath);
-      const page = pages?.[pageIndex];
 
-      if (
-        page?.basePngPath !== undefined &&
-        (yield* fs.exists(page.basePngPath).pipe(Effect.orElseSucceed(() => false)))
-      ) {
-        const rawOpt = yield* fs.readFile(page.basePngPath).pipe(Effect.option);
+      if (isNotePath(filePath)) {
+        const pagesOpt = yield* core.loadNotePages(filePath);
+        const page = Option.isSome(pagesOpt) ? pagesOpt.value[pageIndex] : undefined;
+        const fallback = screenSizeForDevice(core.deviceType);
+        const width = page?.width ?? fallback.width;
+        const height = page?.height ?? fallback.height;
 
-        if (Option.isSome(rawOpt)) {
-          return scaleRgba(decodePng(rawOpt.value), targetSize.width, targetSize.height);
+        let base = createBlankRgba(width, height, 255);
+
+        if (
+          page?.templatePath !== undefined &&
+          (yield* fs.exists(page.templatePath).pipe(Effect.orElseSucceed(() => false)))
+        ) {
+          const rawOpt = yield* fs.readFile(page.templatePath).pipe(Effect.option);
+
+          if (Option.isSome(rawOpt)) {
+            const decoded = decodePng(rawOpt.value);
+
+            base =
+              decoded.width === width && decoded.height === height
+                ? decoded
+                : scaleRgba(decoded, width, height);
+          }
         }
+
+        if (page === undefined) return { blank: base, marked: base };
+
+        const drawn = includeUnsaved ? page.canvasElements : page.savedElements;
+
+        return { blank: base, marked: renderElementsOnImage(base, drawn) };
       }
 
-      return createBlankRgba(targetSize.width, targetSize.height, 255);
+      const { page } = yield* core.loadDocPage(filePath, pageIndex);
+      const base = yield* core.renderCleanDocRgba(filePath, pageIndex, page);
+      const elements = yield* core.loadSavedElements(filePath, pageIndex);
+
+      return { blank: base, marked: renderElementsOnImage(base, elements) };
+    }).pipe(Effect.withSpan("SupernoteCore.renderPageLayers"));
+  }
+
+  /** Draws a DOC page without ink. A page image that cannot be read is an error, not a blank page. */
+  private renderCleanDocRgba(
+    filePath: string,
+    pageIndex: number,
+    targetSize: PageSize,
+  ): Effect.Effect<RgbaImage, FileMissingError | PdfError, FileSystem.FileSystem> {
+    const core = this;
+
+    return Effect.gen(function* () {
+      const { page, pdfBytes } = yield* core.loadDocPage(filePath, pageIndex);
+
+      if (Option.isSome(pdfBytes)) {
+        return yield* renderPdfPageBytes(pdfBytes.value, pageIndex, targetSize);
+      }
+
+      if (page.basePngPath === undefined) {
+        return createBlankRgba(targetSize.width, targetSize.height, 255);
+      }
+
+      const png = yield* readBytesStream(page.basePngPath);
+
+      const image = yield* Effect.try({
+        try: () => decodePng(png),
+        catch: (cause) =>
+          PdfError.make({ message: `Cannot draw "${page.basePngPath}": ${String(cause)}` }),
+      });
+
+      return scaleRgba(image, targetSize.width, targetSize.height);
     }).pipe(Effect.withSpan("SupernoteCore.renderCleanDocRgba"));
   }
 
@@ -919,6 +1186,7 @@ export class SupernoteDeviceCore {
 
         recycleElement(uuid: string): void {
           core.recycledUuids.push(uuid);
+          core.elementCache.recycle(uuid);
         },
 
         getLassoRect(): Promise<ApiResponse<Rect>> {
@@ -952,13 +1220,15 @@ export class SupernoteDeviceCore {
 
               const rect = core.activeLasso.value;
 
-              const pageImg = yield* core.renderPageRgba(
-                core.currentFilePath,
-                core.currentPage,
-                true,
+              const pageImgResult = yield* Effect.result(
+                core.renderPageRgba(core.currentFilePath, core.currentPage, true),
               );
 
-              const cropped = cropRgba(pageImg, rect);
+              if (Result.isFailure(pageImgResult)) {
+                return fail(500, pageImgResult.failure.message);
+              }
+
+              const cropped = cropRgba(pageImgResult.success, rect);
               yield* fs.makeDirectory(path.dirname(imagePath), { recursive: true });
               yield* fs.writeFile(imagePath, encodePng(cropped));
 
@@ -978,10 +1248,7 @@ export class SupernoteDeviceCore {
                 return fail(403, "FILE:WRITE permission required for saveCurrentNote");
               }
 
-              if (
-                core.currentFilePath.length === 0 ||
-                !Str.endsWith(".note")(Str.toLowerCase(core.currentFilePath))
-              ) {
+              if (core.currentFilePath.length === 0 || !isNotePath(core.currentFilePath)) {
                 return ok(true);
               }
 
@@ -990,8 +1257,7 @@ export class SupernoteDeviceCore {
               if (Option.isSome(pagesOpt)) {
                 const flushed = Arr.map(pagesOpt.value, (p): StoredPage => ({
                   ...p,
-                  savedElements: [...p.savedElements, ...p.unsavedElements],
-                  unsavedElements: [],
+                  savedElements: p.canvasElements,
                 }));
 
                 core.notebooks.set(core.currentFilePath, flushed);
@@ -1005,6 +1271,24 @@ export class SupernoteDeviceCore {
       };
 
       const PluginDocAPI = {
+        getCurrentTotalPages(): Promise<ApiResponse<number>> {
+          return runPromise(
+            Effect.gen(function* () {
+              core.callLog.push("getCurrentTotalPages");
+
+              if (core.currentFilePath.length === 0) {
+                return fail(404, "No open document");
+              }
+
+              if (isNotePath(core.currentFilePath)) {
+                return fail(400, "Current file is not a document");
+              }
+
+              return yield* respond([], core.loadPageCount(core.currentFilePath));
+            }),
+          );
+        },
+
         generateCurrentDocImage(
           page: number,
           pngPath: string,
@@ -1015,27 +1299,36 @@ export class SupernoteDeviceCore {
             Effect.gen(function* () {
               core.callLog.push(`generateCurrentDocImage:${page}`);
 
-              if (
-                !Number.isInteger(page) ||
-                page < 0 ||
-                size.width < 1 ||
-                size.width > 5120 ||
-                size.height < 1 ||
-                size.height > 5120 ||
-                (type !== 0 && type !== 1)
-              ) {
-                return fail(100, "Invalid generateCurrentDocImage arguments");
-              }
-
               if (core.currentFilePath.length === 0) {
                 return fail(404, "No open document");
               }
 
-              const img = yield* core.renderCleanDocRgba(core.currentFilePath, page, size);
-              yield* fs.makeDirectory(path.dirname(pngPath), { recursive: true });
-              yield* fs.writeFile(pngPath, encodePng(img));
+              if (isNotePath(core.currentFilePath)) {
+                return fail(400, "Current file is not a document");
+              }
 
-              return ok(true);
+              const draw = Effect.gen(function* () {
+                const image = yield* core.renderCleanDocRgba(core.currentFilePath, page, size);
+
+                yield* fs.makeDirectory(path.dirname(pngPath), { recursive: true });
+                yield* fs.writeFile(pngPath, encodePng(image));
+
+                return true;
+              }).pipe(
+                Effect.catchTag("PlatformError", (cause) =>
+                  Effect.fail(PdfError.make({ message: `Cannot write image: ${String(cause)}` })),
+                ),
+              );
+
+              return yield* respond(
+                [
+                  integerProblem("generateCurrentDocImage.page", page, 0),
+                  integerProblem("generateCurrentDocImage.size.width", size.width, 1, 5120),
+                  integerProblem("generateCurrentDocImage.size.height", size.height, 1, 5120),
+                  integerProblem("generateCurrentDocImage.type", type, 0, 1),
+                ],
+                draw,
+              );
             }),
           );
         },
@@ -1059,22 +1352,28 @@ export class SupernoteDeviceCore {
         },
 
         getPageSize(notePath: string, page: number): Promise<ApiResponse<PageSize>> {
-          return runPromise(
-            Effect.gen(function* () {
-              const isNote = Str.endsWith(".note")(Str.toLowerCase(notePath));
-
-              const pagesOpt = isNote
-                ? yield* core.loadNotePages(notePath)
-                : Option.fromUndefinedOr(core.docs.get(notePath));
-
+          const readSize = Effect.gen(function* () {
+            if (isNotePath(notePath)) {
+              const pagesOpt = yield* core.loadNotePages(notePath);
               const target = Option.isSome(pagesOpt) ? pagesOpt.value[page] : undefined;
+              const { width, height } = target ?? screenSizeForDevice(core.deviceType);
 
-              if (target !== undefined) {
-                return ok({ width: target.width, height: target.height });
-              }
+              return { width, height };
+            }
 
-              return ok(screenSizeForDevice(core.deviceType));
-            }),
+            const { width, height } = (yield* core.loadDocPage(notePath, page)).page;
+
+            return { width, height };
+          });
+
+          return runPromise(
+            respond(
+              [
+                pathProblem("getPageSize.notePath", notePath),
+                integerProblem("getPageSize.page", page, 0),
+              ],
+              readSize,
+            ),
           );
         },
 
@@ -1093,7 +1392,15 @@ export class SupernoteDeviceCore {
                 return fail(107, "pngPath must end with .png");
               }
 
-              const base = yield* core.renderPageRgba(params.notePath, params.page, false);
+              const baseRes = yield* Effect.result(
+                core.renderPageRgba(params.notePath, params.page, false),
+              );
+
+              if (Result.isFailure(baseRes)) {
+                return fail(500, baseRes.failure.message);
+              }
+
+              const base = baseRes.success;
 
               const scaled =
                 params.times === 2 ? scaleRgba(base, base.width * 2, base.height * 2) : base;
@@ -1106,54 +1413,60 @@ export class SupernoteDeviceCore {
           );
         },
 
+        getElementCounts(notePath: string, page: number): Promise<ApiResponse<number>> {
+          core.callLog.push(`getElementCounts:${page}:${notePath}`);
+
+          return runPromise(
+            respond(
+              [
+                pathProblem("getElementCounts.notePath", notePath),
+                integerProblem("getElementCounts.page", page, 0),
+              ],
+              Effect.map(core.loadSavedElements(notePath, page), (elements) => elements.length),
+            ),
+          );
+        },
+
         getElements(
           page: number,
-          filePath: string,
+          notePath: string,
         ): Promise<ApiResponse<ReadonlyArray<SdkElement>>> {
+          core.callLog.push(`getElements:${page}:${notePath}`);
+
           return runPromise(
-            Effect.gen(function* () {
-              core.callLog.push(`getElements:${page}:${filePath}`);
-              const isNote = Str.endsWith(".note")(Str.toLowerCase(filePath));
-
-              const pagesOpt = isNote
-                ? yield* core.loadNotePages(filePath)
-                : Option.fromUndefinedOr(core.docs.get(filePath));
-
-              const stored =
-                Option.isSome(pagesOpt) && pagesOpt.value[page] !== undefined
-                  ? pagesOpt.value[page].savedElements
-                  : [];
-
-              const elements = Arr.map(stored, (el): SdkElement => ({
-                uuid: el.uuid,
-                type: el.type,
-                numInPage: el.numInPage,
-                thickness: el.thickness,
-                stroke: {
-                  penColor: el.penColor,
-                  penType: el.penType,
-                  points: makeAccessor(Arr.map(el.points, (pt) => ({ x: pt.x, y: pt.y }))),
-                  flagDraw: makeAccessor(el.flagDraw),
-                  eraseLineTrailNums: makeAccessor(el.eraseLineTrailNums),
-                },
-                recycle() {
-                  core.recycledUuids.push(el.uuid);
-                },
-              }));
-
-              return ok(elements);
-            }),
+            respond(
+              [
+                integerProblem("getElements.page", page, 0),
+                pathProblem("getElements.notePath", notePath),
+              ],
+              Effect.map(core.loadSavedElements(notePath, page), (elements) =>
+                core.elementCache.readPage(elements, page),
+              ),
+            ),
           );
         },
 
         getMarkPages(filePath: string): Promise<ApiResponse<ReadonlyArray<number>>> {
-          const pages = core.docs.get(filePath) ?? [];
+          const readMarkedPages = Effect.gen(function* () {
+            yield* core.loadDoc(filePath);
+            const marks = yield* loadMarkSidecar(filePath);
+            const listsErased = core.getMarkPagesListsErasedPages();
 
-          const marked = Arr.filterMap(pages, (p, i) =>
-            p.savedElements.length > 0 ? Result.succeed(i) : Result.failVoid,
+            const marked = Arr.filter(
+              [...marks],
+              ([, { elements, hadMarks }]) =>
+                pageHasVisibleElements(elements) || (listsErased && hadMarks),
+            );
+
+            return Arr.sort(
+              Arr.map(marked, ([page]) => page),
+              Order.Number,
+            );
+          });
+
+          return runPromise(
+            respond([pathProblem("getMarkPages.filePath", filePath)], readMarkedPages),
           );
-
-          return Promise.resolve(ok(marked));
         },
 
         createNote(params: {
@@ -1232,10 +1545,32 @@ export class SupernoteDeviceCore {
 
         openFile(filePath: string, page: number): Promise<ApiResponse<boolean>> {
           core.callLog.push(`openFile:${filePath}:${page}`);
-          core.openFile(filePath, page < 0 ? 0 : page);
-          core.notifyStateChange();
 
-          return Promise.resolve(ok(true));
+          const open = Effect.gen(function* () {
+            const total = yield* core.loadPageCount(filePath);
+
+            if (page >= total) {
+              return yield* PdfError.make({
+                message: `Page ${page} out of range ("${filePath}" has ${total} pages)`,
+              });
+            }
+
+            const lastViewed = core.lastViewedPages.get(filePath) ?? 0;
+            core.openFile(filePath, page < 0 ? Math.min(lastViewed, total - 1) : page);
+            core.notifyStateChange();
+
+            return true;
+          });
+
+          return runPromise(
+            respond(
+              [
+                pathProblem("openFile.filePath", filePath),
+                integerProblem("openFile.page", page, -1),
+              ],
+              open,
+            ),
+          );
         },
       };
 

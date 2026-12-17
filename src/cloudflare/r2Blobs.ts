@@ -319,7 +319,17 @@ export class R2Blobs extends Context.Service<
       if (left.length > 0) yield* armSweep;
     }).pipe(Effect.withSpan("R2Blobs.sweep"));
 
-    return { blobs: { stage, stageWithId, missing, load, storedSize, fitting }, sweep };
+    const blobs = {
+      stage,
+      stageWithId,
+      missing,
+      load,
+      storedSize,
+      fitting,
+      scheduleSweep: armSweep,
+    };
+
+    return { blobs, sweep };
   });
 
   static readonly layer = (options: R2BlobsOptions) => Layer.effect(this, this.make(options));

@@ -25,6 +25,7 @@ import { ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse } from "manual/src/api/web.ts";
 import { BlobStore, type R2BucketLike } from "manual/src/cloudflare/blobStore.ts";
+import { armAlarm } from "manual/src/cloudflare/alarm.ts";
 import {
   durableObjectDatabaseLayer,
   type DurableObjectStorageLike,
@@ -44,6 +45,7 @@ import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { makeRestoreLease, RestoreLease, type RestoreLeaseState } from "manual/src/files/backup.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
+import { ReviewPdfKeepAlive, ReviewPdfOptions } from "manual/src/files/reviewPdf.ts";
 import type { WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 import { WebhookEvents } from "manual/src/mcp/events.ts";
 import { Inbox } from "manual/src/mcp/inbox.ts";
@@ -114,6 +116,7 @@ export interface SpacePorts {
   readonly webhookFetch?: WebhookFetch;
   readonly pluginUrl?: Option.Option<string>;
   readonly publicOrigin?: Option.Option<string>;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
@@ -125,10 +128,15 @@ const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
  * out: their downloads follow the client's pace and hold about one entry, and their restores one
  * entry and one at a time, so a slow transfer must not hold this permit or meet its timeout.
  */
-const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page)$|\.png$/u;
+const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review\.pdf)$|\.png$/u;
+
+const REVIEW_META = /\/revisions\/(?:\d+|latest)\/review$/u;
 
 /** Past it the caller gives up too (the tablet after 30 s), and the next one must not wait. */
 const HEAVY_TIMEOUT = Duration.seconds(60);
+
+/** Long plans can take over a minute to prepare; matches the plugin's review-file timeout. */
+const REVIEW_META_TIMEOUT = Duration.seconds(120);
 
 interface SharedSpaceState {
   readonly restoreLease: RestoreLeaseState;
@@ -164,6 +172,11 @@ const serviceLayer = (
     webhookFetch: Option.fromUndefinedOr(ports.webhookFetch),
   }).pipe(Layer.provide(blobs));
 
+  const keepAlive =
+    ports.waitUntil === undefined
+      ? Layer.empty
+      : Layer.succeed(ReviewPdfKeepAlive, { waitUntil: ports.waitUntil });
+
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
     Layer.succeed(DispatchSettings, PULL_ONLY),
@@ -184,6 +197,9 @@ const serviceLayer = (
     remoteRasterizerLayer(ports.render),
     blobs,
     events,
+    keepAlive,
+    // One plan at a time per space: the Durable Object isolate has a 128 MB memory limit.
+    Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
   );
 
   return ConnectorApi.layer(id).pipe(
@@ -267,8 +283,20 @@ export class SpaceHost extends Context.Service<
     const heavy = yield* Semaphore.make(1);
     const provisioning = yield* Semaphore.make(1);
 
-    const serve = (handle: Handle, request: Request) =>
-      HEAVY.test(new URL(request.url).pathname)
+    const serve = (handle: Handle, request: Request) => {
+      const pathname = new URL(request.url).pathname;
+
+      if (REVIEW_META.test(pathname)) {
+        return handle(request).pipe(
+          Effect.timeoutOrElse({
+            duration: REVIEW_META_TIMEOUT,
+            orElse: () => Effect.fail(timedOut()),
+          }),
+          Effect.catchCause((cause) => errorResponse(cause, request)),
+        );
+      }
+
+      return HEAVY.test(pathname)
         ? handle(request).pipe(
             Effect.timeoutOrElse({
               duration: HEAVY_TIMEOUT,
@@ -278,6 +306,7 @@ export class SpaceHost extends Context.Service<
             Effect.catchCause((cause) => errorResponse(cause, request)),
           )
         : handle(request);
+    };
 
     const fetch = Effect.fn("Space.fetch")((request: Request) =>
       Effect.flatMap(
@@ -614,9 +643,27 @@ export class SpaceHost extends Context.Service<
         onNone: () => Effect.void,
         onSome: ({ services }) =>
           Effect.gen(function* () {
-            // Both jobs share the Durable Object alarm; neither may starve or block the other.
+            const { reviews } = Context.get(services, Repository);
+
+            // These jobs share the Durable Object alarm; none may starve or block another. Expired
+            // reviews come first: the sweep then deletes their images.
+            const expired = yield* Effect.result(attempt(reviews.expireStale));
             const blobsResult = yield* Effect.result(Context.get(services, R2Blobs).sweep);
             const eventsResult = yield* Effect.result(Context.get(services, WebhookEvents).onAlarm);
+
+            const nextExpiry = yield* Effect.result(
+              Effect.flatMap(
+                attempt(reviews.nextExpiry),
+                Option.match({
+                  onNone: () => Effect.void,
+                  onSome: (at) => armAlarm(ports.alarm, at),
+                }),
+              ),
+            );
+
+            if (Result.isFailure(expired)) return yield* expired.failure;
+
+            if (Result.isFailure(nextExpiry)) return yield* nextExpiry.failure;
 
             if (Result.isFailure(blobsResult)) return yield* blobsResult.failure;
 

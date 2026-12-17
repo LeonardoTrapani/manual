@@ -26,7 +26,8 @@
     "docker:smoke": "node --test test/docker.smoke.ts",
     "proof": "node scripts/export-proof.ts",
     "fonts:widths": "node scripts/generate-serif-widths.ts",
-    "simulate": "pnpm --filter @manual/supernote-simulator simulate"
+    "simulate": "pnpm --filter @manual/supernote-simulator simulate",
+    "simulate:review": "pnpm --filter @manual/supernote-simulator simulate:review"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "catalog:",

@@ -58,7 +58,23 @@ export const DEFAULT_JSON_TIMEOUT_MS = 20_000;
 
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
 
-const ALLOWED_PUBLIC_SUBDIRS = new Set(["Note/Manual", "MyStyle/Manual"]);
+const ALLOWED_PUBLIC_SUBDIRS = new Set(["Note/Manual", "MyStyle/Manual", "Document/Manual"]);
+
+/** ManualHttpClient.MAX_PDF_DOWNLOAD_BYTES. */
+const MAX_PDF_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+
+/** ManualHttpClient.DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS. */
+const DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+const PDF_MAGIC = Buffer.from("%PDF-", "latin1");
+
+const SHA256_HEX = /^[0-9a-fA-F]{64}$/u;
+
+const sha256OfBytes = (bytes: Uint8Array): Effect.Effect<string, NativeModuleError> =>
+  Effect.tryPromise({
+    try: () => globalThis.crypto.subtle.digest("SHA-256", new Uint8Array(bytes)),
+    catch: mapError("HASH_ERROR"),
+  }).pipe(Effect.map((digest) => Buffer.from(digest).toString("hex")));
 
 const CRLF = Buffer.from("\r\n", "utf8");
 
@@ -551,6 +567,17 @@ export interface SimulatedManualNativeStorage {
     readonly width?: number;
     readonly height?: number;
   }>;
+  sha256File(absPath: string): Promise<{ readonly sha256: string; readonly byteLength: number }>;
+  downloadPdfToPublic(
+    url: string,
+    bearerToken: string,
+    expectedOrigin: string,
+    expectedSha256: string,
+    expectedByteLength: number,
+    externalRoot: string,
+    relPath: string,
+    timeoutMs: number,
+  ): Promise<{ readonly path: string; readonly sha256: string; readonly byteLength: number }>;
   downloadPngToPrivate(
     url: string,
     bearerToken: string,
@@ -878,6 +905,157 @@ export const createManualNativeStorage = Effect.fn("NativeStorage.create")(funct
             width: dims.value.width,
             height: dims.value.height,
           };
+        }),
+      );
+    },
+
+    sha256File(absPath) {
+      return runPromise(
+        Effect.gen(function* () {
+          const canon = yield* resolveTrustedSourceFile(
+            [privateRoot, externalStorageDir],
+            absPath,
+          ).pipe(
+            Effect.mapError((err) =>
+              NativeModuleError.make({ code: "HASH_SECURITY_ERROR", message: err.message }),
+            ),
+          );
+
+          const exists = yield* fs.exists(canon).pipe(Effect.orElseSucceed(() => false));
+
+          const info = exists
+            ? yield* fs.stat(canon).pipe(Effect.mapError(mapError("HASH_ERROR")))
+            : undefined;
+
+          if (info?.type !== "File") {
+            return yield* failNative("FILE_NOT_FOUND", "File does not exist");
+          }
+
+          const bytes = yield* fs.readFile(canon).pipe(Effect.mapError(mapError("HASH_ERROR")));
+
+          return { sha256: yield* sha256OfBytes(bytes), byteLength: bytes.byteLength };
+        }),
+      );
+    },
+
+    downloadPdfToPublic(
+      urlStr,
+      bearerToken,
+      expectedOrigin,
+      expectedSha256,
+      expectedByteLength,
+      externalRoot,
+      relPath,
+      timeoutMs,
+    ) {
+      return runPromise(
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+
+          const target = yield* resolveTrustedPublicWorkspaceFile({
+            trustedExternalRoot: externalStorageDir,
+            requestedExternalRoot: externalRoot,
+            allowedSubdir: "Document/Manual",
+            relPath,
+          });
+
+          yield* validateBearerToken(bearerToken);
+          yield* validatePinnedHttpsUrl(urlStr, expectedOrigin);
+
+          if (!SHA256_HEX.test(expectedSha256)) {
+            return yield* failNative(
+              "HTTP_SECURITY_ERROR",
+              "Expected SHA-256 hex digest is required",
+            );
+          }
+
+          const expectedLength = Math.round(expectedByteLength);
+
+          if (expectedLength < 5 || expectedLength > MAX_PDF_DOWNLOAD_BYTES) {
+            return yield* failNative(
+              "PAYLOAD_TOO_LARGE",
+              `Expected PDF byte length is out of allowed bounds (5..${MAX_PDF_DOWNLOAD_BYTES})`,
+            );
+          }
+
+          yield* fs
+            .makeDirectory(path.dirname(target), { recursive: true })
+            .pipe(Effect.mapError(mapError("DOWNLOAD_ERROR", bearerToken)));
+
+          if (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false))) {
+            return yield* failNative("FILE_ALREADY_EXISTS", "Destination PDF already exists");
+          }
+
+          const res = yield* network
+            .send({
+              method: "GET",
+              url: urlStr,
+              headers: buildRequestHeaders({
+                accept: "application/pdf",
+                bearerToken: Option.some(bearerToken),
+                contentType: Option.none(),
+              }),
+              timeoutMs: clampTimeout(timeoutMs, DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS),
+            })
+            .pipe(Effect.mapError(mapError("DOWNLOAD_ERROR", bearerToken)));
+
+          if (res.status >= 300 && res.status < 400) {
+            return yield* failNative(
+              "HTTP_REDIRECT_BLOCKED",
+              "Redirect blocked to protect device token",
+            );
+          }
+
+          if (res.status !== 200) {
+            return yield* failNative(
+              `HTTP_${res.status}`,
+              `PDF download failed with HTTP ${res.status}`,
+            );
+          }
+
+          if (res.body.byteLength > MAX_PDF_DOWNLOAD_BYTES) {
+            return yield* failNative("PAYLOAD_TOO_LARGE", "PDF exceeds 64 MiB download limit");
+          }
+
+          const body = Buffer.from(res.body);
+
+          if (body.byteLength < PDF_MAGIC.byteLength || !body.subarray(0, 5).equals(PDF_MAGIC)) {
+            return yield* failNative("INVALID_PDF", "Downloaded file does not start with %PDF-");
+          }
+
+          if (body.byteLength !== expectedLength) {
+            return yield* failNative(
+              "PDF_LENGTH_MISMATCH",
+              `Downloaded PDF length (${body.byteLength}) does not match expected length (${expectedLength})`,
+            );
+          }
+
+          const sha256 = yield* sha256OfBytes(body);
+
+          if (sha256 !== Str.toLowerCase(expectedSha256)) {
+            return yield* failNative(
+              "PDF_HASH_MISMATCH",
+              "Downloaded PDF SHA-256 does not match the expected digest",
+            );
+          }
+
+          // PathGuard.moveIfAbsent: a temporary file next to the target, moved only into a free name.
+          const tmp = path.join(path.dirname(target), `.manual_dl_${randomHex(6)}.tmp`);
+          yield* Effect.acquireUseRelease(
+            fs.writeFile(tmp, body).pipe(Effect.mapError(mapError("DOWNLOAD_ERROR"))),
+            () =>
+              Effect.gen(function* () {
+                if (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false))) {
+                  return yield* failNative("FILE_ALREADY_EXISTS", "Destination PDF already exists");
+                }
+
+                // A hard link fails when the name is taken, so an existing file is never replaced.
+                yield* fs.link(tmp, target).pipe(Effect.mapError(mapError("FILE_ALREADY_EXISTS")));
+              }),
+            () => fs.remove(tmp, { force: true }).pipe(Effect.ignore),
+          );
+
+          return { path: target, sha256, byteLength: body.byteLength };
         }),
       );
     },

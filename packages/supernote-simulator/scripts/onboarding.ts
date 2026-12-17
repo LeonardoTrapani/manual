@@ -33,6 +33,7 @@ import { NetworkController } from "../src/network.ts";
 import { decodePng } from "../src/png.ts";
 import type { ProofRecorder } from "../src/proof.ts";
 import type { StrokeInput } from "../src/types.ts";
+import { pressOpenSectionNote } from "./planNavigation.ts";
 
 /** Configuration only: nothing downloads it. */
 export const PLUGIN_URL = "https://downloads.example/Manual.snplg";
@@ -80,12 +81,12 @@ const openSample = (tablet: SupernoteDevice, version: string) =>
   Effect.gen(function* () {
     const before = tablet.currentFile().filePath;
 
-    yield* tablet.tap("Refresh");
-    yield* tablet.tap(/^Plans/u);
-    yield* tablet.waitForText(version);
-    yield* tablet.tap(SAMPLE_DOCUMENT.title);
-    yield* tablet.waitForText(`SECTIONS · REVISION ${version}`);
-    yield* tablet.tap("Open & annotate");
+    yield* pressOpenSectionNote({
+      device: tablet,
+      planTitleMatch: SAMPLE_DOCUMENT.title,
+      versionLabel: version,
+      sectionTitleMatch: SAMPLE_DOCUMENT.sections[0].title,
+    });
 
     yield* tablet.waitFor(
       () => !tablet.core.isPluginViewVisible() && tablet.currentFile().filePath !== before,

@@ -22,12 +22,15 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.Charset;
+import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -215,6 +218,90 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                     promise.resolve(out);
                 } catch (Throwable t) {
                     promise.reject("INFO_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void sha256File(final String absPath, final Promise promise) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File trustedPrivate = getTrustedPrivateRoot();
+                    File trustedExt = getTrustedExternalRoot();
+                    File f = PathGuard.resolveTrustedSourceFile(
+                        Arrays.asList(trustedPrivate, trustedExt),
+                        absPath
+                    );
+                    PathGuard.FileHashResult res = PathGuard.sha256File(f);
+                    WritableMap out = Arguments.createMap();
+                    out.putString("sha256", res.sha256);
+                    out.putDouble("byteLength", (double) res.byteLength);
+                    promise.resolve(out);
+                } catch (FileNotFoundException e) {
+                    promise.reject("FILE_NOT_FOUND", safeMessage(e));
+                } catch (SecurityException e) {
+                    promise.reject("HASH_SECURITY_ERROR", safeMessage(e));
+                } catch (Throwable t) {
+                    promise.reject("HASH_ERROR", safeMessage(t));
+                }
+            }
+        });
+    }
+
+    @ReactMethod
+    public void downloadPdfToPublic(
+        final String urlStr,
+        final String bearerToken,
+        final String expectedOrigin,
+        final String expectedSha256,
+        final double expectedByteLength,
+        final String externalRoot,
+        final String relPath,
+        final double timeoutMs,
+        final Promise promise
+    ) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File trustedExtRoot = getTrustedExternalRoot();
+                    File target = PathGuard.resolveTrustedPublicWorkspaceFile(
+                        trustedExtRoot,
+                        externalRoot,
+                        "Document/Manual",
+                        relPath
+                    );
+                    ManualHttpClient.PdfDownloadResult res = ManualHttpClient.downloadPdfToPublic(
+                        urlStr,
+                        expectedOrigin,
+                        bearerToken,
+                        expectedSha256,
+                        Math.round(expectedByteLength),
+                        target,
+                        (int) Math.round(timeoutMs)
+                    );
+                    WritableMap out = Arguments.createMap();
+                    out.putString("path", res.path);
+                    out.putString("sha256", res.sha256);
+                    out.putDouble("byteLength", (double) res.byteLength);
+                    promise.resolve(out);
+                } catch (ManualHttpClient.RedirectBlockedException e) {
+                    promise.reject("HTTP_REDIRECT_BLOCKED", safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.PdfDownloadHttpException e) {
+                    promise.reject("HTTP_" + e.status, safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.PayloadTooLargeException e) {
+                    promise.reject("PAYLOAD_TOO_LARGE", safeMessage(e, bearerToken));
+                } catch (ManualHttpClient.InvalidPdfException e) {
+                    promise.reject(e.code, safeMessage(e, bearerToken));
+                } catch (FileAlreadyExistsException e) {
+                    promise.reject("FILE_ALREADY_EXISTS", safeMessage(e, bearerToken));
+                } catch (SecurityException e) {
+                    promise.reject("HTTP_SECURITY_ERROR", safeMessage(e, bearerToken));
+                } catch (Throwable t) {
+                    promise.reject("DOWNLOAD_ERROR", safeMessage(t, bearerToken));
                 }
             }
         });

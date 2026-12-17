@@ -24,6 +24,7 @@ import {
   normalizePairingCode,
   sha256,
 } from "./ids.ts";
+import { reviewTables } from "./reviews.ts";
 
 const PAIRING_TTL_MS = 10 * 60_000;
 
@@ -89,7 +90,7 @@ interface SessionRow {
   updated_at: number;
 }
 
-interface PromptRow {
+export interface PromptRow {
   id: string;
   device_id: string;
   client_id: string;
@@ -107,7 +108,25 @@ interface PromptRow {
   resolved_revision: number | null;
   device_created_at: string | null;
   created_at: number;
+  /** The whole-plan review this is a page of, and the page's index in the PDF. */
+  review_id: string | SqlNull;
+  review_page: number | SqlNull;
 }
+
+/** Metadata of a prompt without its ink JSON or meta JSON payloads. */
+export type PromptSummaryRow = Pick<
+  PromptRow,
+  | "id"
+  | "client_id"
+  | "kind"
+  | "status"
+  | "session_id"
+  | "document_id"
+  | "revision"
+  | "section_id"
+  | "resolved_revision"
+  | "created_at"
+>;
 
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
@@ -172,6 +191,7 @@ interface RevisionRow {
   resolves_json: string;
   merged: number;
   created_at: number;
+  request_hash: string | SqlNull;
 }
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
@@ -459,7 +479,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- prompts (device)
 
-  const promptView = (p: PromptRow) => {
+  const promptView = (p: PromptSummaryRow) => {
     let status: string = p.status;
     let reason: string | null = null;
 
@@ -760,6 +780,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId,
     );
 
+  const reviews = reviewTables(db, now, {
+    requireRevision,
+    putBlob,
+    promptView,
+    scheduleWake,
+    unreadCount: (sessionId) => unreadCount(sessionId),
+  });
+
   // ---------------------------------------------------------------- agent side
 
   const annotationView = (p: PromptRow) => {
@@ -798,7 +826,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           ? JSON.parse(p.ink_json)
           : { omitted: true, bytes: p.ink_json.length };
 
-    return {
+    const view = {
       id: p.id,
       kind: p.kind,
       status: p.status,
@@ -813,6 +841,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       hasPageImage: p.page_blob_id !== null,
       resolvedRevision: p.resolved_revision,
     };
+
+    return Option.match(reviews.pageOf(p), {
+      onNone: () => view,
+      onSome: (review) => ({ ...view, review }),
+    });
   };
 
   /**
@@ -822,6 +855,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const agentAnnotations = (q: {
     readonly sessionId?: string | undefined;
     readonly documentId?: string | undefined;
+    readonly reviewId?: Option.Option<string>;
+    readonly after?: Option.Option<string>;
     /** pending: unread; unresolved: unread + seen but not resolved; all: history. */
     readonly status: "pending" | "unresolved" | "all";
     readonly limit: number;
@@ -831,6 +866,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     db.tx(() => {
       const where: string[] = [];
       const params: (string | number)[] = [];
+      const sessionId = Option.fromUndefinedOr(q.sessionId);
+      const documentId = Option.fromUndefinedOr(q.documentId);
+      const reviewId = q.reviewId ?? Option.none();
+      const after = q.after ?? Option.none();
 
       if (q.sessionId) {
         if (!getSessionRow(q.sessionId)) notFound("Session");
@@ -844,13 +883,89 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         params.push(q.documentId);
       }
 
+      if (Option.isSome(reviewId)) {
+        const review =
+          db.get<{
+            readonly session_id: string;
+            readonly document_id: string;
+            readonly state: string;
+          }>("SELECT session_id, document_id, state FROM reviews WHERE id = ?", reviewId.value) ??
+          notFound("Review");
+
+        if (review.state !== "submitted") notFound("Review");
+
+        if (Option.isSome(sessionId) && review.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && review.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        where.push("review_id = ?");
+        params.push(reviewId.value);
+      }
+
+      if (Option.isSome(after)) {
+        const cursor =
+          db.get<{
+            readonly rowid: number;
+            readonly created_at: number;
+            readonly review_id: string | SqlNull;
+            readonly review_page: number | SqlNull;
+            readonly session_id: string;
+            readonly document_id: string | SqlNull;
+          }>(
+            "SELECT rowid, created_at, review_id, review_page, session_id, document_id FROM prompts WHERE id = ?",
+            after.value,
+          ) ?? notFound("Annotation");
+
+        if (Option.isSome(sessionId) && cursor.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && cursor.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        if (Option.isSome(reviewId) && cursor.review_id !== reviewId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to review ${reviewId.value}`,
+          );
+        }
+
+        where.push(
+          "(created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid) > (?, ?, ?, ?)",
+        );
+        params.push(
+          cursor.created_at,
+          cursor.review_id ?? "",
+          cursor.review_page ?? -1,
+          cursor.rowid,
+        );
+      }
+
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
 
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
       const found = db.all<PromptRow>(
-        `SELECT * FROM prompts ${clause} ORDER BY created_at, rowid LIMIT ?`,
+        // The pages of a review have one time: they stay together, in page order.
+        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
         ...params,
         q.limit,
       );
@@ -911,9 +1026,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     revision: number,
   ) => {
     for (const id of ids) {
-      const p = getPromptRow(id);
+      const p = db.get<{ readonly session_id: string }>(
+        "SELECT session_id FROM prompts WHERE id = ?",
+        id,
+      );
 
-      if (!p || p.session_id !== sessionId) {
+      if (p === undefined || p.session_id !== sessionId) {
         unprocessable(
           "invalid_resolves",
           `Annotation ${id} does not belong to session ${sessionId}`,
@@ -943,10 +1061,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       note: string | null;
       resolves: readonly string[];
       merged: boolean;
+      requestHash: Option.Option<string>;
     },
   ) =>
     db.run(
-      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       documentId,
       revision,
       extra.base,
@@ -955,6 +1074,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       JSON.stringify(extra.resolves),
       extra.merged ? 1 : 0,
       now(),
+      Option.getOrNull(extra.requestHash),
     );
 
   const viewPath = (documentId: string, revision: number) =>
@@ -1026,6 +1146,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
               "Pass sessionId, or threadId + projectKey to publish from an agent thread",
             );
 
+      const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
       const id = newId("doc");
       const t = now();
       db.run(
@@ -1039,10 +1160,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       insertRevision(id, 1, source, {
         base: null,
         note: input.note,
-        resolves: input.resolves,
+        resolves,
         merged: false,
+        requestHash: Option.none(),
       });
-      applyResolves(session.id, input.resolves, id, 1);
+      applyResolves(session.id, resolves, id, 1);
 
       recordEvent(db, t, {
         name: "document.updated",
@@ -1053,7 +1175,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           sessionId: session.id,
           revision: 1,
           sectionCount: source.sections.length,
-          resolvedCount: input.resolves.length,
+          resolvedCount: resolves.length,
           merged: false,
           updatedByCredentialId: input.actorId ?? input.binding?.agentId ?? null,
         },
@@ -1113,6 +1235,39 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         );
       }
 
+      const requestHash = sha256(
+        canonicalJson({
+          documentId: doc.id,
+          baseRevision: input.baseRevision,
+          title: input.title,
+          sections: input.sections,
+          typeface: input.typeface,
+          resolves: input.resolves,
+          note: input.note,
+        }),
+      );
+
+      const replayed = db.get<RevisionRow>(
+        "SELECT * FROM revisions WHERE document_id = ? AND request_hash = ?",
+        doc.id,
+        requestHash,
+      );
+
+      if (replayed !== undefined) {
+        const replayedSource = sourceOf(replayed);
+
+        return {
+          status: "updated",
+          documentId: doc.id,
+          revision: replayed.revision,
+          typeface: typefaceOf(replayedSource),
+          merged: replayed.merged === 1,
+          sections: Arr.map(replayedSource.sections, ({ id, title }) => ({ id, title })),
+          viewPath: viewPath(doc.id, replayed.revision),
+          pendingAnnotations: pendingIn(doc.session_id),
+        };
+      }
+
       const ours = withTypeface(
         normalizeSource(input.title ?? base.title, input.sections),
         Option.fromUndefinedOr(base.typeface),
@@ -1139,14 +1294,16 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         merged = true;
       }
 
+      const resolves = reviews.expandResolves(doc.session_id, Option.some(doc.id), input.resolves);
       const revision = doc.latest_revision + 1;
       const ts = now();
 
       insertRevision(doc.id, revision, next, {
         base: input.baseRevision,
         note: input.note,
-        resolves: input.resolves,
+        resolves,
         merged,
+        requestHash: Option.some(requestHash),
       });
       db.run(
         "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",
@@ -1155,7 +1312,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ts,
         doc.id,
       );
-      applyResolves(doc.session_id, input.resolves, doc.id, revision);
+      applyResolves(doc.session_id, resolves, doc.id, revision);
 
       recordEvent(db, ts, {
         name: "document.updated",
@@ -1166,7 +1323,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           sessionId: doc.session_id,
           revision,
           sectionCount: next.sections.length,
-          resolvedCount: input.resolves.length,
+          resolvedCount: resolves.length,
           merged,
           updatedByCredentialId: input.actorId ?? null,
         },
@@ -1571,6 +1728,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     getRender,
     putRender,
     annotationImage,
+    reviews,
     agentAnnotations,
     markSeen,
     getBlob,

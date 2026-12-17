@@ -1,0 +1,588 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, FileSystem, Order, Schema, type Scope } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { canonicalJson, sha256 } from "../src/core/ids.ts";
+import { streamZip, type ZipWriteEntry } from "../src/files/zip.ts";
+import {
+  announcement,
+  FileAnswer,
+  LONG_PLAN,
+  overHttp,
+  parsed,
+  ReviewAnswer,
+  ReviewedNotes,
+  reviewRoutes,
+  SubmitAnswer,
+} from "./fixtures/reviews.ts";
+import { Canvas } from "./fixtures/synth.ts";
+import { readZipIndependent } from "./fixtures/zipRead.ts";
+import { startHarness, tool, type Harness } from "./helpers.ts";
+
+/**
+ * Reviews across versions of Manual: a database from before them, a backup with them, and a backup
+ * made before they existed.
+ */
+
+const FIXTURES = `${import.meta.dirname}/fixtures`;
+
+/** The two annotations the version 7 fixtures hold: the first is open, the second resolved. */
+const V7_NOTES = ["ann_9TEy2rbpbR-2", "ann_nUut3l0lrLMy"];
+
+const V7_OPEN = ["ann_9TEy2rbpbR-2"];
+
+const MARKED = [1, 5, 10];
+
+const ONE = { concurrency: 1 } as const;
+
+const Published = Schema.Struct({ documentId: Schema.String, revision: Schema.Int });
+
+const Noted = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String })),
+  reviews: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
+
+const BackupFile = Schema.Struct({ file: Schema.Struct({ url: Schema.String }) });
+
+const RestoreUpload = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
+
+const ReviewColumns = Schema.Array(
+  Schema.Struct({
+    id: Schema.String,
+    review_id: Schema.NullOr(Schema.String),
+    review_page: Schema.NullOr(Schema.Int),
+  }),
+);
+
+const marked = (page: number) => {
+  const canvas = new Canvas(351, 468);
+
+  canvas.line(30, 30 + page * 10, 300, 90 + page * 10, 2);
+
+  return canvas.png();
+};
+
+const run = <A, E>(
+  program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient | FileSystem.FileSystem>,
+) =>
+  program.pipe(
+    Effect.scoped,
+    Effect.provide([FetchHttpClient.layer, NodeServices.layer]),
+    Effect.runPromise,
+  );
+
+/** Puts the database of a Manual of version 7 where a new Manual will open it. */
+const versionSevenDatabase = (dataDir: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const sql = yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`);
+
+    yield* fs.makeDirectory(dataDir, { recursive: true });
+
+    const db = new DatabaseSync(`${dataDir}/manual.sqlite`);
+
+    db.exec(sql);
+    db.close();
+  }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+
+/** A Manual that is closed again when the test ends. */
+const started = (options: Parameters<typeof startHarness>[0] = {}) =>
+  Effect.acquireRelease(
+    Effect.promise(() => startHarness({ host: "none", ...options })),
+    (h) => Effect.promise(() => h.close()),
+  );
+
+const called = <S extends Schema.Top & Schema.Decoder<unknown>>(
+  h: Harness,
+  name: string,
+  args: Readonly<Record<string, Schema.Json>>,
+  schema: S,
+) =>
+  Effect.promise(() => tool(h, name, args)).pipe(
+    Effect.flatMap(({ data }) =>
+      Schema.decodeUnknownEffect(schema, { onExcessProperty: "ignore" })(data),
+    ),
+  );
+
+const reviewColumns = (h: Harness) =>
+  Schema.decodeUnknownEffect(ReviewColumns)(
+    h.app.db.all("SELECT id, review_id, review_page FROM prompts ORDER BY id"),
+  );
+
+const tableNames = (h: Harness) =>
+  Arr.map(
+    h.app.db.all<{ readonly name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'review%' ORDER BY name",
+    ),
+    ({ name }) => name,
+  );
+
+/** Publishes the launch plan and sends a review of three of its pages. */
+const reviewedPlan = (h: Harness) =>
+  Effect.gen(function* () {
+    const tablet = reviewRoutes(overHttp(h.url, h.deviceToken));
+
+    const { documentId } = yield* called(
+      h,
+      "manual_publish",
+      { ...LONG_PLAN, projectKey: "locus" },
+      Published,
+    );
+
+    const file = yield* Effect.flatMap(tablet.file(documentId, "latest"), (answer) =>
+      parsed(answer, FileAnswer),
+    ).pipe(Effect.map(({ reviewFile }) => reviewFile));
+
+    const send = (clientId: string, pages: ReadonlyArray<number>) =>
+      Effect.gen(function* () {
+        const { review } = yield* Effect.flatMap(
+          tablet.begin(announcement(file, clientId, pages)),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* Effect.forEach(
+          pages,
+          (page) =>
+            tablet.upload(review.id, page, {
+              clientId: `${clientId}-p${page}`,
+              image: marked(page),
+            }),
+          ONE,
+        );
+
+        return review;
+      });
+
+    const sent = yield* send("backup-sent", MARKED);
+
+    const { review } = yield* Effect.flatMap(tablet.submit(sent.id), (answer) =>
+      parsed(answer, SubmitAnswer),
+    );
+
+    const unsent = yield* send("backup-unsent", [3]);
+
+    return { file, review, unsent };
+  });
+
+const backupOf = (h: Harness) =>
+  Effect.gen(function* () {
+    const { file } = yield* called(h, "manual_backup", {}, BackupFile);
+    const response = yield* HttpClient.execute(HttpClientRequest.get(file.url));
+
+    const bytes = yield* response.arrayBuffer;
+
+    return new Uint8Array(bytes);
+  });
+
+const restore = (h: Harness, zip: Uint8Array) =>
+  Effect.gen(function* () {
+    const { upload } = yield* called(h, "manual_restore", {}, RestoreUpload);
+
+    const response = yield* HttpClient.execute(
+      HttpClientRequest.bodyUint8Array(HttpClientRequest.put(upload.url), zip, "application/zip"),
+    );
+
+    return response.status;
+  });
+
+const Manifest = Schema.Struct({
+  format: Schema.String,
+  version: Schema.Int,
+  createdAt: Schema.String,
+  counts: Schema.Record(Schema.String, Schema.Unknown),
+  entries: Schema.Array(
+    Schema.Struct({ path: Schema.String, sha256: Schema.String, bytes: Schema.Int }),
+  ),
+});
+
+/** Rebuilds a backup ZIP with `replace` entries swapped and `manifest.json` updated to match. */
+const rewriteBackup = (
+  zip: Uint8Array,
+  replace: Readonly<Record<string, Uint8Array>>,
+  countPatch: Readonly<Record<string, number>> = {},
+) =>
+  Effect.gen(function* () {
+    const decoded = readZipIndependent(zip);
+    const manifestBytes = decoded.get("manifest.json")?.bytes ?? new Uint8Array();
+    const manifestText = new TextDecoder().decode(manifestBytes);
+
+    const manifest = yield* Schema.decodeEffect(Schema.fromJsonString(Manifest))(manifestText);
+
+    const nextEntries: Array<ZipWriteEntry> = [];
+    const manifestEntries: Array<{ path: string; sha256: string; bytes: number }> = [];
+
+    for (const [path, entry] of decoded) {
+      if (path === "manifest.json") continue;
+
+      const bytes = replace[path] ?? entry.bytes;
+
+      nextEntries.push({ path, bytes });
+      manifestEntries.push({ path, sha256: sha256(bytes), bytes: bytes.byteLength });
+    }
+
+    const updatedManifest = new TextEncoder().encode(
+      canonicalJson({
+        ...manifest,
+        counts: { ...manifest.counts, ...countPatch },
+        entries: manifestEntries,
+      }),
+    );
+
+    const allEntries: ReadonlyArray<ZipWriteEntry> = [
+      { path: "manifest.json", bytes: updatedManifest },
+      ...nextEntries,
+    ];
+
+    const stream = streamZip(
+      new ReadableStream<ZipWriteEntry>({
+        start: (controller) => {
+          for (const item of allEntries) controller.enqueue(item);
+          controller.close();
+        },
+      }),
+    );
+
+    return yield* Effect.promise(() => new Response(stream).bytes());
+  });
+
+describe("reviews across versions of Manual", () => {
+  it("opens a version 7 database, keeps its notes, and reviews its plan", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* started({ seed: versionSevenDatabase });
+
+        const version = h.app.db.get<{ readonly v: number }>(
+          "SELECT max(version) AS v FROM schema_version",
+        );
+
+        assert.equal(version?.v, 8);
+        assert.deepEqual(tableNames(h), ["review_files", "review_pages", "reviews"]);
+        const columns = yield* reviewColumns(h);
+
+        assert.deepEqual(
+          columns,
+          Arr.map(V7_NOTES, (id) => ({ id, review_id: null, review_page: null })),
+        );
+
+        const notes = yield* called(h, "manual_annotations", {}, Noted);
+
+        assert.deepEqual(
+          Arr.map(notes.annotations, ({ id }) => id),
+          V7_OPEN,
+        );
+        assert.deepEqual(notes.reviews, []);
+
+        const tablet = reviewRoutes(overHttp(h.url, h.deviceToken));
+
+        const old = yield* Effect.flatMap(tablet.file("doc_3qCBrrRFan3G", 1), (answer) =>
+          parsed(answer, FileAnswer),
+        );
+
+        assert.equal(old.reviewFile.title, "Plan from version 7");
+        assert.ok(old.reviewFile.pageCount >= 1);
+      }),
+    ));
+
+  it("backs up submitted reviews with their pages, leaves out the unsent one, and restores them", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started();
+        const { file, review } = yield* reviewedPlan(source);
+        const zip = yield* backupOf(source);
+        const entries = readZipIndependent(zip);
+        const records = new TextDecoder().decode(entries.get("data/reviews.ndjson")?.bytes);
+
+        assert.equal(Arr.filter(Str.split("\n")(records), Str.isNonEmpty).length, 1);
+        assert.ok(Str.includes(review.id)(records));
+        assert.ok(!Str.includes("backup-unsent")(records), "an unsent review stays on its server");
+
+        const target = yield* started();
+        const status = yield* restore(target, zip);
+
+        assert.equal(status, 200);
+        assert.deepEqual(
+          Arr.map(target.app.db.all("SELECT id, state FROM reviews"), (row) => ({ ...row })),
+          [{ id: review.id, state: "submitted" }],
+        );
+        assert.equal(target.app.db.all("SELECT * FROM review_pages").length, 0);
+
+        const restored = yield* reviewColumns(target);
+        assert.deepEqual(
+          Arr.map(restored, ({ review_id, review_page }) => [review_id, review_page]),
+          Arr.map(
+            Arr.sort(
+              Arr.map(review.prompts, ({ id }, index) => ({ id, page: MARKED[index] })),
+              Order.mapInput(Order.String, ({ id }: { readonly id: string }) => id),
+            ),
+            ({ page }) => [review.id, page],
+          ),
+        );
+
+        const notes = yield* called(target, "manual_annotations", {}, ReviewedNotes);
+
+        assert.deepEqual(
+          Arr.map(notes.annotations, (note) => note.review?.page),
+          MARKED,
+          "one review, in page order",
+        );
+        assert.deepEqual(
+          Arr.map(notes.reviews, ({ annotationIds, id }) => [id, annotationIds]),
+          [[review.id, Arr.map(review.prompts, ({ id }) => id)]],
+        );
+
+        const updated = yield* called(
+          target,
+          "manual_update",
+          {
+            documentId: file.documentId,
+            baseRevision: 1,
+            sections: LONG_PLAN.sections,
+            resolves: [review.id],
+          },
+          Published,
+        );
+
+        assert.equal(updated.revision, 2);
+      }),
+    ));
+
+  it("restores a backup made before reviews existed", () =>
+    run(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const zip = yield* fs.readFile(`${FIXTURES}/workspace-v7.zip`);
+        const h = yield* started();
+        const status = yield* restore(h, zip);
+
+        assert.equal(status, 200);
+        const columns = yield* reviewColumns(h);
+
+        assert.deepEqual(
+          columns,
+          Arr.map(V7_NOTES, (id) => ({ id, review_id: null, review_page: null })),
+        );
+        assert.equal(h.app.db.all("SELECT * FROM reviews").length, 0);
+
+        const notes = yield* called(h, "manual_annotations", {}, Noted);
+
+        assert.deepEqual(
+          Arr.map(notes.annotations, ({ id }) => id),
+          V7_OPEN,
+        );
+        assert.deepEqual(notes.reviews, []);
+      }),
+    ));
+
+  it("rejects tampered review backups with duplicate expected pages, mismatched page maps, or foreign prompt ownership", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started();
+        const tablet = reviewRoutes(overHttp(source.url, source.deviceToken));
+
+        const docA = yield* called(
+          source,
+          "manual_publish",
+          {
+            projectKey: "locus",
+            title: "Plan A",
+            sections: [
+              { id: "s0", title: "Zero", body: "Page zero." },
+              { id: "s1", title: "One", body: "Page one." },
+            ],
+          },
+          Published,
+        );
+
+        const fileA = yield* Effect.flatMap(tablet.file(docA.documentId, "latest"), (answer) =>
+          parsed(answer, FileAnswer),
+        ).pipe(Effect.map(({ reviewFile }) => reviewFile));
+
+        const docB = yield* called(
+          source,
+          "manual_publish",
+          {
+            sessionId: fileA.sessionId,
+            title: "Plan B",
+            sections: [{ id: "b0", title: "B Zero", body: "Body B." }],
+          },
+          Published,
+        );
+
+        const { review } = yield* Effect.flatMap(
+          tablet.begin(announcement(fileA, "tamper-rvw", [0, 1])),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* Effect.forEach(
+          [0, 1],
+          (page) =>
+            tablet.upload(review.id, page, {
+              clientId: `tamper-rvw-p${page}`,
+              image: marked(page),
+            }),
+          ONE,
+        );
+
+        yield* Effect.flatMap(tablet.submit(review.id), (answer) => parsed(answer, SubmitAnswer));
+
+        const zip = yield* backupOf(source);
+        const entries = readZipIndependent(zip);
+
+        const JsonRow = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
+
+        const parseNdjson = (path: string) =>
+          Effect.forEach(
+            Arr.filter(
+              Str.split("\n")(new TextDecoder().decode(entries.get(path)?.bytes)),
+              Str.isNonEmpty,
+            ),
+            (line) => Schema.decodeEffect(JsonRow)(line),
+            ONE,
+          );
+
+        const toNdjson = (rows: ReadonlyArray<Readonly<Record<string, Schema.Json>>>) =>
+          new TextEncoder().encode(
+            `${Arr.join(
+              Arr.map(rows, (row) => canonicalJson(row)),
+              "\n",
+            )}\n`,
+          );
+
+        const reviewRows = yield* parseNdjson("data/reviews.ndjson");
+        const promptRows = yield* parseNdjson("data/prompts.ndjson");
+        const [reviewRow] = reviewRows;
+
+        assert.ok(reviewRow !== undefined);
+        assert.equal(promptRows.length, 2);
+
+        // Case 1: duplicate expected pages [0, 0] with mapped pages [0, 1] and only page-0 prompt.
+        const dupExpectedZip = yield* rewriteBackup(
+          zip,
+          {
+            "data/reviews.ndjson": toNdjson([
+              {
+                ...reviewRow,
+                expected_json: canonicalJson([
+                  { page: 0, clientId: "tamper-rvw-p0" },
+                  { page: 0, clientId: "tamper-rvw-p1" },
+                ]),
+              },
+            ]),
+            "data/prompts.ndjson": toNdjson(
+              Arr.filter(promptRows, (row) => row["review_page"] === 0),
+            ),
+          },
+          { prompts: 1 },
+        );
+
+        const target1 = yield* started();
+        const status1 = yield* restore(target1, dupExpectedZip);
+
+        assert.equal(status1, 422);
+
+        // Case 2: prompt belonging to document B inside a review of document A (same session).
+        const wrongDocPromptZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, document_id: docB.documentId } : row,
+            ),
+          ),
+        });
+
+        const target2 = yield* started();
+        const status2 = yield* restore(target2, wrongDocPromptZip);
+
+        assert.equal(status2, 422);
+
+        // Case 3: mapped pages [0, 0] do not match expected pages [0, 1].
+        const firstMapped = fileA.pages[0];
+
+        assert.ok(firstMapped !== undefined);
+
+        const dupMappedZip = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson([
+            {
+              ...reviewRow,
+              pages_map_json: canonicalJson([firstMapped, firstMapped]),
+            },
+          ]),
+        });
+
+        const target3 = yield* started();
+        const status3 = yield* restore(target3, dupMappedZip);
+
+        assert.equal(status3, 422);
+
+        // Case 4 (R2-12): swapped review_page values between the two prompts.
+        const swappedPagesZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row) => ({
+              ...row,
+              review_page: row["review_page"] === 0 ? 1 : 0,
+            })),
+          ),
+        });
+
+        const target4 = yield* started();
+        const status4 = yield* restore(target4, swappedPagesZip);
+
+        assert.equal(status4, 422);
+
+        // Case 5 (R2-12): wrong section_id on a review prompt.
+        const wrongSectionZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) => (index === 0 ? { ...row, section_id: "s1" } : row)),
+          ),
+        });
+
+        const target5 = yield* started();
+        const status5 = yield* restore(target5, wrongSectionZip);
+
+        assert.equal(status5, 422);
+
+        // Case 6 (R2-12): wrong client_id on a review prompt.
+        const wrongClientZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, client_id: "wrong-client-id" } : row,
+            ),
+          ),
+        });
+
+        const target6 = yield* started();
+        const status6 = yield* restore(target6, wrongClientZip);
+
+        assert.equal(status6, 422);
+
+        // Case 7 (R2-12): wrong device_id on a review prompt.
+        const wrongDeviceZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) =>
+              index === 0 ? { ...row, device_id: "dev_other_tablet" } : row,
+            ),
+          ),
+        });
+
+        const target7 = yield* started();
+        const status7 = yield* restore(target7, wrongDeviceZip);
+
+        assert.equal(status7, 422);
+
+        // Case 8 (R2-12): wrong revision on a review prompt.
+        const wrongRevisionZip = yield* rewriteBackup(zip, {
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(promptRows, (row, index) => (index === 0 ? { ...row, revision: 99 } : row)),
+          ),
+        });
+
+        const target8 = yield* started();
+        const status8 = yield* restore(target8, wrongRevisionZip);
+
+        assert.equal(status8, 422);
+      }),
+    ));
+});

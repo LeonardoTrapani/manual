@@ -32,6 +32,12 @@ import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
 import {
+  createReviewChecker,
+  ReviewOfPrompt,
+  ReviewRecord,
+  reviewRecords,
+} from "./reviewBackup.ts";
+import {
   streamZip,
   zipEntriesStream,
   type ZipReadEntry,
@@ -73,7 +79,7 @@ export const DEFAULT_RESTORE_LIMITS: ZipReadLimits = {
   ratioThresholdBytes: MIB,
 };
 
-const TABLES = [
+const REQUIRED_TABLES = [
   "sessions",
   "page_bindings",
   "documents",
@@ -83,14 +89,16 @@ const TABLES = [
   "blobs",
 ] as const;
 
+const TABLES = [...REQUIRED_TABLES, "reviews"] as const;
+
 type TableName = (typeof TABLES)[number];
 
-/** The first part of each table, which every backup has, even empty. */
-const DATA_PATHS = Arr.map(TABLES, (table) => `data/${table}.ndjson`);
+/** The first part of each required table, which every backup has, even empty. */
+const DATA_PATHS = Arr.map(REQUIRED_TABLES, (table) => `data/${table}.ndjson`);
 
 /** A metadata part: `data/<table>.ndjson`, then `data/<table>.2.ndjson` and on. */
 const DATA_PART =
-  /^data\/(sessions|page_bindings|documents|revisions|renders|prompts|blobs)(?:\.([2-9]|[1-9][0-9]{1,4}))?\.ndjson$/u;
+  /^data\/(sessions|page_bindings|documents|revisions|renders|prompts|blobs|reviews)(?:\.([2-9]|[1-9][0-9]{1,4}))?\.ndjson$/u;
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 
@@ -130,6 +138,7 @@ const BackupCountsSchema = Schema.Struct({
   prompts: NonNegInt,
   blobs: NonNegInt,
   ink: NonNegInt,
+  reviews: Schema.optionalKey(NonNegInt),
 });
 
 const BackupManifestSchema = Schema.Struct({
@@ -178,6 +187,10 @@ const RevisionRecordSchema = Schema.Struct({
   resolves_json: Schema.String,
   merged: Schema.Literals([0, 1]),
   created_at: Schema.Finite,
+  request_hash: Schema.String.check(Schema.isPattern(SHA256_HEX)).pipe(
+    Schema.NullOr,
+    Schema.optionalKey,
+  ),
 });
 
 const RenderRecordSchema = Schema.Struct({
@@ -207,6 +220,7 @@ const PromptRecordSchema = Schema.Struct({
   created_at: Schema.Finite,
   seen_at: Schema.NullOr(Schema.Finite),
   resolved_at: Schema.NullOr(Schema.Finite),
+  ...ReviewOfPrompt.fields,
 });
 
 const BlobRecordSchema = Schema.Struct({
@@ -271,6 +285,8 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
   if (countOf(db, "SELECT count(*) AS n FROM prompts") > 0) return { kind: "non_empty" };
 
   if (countOf(db, "SELECT count(*) AS n FROM page_bindings") > 0) return { kind: "non_empty" };
+
+  if (countOf(db, "SELECT count(*) AS n FROM reviews") > 0) return { kind: "non_empty" };
 
   const totalSessions = countOf(db, "SELECT count(*) AS n FROM sessions");
   const totalDocs = countOf(db, "SELECT count(*) AS n FROM documents");
@@ -365,6 +381,7 @@ const clearUntouchedSample = (
     sample.documentId,
   );
 
+  db.run("DELETE FROM review_files WHERE document_id = ?", sample.documentId);
   db.run("DELETE FROM renders WHERE document_id = ?", sample.documentId);
   db.run("DELETE FROM revisions WHERE document_id = ?", sample.documentId);
   db.run("DELETE FROM documents WHERE id = ?", sample.documentId);
@@ -418,6 +435,8 @@ interface RawPromptExportRow {
   readonly created_at: number;
   readonly seen_at: number | SqlNull;
   readonly resolved_at: number | SqlNull;
+  readonly review_id: string | SqlNull;
+  readonly review_page: number | SqlNull;
 }
 
 const rowCap = (limit: number, maxBytes: number, approxRowBytes = 512): number =>
@@ -470,7 +489,8 @@ const queryRevisionPage = (
        SELECT rowid, document_id, revision,
               length(CAST(source_json AS BLOB))
                 + coalesce(length(CAST(note AS BLOB)), 0)
-                + length(CAST(resolves_json AS BLOB)) + 256 AS approx_bytes
+                + length(CAST(resolves_json AS BLOB))
+                + coalesce(length(CAST(request_hash AS BLOB)), 0) + 256 AS approx_bytes
          FROM revisions
         ORDER BY document_id, revision
         LIMIT ? OFFSET ?
@@ -484,7 +504,7 @@ const queryRevisionPage = (
               ) AS running_bytes
          FROM page
      )
-     SELECT r.document_id, r.revision, r.base_revision, r.source_json, r.note, r.resolves_json, r.merged, r.created_at
+     SELECT r.document_id, r.revision, r.base_revision, r.source_json, r.note, r.resolves_json, r.merged, r.created_at, r.request_hash
        FROM revisions r
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?
@@ -532,7 +552,8 @@ const queryPromptPage = (
        )
        SELECT p.id, p.device_id, p.client_id, p.request_hash, p.session_id, p.kind, p.document_id, p.revision, p.section_id,
               p.meta_json, CASE WHEN p.ink_json IS NOT NULL THEN 1 ELSE 0 END AS has_ink,
-              p.image_blob_id, p.page_blob_id, p.status, p.resolved_revision, p.device_created_at, p.created_at, p.seen_at, p.resolved_at
+              p.image_blob_id, p.page_blob_id, p.status, p.resolved_revision, p.device_created_at, p.created_at, p.seen_at, p.resolved_at,
+              p.review_id, p.review_page
          FROM prompts p
          JOIN sized s ON s.rowid = p.rowid
         WHERE s.rn = 1 OR s.running_bytes <= ?
@@ -967,6 +988,10 @@ export class WorkspaceBackup extends Context.Service<
         fetch: (offset, limit, maxBytes) => queryPromptPage(db, offset, limit, maxBytes),
       },
       { table: "blobs", fetch: queryBlobMetaPage },
+      {
+        table: "reviews",
+        fetch: (offset, limit, maxBytes) => reviewRecords(db, offset, limit, maxBytes),
+      },
     ];
 
     const measureTables = () =>
@@ -998,6 +1023,7 @@ export class WorkspaceBackup extends Context.Service<
         prompts: countOf(db, "SELECT count(*) AS n FROM prompts"),
         blobs: blobRows.length,
         ink: countOf(db, "SELECT count(*) AS n FROM prompts WHERE ink_json IS NOT NULL"),
+        reviews: countOf(db, "SELECT count(*) AS n FROM reviews WHERE state = 'submitted'"),
       };
 
       const metadataBytes = Arr.reduce(measureTables(), 0, (sum, part) => sum + part.bytes);
@@ -1070,6 +1096,7 @@ export class WorkspaceBackup extends Context.Service<
           prompts: rowsOf("prompts"),
           blobs: rowsOf("blobs"),
           ink: inkEntries.length,
+          reviews: rowsOf("reviews"),
         };
 
         const manifestEntries = [
@@ -1313,6 +1340,8 @@ export class WorkspaceBackup extends Context.Service<
               return stageLines(table, entry, PromptRecordSchema, validatePromptMetaJson);
             case "blobs":
               return stageLines(table, entry, BlobRecordSchema);
+            case "reviews":
+              return stageLines(table, entry, ReviewRecord);
           }
         };
 
@@ -1614,7 +1643,8 @@ export class WorkspaceBackup extends Context.Service<
           counts.renders !== staged("renders") ||
           counts.prompts !== staged("prompts") ||
           counts.blobs !== staged("blobs") ||
-          counts.ink !== stagedInkIds.size
+          counts.ink !== stagedInkIds.size ||
+          (counts.reviews ?? 0) !== staged("reviews")
         ) {
           return yield* restoreError(
             "count_mismatch",
@@ -1692,6 +1722,7 @@ export class WorkspaceBackup extends Context.Service<
         );
 
         const revisionKeys = new Set<string>();
+        const revisionRequestHashes = new Set<string>();
 
         yield* eachStaged("revisions", RevisionRecordSchema, (row) =>
           Effect.gen(function* () {
@@ -1709,6 +1740,19 @@ export class WorkspaceBackup extends Context.Service<
             }
 
             revisionKeys.add(key);
+
+            if (row.request_hash !== undefined && row.request_hash !== null) {
+              const hashKey = `${row.document_id}#${row.request_hash}`;
+
+              if (revisionRequestHashes.has(hashKey)) {
+                return yield* restoreError(
+                  "invalid_backup",
+                  `Duplicate revision request_hash for ${row.document_id}`,
+                );
+              }
+
+              revisionRequestHashes.add(hashKey);
+            }
           }),
         );
 
@@ -1740,6 +1784,10 @@ export class WorkspaceBackup extends Context.Service<
             }
           }),
         );
+
+        const reviewCheck = createReviewChecker(revisionKeys);
+
+        yield* eachStaged("reviews", ReviewRecord, reviewCheck.addReview);
 
         const promptIds = new Set<string>();
         const expectedInkIds = new Set<string>();
@@ -1789,9 +1837,13 @@ export class WorkspaceBackup extends Context.Service<
               expectedInkIds.add(row.id);
             }
 
+            yield* reviewCheck.checkPrompt(row);
+
             promptIds.add(row.id);
           }),
         );
+
+        yield* reviewCheck.finish();
 
         if (expectedInkIds.size !== stagedInkIds.size) {
           return yield* restoreError("invalid_backup", "Archive contains unreferenced ink files");
@@ -1821,6 +1873,7 @@ export class WorkspaceBackup extends Context.Service<
           ["renders", counts.renders],
           ["prompts", counts.prompts],
           ["blobs", counts.blobs],
+          ["reviews", counts.reviews ?? 0],
         ];
 
         const expectedTotalMetadata = Arr.reduce(
@@ -1938,8 +1991,8 @@ export class WorkspaceBackup extends Context.Service<
             );
 
             db.run(
-              `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
-               SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at"])}
+              `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash)
+               SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at", "request_hash"])}
                ${fromStaged("revisions")}`,
               restoreId,
             );
@@ -1952,14 +2005,25 @@ export class WorkspaceBackup extends Context.Service<
             );
 
             db.run(
+              `INSERT INTO reviews
+                 (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
+                  file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
+                  device_created_at, created_at, updated_at, submitted_at)
+               SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json", "device_created_at", "created_at", "updated_at", "submitted_at"])}
+               ${fromStaged("reviews")}`,
+              restoreId,
+            );
+
+            db.run(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
-                 meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at)
+                 meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at,
+                 review_id, review_page)
                SELECT ${fields(["id", "device_id", "client_id", "request_hash", "session_id", "kind", "document_id", "revision", "section_id", "meta_json"])},
                       CASE WHEN ${field("has_ink")} THEN
                         (SELECT i.ink_json FROM restore_staged_ink i
                           WHERE i.restore_id = r.restore_id AND i.prompt_id = ${field("id")})
                       END,
-                      ${fields(["image_blob_id", "page_blob_id", "status", "resolved_revision", "device_created_at", "created_at", "seen_at", "resolved_at"])}
+                      ${fields(["image_blob_id", "page_blob_id", "status", "resolved_revision", "device_created_at", "created_at", "seen_at", "resolved_at", "review_id", "review_page"])}
                ${fromStaged("prompts")}`,
               restoreId,
             );

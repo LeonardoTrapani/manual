@@ -5,8 +5,16 @@ import type {
   SdkPoint,
   SupernoteHostBridge,
 } from "./types";
+import { sha256Hex } from "./crypto";
 
 const ELEMENT_TYPE_STROKE = 0;
+
+const EXPECTED_ASPECT_RATIO = 3 / 4;
+
+const MAX_ASPECT_RATIO_ERROR = 0.01;
+
+// Rounding only: the SDK documents coordinates inside 0..width and 0..height.
+const REVIEW_POINT_MARGIN_PX = 2;
 
 const CHUNK_SIZE = 512;
 
@@ -42,6 +50,28 @@ export interface DocInkExtractionBlocked {
 }
 
 export type DocInkExtractionResult = DocInkExtractionOk | DocInkExtractionBlocked;
+
+export type ReviewPageInkInspection =
+  | {
+      status: "visible";
+      strokes: DrawableStrokePayload[];
+      strokeCount: number;
+      segmentCount: number;
+      erasedTrailCount: number;
+      fingerprint: string;
+    }
+  | {
+      status: "empty";
+    }
+  | {
+      status: "erased";
+      erasedTrailCount: number;
+    }
+  | {
+      status: "unreadable";
+      reason: string;
+      message: string;
+    };
 
 /**
  * In sn-plugin-lib@0.2.5, ElementDataAccessor.size() returns -1 when the
@@ -142,6 +172,430 @@ function isPointWithinPage(pt: SdkPoint, width: number, height: number): boolean
   );
 }
 
+export function isThreeByFourPage(width: number, height: number): boolean {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return false;
+  }
+
+  const ratio = width / height;
+
+  return Math.abs(ratio - EXPECTED_ASPECT_RATIO) / EXPECTED_ASPECT_RATIO <= MAX_ASPECT_RATIO_ERROR;
+}
+
+function isReviewPointWithinPage(pt: SdkPoint, width: number, height: number): boolean {
+  if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+    return false;
+  }
+
+  return (
+    pt.x >= -REVIEW_POINT_MARGIN_PX &&
+    pt.x <= width + REVIEW_POINT_MARGIN_PX &&
+    pt.y >= -REVIEW_POINT_MARGIN_PX &&
+    pt.y <= height + REVIEW_POINT_MARGIN_PX
+  );
+}
+
+function describeUnsupportedElementType(elementType: number): string {
+  switch (elementType) {
+    case 100:
+      return "title";
+    case 200:
+      return "picture";
+    case 500:
+      return "text box";
+    case 501:
+    case 502:
+      return "digest";
+    case 600:
+      return "link";
+    case 700:
+      return "geometry shape";
+    case 800:
+      return "star mark";
+    default:
+      return `unsupported element (${elementType})`;
+  }
+}
+
+function computeStrokesFingerprint(strokes: DrawableStrokePayload[]): string {
+  const canonical = strokes.map((s) => ({
+    c: s.color,
+    a: s.alpha,
+    w: Math.round(s.width * 10),
+    s: s.segments.map((seg) => seg.map(([x, y]) => [Math.round(x), Math.round(y)])),
+  }));
+
+  return sha256Hex(JSON.stringify(canonical));
+}
+
+async function recycleElements(host: SupernoteHostBridge, elements: SdkElement[]): Promise<void> {
+  for (const el of elements) {
+    try {
+      if (el.recycle) {
+        await el.recycle();
+      } else if (el.uuid) {
+        host.recycleElement(el.uuid);
+      }
+    } catch {
+      // Best-effort native element cache cleanup
+    }
+  }
+}
+
+function isBooleanFlag(value: boolean | null | undefined): boolean {
+  return value === true || value === false;
+}
+
+function isValidTrailNum(value: number | null | undefined): value is number {
+  return value !== null && value !== undefined && Number.isInteger(value) && value >= 0;
+}
+
+async function collectReviewErasedTrails(
+  elements: SdkElement[],
+): Promise<
+  | { ok: true; erasedTrailNums: Set<number>; eraserElementUuids: Set<string> }
+  | { ok: false; reason: string; message: string }
+> {
+  const erasedTrailNums = new Set<number>();
+  const eraserElementUuids = new Set<string>();
+  const nonEraserTrailCounts = new Map<number, number>();
+  let hasInvalidNonEraserTrailNum = false;
+
+  for (const el of elements) {
+    if (el.type !== ELEMENT_TYPE_STROKE) {
+      const label = describeUnsupportedElementType(el.type);
+
+      return {
+        ok: false,
+        reason: "unsupported_elements",
+        message: `Page contains a ${label} that cannot be included reliably in a review.`,
+      };
+    }
+
+    const stroke = el.stroke;
+
+    if (!stroke) {
+      return {
+        ok: false,
+        reason: "incomplete_stroke_data",
+        message: "Missing stroke data on this page.",
+      };
+    }
+
+    const eraseSize = await safeAccessorSize(stroke.eraseLineTrailNums);
+
+    if (eraseSize > 0 && stroke.eraseLineTrailNums) {
+      eraserElementUuids.add(el.uuid);
+      const erasedNums = await readAllAccessorItems(stroke.eraseLineTrailNums, eraseSize);
+
+      if (erasedNums.length !== eraseSize || erasedNums.some((num) => !isValidTrailNum(num))) {
+        return {
+          ok: false,
+          reason: "incomplete_erase_trails",
+          message: "Incomplete erased-stroke data on this page.",
+        };
+      }
+
+      for (const num of erasedNums) {
+        erasedTrailNums.add(num);
+      }
+    } else if (isValidTrailNum(el.numInPage)) {
+      nonEraserTrailCounts.set(el.numInPage, (nonEraserTrailCounts.get(el.numInPage) ?? 0) + 1);
+    } else {
+      hasInvalidNonEraserTrailNum = true;
+    }
+  }
+
+  if (erasedTrailNums.size > 0) {
+    if (hasInvalidNonEraserTrailNum) {
+      return {
+        ok: false,
+        reason: "incomplete_erase_trails",
+        message: "Incomplete erased-stroke data on this page.",
+      };
+    }
+
+    for (const num of erasedTrailNums) {
+      if (nonEraserTrailCounts.get(num) !== 1) {
+        return {
+          ok: false,
+          reason: "incomplete_erase_trails",
+          message: "Incomplete erased-stroke data on this page.",
+        };
+      }
+    }
+  }
+
+  return { ok: true, erasedTrailNums, eraserElementUuids };
+}
+
+async function extractVisibleReviewStrokes(
+  elements: SdkElement[],
+  erasedTrailNums: Set<number>,
+  eraserElementUuids: Set<string>,
+  pageSize: { width: number; height: number },
+): Promise<
+  | { ok: true; strokes: DrawableStrokePayload[]; totalSegments: number }
+  | { ok: false; reason: string; message: string }
+> {
+  const drawableStrokes: DrawableStrokePayload[] = [];
+  let totalSegments = 0;
+
+  for (const el of elements) {
+    if (eraserElementUuids.has(el.uuid)) {
+      continue;
+    }
+
+    if (Number.isFinite(el.numInPage) && erasedTrailNums.has(el.numInPage)) {
+      continue;
+    }
+
+    const stroke = el.stroke;
+
+    if (!stroke?.points) {
+      return {
+        ok: false,
+        reason: "incomplete_points",
+        message: "Stroke points are unavailable on this page.",
+      };
+    }
+
+    const pointCount = await safeAccessorSize(stroke.points);
+    const flagCount = await safeAccessorSize(stroke.flagDraw);
+
+    if (pointCount <= 0) {
+      if (flagCount > 0) {
+        return {
+          ok: false,
+          reason: "flag_draw_mismatch",
+          message: "Ambiguous erased-stroke state on this page.",
+        };
+      }
+
+      continue;
+    }
+
+    const points = await readAllAccessorItems(stroke.points, pointCount);
+
+    if (
+      points.length !== pointCount ||
+      points.some((pt) => !pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y))
+    ) {
+      return {
+        ok: false,
+        reason: "incomplete_points",
+        message: "Partial stroke data on this page.",
+      };
+    }
+
+    let flags: boolean[] | null = null;
+
+    if (flagCount > 0 && stroke.flagDraw) {
+      if (flagCount !== pointCount) {
+        return {
+          ok: false,
+          reason: "flag_draw_mismatch",
+          message: "Ambiguous erased-stroke state on this page.",
+        };
+      }
+
+      flags = await readAllAccessorItems(stroke.flagDraw, flagCount);
+
+      if (flags.length !== pointCount || flags.some((f) => !isBooleanFlag(f))) {
+        return {
+          ok: false,
+          reason: "flag_draw_mismatch",
+          message: "Incomplete erased-stroke state on this page.",
+        };
+      }
+    }
+
+    const segments: Array<Array<[number, number]>> = [];
+    let current: Array<[number, number]> = [];
+
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+
+      if (!pt) {
+        continue;
+      }
+
+      const visible = flags ? flags[i] === true : true;
+
+      if (!visible) {
+        if (current.length > 0) {
+          segments.push(current);
+          current = [];
+        }
+
+        continue;
+      }
+
+      if (!isReviewPointWithinPage(pt, pageSize.width, pageSize.height)) {
+        return {
+          ok: false,
+          reason: "coordinates_off_page",
+          message: "Stroke coordinates fall outside the page bounds.",
+        };
+      }
+
+      current.push([pt.x, pt.y]);
+    }
+
+    if (current.length > 0) {
+      segments.push(current);
+    }
+
+    if (segments.length > 0) {
+      const style = mapPenStyle(stroke.penColor ?? 0, stroke.penType ?? 10, el.thickness ?? 3);
+      drawableStrokes.push({
+        color: style.color,
+        alpha: style.alpha,
+        width: style.width,
+        segments,
+      });
+      totalSegments += segments.length;
+    }
+  }
+
+  return { ok: true, strokes: drawableStrokes, totalSegments };
+}
+
+/**
+ * Inspects a single PDF page for whole-plan review capture, cleanly separating:
+ * - visible strokes (sendable, with deterministic fingerprint)
+ * - empty page (no elements)
+ * - erased page (elements exist, all strokes erased -> skip)
+ * - unreadable page (unsupported elements, partial data, non-3:4 page, off-page coordinates -> ask)
+ *
+ * `expectedCount` is what getElementCounts reported, or null when it is unknown. Fewer elements than
+ * that means strokes are missing, so the page is unreadable rather than empty.
+ *
+ * Always recycles every native element on every path.
+ */
+export async function inspectDocPageInk(
+  host: SupernoteHostBridge,
+  filePath: string,
+  page: number,
+  pageSize: { width: number; height: number } | null,
+  expectedCount: number | null,
+): Promise<ReviewPageInkInspection> {
+  let elements: SdkElement[] = [];
+
+  try {
+    const resp = await host.getElements(page, filePath);
+
+    if (!resp?.success || !Array.isArray(resp.result)) {
+      return {
+        status: "unreadable",
+        reason: "elements_unavailable",
+        message: "Could not read annotations on this page.",
+      };
+    }
+
+    elements = resp.result;
+
+    if (expectedCount !== null && elements.length < expectedCount) {
+      return {
+        status: "unreadable",
+        reason: "incomplete_elements",
+        message: "Some annotations on this page could not be read.",
+      };
+    }
+
+    if (elements.length === 0) {
+      return { status: "empty" };
+    }
+
+    if (
+      !pageSize ||
+      !Number.isFinite(pageSize.width) ||
+      !Number.isFinite(pageSize.height) ||
+      pageSize.width <= 0 ||
+      pageSize.height <= 0
+    ) {
+      return {
+        status: "unreadable",
+        reason: "invalid_page_size",
+        message: "Could not read page dimensions.",
+      };
+    }
+
+    if (!isThreeByFourPage(pageSize.width, pageSize.height)) {
+      return {
+        status: "unreadable",
+        reason: "page_aspect_mismatch",
+        message: "Page shape is not 3:4 (possibly zoomed, cropped, or rotated).",
+      };
+    }
+
+    const pass1 = await collectReviewErasedTrails(elements);
+
+    if (!pass1.ok) {
+      return { status: "unreadable", reason: pass1.reason, message: pass1.message };
+    }
+
+    const pass2 = await extractVisibleReviewStrokes(
+      elements,
+      pass1.erasedTrailNums,
+      pass1.eraserElementUuids,
+      pageSize,
+    );
+
+    if (!pass2.ok) {
+      return { status: "unreadable", reason: pass2.reason, message: pass2.message };
+    }
+
+    if (pass2.strokes.length === 0) {
+      return { status: "erased", erasedTrailCount: pass1.erasedTrailNums.size };
+    }
+
+    return {
+      status: "visible",
+      strokes: pass2.strokes,
+      strokeCount: pass2.strokes.length,
+      segmentCount: pass2.totalSegments,
+      erasedTrailCount: pass1.erasedTrailNums.size,
+      fingerprint: computeStrokesFingerprint(pass2.strokes),
+    };
+  } catch {
+    return {
+      status: "unreadable",
+      reason: "read_error",
+      message: "Error reading annotations on this page.",
+    };
+  } finally {
+    await recycleElements(host, elements);
+  }
+}
+
+/**
+ * Ink JSON in the pixels of the uploaded page image. Strokes are read in the pixels of getPageSize,
+ * which is not always the size of the image the device really rendered.
+ */
+export function buildReviewInkJson(
+  strokes: DrawableStrokePayload[],
+  pageSize: { width: number; height: number },
+  imageSize: { width: number; height: number },
+): string {
+  const scaleX = imageSize.width / pageSize.width;
+  const scaleY = imageSize.height / pageSize.height;
+  const clamp = (value: number, max: number) => Math.min(max, Math.max(0, value));
+
+  return buildCompactInkJson(
+    strokes.map((s) => ({
+      ...s,
+      width: (s.width * (scaleX + scaleY)) / 2,
+      segments: s.segments.map((seg) =>
+        seg.map(([x, y]): [number, number] => [
+          clamp(x * scaleX, imageSize.width),
+          clamp(y * scaleY, imageSize.height),
+        ]),
+      ),
+    })),
+  );
+}
+
 function buildCompactInkJson(strokes: DrawableStrokePayload[]): string {
   const simplified = strokes.map((s) => ({
     width: Math.round(s.width * 10) / 10,
@@ -231,6 +685,8 @@ export async function extractDocPageInk(
     // Pass 1: collect erased trail numbers from eraser trails.
     const erasedTrailNums = new Set<number>();
     const eraserElementUuids = new Set<string>();
+    const nonEraserTrailCounts = new Map<number, number>();
+    let hasInvalidNonEraserTrailNum = false;
 
     for (const el of elements) {
       if (el.type !== ELEMENT_TYPE_STROKE) {
@@ -261,10 +717,7 @@ export async function extractDocPageInk(
         eraserElementUuids.add(el.uuid);
         const erasedNums = await readAllAccessorItems(stroke.eraseLineTrailNums, eraseSize);
 
-        if (
-          erasedNums.length !== eraseSize ||
-          erasedNums.some((num) => typeof num !== "number" || !Number.isFinite(num))
-        ) {
+        if (erasedNums.length !== eraseSize || erasedNums.some((num) => !isValidTrailNum(num))) {
           return {
             ok: false,
             reason: "incomplete_erase_trails",
@@ -277,7 +730,25 @@ export async function extractDocPageInk(
         for (const num of erasedNums) {
           erasedTrailNums.add(num);
         }
+      } else if (isValidTrailNum(el.numInPage)) {
+        nonEraserTrailCounts.set(el.numInPage, (nonEraserTrailCounts.get(el.numInPage) ?? 0) + 1);
+      } else {
+        hasInvalidNonEraserTrailNum = true;
       }
+    }
+
+    if (
+      erasedTrailNums.size > 0 &&
+      (hasInvalidNonEraserTrailNum ||
+        Array.from(erasedTrailNums).some((num) => nonEraserTrailCounts.get(num) !== 1))
+    ) {
+      return {
+        ok: false,
+        reason: "incomplete_erase_trails",
+        suggestLasso: true,
+        userMessage:
+          "Incomplete erased-stroke list on this DOC page. Use Lasso and tap Send to avoid sending erased strokes.",
+      };
     }
 
     // Pass 2: read visible points for non-erased strokes, splitting by flagDraw.
@@ -305,8 +776,19 @@ export async function extractDocPageInk(
       }
 
       const pointCount = await safeAccessorSize(stroke.points);
+      const flagCount = await safeAccessorSize(stroke.flagDraw);
 
       if (pointCount <= 0) {
+        if (flagCount > 0) {
+          return {
+            ok: false,
+            reason: "flag_draw_mismatch",
+            suggestLasso: true,
+            userMessage:
+              "Ambiguous erased-stroke state on this DOC page. Use Lasso and tap Send to send only visible marks.",
+          };
+        }
+
         continue;
       }
 
@@ -332,7 +814,6 @@ export async function extractDocPageInk(
         };
       }
 
-      const flagCount = await safeAccessorSize(stroke.flagDraw);
       let flags: boolean[] | null = null;
 
       if (flagCount > 0 && stroke.flagDraw) {

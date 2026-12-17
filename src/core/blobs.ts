@@ -89,6 +89,8 @@ export class Blobs extends Context.Service<
      * from the first. At least one, so an agent always makes progress.
      */
     readonly fitting: (answers: ReadonlyArray<ReadonlyArray<string>>) => number;
+    /** Call after deleting rows: bytes that live elsewhere are then deleted too, later. */
+    readonly scheduleSweep: Effect.Effect<void, AppError>;
   }
 >()("manual/core/blobs") {
   /** Bytes in the row itself: stored, or not, with the transaction that writes it. */
@@ -103,5 +105,6 @@ export class Blobs extends Context.Service<
     load: Effect.fn("Blobs.load")((blob: StoredBlob) => Effect.succeedSome(blob.inline)),
     storedSize: () => Option.none(),
     fitting: Arr.length,
+    scheduleSweep: Effect.void,
   });
 }
