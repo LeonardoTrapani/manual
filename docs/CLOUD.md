@@ -57,6 +57,8 @@ operator     ──HTTPS──▶    /v1/admin
   Gateway (signature, issuer, audience `https://<origin>/mcp`, scope `manual`), then the consent is looked
   up in D1 on every request, so a revoked client stops at once even with an unexpired token; a token
   issued before the client's current consent (`iat` earlier than its creation second) is refused too.
+  A token issued in the same second the consent was re-created cannot be told apart, because Better
+  Auth stores consent times to the second.
   Only `mnl_agt_` tokens are routed straight to a workspace; tokens of the retired OAuth server open
   nothing (their rows stay, unused). Gateway-authenticated MCP requests pass the same browser `Origin`
   check as static tokens. An unknown
