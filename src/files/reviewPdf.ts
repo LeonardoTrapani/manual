@@ -33,6 +33,9 @@ import { scanRows, slicePages, type PageSlice } from "./pngRows.ts";
 /** Share of a run's size from its baseline up to the middle of its glyphs. */
 const MIDDLE_OF_GLYPHS = 0.3;
 
+/** Global cap on concurrent cold review-PDF measurements across distinct plans. */
+const MAX_CONCURRENT_MEASUREMENTS = 2;
+
 /** The runs whose glyphs are on the slice, moved to its page. Rows on two pages take theirs along. */
 const textOnPage = (runs: ReadonlyArray<TextRun>, slice: PageSlice): ReadonlyArray<TextRun> => {
   const shift = slice.pageTop - slice.sourceTop;
@@ -166,9 +169,38 @@ export class ReviewPdf extends Context.Service<
 
     const fibers = yield* FiberSet.make<void>();
     const runPromise = yield* FiberSet.makeRuntimePromise();
-    const measureLock = yield* Semaphore.make(1);
+    const measurePermits = yield* Semaphore.make(MAX_CONCURRENT_MEASUREMENTS);
     const keepAlive = yield* Effect.serviceOption(ReviewPdfKeepAlive);
     const inFlight = new Map<string, Deferred.Deferred<ReviewFileView, AppError>>();
+    const keyLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
+
+    const withKeyLock =
+      (key: string) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const existing = keyLocks.get(key);
+
+            if (existing !== undefined) {
+              existing.refs += 1;
+
+              return existing;
+            }
+
+            const entry = { lock: Semaphore.makeUnsafe(1), refs: 1 };
+
+            keyLocks.set(key, entry);
+
+            return entry;
+          }),
+          ({ lock }) => lock.withPermits(1)(effect),
+          (entry) =>
+            Effect.sync(() => {
+              entry.refs -= 1;
+
+              if (entry.refs === 0 && keyLocks.get(key) === entry) keyLocks.delete(key);
+            }),
+        );
 
     const make = (
       documentId: string,
@@ -284,40 +316,54 @@ export class ReviewPdf extends Context.Service<
       // Fail fast on missing document/revision before starting background work.
       yield* attempt(() => images.store.requireRevision(documentId, revision));
 
-      const done = yield* Deferred.make<ReviewFileView, AppError>();
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const slot = yield* Effect.sync(() => {
+            const current = inFlight.get(key);
 
-      inFlight.set(key, done);
+            if (current !== undefined) return { created: false as const, done: current };
 
-      const task = measureLock
-        .withPermits(1)(
-          Effect.gen(function* () {
+            const done = Deferred.makeUnsafe<ReviewFileView, AppError>();
+
+            inFlight.set(key, done);
+
+            return { created: true as const, done };
+          });
+
+          if (!slot.created) return yield* restore(Deferred.await(slot.done));
+
+          const clearInFlight = Effect.sync(() => {
+            if (inFlight.get(key) === slot.done) inFlight.delete(key);
+          });
+
+          const task = Effect.gen(function* () {
             const built = yield* measure(documentId, revision);
 
             return yield* attempt(() =>
               images.store.reviews.recordFile(documentId, revision, built),
             );
-          }),
-        )
-        .pipe(
-          Effect.exit,
-          Effect.flatMap((exit) => Deferred.done(done, exit)),
-          Effect.asVoid,
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (inFlight.get(key) === done) inFlight.delete(key);
-            }),
-          ),
-        );
+          }).pipe(
+            measurePermits.withPermits(1),
+            withKeyLock(key),
+            Effect.exit,
+            Effect.flatMap((exit) =>
+              clearInFlight.pipe(Effect.andThen(Deferred.done(slot.done, exit))),
+            ),
+            Effect.asVoid,
+            Effect.ensuring(clearInFlight),
+          );
 
-      const fiber = yield* FiberSet.run(fibers)(task);
+          const fiber = yield* FiberSet.run(fibers)(task);
 
-      if (Option.isSome(keepAlive)) {
-        const awaited = Fiber.await(fiber);
+          if (Option.isSome(keepAlive)) {
+            const awaited = Fiber.await(fiber);
 
-        keepAlive.value.waitUntil(runPromise(awaited));
-      }
+            keepAlive.value.waitUntil(runPromise(awaited));
+          }
 
-      return yield* Deferred.await(done);
+          return yield* restore(Deferred.await(slot.done));
+        }),
+      );
     });
 
     return {

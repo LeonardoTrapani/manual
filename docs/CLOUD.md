@@ -240,8 +240,10 @@ these reads them:
 - **Confidential OAuth clients** (`client_secret_basic` / `client_secret_post` / `private_key_jwt`) are
   not supported; only OAuth 2.1 public clients (`token_endpoint_auth_method: "none"`) with PKCE `S256`
   are accepted.
-- One request with images runs at a time per space (60 s at most); the others wait. Spaces do not wait
-  for each other.
+- One request with images runs at a time per space (60 s at most); the others wait. Cold review-PDF
+  preparation (`/revisions/.../review`, up to 120 s) runs outside that lock, single-flight per
+  `(document, revision)` with up to 2 distinct plans measuring concurrently per space. Spaces do not
+  wait for each other.
 - A section embeds at most 12 MiB of images and 8 million source pixels, against 40 MiB and 16 million
   on a local Manual: one image at the protocol's limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`

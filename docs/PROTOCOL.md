@@ -290,13 +290,16 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   `sha256` (renders lost and drawn again by a newer renderer), ask the `review`
   route with `?refresh=1`: it records another file. Older files stay valid.
 - Because `review.pdf` sends `ETag` and `X-Manual-SHA256` in its response
-  headers before the first body byte, measuring runs at most once at a time per
-  document and revision (incrementally, with bounded memory): concurrent
-  requests join the in-flight measurement, and if a client disconnects while
-  measuring, the server finishes and records the result so the next tap is
-  immediate. Only streaming the PDF bytes stops when the client disconnects. The
-  plugin always asks the `review` route first, so normal `review.pdf` downloads
-  find that record already stored and stream lazily on reader pull.
+  headers before the first body byte, measuring runs single-flight per
+  `(document, revision)` (incrementally, with bounded memory), with a global
+  limit of 2 concurrent measurements across distinct plans: concurrent requests
+  for the same revision join the in-flight measurement, a second distinct plan
+  does not wait behind a long one, a third distinct plan waits for a free slot,
+  and if a client disconnects while measuring, the server finishes and records
+  the result so the next tap is immediate. Only streaming the PDF bytes stops
+  when the client disconnects. The plugin always asks the `review` route first,
+  so normal `review.pdf` downloads find that record already stored and stream
+  lazily on reader pull.
 - Every request may be repeated with the same ids: after a lost answer, a kill
   or a server restart. A page already stored answers `200` from its row.
 - Until `submit` the review is invisible: no notes, no wake-up, no event. `submit`
