@@ -70,6 +70,8 @@ const MAX_PERSISTED_REVIEW_FILES = 60;
 
 const MAX_PERSISTED_REVIEW_PATHS = 120;
 
+const MAX_PERSISTED_RECENT_REVIEWS = 40;
+
 export interface ActivePageContext {
   filePath: string;
   fileName: string;
@@ -203,6 +205,7 @@ function emptyState(): PersistedState {
     reviewCreatedPaths: {},
     localWrittenPdfs: {},
     reviewOutbox: [],
+    recentReviews: [],
   };
 }
 
@@ -703,7 +706,7 @@ export class ManualController {
       setReviewFile: (file) => {
         this.reviewFile = file;
       },
-      onReviewSent: (review) => this.upsertActiveDocumentReview(review),
+      onReviewSent: (review) => this.upsertReview(review),
     });
   }
 
@@ -805,7 +808,7 @@ export class ManualController {
         pages: item.pages.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
       })),
-      reviews: this.reviews.filter((r) => r.documentId === this.activeReviewDocumentId()),
+      reviews: [...this.reviews],
       localPlans: this.getLocalPlans(),
       banner: this.banner,
       busy: this.busyCount > 0,
@@ -1317,7 +1320,10 @@ export class ManualController {
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
+        recentReviews: Array.isArray(parsed.recentReviews) ? parsed.recentReviews : [],
       };
+
+      this.reviews = (this.state.recentReviews ?? []).slice();
 
       // Seed the account-free written-PDF safety record from older persisted state if absent.
       const seededWritten = this.state.localWrittenPdfs ?? {};
@@ -1388,6 +1394,7 @@ export class ManualController {
     this.state.recentNotes = [];
     this.state.reviewFiles = {};
     this.state.reviewCreatedPaths = {};
+    this.state.recentReviews = [];
 
     this.projects = [];
     this.documents = [];
@@ -1511,6 +1518,7 @@ export class ManualController {
       this.reviewFile = null;
       this.reviewSender.reset();
       this.reviews = [];
+      this.state.recentReviews = [];
 
       if (this.activePage) {
         this.activePage = { ...this.activePage, binding: null };
@@ -1673,7 +1681,6 @@ export class ManualController {
           this.activeDocumentDetail = null;
           this.activeRevisionView = null;
           this.previousRevisionView = null;
-          this.reviews = [];
         }
 
         this.reviewFile = {
@@ -2621,7 +2628,7 @@ export class ManualController {
     );
 
     for (const sentReview of reviewRes.sent) {
-      this.upsertActiveDocumentReview(sentReview.review);
+      this.upsertReview(sentReview.review);
     }
 
     onBeforeSurface?.();
@@ -2771,7 +2778,7 @@ export class ManualController {
     );
 
     for (const sentReview of reviewFlush.sent) {
-      this.upsertActiveDocumentReview(sentReview.review);
+      this.upsertReview(sentReview.review);
     }
 
     if (reviewFlush.dropped.length > 0) {
@@ -2905,7 +2912,6 @@ export class ManualController {
         this.activeDocumentDetail = null;
         this.activeRevisionView = null;
         this.previousRevisionView = null;
-        this.reviews = [];
         await this.persist();
         this.emit();
       }
@@ -3048,15 +3054,23 @@ export class ManualController {
       }
     }
 
-    // Refresh reviews list for the active document (newest first).
+    // Refresh reviews list for the active document and merge with other plans' recent reviews.
     try {
-      this.reviews = await this.api.listReviews(auth, documentId);
+      const freshDocReviews = await this.api.listReviews(auth, documentId);
+      const otherDocReviews = this.reviews.filter((r) => r.documentId !== documentId);
+      this.reviews = [...freshDocReviews, ...otherDocReviews].slice(
+        0,
+        MAX_PERSISTED_RECENT_REVIEWS,
+      );
+      this.state.recentReviews = this.reviews
+        .filter((r) => r.state === "submitted")
+        .slice(0, MAX_PERSISTED_RECENT_REVIEWS);
     } catch (err) {
       if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
         throw err;
       }
 
-      // Unreachable or too old a server: keep what is known. The snapshot filters by document.
+      // Unreachable or too old a server: keep what is known.
     }
 
     await this.persist();
@@ -3463,17 +3477,17 @@ export class ManualController {
     });
   }
 
-  private activeReviewDocumentId(): string | null {
-    return this.activeDocumentDetail?.id ?? this.reviewFile?.documentId ?? null;
-  }
-
-  private upsertActiveDocumentReview(review: Review): void {
-    if (review.documentId !== this.activeReviewDocumentId()) {
-      return;
-    }
-
+  private upsertReview(review: Review): void {
     const others = this.reviews.filter((r) => r.id !== review.id);
-    this.reviews = [review, ...others].slice(0, 20);
+    this.reviews = [review, ...others].slice(0, MAX_PERSISTED_RECENT_REVIEWS);
+
+    if (review.state === "submitted") {
+      const persistedOthers = (this.state.recentReviews ?? []).filter((r) => r.id !== review.id);
+      this.state.recentReviews = [review, ...persistedOthers].slice(
+        0,
+        MAX_PERSISTED_RECENT_REVIEWS,
+      );
+    }
   }
 
   private async ensureReviewPermissions(): Promise<boolean> {

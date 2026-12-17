@@ -509,6 +509,8 @@ export interface PersistedState {
   /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
   localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;
   reviewOutbox?: ReviewOutboxItem[];
+  /** Recent submitted reviews across all plans, persisted so recent sends stay grouped across restarts. */
+  recentReviews?: Review[];
 }
 
 export interface StorageRoots {

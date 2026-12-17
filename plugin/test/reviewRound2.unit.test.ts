@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
+import { recentSends } from "../build/test-dist/ui/recentSends.js";
 import type { PersistedState, Review } from "../src/core/types";
 import { makeNodeMultipartBuilder, makeSdkAccessor } from "./nodeAdapters.ts";
 import {
@@ -1057,6 +1058,58 @@ describe("review round 2: P9 ambiguous eraser trail references fail closed", () 
       assert.equal(pageRes.outcome, "blocked_doc_ink");
       assert.equal(pageRes.blockedDoc?.reason, "incomplete_erase_trails");
       assert.equal(plan.server.recordedPrompts.length, 0);
+    });
+  });
+});
+
+describe("review round 2: P10 recent sends group reviews across all plans", () => {
+  it("Opus N1: keeps Plan A's multi-page review grouped in recentSends after opening Plan B and after restart", async () => {
+    await withPlan(async (plan) => {
+      const pdfB = makeFakePdfBytes("Plan B N1");
+
+      plan.server.registerRevision({
+        documentId: "doc_n1_b",
+        sessionId: "ses_n1_b",
+        title: "Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfB,
+      });
+
+      // 1. Send a 3-page review on Plan A.
+      plan.draw(0, 180);
+      plan.draw(1, 240);
+      plan.draw(2, 300);
+      const sentA = await plan.controller.sendReview();
+      assert.equal(sentA.outcome, "sent");
+      assert.ok(sentA.review);
+
+      // 2. Open Plan B (so Plan A is no longer the open document).
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_n1_b",
+        revision: 1,
+      });
+
+      plan.host.currentFilePath = openedB.path;
+      plan.host.currentPage = 0;
+      await plan.controller.refreshActivePage();
+
+      const snapOnB = plan.controller.getSnapshot();
+      const rowsOnB = recentSends(snapOnB);
+      assert.equal(rowsOnB.length, 1);
+      assert.equal(rowsOnB[0]?.id, sentA.review.id);
+      assert.equal(rowsOnB[0]?.title, "Review · Open plan v1 · 3 pages");
+
+      // 3. Restart offline while Plan B is open: Plan A's review must STILL stay grouped with title & revision!
+      plan.server.offline = true;
+      const restarted = await plan.restart();
+      await restarted.refreshActivePage();
+
+      const snapAfterRestart = restarted.getSnapshot();
+      const rowsAfterRestart = recentSends(snapAfterRestart);
+      assert.equal(rowsAfterRestart.length, 1);
+      assert.equal(rowsAfterRestart[0]?.id, sentA.review.id);
+      assert.equal(rowsAfterRestart[0]?.title, "Review · Open plan v1 · 3 pages");
     });
   });
 });

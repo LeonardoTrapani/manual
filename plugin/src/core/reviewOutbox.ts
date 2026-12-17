@@ -742,6 +742,10 @@ export class ReviewOutboxManager {
       for (const prompt of params.review.prompts) {
         params.state.activePrompts[prompt.id] = prompt;
       }
+
+      const existingReviews = params.state.recentReviews ?? [];
+      const otherReviews = existingReviews.filter((r) => r.id !== params.review.id);
+      params.state.recentReviews = [params.review, ...otherReviews].slice(0, 40);
     }
 
     // The item leaves the queue only once everything before it is stored: a failure up to here keeps
