@@ -88,7 +88,13 @@ Never promise to notice a note by yourself.
      the intent to the current version.
    - `rect` is where on the page the user drew: arrows and boxes are spatial
      instructions ("move this up", "this box").
-   - If `remaining > 0`, call again.
+   - Pages sent together are one review (`rvw_…`): they come in page order,
+     each with `review`, and `reviews` reports `unread` and `unreadable`
+     pages. Pass `reviewId` to read only that review's pages.
+   - If `remaining > 0`, call again (with `status: "pending"`, reading marks
+     pages seen; with `status: "unresolved"` or `"all"`, pass the previous
+     answer's `next` as `after` until `next` is absent). Read every page of a
+     review before revising.
 2. **Do the work**: by default, revise the document (see the safety rules).
 3. **Answer on the tablet.**
    - No document yet in this session: `manual_publish` with `sessionId`,
@@ -97,8 +103,11 @@ Never promise to notice a note by yourself.
      `latestRevision`, edit, then `manual_update` with the **full** section
      list, `baseRevision` = the revision you edited, and **every existing
      section `id` kept** (omit `id` only for new sections).
-   - Always pass `resolves` with the annotation ids you addressed, and a
-     one-line `note` describing the change.
+   - Always pass `resolves` with the annotation ids you addressed (for a
+     review, its `rvw_…` id or any of its annotation ids resolves the whole
+     review once all pages are read, in one revision of its document), and a
+     one-line `note` describing the change. If `reviews` lists `unreadable`
+     pages, tell the user which pages could not be read.
 4. **Check the result.** `pendingAnnotations` in the publish/update result
    lists notes that arrived while you worked: handle them now.
 
