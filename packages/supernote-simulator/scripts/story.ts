@@ -523,21 +523,37 @@ export const runSimulationStory = (
     yield* tablet1.waitForText("Outbox (1)");
 
     yield* tablet1.kill();
-    yield* tablet1.start();
-    yield* tablet1.waitForText("Outbox (1)");
 
-    netA.setOffline(false);
-    yield* tablet1.tap(/^Outbox/u);
-    yield* tablet1.waitFor(
-      () => {
-        const retryBtn = tablet1.ui.findPressable("Retry now");
+    yield* tablet1.withIntervalsPaused(
+      Effect.gen(function* () {
+        const restartLogStart = netA.getLog().length;
 
-        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
-      },
-      { label: "Retry now button enabled" },
+        yield* tablet1.start();
+        yield* tablet1.waitForText("Outbox (1)");
+        yield* tablet1.waitFor(
+          () =>
+            Arr.some(
+              Arr.drop(netA.getLog(), restartLogStart),
+              (entry) =>
+                entry.fault === "offline" && Str.includes("/v1/device/documents")(entry.url),
+            ),
+          { label: "startup poll finished while offline" },
+        );
+
+        yield* tablet1.tap(/^Outbox/u);
+        yield* tablet1.waitFor(
+          () => {
+            const retryBtn = tablet1.ui.findPressable("Retry now");
+
+            return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+          },
+          { label: "Retry now button enabled" },
+        );
+        netA.setOffline(false);
+        yield* tablet1.tap("Retry now");
+        yield* tablet1.waitForText("No pending sends");
+      }),
     );
-    yield* tablet1.tap("Retry now");
-    yield* tablet1.waitForText("No pending sends");
 
     recorder.record({
       id: "offline-kill-restart-flush",
@@ -884,40 +900,56 @@ export const runSimulationStory = (
       playerV2NotePath,
     );
 
-    const replayRefs = yield* tablet1.renderPageReferences(0, playerV2NotePath);
+    const replayRefs = yield* tablet1.withIntervalsPaused(
+      Effect.gen(function* () {
+        const refs = yield* tablet1.renderPageReferences(0, playerV2NotePath);
 
-    netA.addFault({ kind: "status", status: 503, pathMatch: "/v1/device/prompts", remaining: 1 });
-    netA.addFault({ kind: "drop_after_commit", pathMatch: "/v1/device/prompts", remaining: 1 });
+        netA.addFault({
+          kind: "status",
+          status: 503,
+          pathMatch: "/v1/device/prompts",
+          remaining: 1,
+        });
 
-    yield* tablet1.tap("Send");
-    yield* tablet1.waitForText("Outbox (1)");
+        yield* tablet1.tap("Send");
+        yield* tablet1.waitForText("Outbox (1)");
 
-    yield* tablet1.tap(/^Outbox/u);
-    yield* tablet1.waitFor(
-      () => {
-        const retryBtn = tablet1.ui.findPressable("Retry now");
+        yield* tablet1.tap(/^Outbox/u);
+        yield* tablet1.waitFor(
+          () => {
+            const retryBtn = tablet1.ui.findPressable("Retry now");
 
-        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
-      },
-      { label: "Retry now button enabled" },
+            return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+          },
+          { label: "Retry now button enabled" },
+        );
+
+        netA.addFault({
+          kind: "drop_after_commit",
+          pathMatch: "/v1/device/prompts",
+          remaining: 1,
+        });
+        yield* tablet1.tap("Retry now");
+
+        yield* tablet1.waitFor(
+          () => Arr.some(netA.getLog(), (entry) => entry.fault === "drop_after_commit"),
+          { label: "drop_after_commit fault hit" },
+        );
+
+        yield* tablet1.waitFor(
+          () => {
+            const retryBtn = tablet1.ui.findPressable("Retry now");
+
+            return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+          },
+          { label: "Retry now re-enabled after drop_after_commit" },
+        );
+        yield* tablet1.tap("Retry now");
+        yield* tablet1.waitForText("No pending sends");
+
+        return refs;
+      }),
     );
-    yield* tablet1.tap("Retry now");
-
-    yield* tablet1.waitFor(
-      () => Arr.some(netA.getLog(), (entry) => entry.fault === "drop_after_commit"),
-      { label: "drop_after_commit fault hit" },
-    );
-
-    yield* tablet1.waitFor(
-      () => {
-        const retryBtn = tablet1.ui.findPressable("Retry now");
-
-        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
-      },
-      { label: "Retry now re-enabled after drop_after_commit" },
-    );
-    yield* tablet1.tap("Retry now");
-    yield* tablet1.waitForText("No pending sends");
 
     const replayAnns = yield* callMcp(
       wsA.agent,

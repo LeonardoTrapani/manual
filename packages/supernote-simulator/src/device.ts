@@ -84,6 +84,7 @@ export class SupernoteDevice {
   private readonly path: Path.Path;
   private readonly pluginRoot: Option.Option<string>;
   private process: Option.Option<BootedPluginProcess> = Option.none();
+  private intervalsPaused = false;
 
   private constructor(params: {
     readonly name: string;
@@ -159,6 +160,7 @@ export class SupernoteDevice {
     };
 
     const kill = () => this.kill();
+    const isIntervalsPaused = () => this.intervalsPaused;
 
     return Effect.gen(function* () {
       if (isBooted()) {
@@ -168,8 +170,8 @@ export class SupernoteDevice {
       core.resetPluginProcess();
 
       const bootParams = Option.isSome(pluginRoot)
-        ? { pluginRoot: pluginRoot.value, core, nativeStorage: storage }
-        : { core, nativeStorage: storage };
+        ? { pluginRoot: pluginRoot.value, core, nativeStorage: storage, isIntervalsPaused }
+        : { core, nativeStorage: storage, isIntervalsPaused };
 
       const booted = yield* bootPluginProcess(bootParams);
       setProcess(Option.some(booted));
@@ -205,6 +207,28 @@ export class SupernoteDevice {
 
   isRunning(): boolean {
     return Option.isSome(this.process) && this.ui.isMounted();
+  }
+
+  /** Pauses or resumes plugin `setInterval` timers (such as the foreground poll) without cancelling them. */
+  setIntervalsPaused(paused: boolean): void {
+    this.intervalsPaused = paused;
+  }
+
+  /** Runs `effect` with plugin `setInterval` timers paused, restoring the previous state afterwards. */
+  withIntervalsPaused<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const previous = this.intervalsPaused;
+        this.intervalsPaused = true;
+
+        return previous;
+      }),
+      () => effect,
+      (previous) =>
+        Effect.sync(() => {
+          this.intervalsPaused = previous;
+        }),
+    );
   }
 
   setMarkPagesListsErasedPages(enabled: boolean): void {

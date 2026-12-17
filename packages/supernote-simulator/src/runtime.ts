@@ -218,6 +218,7 @@ export const bootPluginProcess = Effect.fn("PluginRuntime.boot")(function* (para
   readonly pluginRoot?: string;
   readonly core: SupernoteDeviceCore;
   readonly nativeStorage: SimulatedManualNativeStorage;
+  readonly isIntervalsPaused?: () => boolean;
 }) {
   const path = yield* Path.Path;
 
@@ -263,12 +264,13 @@ export const bootPluginProcess = Effect.fn("PluginRuntime.boot")(function* (para
     const id = nextTimerId;
     nextTimerId += 1;
     const delay = Duration.millis(Math.max(1, ms));
+    const isIntervalsPaused = params.isIntervalsPaused ?? (() => false);
 
     const fiber = delay.pipe(
       Effect.sleep,
       Effect.andThen(
         Effect.sync(() => {
-          if (!disposed) fn();
+          if (!disposed && !isIntervalsPaused()) fn();
         }),
       ),
       Effect.repeat(Schedule.forever),

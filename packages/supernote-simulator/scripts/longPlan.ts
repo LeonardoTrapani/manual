@@ -391,15 +391,19 @@ export const runLongPlanScenario = (
 
           if (idx === 2) {
             // Failure case: drop connection between Send #2 and Send #3, then retry.
-            network.setOffline(true);
-            yield* device.tap("Send");
-            yield* device.waitForText("Outbox (1)");
+            yield* device.withIntervalsPaused(
+              Effect.gen(function* () {
+                network.setOffline(true);
+                yield* device.tap("Send");
+                yield* device.waitForText("Outbox (1)");
 
-            network.setOffline(false);
-            yield* device.tap(/^Outbox/u);
-            yield* device.waitForText("Retry now");
-            yield* device.tap("Retry now");
-            yield* device.waitForText("No pending sends");
+                yield* device.tap(/^Outbox/u);
+                yield* device.waitForText("Retry now");
+                network.setOffline(false);
+                yield* device.tap("Retry now");
+                yield* device.waitForText("No pending sends");
+              }),
+            );
 
             recorder.record({
               id: "longplan-drop-and-retry-send-3",

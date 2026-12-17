@@ -133,57 +133,76 @@ export const runInterruptedReview = (params: {
       "the agent sees nothing of an uploading review",
     );
 
-    // Kill the plugin, come back online, lose the answer of the submit, start again from disk.
+    // Kill the plugin, keep it offline across cold start so the startup poll cannot consume the
+    // drop_after_commit fault, and pause foreground poll intervals until the manual retries finish.
     yield* device.kill();
     network.clearFaults();
-    network.setOffline(false);
-    network.dropAfterCommit({ pathMatch: "/submit", method: "POST", remaining: 1 });
-    yield* device.start();
-    yield* device.waitForText("Outbox (1)", 30_000);
-    yield* evidence.ui(
-      device,
-      "restarted",
-      "Plugin restarted from disk: review still queued",
-      "After process kill and cold start, plugin restores persisted Outbox (1) badge from disk",
-    );
-    yield* device.tap(/^Outbox/u);
-    yield* device.waitFor(
-      () => {
-        const retryBtn = device.ui.findPressable("Retry now");
+    network.setOffline(true);
 
-        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
-      },
-      { label: "Retry now button enabled" },
-    );
-    yield* evidence.ui(
-      device,
-      "outbox",
-      "Outbox with the queued review",
-      "Outbox lists the saved review with Retry now available after restart",
-    );
-    yield* device.tap("Retry now");
+    yield* device.withIntervalsPaused(
+      Effect.gen(function* () {
+        const restartLogStart = network.getLog().length;
 
-    yield* device.waitFor(
-      () => Arr.some(network.getLog(), (entry) => entry.fault === "drop_after_commit"),
-      { label: "submit committed and its answer lost", timeoutMs: 60_000 },
-    );
+        yield* device.start();
+        yield* device.waitForText("Outbox (1)", 30_000);
+        yield* device.waitFor(
+          () =>
+            Arr.some(
+              Arr.drop(network.getLog(), restartLogStart),
+              (entry) =>
+                entry.fault === "offline" && Str.includes("/v1/device/documents")(entry.url),
+            ),
+          { label: "startup poll finished while offline" },
+        );
+        yield* evidence.ui(
+          device,
+          "restarted",
+          "Plugin restarted from disk: review still queued",
+          "After process kill and cold start, plugin restores persisted Outbox (1) badge from disk",
+        );
+        yield* device.tap(/^Outbox/u);
+        yield* device.waitFor(
+          () => {
+            const retryBtn = device.ui.findPressable("Retry now");
 
-    yield* device.waitFor(
-      () => {
-        const retryBtn = device.ui.findPressable("Retry now");
+            return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+          },
+          { label: "Retry now button enabled" },
+        );
+        yield* evidence.ui(
+          device,
+          "outbox",
+          "Outbox with the queued review",
+          "Outbox lists the saved review with Retry now available after restart",
+        );
 
-        return Option.isSome(retryBtn) && !retryBtn.value.disabled;
-      },
-      { label: "Retry now re-enabled after drop_after_commit" },
+        network.setOffline(false);
+        network.dropAfterCommit({ pathMatch: "/submit", method: "POST", remaining: 1 });
+        yield* device.tap("Retry now");
+
+        yield* device.waitFor(
+          () => Arr.some(network.getLog(), (entry) => entry.fault === "drop_after_commit"),
+          { label: "submit committed and its answer lost", timeoutMs: 60_000 },
+        );
+
+        yield* device.waitFor(
+          () => {
+            const retryBtn = device.ui.findPressable("Retry now");
+
+            return Option.isSome(retryBtn) && !retryBtn.value.disabled;
+          },
+          { label: "Retry now re-enabled after drop_after_commit" },
+        );
+        yield* evidence.ui(
+          device,
+          "retry",
+          "Answer lost after the server committed: still queued",
+          "When submit response is lost after commit, Outbox keeps the review for an idempotent retry",
+        );
+        yield* device.tap("Retry now");
+        yield* device.waitForText("No pending sends", 60_000);
+      }),
     );
-    yield* evidence.ui(
-      device,
-      "retry",
-      "Answer lost after the server committed: still queued",
-      "When submit response is lost after commit, Outbox keeps the review for an idempotent retry",
-    );
-    yield* device.tap("Retry now");
-    yield* device.waitForText("No pending sends", 60_000);
 
     const outboxAfterRetry = device.text();
     const groupedRetryTitle = `Review · ${PLAN_B_TITLE} v1 · 3 pages`;
