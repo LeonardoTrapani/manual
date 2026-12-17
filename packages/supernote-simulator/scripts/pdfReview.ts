@@ -10,7 +10,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { Effect, FileSystem, Option, Path, Result, Schema } from "effect";
+import { Effect, FileSystem, Match, Option, Path, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Rec from "effect/Record";
 import type { HttpClient } from "effect/http";
@@ -50,6 +50,22 @@ export const MARKED_PAGES = [1, 5, 10] as const;
 export const ERASED_PAGE = 3;
 
 export const FIXTURE_OF_PAGE = { 1: "plan-02", 5: "plan-06", 10: "plan-11" } as const;
+
+export type ReviewPageInkState = "marked" | "erased" | "untouched";
+
+export const reviewPageInkState = (page: number): ReviewPageInkState =>
+  Arr.contains(MARKED_PAGES, page) ? "marked" : page === ERASED_PAGE ? "erased" : "untouched";
+
+export const reviewPageCaption = (page: number, state: ReviewPageInkState): string => {
+  const displayPage = page + 1;
+
+  return Match.value(state).pipe(
+    Match.when("marked", () => `Page ${displayPage} with the user's ink`),
+    Match.when("erased", () => `Page ${displayPage} after erasing all marks (no ink)`),
+    Match.when("untouched", () => `Page ${displayPage} untouched without ink`),
+    Match.exhaustive,
+  );
+};
 
 const Published = Schema.Struct({
   documentId: Schema.String,
@@ -480,19 +496,32 @@ export const runMainPath = (params: {
       Arr.range(0, verified.pageCount - 1),
       (page) =>
         Effect.flatMap(device.renderPagePng(v1Path, page, true), (png) => {
-          const isMarked = Arr.contains(MARKED_PAGES, page);
-          const isErased = page === ERASED_PAGE;
+          const state = reviewPageInkState(page);
+          const sectionId = file.pages[page]?.sectionId ?? "section";
 
-          const proves = isMarked
-            ? `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js with handwritten review ink`
-            : isErased
-              ? `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js after erasing all marks: no visible ink remains`
-              : `v1 display page ${page + 1} (${file.pages[page]?.sectionId ?? "section"}) rendered by pdf.js untouched without ink`;
+          const proves = Match.value(state).pipe(
+            Match.when(
+              "marked",
+              () =>
+                `v1 display page ${page + 1} (${sectionId}) rendered by pdf.js with handwritten review ink`,
+            ),
+            Match.when(
+              "erased",
+              () =>
+                `v1 display page ${page + 1} (${sectionId}) rendered by pdf.js after erasing all marks: no visible ink remains`,
+            ),
+            Match.when(
+              "untouched",
+              () =>
+                `v1 display page ${page + 1} (${sectionId}) rendered by pdf.js untouched without ink`,
+            ),
+            Match.exhaustive,
+          );
 
           return evidence.png(
             `pdf-page-${Str.padStart(2, "0")(String(page + 1))}-marked`,
             png,
-            `Page ${page + 1} with the user's ink`,
+            reviewPageCaption(page, state),
             { kind: "device-render", proves },
           );
         }),
