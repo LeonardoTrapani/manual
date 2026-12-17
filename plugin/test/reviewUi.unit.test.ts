@@ -248,10 +248,14 @@ it("dismisses a multi-review rejection summary together with its refusals", asyn
   assert.doesNotMatch(ui.text(), /Plan archived|reviews rejected|Review rejected/);
 });
 
-it("gives Dismiss a full button target and clears the banner", async (t) => {
+it("gives Dismiss a full-size secondary button and clears the banner", async (t) => {
   const ui = await mount(t, { banner: { kind: "error", text: "Refresh failed" } });
   const button = ui.label("Dismiss").parent;
   assert.equal(button.type, "Pressable");
+  const { secondaryBtn, secondaryBtnText } = loadView("theme", {}).sharedStyles;
+  assert.equal(button.props.style.backgroundColor, secondaryBtn.backgroundColor);
+  assert.equal(button.props.style.borderColor, secondaryBtn.borderColor);
+  assert.deepEqual(ui.label("Dismiss").props.style, secondaryBtnText);
   assert.ok(button.props.style?.minHeight >= 46);
   assert.ok(button.props.style.paddingHorizontal >= 14);
   await ui.press("Dismiss");
