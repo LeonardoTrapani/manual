@@ -294,13 +294,15 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   `(document, revision)` (incrementally, with bounded memory): concurrent
   requests for the same revision join the in-flight measurement, and if a client
   disconnects while measuring, the server finishes and records the result so the
-  next tap is immediate. Across distinct plans, a local server runs up to 2
-  measurements concurrently (a third waits for a free slot); on hosted
-  [Manual Cloud](CLOUD.md) each space prepares one plan at a time because of the
-  Cloudflare isolate's 128 MB memory limit, which has not been measured on a
-  real deploy. Only streaming the PDF bytes stops when the client disconnects.
-  The plugin always asks the `review` route first, so normal `review.pdf`
-  downloads find that record already stored and stream lazily on reader pull.
+  next tap is immediate. Across distinct plans, Manual prepares one plan at a
+  time (on a local server because measuring is CPU-bound on one thread, and on
+  hosted [Manual Cloud](CLOUD.md) per space also because of the Cloudflare
+  isolate's 128 MB memory limit, which has not been measured on a real deploy);
+  a second plan opened meanwhile waits for the current measurement to finish and
+  may need a second tap. Only streaming the PDF bytes stops when the client
+  disconnects. The plugin always asks the `review` route first, so normal
+  `review.pdf` downloads find that record already stored and stream lazily on
+  reader pull.
 - Every request may be repeated with the same ids: after a lost answer, a kill
   or a server restart. A page already stored answers `200` from its row.
 - Until `submit` the review is invisible: no notes, no wake-up, no event. `submit`

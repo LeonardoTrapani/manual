@@ -33,8 +33,8 @@ import { scanRows, slicePages, type PageSlice } from "./pngRows.ts";
 /** Share of a run's size from its baseline up to the middle of its glyphs. */
 const MIDDLE_OF_GLYPHS = 0.3;
 
-/** Default global cap on concurrent cold review-PDF measurements (local Node server). */
-const DEFAULT_MAX_CONCURRENT_MEASUREMENTS = 2;
+/** Default global cap on concurrent cold review-PDF measurements (CPU-bound on one thread). */
+const DEFAULT_MAX_CONCURRENT_MEASUREMENTS = 1;
 
 /** The runs whose glyphs are on the slice, moved to its page. Rows on two pages take theirs along. */
 const textOnPage = (runs: ReadonlyArray<TextRun>, slice: PageSlice): ReadonlyArray<TextRun> => {
@@ -136,7 +136,7 @@ export class ReviewPdfKeepAlive extends Context.Service<
   { readonly waitUntil: (promise: Promise<unknown>) => void }
 >()("manual/files/reviewPdf/ReviewPdfKeepAlive") {}
 
-/** Optional platform concurrency option for cold review-PDF measurements (defaults to 2 on Node). */
+/** Optional platform concurrency option for cold review-PDF measurements (defaults to 1). */
 export class ReviewPdfOptions extends Context.Service<
   ReviewPdfOptions,
   { readonly maxConcurrentMeasurements: number }
@@ -188,36 +188,9 @@ export class ReviewPdf extends Context.Service<
 
     const measurePermits = yield* Semaphore.make(maxConcurrent);
     const keepAlive = yield* Effect.serviceOption(ReviewPdfKeepAlive);
+    // Strict single-flight per (documentId, revision): entries are inserted synchronously before
+    // forking and cleared only after `measure` + `recordFile` finish or finalize.
     const inFlight = new Map<string, Deferred.Deferred<ReviewFileView, AppError>>();
-    const keyLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
-
-    const withKeyLock =
-      (key: string) =>
-      <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-        Effect.acquireUseRelease(
-          Effect.sync(() => {
-            const existing = keyLocks.get(key);
-
-            if (existing !== undefined) {
-              existing.refs += 1;
-
-              return existing;
-            }
-
-            const entry = { lock: Semaphore.makeUnsafe(1), refs: 1 };
-
-            keyLocks.set(key, entry);
-
-            return entry;
-          }),
-          ({ lock }) => lock.withPermits(1)(effect),
-          (entry) =>
-            Effect.sync(() => {
-              entry.refs -= 1;
-
-              if (entry.refs === 0 && keyLocks.get(key) === entry) keyLocks.delete(key);
-            }),
-        );
 
     const make = (
       documentId: string,
@@ -361,7 +334,6 @@ export class ReviewPdf extends Context.Service<
             );
           }).pipe(
             measurePermits.withPermits(1),
-            withKeyLock(key),
             Effect.exit,
             Effect.flatMap((exit) =>
               clearInFlight.pipe(Effect.andThen(Deferred.done(slot.done, exit))),
