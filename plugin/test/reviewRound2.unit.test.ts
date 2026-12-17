@@ -790,3 +790,197 @@ describe("review round 2: P7 keep sent-page fingerprints when evicting remembere
     });
   });
 });
+
+describe("review round 2: P8 review notices carry title, revision, all refused, and all held", () => {
+  it("R2-11 & Opus R2-3: reports a refused queued review alongside a successful send and names the sent plan on poll", async () => {
+    await withPlan(async (plan) => {
+      const pdfB = makeFakePdfBytes("Plan B P8");
+
+      plan.server.registerRevision({
+        documentId: "doc_p8_b",
+        sessionId: "ses_p8_b",
+        title: "Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfB,
+      });
+
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_p8_b",
+        revision: 1,
+      });
+
+      // 1. Queue Plan A offline, switch to Plan B, reject Plan A on begin while Plan B succeeds on sendReview().
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 200);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedB.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 260);
+      plan.server.offline = false;
+      plan.advance(60_000);
+
+      let rejectFirstBegin = true;
+
+      plan.server.reviewBeginFault = () => {
+        if (rejectFirstBegin) {
+          rejectFirstBegin = false;
+
+          return {
+            status: 409,
+            code: "review_file_unknown",
+            message: "Unknown review PDF hash for document/revision",
+          };
+        }
+
+        return null;
+      };
+
+      const sentB = await plan.controller.sendReview();
+      assert.equal(sentB.outcome, "sent");
+
+      const snapAfterSend = plan.controller.getSnapshot();
+      assert.equal(snapAfterSend.reviewNotice?.outcome, "sent");
+      assert.equal(snapAfterSend.reviewNotice?.title, "Plan B");
+      assert.equal(snapAfterSend.reviewNotice?.revision, 1);
+      assert.equal(snapAfterSend.reviewNotice?.refused?.length, 1);
+      assert.equal(snapAfterSend.reviewNotice?.refused?.[0]?.title, "Open plan");
+      assert.equal(snapAfterSend.reviewNotice?.refused?.[0]?.revision, 1);
+      assert.deepEqual(snapAfterSend.reviewNotice?.refused?.[0]?.pages, [0]);
+      assert.match(snapAfterSend.reviewNotice?.refused?.[0]?.message ?? "", /review_file_unknown/);
+      assert.equal(snapAfterSend.reviewRefusals.length, 1);
+
+      plan.controller.clearReviewRefusals();
+      plan.controller.clearReviewNotice();
+
+      // 2. Opus R2-3: poll delivers queued Plan A while Plan B is open -> receipt names Plan A, never Plan B.
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 1;
+      plan.draw(1, 300);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedB.path;
+      plan.host.currentPage = 0;
+      await plan.controller.refreshActivePage();
+      plan.controller.clearReviewNotice();
+      plan.server.offline = false;
+      plan.advance(60_000);
+      await plan.controller.pollOnce();
+
+      const pollSnap = plan.controller.getSnapshot();
+      assert.equal(pollSnap.reviewNotice?.outcome, "sent");
+      assert.equal(pollSnap.reviewNotice?.title, "Open plan");
+      assert.equal(pollSnap.reviewNotice?.revision, 1);
+    });
+  });
+
+  it("Opus R2-2 & N3: keeps every refusal apart from confirmation and receipt, and reports every held review in a flush", async () => {
+    await withPlan(async (plan) => {
+      const registerAndOpen = async (id: string, title: string) => {
+        plan.server.registerRevision({
+          documentId: id,
+          sessionId: `ses_${id}`,
+          title,
+          revision: 1,
+          latestRevision: 1,
+          pdfBytes: makeFakePdfBytes(`PDF ${title}`),
+        });
+
+        return plan.controller.openPlanForReview({ documentId: id, revision: 1 });
+      };
+
+      const openedB = await registerAndOpen("doc_p8_held_b", "Plan B");
+      const openedC = await registerAndOpen("doc_p8_held_c", "Plan C");
+      const openedD = await registerAndOpen("doc_p8_ref_d", "Plan D");
+
+      // Queue A (will be refused), B (will be held), C (will be held), D (will be refused) offline.
+      plan.server.offline = true;
+
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 180);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedB.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 220);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedC.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 260);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.host.currentFilePath = openedD.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 300);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.server.setLatestRevision("doc_p8_held_b", 2);
+      plan.server.setLatestRevision("doc_p8_held_c", 2);
+      plan.server.offline = false;
+
+      let rejectCount = 0;
+
+      plan.server.reviewBeginFault = () => {
+        if (rejectCount < 2) {
+          rejectCount += 1;
+
+          return {
+            status: 422,
+            code: "invalid_review",
+            message: `Rejected review #${rejectCount}`,
+          };
+        }
+
+        return null;
+      };
+
+      // Retry now: A and D are refused; B and C are held.
+      await plan.controller.flushOutbox(true);
+      const retrySnap = plan.controller.getSnapshot();
+
+      // Confirmation opens for B without being wiped by the refusals.
+      assert.equal(retrySnap.reviewPrompt?.title, "Plan B");
+      // Every held review (both B and C) is reported.
+      assert.deepEqual(
+        retrySnap.reviewNotice?.held?.map((h) => h.title),
+        ["Plan B", "Plan C"],
+      );
+      // Every refused review (both A and D) is reported in both reviewNotice.refused and reviewRefusals.
+      assert.deepEqual(
+        retrySnap.reviewNotice?.refused?.map((r) => r.title),
+        ["Open plan", "Plan D"],
+      );
+      assert.deepEqual(
+        retrySnap.reviewRefusals.map((r) => r.title),
+        ["Open plan", "Plan D"],
+      );
+      // Banner shows refusal text (different from confirmation message so Sheet tab won't auto-clear it).
+      assert.equal(retrySnap.banner?.kind, "error");
+      assert.notEqual(retrySnap.banner?.text, retrySnap.reviewNotice?.message);
+
+      // Confirming B delivers B and MUST NOT wipe the undismissed refusals of A and D!
+      const confirmedB = await plan.controller.confirmReview();
+      assert.equal(confirmedB.outcome, "sent");
+      const afterConfirm = plan.controller.getSnapshot();
+      assert.equal(afterConfirm.reviewNotice?.outcome, "sent");
+      assert.equal(afterConfirm.reviewNotice?.title, "Plan B");
+      assert.deepEqual(
+        afterConfirm.reviewRefusals.map((r) => r.title),
+        ["Open plan", "Plan D"],
+      );
+      assert.deepEqual(
+        afterConfirm.reviewNotice?.refused?.map((r) => r.title),
+        ["Open plan", "Plan D"],
+      );
+
+      plan.controller.clearReviewRefusals();
+      assert.deepEqual(plan.controller.getSnapshot().reviewRefusals, []);
+    });
+  });
+});

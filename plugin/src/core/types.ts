@@ -351,12 +351,36 @@ export interface ReviewPrompt {
   unreadablePages: ReviewUnreadableDetail[];
 }
 
+export interface RefusedReviewDetail {
+  title: string;
+  revision: number;
+  pages: number[];
+  message: string;
+}
+
+export interface HeldReviewDetail {
+  clientId: string;
+  title: string;
+  revision: number;
+  latestRevision: number;
+  pages: number[];
+  message: string;
+}
+
 export interface ReviewNotice {
   outcome: ReviewOutcome;
   message: string;
   pages: number[];
+  /** Plan title this notice is about (never the open file unless they are the same). */
+  title?: string;
+  /** Plan revision this notice is about (never the open file unless they are the same). */
+  revision?: number;
   skippedPages?: number[];
   unreadablePages?: number[];
+  /** Every refused queued review from this flush or still undismissed, kept even alongside a success or confirmation. */
+  refused?: RefusedReviewDetail[];
+  /** Every queued review held for stale-revision confirmation in this flush. */
+  held?: HeldReviewDetail[];
 }
 
 export interface LocalPlanEntry {

@@ -17,6 +17,7 @@ import type {
   PromptRecord,
   PromptRect,
   RecentNoteEntry,
+  RefusedReviewDetail,
   Review,
   ReviewActionResult,
   ReviewNotice,
@@ -43,7 +44,7 @@ import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
 import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
 import { ReviewOutboxManager } from "./reviewOutbox";
-import { ReviewSender } from "./reviewSend";
+import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
 export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
 
@@ -166,6 +167,8 @@ export interface ControllerSnapshot {
   reviewProgress: ReviewProgress | null;
   reviewPrompt: ReviewPrompt | null;
   reviewNotice: ReviewNotice | null;
+  /** Undismissed refused queued reviews, kept apart from reviewPrompt and reviewNotice so neither can hide them. */
+  reviewRefusals: RefusedReviewDetail[];
   reviewOutbox: ReviewOutboxItem[];
   reviews: Review[];
   localPlans: LocalPlanEntry[];
@@ -790,8 +793,13 @@ export class ManualController {
             pages: [...notice.pages],
             skippedPages: notice.skippedPages ? [...notice.skippedPages] : undefined,
             unreadablePages: notice.unreadablePages ? [...notice.unreadablePages] : undefined,
+            refused: notice.refused
+              ? notice.refused.map((r) => ({ ...r, pages: [...r.pages] }))
+              : undefined,
+            held: notice.held ? notice.held.map((h) => ({ ...h, pages: [...h.pages] })) : undefined,
           }
         : null,
+      reviewRefusals: this.reviewSender.refusals.map((r) => ({ ...r, pages: [...r.pages] })),
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
         pages: item.pages.map((p) => ({ ...p })),
@@ -857,6 +865,11 @@ export class ManualController {
 
   clearReviewNotice(): void {
     this.reviewSender.clearNotice();
+    this.emit();
+  }
+
+  clearReviewRefusals(): void {
+    this.reviewSender.clearRefusals();
     this.emit();
   }
 
@@ -2613,8 +2626,15 @@ export class ManualController {
 
     onBeforeSurface?.();
 
+    if (reviewRes.dropped.length > 0) {
+      this.reviewSender.recordDroppedReviews(reviewRes.dropped);
+    }
+
+    const allHeld = reviewRes.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
     const promptedHeld = this.reviewSender.promptNextHeldReview(reviewRes.needsConfirmation, {
       force: forceAll,
+      allHeld,
     });
 
     if (promptedHeld?.clearedPersistedDismissal) {
@@ -2622,32 +2642,33 @@ export class ManualController {
     }
 
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
-
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
-    const firstDroppedReview = reviewRes.dropped[0];
+    const hasDroppedReviews = reviewRes.dropped.length > 0;
     const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
     const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
 
-    if (firstDroppedReview) {
-      this.reviewSender.reportDroppedQueuedReview(
-        firstDroppedReview.item,
-        firstDroppedReview.error,
-      );
-    } else if (lastDeliveredReview && !promptActive) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
-    } else if (res.sent.length > 0 && !promptActive) {
+    if (promptActive) {
+      this.reviewSender.attachFlushMetadata({
+        held: allHeld,
+        hasNewRefusals: hasDroppedReviews,
+      });
+    } else if (lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+    } else if (hasDroppedReviews) {
+      this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
         `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
       );
-    } else if (anyAuthRevoked && !promptActive) {
+    } else if (anyAuthRevoked) {
       this.setBanner(
         "error",
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
-    } else if (res.dropped[0] && !promptActive) {
+    } else if (res.dropped[0]) {
       this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
-    } else if (anyBlockedOrigin && !promptActive) {
+    } else if (anyBlockedOrigin) {
       this.setBanner(
         "warn",
         "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
@@ -2753,33 +2774,49 @@ export class ManualController {
       this.upsertActiveDocumentReview(sentReview.review);
     }
 
+    if (reviewFlush.dropped.length > 0) {
+      this.reviewSender.recordDroppedReviews(reviewFlush.dropped);
+    }
+
+    const allHeld = reviewFlush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
     const canPollPrompt =
       this.busyCount === 0 &&
       this.reviewSender.canPollPromptHeldReview(reviewFlush.newlyNeedsConfirmation);
 
     const promptedHeld = canPollPrompt
-      ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation)
+      ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation, { allHeld })
       : null;
 
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
-
-    const firstDroppedReview = reviewFlush.dropped[0];
+    const hasDroppedReviews = reviewFlush.dropped.length > 0;
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
 
-    if (firstDroppedReview) {
-      this.reviewSender.reportDroppedQueuedReview(
-        firstDroppedReview.item,
-        firstDroppedReview.error,
-      );
-    } else if (!promptActive && lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item);
-    } else if (!promptActive && (reviewFlush.authRevoked || outboxFlush.authRevoked)) {
+    const hasUndismissedFinalNotice =
+      this.reviewSender.notice !== null && this.reviewSender.notice.outcome !== "queued_offline";
+
+    if (promptActive) {
+      this.reviewSender.attachFlushMetadata({
+        held: allHeld,
+        hasNewRefusals: hasDroppedReviews,
+      });
+    } else if (lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+    } else if (hasDroppedReviews) {
+      if (hasUndismissedFinalNotice) {
+        this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: true });
+      } else {
+        this.reviewSender.reportDroppedQueuedReviews(reviewFlush.dropped, { held: allHeld });
+      }
+    } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
       this.setBanner(
         "error",
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
-    } else if (!promptActive && outboxFlush.dropped[0]) {
+    } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", `Send rejected: ${outboxFlush.dropped[0].error.message}`);
+    } else if (allHeld.length > 0) {
+      this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }
 
     if (
