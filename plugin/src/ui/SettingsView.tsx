@@ -162,7 +162,7 @@ export function SettingsView({
             setLocalError(null);
             setHealthStatus(null);
           }}
-          placeholder="https://machine.example.ts.net:8443"
+          placeholder="https://manual.example.com"
           placeholderTextColor={EINK.muted}
           autoCapitalize="none"
           autoCorrect={false}

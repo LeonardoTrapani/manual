@@ -12,12 +12,12 @@ import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs, stagedBlob, stagedBlobWithId } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
-import { NodeRequests, nodeServer } from "../src/http.ts";
+import { NodeRequests, nodeServer } from "./fixtures/node/http.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
 import { SetupEnvironment } from "../src/onboarding/mcp.ts";
-import { resvgRasterizerLayer } from "../src/render/resvg.ts";
+import { resvgRasterizerLayer } from "./fixtures/node/resvg.ts";
 import {
   announcement,
   FileAnswer,

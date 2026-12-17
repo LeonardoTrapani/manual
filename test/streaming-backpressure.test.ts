@@ -13,7 +13,7 @@ import { Database } from "../src/core/db.ts";
 import { canonicalJson } from "../src/core/ids.ts";
 import { jsonText } from "../src/core/json.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 import { DocumentExporter } from "../src/files/export.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
 import { streamPdf, type PdfPageSpec } from "../src/files/pdf.ts";

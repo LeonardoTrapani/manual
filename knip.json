@@ -8,8 +8,7 @@
   "ignoreDependencies": ["@effect/language-service", "tsrs"],
   "workspaces": {
     ".": {
-      // The VPS stack: Alchemy's CLI loads it.
-      "entry": ["alchemy.run.ts", "scripts/*.ts"]
+      "entry": ["scripts/*.ts"]
     },
     "apps/cloud": {
       // The Cloudflare stack, loaded by Alchemy's CLI (and by the tests through it).

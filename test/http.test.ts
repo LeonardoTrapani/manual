@@ -8,7 +8,7 @@ import * as Arr from "effect/Array";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Str from "effect/String";
 import { ManualApi } from "../src/api/handler.ts";
-import { NodeRequests, nodeServer } from "../src/http.ts";
+import { NodeRequests, nodeServer } from "./fixtures/node/http.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { startHarness } from "./helpers.ts";
 

@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeApp, type App } from "../src/app.ts";
-import { resolveConfig } from "../src/config.ts";
+import { Option } from "effect";
+import { appConfig, nodeApp, type App } from "./fixtures/node/app.ts";
 
 export const PROJECTS = [
   { key: "locus", label: "Locus" },
@@ -33,21 +33,20 @@ export const startHarness = async (
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
 
-  const baseConfig = {
-    port: 0,
+  const config = appConfig({
     dataDir: join(dir, "data"),
     projects: opts.projects ?? PROJECTS,
-  };
-
-  const config = resolveConfig(
-    opts.render === undefined ? baseConfig : { ...baseConfig, render: opts.render },
-  );
+    render: {
+      fontFile: Option.fromUndefinedOr(opts.render?.fontFile),
+      fontFamily: opts.render?.fontFamily ?? "monospace",
+    },
+  });
 
   // SAFETY: boot() sets app and url, and pairing the tokens, before the harness is returned.
   const h = { dir } as Harness;
 
   const boot = async () => {
-    h.app = makeApp(config);
+    h.app = await nodeApp(config);
     h.url = (await h.app.listen()).url;
   };
 

@@ -282,7 +282,7 @@ const pairDeviceViaUi = (params: {
     yield* device.waitForText("Settings");
     yield* device.tap("Settings");
     yield* device.waitForText("Connect Manual server");
-    yield* device.type("https://machine.example.ts.net:8443", params.origin);
+    yield* device.type("https://manual.example.com", params.origin);
     yield* device.type("HA6S-JSAY", params.code);
     yield* device.type("Nomad", params.deviceName);
     yield* device.tap("Pair");

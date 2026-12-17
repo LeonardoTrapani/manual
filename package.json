@@ -2,7 +2,7 @@
   "name": "manual",
   "version": "0.1.0",
   "private": true,
-  "description": "Local bridge between a Supernote Nomad plugin and coding agents: handwritten visual prompts in, published documents out.",
+  "description": "Handwritten visual prompts from a Supernote Nomad to coding agents, and published documents back, on Cloudflare.",
   "license": "UNLICENSED",
   "bin": {
     "manual": "./bin/manual.js"
@@ -10,8 +10,8 @@
   "type": "module",
   "scripts": {
     "prepare": "vp config --no-agent",
-    "start": "node src/cli.ts serve",
-    "cli": "node src/cli.ts",
+    "start": "node bin/manual.js",
+    "cli": "node bin/manual.js",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\" \"tools/lint-ratchet/*.test.ts\"",
     "typecheck": "effect-tsgo tsrs --noEmit",
     "check": "vp fmt --check && node tools/lint-ratchet/run.ts",
@@ -22,8 +22,6 @@
     "ready": "vp run --no-cache check && vp run -r typecheck && vp run -r --no-cache test && vp run knip",
     "agent-plugin:sync": "cp skills/manual/SKILL.md agent-plugin/skills/manual/SKILL.md",
     "plugin:check": "pnpm --dir plugin check",
-    "docker:build": "docker build --tag manual:smoke .",
-    "docker:smoke": "node --test test/docker.smoke.ts",
     "proof": "node scripts/export-proof.ts",
     "fonts:widths": "node scripts/generate-serif-widths.ts",
     "simulate": "pnpm --filter @manual/supernote-simulator simulate",
@@ -31,21 +29,19 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "catalog:",
-    "@resvg/resvg-js": "catalog:",
-    "dejavu-fonts-ttf": "catalog:",
     "effect": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@alchemy.run/docker": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/tsgo": "catalog:",
     "@enfect/oxlint": "catalog:",
     "@interfere/landmines": "catalog:",
     "@oxlint/plugins": "catalog:",
+    "@resvg/resvg-js": "catalog:",
     "@types/node": "catalog:",
     "@typescript-eslint/parser": "catalog:",
-    "alchemy": "catalog:",
+    "dejavu-fonts-ttf": "catalog:",
     "eslint-plugin-ai-guard": "catalog:",
     "knip": "catalog:",
     "oxlint-plugin-effect": "catalog:",
@@ -53,7 +49,6 @@
     "standardwebhooks": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:",
     "vite-plus": "catalog:"
   },
   "devEngines": {

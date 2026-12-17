@@ -1,5 +1,5 @@
-// The service's HTTP surface as a portable Web handler: a `Request` in, a `Response` out. The Node
-// adapter (src/http.ts) and a Worker serve the same routes, limits, status codes and headers. The
+// The service's HTTP surface as a portable Web handler: a `Request` in, a `Response` out. The space
+// Worker and the tests' Node adapter serve the same routes, limits, status codes and headers. The
 // device routes (docs/PROTOCOL.md) and the MCP endpoint share one authentication model: a device
 // token for the tablet, an agent token for MCP clients. Agent-host credentials never reach here.
 

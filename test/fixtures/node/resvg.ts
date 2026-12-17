@@ -1,15 +1,20 @@
-// The Node rasterizer: resvg's native binding and the machine's fonts. Nothing portable imports it.
+// The Node rasterizer: resvg's native binding and the machine's fonts, for tests and the simulator.
+// Hosted Manual draws with resvg's wasm build (apps/cloud/src/renderer/resvg.ts).
 
 import { Resvg, type ResvgRenderOptions } from "@resvg/resvg-js";
 import { Effect, Layer, Option } from "effect";
 import * as Rec from "effect/Record";
 
-import type { RenderConfig } from "../config.ts";
-import { attempt } from "../core/errors.ts";
-import { SERIF_FAMILY } from "./fontFamilies.ts";
-import { FONT_FILES } from "./fontFiles.ts";
-import { Rasterizer } from "./rasterizer.ts";
-import { layoutSection, type SectionRenderInput } from "./render.ts";
+import { attempt } from "../../../src/core/errors.ts";
+import { SERIF_FAMILY } from "../../../src/render/fontFamilies.ts";
+import { FONT_FILES } from "../../../src/render/fontFiles.ts";
+import { Rasterizer } from "../../../src/render/rasterizer.ts";
+import { layoutSection, type SectionRenderInput } from "../../../src/render/render.ts";
+
+export interface RenderConfig {
+  readonly fontFile: Option.Option<string>;
+  readonly fontFamily: string;
+}
 
 /**
  * Where Debian and Ubuntu install DejaVu Sans Mono, regular and bold. resvg finds system fonts on

@@ -17,13 +17,13 @@ import { ServiceLayer } from "../../../src/api/layer.ts";
 import { Blobs } from "../../../src/core/blobs.ts";
 import { ManualConfig } from "../../../src/core/config.ts";
 import { Repository } from "../../../src/core/store.ts";
-import { nodeDatabaseLayer } from "../../../src/db.ts";
+import { nodeDatabaseLayer } from "../../../test/fixtures/node/db.ts";
 import { FileLinkRouter } from "../../../src/files/links.ts";
-import { nodeServer, NodeRequests } from "../../../src/http.ts";
+import { nodeServer, NodeRequests } from "../../../test/fixtures/node/http.ts";
 import { WebhookEvents } from "../../../src/mcp/events.ts";
 import { SetupEnvironment } from "../../../src/onboarding/mcp.ts";
 import { FIGURE_ITEMS, SAMPLE_DOCUMENT } from "../../../src/onboarding/sample.ts";
-import { resvgRasterizerLayer } from "../../../src/render/resvg.ts";
+import { resvgRasterizerLayer } from "../../../test/fixtures/node/resvg.ts";
 import { SetupResult } from "../../../test/fixtures/setup.ts";
 import { SupernoteDevice } from "../src/device.ts";
 import { compareInk } from "../src/inkProof.ts";
@@ -68,7 +68,7 @@ const openSettings = (tablet: SupernoteDevice) =>
 
 const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer: RegExp) =>
   Effect.gen(function* () {
-    yield* tablet.type("https://machine.example.ts.net:8443", origin);
+    yield* tablet.type("https://manual.example.com", origin);
     yield* tablet.type("HA6S-JSAY", code);
     yield* tablet.type("Nomad", "Nomad");
     yield* tablet.tap("Pair");

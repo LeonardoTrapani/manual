@@ -8,7 +8,7 @@ import { ManualConfig } from "../src/core/config.ts";
 import { Database, type Db, type SqlValue } from "../src/core/db.ts";
 import { sha256 } from "../src/core/ids.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 
 /**
  * Status, submission, resolution and expiry of whole-plan reviews must not materialize staged

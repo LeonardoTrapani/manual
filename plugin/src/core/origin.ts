@@ -22,7 +22,7 @@ function parseOriginStrict(raw: string): ParsedOrigin {
   const match = /^(https?):\/\/([^/?#]+)(\/.*)?$/i.exec(trimmed);
 
   if (!match) {
-    throw new Error("Enter a valid HTTPS URL, e.g. https://machine.example.ts.net:8443");
+    throw new Error("Enter a valid HTTPS URL, e.g. https://manual.example.com");
   }
 
   const protocol = `${match[1].toLowerCase()}:` as "https:" | "http:";
@@ -98,7 +98,7 @@ export function normalizeOrigin(raw: string, opts: OriginOptions = {}): string {
 
   if (parsed.protocol !== "https:") {
     if (!(opts.allowLoopbackHttp && LOOPBACK_HOSTS.has(parsed.hostname))) {
-      throw new Error("Manual requires HTTPS (e.g. https://machine.example.ts.net:8443)");
+      throw new Error("Manual requires HTTPS (e.g. https://manual.example.com)");
     }
   }
 

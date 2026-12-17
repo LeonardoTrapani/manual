@@ -1,4 +1,4 @@
-# The root package (the Manual server), apps/* (apps/cloud) and future packages/* share this catalog.
+# The root package (Manual's portable core), apps/* (apps/cloud) and future packages/* share this catalog.
 # The Supernote plugin (plugin/) stays a separate pnpm project with its own lockfile: Metro needs
 # its hoisted node_modules (plugin/.npmrc).
 packages:
@@ -10,10 +10,8 @@ catalogMode: prefer
 # Exact versions only. Vite+ pins oxlint, @oxlint/plugins and tsrs; keep those three in step with it,
 # and @effect/tsgo on a release whose README lists them.
 catalog:
-  # The VPS stack (alchemy.run.ts). Alchemy 2 is in beta and asks for effect ~4.2.0: move these two
-  # together, and @effect/platform-node with effect.
-  "@alchemy.run/docker": 2.0.0-beta.88
-  # The Cloudflare stack (apps/cloud): the same Alchemy release as the two others.
+  # The Cloudflare stack (apps/cloud). Alchemy 2 is in beta and asks for effect ~4.2.0: move it and
+  # alchemy together, and @effect/platform-node with effect.
   "@alchemy.run/cloudflare": 2.0.0-beta.88
   "@cloudflare/workers-types": 5.20261210.1
   "@effect/platform-node": 4.2.1

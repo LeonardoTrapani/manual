@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { resolveConfig } from "../src/config.ts";
 import { toAppError } from "../src/core/errors.ts";
 import { locusWireframePng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
@@ -29,12 +28,6 @@ describe("security and validation", () => {
   });
   after(async () => {
     await h.close();
-  });
-
-  it("config refuses non-loopback binds", () => {
-    assert.throws(() => resolveConfig({ host: "0.0.0.0" }), /loopback/);
-    assert.throws(() => resolveConfig({ host: "100.64.0.1" }), /loopback/);
-    assert.equal(resolveConfig({ host: "::1" }).host, "::1");
   });
 
   it("keeps the original cause for logs without making it public error data", () => {

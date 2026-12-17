@@ -147,7 +147,7 @@ export const pairTablet = (device: SupernoteDevice, origin: string, code: string
     yield* device.waitForText("Settings");
     yield* device.tap("Settings");
     yield* device.waitForText("Connect Manual server");
-    yield* device.type("https://machine.example.ts.net:8443", origin);
+    yield* device.type("https://manual.example.com", origin);
     yield* device.type("HA6S-JSAY", code);
     yield* device.type("Nomad", device.name);
     yield* device.tap("Pair");
