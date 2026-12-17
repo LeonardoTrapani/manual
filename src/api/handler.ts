@@ -211,8 +211,8 @@ const pair = (services: Services, guard: PairingGuard, request: Request) =>
     );
   });
 
-/** The agent behind an MCP request, whose page (if a browser sent it) may call this service. */
-const admittedAgent = (services: Services, request: Request) => {
+/** Refuses an MCP request from a browser page that may not call this service. */
+const admitOrigin = (services: Services, request: Request) => {
   const origin = Option.fromNullOr(request.headers.get("origin"));
 
   const allowed = Option.match(origin, {
@@ -221,10 +221,25 @@ const admittedAgent = (services: Services, request: Request) => {
       Option.contains(services.config.publicBaseUrl, value) || LOOPBACK_ORIGIN.test(value),
   });
 
-  return allowed
-    ? authenticate(services.store, request, "agent")
-    : failWith(403, "origin_not_allowed", "Origin not allowed");
+  return allowed ? Effect.void : failWith(403, "origin_not_allowed", "Origin not allowed");
 };
+
+/**
+ * The agent behind an MCP request, from a page (if a browser sent it) that may call this service:
+ * authenticated here, or already by a trusted gateway in front.
+ */
+const admittedAgent = (
+  services: Services,
+  request: Request,
+  preAuthenticatedAgent: Option.Option<string>,
+) =>
+  Effect.andThen(
+    admitOrigin(services, request),
+    Option.match(preAuthenticatedAgent, {
+      onNone: () => authenticate(services.store, request, "agent"),
+      onSome: (agentId) => Effect.succeed(agentId),
+    }),
+  );
 
 /** A client opts in to events with this header on every request: `Manual-Events: inbox`. */
 const wantsEvents = (request: Request) => request.headers.get("manual-events") === "inbox";
@@ -249,9 +264,7 @@ const eventfulMcp = (
   Effect.gen(function* () {
     const { inbox } = services;
 
-    const agentId = Option.isSome(preAuthenticatedAgent)
-      ? preAuthenticatedAgent.value
-      : yield* admittedAgent(services, request);
+    const agentId = yield* admittedAgent(services, request, preAuthenticatedAgent);
 
     const named = Option.fromNullOr(request.headers.get(SESSION_HEADER));
 
@@ -333,9 +346,7 @@ const mcp = (
       return response;
     }
 
-    const agentId = Option.isSome(preAuthenticatedAgent)
-      ? preAuthenticatedAgent.value
-      : yield* admittedAgent(services, request);
+    const agentId = yield* admittedAgent(services, request, preAuthenticatedAgent);
 
     const body = yield* readJson(request, LIMITS.jsonBytes);
     const baseUrl = new URL(request.url).origin;
