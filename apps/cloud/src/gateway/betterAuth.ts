@@ -441,8 +441,32 @@ export class BetterAuthRuntime extends Context.Service<
       trustedOrigins: [publicUrl],
       secret: betterAuthSecret,
       // Official OAuth provider mode hardening: no session-to-JWT `/api/auth/token`, and none of the
-      // endpoints that would use or link stored provider tokens.
-      disabledPaths: ["/token", "/get-access-token", "/refresh-token", "/link-social"],
+      // endpoints that would use or link stored provider tokens. Clients come only from DCR and
+      // consents change only through the consent page and Manual's own revoke, so every other
+      // client, consent and account mutation is closed. `/oauth2/revoke` stays: a client may drop
+      // its own token (RFC 7009).
+      disabledPaths: [
+        "/token",
+        "/get-access-token",
+        "/refresh-token",
+        "/link-social",
+        "/unlink-account",
+        "/update-user",
+        "/oauth2/create-client",
+        "/oauth2/get-client",
+        "/oauth2/get-clients",
+        "/oauth2/update-client",
+        "/oauth2/delete-client",
+        "/oauth2/client/rotate-secret",
+        "/oauth2/client/rotate-keys",
+        "/oauth2/get-consent",
+        "/oauth2/get-consents",
+        "/oauth2/update-consent",
+        "/oauth2/delete-consent",
+        "/admin/oauth2/create-client",
+        "/admin/oauth2/update-client",
+        "/admin/oauth2/resources",
+      ],
       account: {
         // Returning Google sign-ins never rewrite the account row.
         updateAccountOnSignIn: false,
@@ -933,28 +957,19 @@ export class BetterAuthRuntime extends Context.Service<
 
           if (consent === null) return Option.none();
 
-          const nowMs = yield* Clock.currentTimeMillis;
-          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-
+          // Token rows are deleted, not marked revoked: the refresh grant replays a rotated
+          // response for a `revoked` row within its reuse window.
           yield* d1Try("Could not revoke OAuth grant", () =>
             d1.batch([
               d1
                 .prepare("DELETE FROM oauthConsent WHERE id = ? AND userId = ?")
                 .bind(consentId, userId),
               d1
-                .prepare(
-                  `UPDATE oauthRefreshToken
-                      SET revoked = ?
-                    WHERE userId = ? AND clientId = ? AND revoked IS NULL`,
-                )
-                .bind(nowIso, userId, consent.clientId),
+                .prepare("DELETE FROM oauthAccessToken WHERE userId = ? AND clientId = ?")
+                .bind(userId, consent.clientId),
               d1
-                .prepare(
-                  `UPDATE oauthAccessToken
-                      SET revoked = ?
-                    WHERE userId = ? AND clientId = ? AND revoked IS NULL`,
-                )
-                .bind(nowIso, userId, consent.clientId),
+                .prepare("DELETE FROM oauthRefreshToken WHERE userId = ? AND clientId = ?")
+                .bind(userId, consent.clientId),
             ]),
           );
 
