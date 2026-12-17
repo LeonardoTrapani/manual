@@ -462,28 +462,32 @@ const device = (services: Services, request: Request, url: URL) =>
     return yield* read(groups);
   });
 
+const makeServices = Effect.gen(function* () {
+  const services: Services = {
+    store: yield* Repository,
+    blobs: yield* Blobs,
+    dispatcher: yield* Dispatcher,
+    mcp: yield* McpEndpoint,
+    inbox: yield* Inbox,
+    events: yield* WebhookEvents,
+    rasterizer: yield* Rasterizer,
+    config: yield* ManualConfig,
+    files: yield* FileLinks,
+    reviewPdf: yield* ReviewPdf,
+  };
+
+  return services;
+});
+
 export class ManualApi extends Context.Service<
   ManualApi,
   {
     /** Serves one request. Never fails: every error is an HTTP response. */
     readonly handle: (request: Request) => Effect.Effect<Response>;
-    /** Serves an `/mcp` request whose agent principal was already verified by a trusted gateway. */
-    readonly handleMcpForAgent: (request: Request, agentId: string) => Effect.Effect<Response>;
   }
 >()("manual/api/handler/ManualApi", {
   make: Effect.gen(function* () {
-    const services: Services = {
-      store: yield* Repository,
-      blobs: yield* Blobs,
-      dispatcher: yield* Dispatcher,
-      mcp: yield* McpEndpoint,
-      inbox: yield* Inbox,
-      events: yield* WebhookEvents,
-      rasterizer: yield* Rasterizer,
-      config: yield* ManualConfig,
-      files: yield* FileLinks,
-      reviewPdf: yield* ReviewPdf,
-    };
+    const services = yield* makeServices;
 
     const guard = yield* makePairingGuard;
 
@@ -524,17 +528,34 @@ export class ManualApi extends Context.Service<
       );
     });
 
-    const handleMcpForAgent = Effect.fn("ManualApi.handleMcpForAgent")(function* (
-      request: Request,
-      agentId: string,
-    ) {
+    return { handle };
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make);
+}
+
+/**
+ * `/mcp` for an agent a trusted gateway already verified, such as the Cloudflare Gateway's OAuth
+ * check in front of a Space Durable Object. Shares the services `ManualApi` uses.
+ */
+export class AgentMcpApi extends Context.Service<
+  AgentMcpApi,
+  {
+    /** Serves one `/mcp` request as `agentId`. Never fails: every error is an HTTP response. */
+    readonly handle: (request: Request, agentId: string) => Effect.Effect<Response>;
+  }
+>()("manual/api/handler/AgentMcpApi", {
+  make: Effect.gen(function* () {
+    const services = yield* makeServices;
+
+    const handle = Effect.fn("AgentMcpApi.handle")(function* (request: Request, agentId: string) {
       return yield* mcp(services, request, Option.some(agentId)).pipe(
         Effect.catchCause((cause) => errorResponse(cause, request)),
         Effect.ensuring(releaseUnread(request)),
       );
     });
 
-    return { handle, handleMcpForAgent };
+    return { handle };
   }),
 }) {
   static readonly layer = Layer.effect(this, this.make);

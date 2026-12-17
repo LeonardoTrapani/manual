@@ -19,7 +19,7 @@ import {
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { ConnectorApi } from "manual/src/api/connector.ts";
-import { ManualApi } from "manual/src/api/handler.ts";
+import { AgentMcpApi, ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse, jsonResponse } from "manual/src/api/web.ts";
 import { armAlarm } from "manual/src/cloudflare/alarm.ts";
@@ -164,7 +164,7 @@ const serviceLayer = (
     Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
   );
 
-  return ConnectorApi.layer(id).pipe(
+  return Layer.mergeAll(ConnectorApi.layer(id), AgentMcpApi.layer).pipe(
     Layer.provideMerge(ConnectorFeed.layer),
     Layer.provideMerge(ServiceLayer),
     Layer.provideMerge(platform),
@@ -180,6 +180,7 @@ type Handle = (request: Request) => Effect.Effect<Response>;
 type RunningSpace = {
   readonly stored: StoredSpace;
   readonly services: Context.Context<
+    | AgentMcpApi
     | ConnectorApi
     | ConnectorFeed
     | ManualApi
@@ -275,9 +276,9 @@ export class SpaceHost extends Context.Service<
           );
         }
 
-        const api = Context.get(services, ManualApi);
+        const api = Context.get(services, AgentMcpApi);
 
-        return yield* serve((req) => api.handleMcpForAgent(req, agentId), request);
+        return yield* serve((req) => api.handle(req, agentId), request);
       }).pipe(Effect.catchCause((cause) => errorResponse(cause, request)));
 
     const fetch = Effect.fn("Space.fetch")((request: Request) =>
