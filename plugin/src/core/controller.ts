@@ -1085,12 +1085,10 @@ export class ManualController {
         delete reviewFilesMap[sha];
 
         if (this.privateRoot) {
+          // Keep binding.fingerprintsRelPath so if this PDF comes back after eviction it still
+          // remembers which pages were already sent.
           await this.tryDeleteUnreferencedPrivateFile(
             `${this.privateRoot}/${binding.metaRelPath}`,
-            protectedPaths,
-          );
-          await this.tryDeleteUnreferencedPrivateFile(
-            `${this.privateRoot}/${binding.fingerprintsRelPath}`,
             protectedPaths,
           );
         }

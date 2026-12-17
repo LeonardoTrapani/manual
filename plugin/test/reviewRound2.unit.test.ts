@@ -636,3 +636,77 @@ describe("review round 2: P6 check latest revision directly before submit", () =
     });
   });
 });
+
+describe("review round 2: P7 keep sent-page fingerprints when evicting remembered PDFs", () => {
+  it("R2-10: remembers already-sent pages when a PDF returns after eviction from reviewFiles", async () => {
+    await withPlan(async (plan) => {
+      // 1. Send page 0 of the original plan.
+      plan.draw(0, 200);
+      const first = await plan.controller.sendReview();
+      assert.equal(first.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+
+      const originalSha = Object.keys(readState(plan).reviewFiles ?? {})[0];
+      assert.ok(originalSha);
+
+      // 2. Open another plan so the original plan is no longer open, then add >60 newer entries
+      // to state.reviewFiles and trigger persistence/pruning so the original binding is evicted.
+      plan.server.registerRevision({
+        documentId: "doc_other_p7",
+        sessionId: "ses_other_p7",
+        title: "Other Plan",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: makeFakePdfBytes("Other Plan P7"),
+      });
+
+      const other = await plan.controller.openPlanForReview({
+        documentId: "doc_other_p7",
+        revision: 1,
+      });
+
+      const disk = readState(plan);
+      const template = disk.reviewFiles?.[other.sha256];
+      assert.ok(template);
+
+      for (let i = 0; i < 65; i++) {
+        const fakeSha = (i + 1).toString(16).padStart(64, "a");
+        disk.reviewFiles = {
+          ...disk.reviewFiles,
+          [fakeSha]: {
+            ...template,
+            sha256: fakeSha,
+            documentId: `doc_filler_${i}`,
+            localPath: `/Document/Manual/filler-${i}.pdf`,
+            metaRelPath: `reviews/meta/filler-${i}.json`,
+            fingerprintsRelPath: `reviews/fingerprints/filler-${i}.json`,
+            updatedAt: `2026-12-16T12:00:${String(i % 60).padStart(2, "0")}Z`,
+          },
+        };
+      }
+
+      if (disk.reviewFiles?.[originalSha]) {
+        disk.reviewFiles[originalSha] = {
+          ...disk.reviewFiles[originalSha],
+          updatedAt: "2020-01-01T00:00:00Z",
+        };
+      }
+
+      writeFileSync(statePath(plan), JSON.stringify(disk));
+      const restarted = await plan.restart();
+      await restarted.refreshActivePage();
+
+      // Confirm the original PDF binding was indeed evicted from state.reviewFiles.
+      assert.equal(readState(plan).reviewFiles?.[originalSha], undefined);
+
+      // 3. Reopen the original PDF with unchanged ink and tap Send review:
+      // it must rediscover its sent-pages record and return already_sent without duplicating.
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+
+      const second = await restarted.sendReview();
+      assert.equal(second.outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+    });
+  });
+});
