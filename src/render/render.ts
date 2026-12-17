@@ -1,5 +1,6 @@
 import { Result } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { Base64 } from "effect/encoding";
 import {
   MAX_IMAGES_PER_SECTION,
@@ -85,22 +86,25 @@ export interface SectionRenderInput {
   readonly annotationImage: (id: string) => Uint8Array | null;
 }
 
+/** Font size of a heading, by level. */
+const HEADING_SIZE = { 1: 42, 2: 38, 3: 34 } as const;
+
 export const wrap = (text: string, cols: number): string[] => {
   const out: string[] = [];
 
-  for (const rawLine of text.split("\n")) {
+  for (const rawLine of Str.split(text, "\n")) {
     let line = "";
 
-    for (const word of rawLine.split(/\s+/).filter(Boolean)) {
+    for (const word of Arr.filter(Str.split(rawLine, /\s+/), (part) => part !== "")) {
       let w = word;
 
       while (w.length > cols) {
-        if (line) (out.push(line), (line = ""));
-        out.push(w.slice(0, cols));
-        w = w.slice(cols);
+        if (line !== "") (out.push(line), (line = ""));
+        out.push(Str.slice(0, cols)(w));
+        w = Str.slice(cols)(w);
       }
 
-      if (!line) line = w;
+      if (line === "") line = w;
       else if (line.length + 1 + w.length <= cols) line += ` ${w}`;
       else (out.push(line), (line = w));
     }
@@ -198,7 +202,7 @@ export const layoutSection = (
 
   const figure = input.section.figure;
 
-  if (figure) {
+  if (figure !== undefined) {
     y += 24;
     drawing = {
       top: y,
@@ -218,7 +222,8 @@ export const layoutSection = (
 
     y += figure.height;
 
-    if (figure.caption) text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
+    if (figure.caption !== undefined && figure.caption !== "")
+      text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
   }
 
   for (const block of parseBody(input.section.body)) {
@@ -233,7 +238,7 @@ export const layoutSection = (
 
     switch (block.type) {
       case "heading": {
-        const size = block.level === 1 ? 42 : block.level === 2 ? 38 : 34;
+        const size = HEADING_SIZE[block.level];
         text(MARGIN, size, "bold", wrap(block.text, cols(size)));
         break;
       }
@@ -242,11 +247,11 @@ export const layoutSection = (
         text(MARGIN, 32, "normal", wrap(block.text, cols(32)));
         break;
       case "list":
-        block.items.every((item, i) => {
+        Arr.every(block.items, (item, i) => {
           const bullet = block.ordered ? `${i + 1}. ` : "• ";
           const lines = wrap(item, cols(32, inner - 48));
 
-          return lines.every((l, j) =>
+          return Arr.every(lines, (l, j) =>
             text(MARGIN + (j === 0 ? 0 : 48), 32, "normal", [j === 0 ? bullet + l : l]),
           );
         });
@@ -254,9 +259,9 @@ export const layoutSection = (
       case "code": {
         const top = y + 8;
 
-        const lines = block.text
-          .split("\n")
-          .flatMap((l) => (l.length === 0 ? [""] : wrap(l, cols(28, inner - 32))));
+        const lines = Arr.flatMap(Str.split(block.text, "\n"), (l) =>
+          l.length === 0 ? [""] : wrap(l, cols(28, inner - 32)),
+        );
 
         y += 8;
         text(MARGIN + 16, 28, "normal", lines, 1.35);
@@ -290,7 +295,7 @@ export const layoutSection = (
         );
         y += h;
 
-        if (block.alt) text(MARGIN, 24, "normal", wrap(block.alt, cols(24)).slice(0, 3));
+        if (block.alt !== "") text(MARGIN, 24, "normal", wrap(block.alt, cols(24)).slice(0, 3));
         break;
       }
     }
