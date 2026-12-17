@@ -1,9 +1,9 @@
 # Manual Cloud
 
-The same Manual on Cloudflare, for tablets and agents that share no private network. It is a stack of
-its own (`apps/cloud/alchemy.run.ts`): it shares the service's code with a local or self-hosted
-Manual, and no data, state or credential. The device protocol ([PROTOCOL.md](PROTOCOL.md)), the MCP
-tools and the plugin are unchanged.
+Manual runs on Cloudflare: the hosted private alpha, and any copy you deploy to your own Cloudflare
+account. Each deployment is a stack of its own (`apps/cloud/alchemy.run.ts`) with its own data,
+state and credentials; yours shares nothing with the hosted one. The device protocol
+([PROTOCOL.md](PROTOCOL.md)), the MCP tools and the plugin are the same everywhere.
 
 The hosted private alpha runs at `https://manual.leotrapani.com/mcp`. When deploying your own stack, do
 the [first deploy](#first-deploy) with synthetic notes.
@@ -12,7 +12,6 @@ the [first deploy](#first-deploy) with synthetic notes.
 MCP client   ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per workspace
 Nomad plugin ──HTTPS──▶    /mcp, /v1/device      ├─▶ Images (private R2 bucket), under spaces/<id>/
 Browser      ──HTTPS──▶    /authorize, /signin   └─▶ Renderer (Worker without a URL: resvg, fonts)
-connector    ──HTTPS──▶    /v1/connector
 operator     ──HTTPS──▶    /v1/admin
                              └─▶ Registry (Durable Object: workspace ids, single-use invites, pre-routing challenges)
 ```
@@ -20,25 +19,24 @@ operator     ──HTTPS──▶    /v1/admin
 | Part     | What it does                                                                                              |
 | -------- | --------------------------------------------------------------------------------------------------------- |
 | Gateway  | Serves OAuth discovery/pages, finds the workspace a credential names, and hands the request over.         |
-| Space    | One private workspace: passkeys, recovery key, OAuth grants/tokens, devices, notes, documents and queue.  |
+| Space    | One private workspace: passkeys, recovery key, OAuth grants/tokens, devices, notes and documents.         |
 | Images   | Bytes of notes and of drawn sections. No public URL, no signed link; only spaces read it.                 |
 | Renderer | Draws one section at a time. WebAssembly memory never shrinks, so it is kept out of the space.            |
 | Registry | Keeps workspace ids unique, stores single-use invite digests, and issues pre-routing WebAuthn challenges. |
 
 ## Who may do what
 
-| Credential      | Looks like         | Opens                                                     | Issued by                           |
-| --------------- | ------------------ | --------------------------------------------------------- | ----------------------------------- |
-| Operator token  | `mnl_opr_…`        | `/v1/admin/*` only                                        | `new-token`, on your machine        |
-| Invite code     | `mnl_inv_…`        | Creates one private workspace at `/create` (single use)   | `pnpm operator invite`              |
-| Passkey         | WebAuthn (ES256+)  | Signs into the workspace (`/signin`, `/authorize`, `/`)   | Workspace creation / recovery       |
-| Recovery key    | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Creation, recovery, `/recovery-key` |
-| OAuth access    | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`                  |
-| OAuth refresh   | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`                  |
-| Pairing code    | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | `manual_setup`, or the operator     |
-| Device token    | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                             |
-| Agent token     | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`         |
-| Connector token | `mnl_con_….7K2M9Q` | `/v1/connector/*` of its workspace: the queue, no notes   | `pnpm operator connector-token`     |
+| Credential     | Looks like         | Opens                                                     | Issued by                           |
+| -------------- | ------------------ | --------------------------------------------------------- | ----------------------------------- |
+| Operator token | `mnl_opr_…`        | `/v1/admin/*` only                                        | `new-token`, on your machine        |
+| Invite code    | `mnl_inv_…`        | Creates one private workspace at `/create` (single use)   | `pnpm operator invite`              |
+| Passkey        | WebAuthn (ES256+)  | Signs into the workspace (`/signin`, `/authorize`, `/`)   | Workspace creation / recovery       |
+| Recovery key   | `mnl_rec_….7K2M9Q` | Adds a new passkey and rotates itself at `/recover`       | Creation, recovery, `/recovery-key` |
+| OAuth access   | `mnl_oat_….7K2M9Q` | `/mcp` of its workspace (1 hour, scope `manual`)          | OAuth 2.1 `/token`                  |
+| OAuth refresh  | `mnl_ort_….7K2M9Q` | `/token` refresh (30 days, rotates on use, reuse revokes) | OAuth 2.1 `/token`                  |
+| Pairing code   | `7K2M9Q-ABCD-EFGH` | one `POST /v1/pair`, within 10 minutes                    | `manual_setup`, or the operator     |
+| Device token   | `mnl_dev_….7K2M9Q` | `/v1/device/*` of its workspace                           | pairing                             |
+| Agent token    | `mnl_agt_….7K2M9Q` | `/mcp` of its workspace (static operator-issued fallback) | `pnpm operator agent-token`         |
 
 - **Private-alpha lock**: there is no public sign-up. Only an active, unexpired single-use invite from
   the operator can create a workspace. Consuming an invite binds a permanent workspace id before
@@ -203,8 +201,7 @@ pnpm operator agent-token 7K2M9Q laptop                                 # shown 
 | `spaces`                                      | Lists workspace ids and labels.                                    |
 | `create-space <label> [--project k=L…]`       | Creates a workspace (defaults to `notes=Notes` if no `--project`). |
 | `update-space <space> <label> --project k=L…` | Replaces the label and the whole project list. Notes stay.         |
-| `connector-token <space> [name]`              | Issues the space's [connector](CONNECTOR.md) token, once.          |
-| `credentials <space>`                         | Lists active tablets, static agents, OAuth grants and connector.   |
+| `credentials <space>`                         | Lists active tablets, static agents and OAuth grants.              |
 | `revoke <space> <credential>`                 | Stops one at its next request, and its event streams now.          |
 
 To change the operator token, generate a new one and deploy its digest: the old one stops at once, and
@@ -228,13 +225,13 @@ New error codes, all 503 and safe to retry: `blob_store_unavailable`, `alarm_una
 
 ## Waking an agent
 
-The cloud itself wakes nobody. Notes wait in the space's queue, and survive restarts and deploys, until one of
-these reads them:
+Manual wakes nobody. Notes wait in the space, and survive restarts and deploys, until one of these reads them:
 
-- Any MCP client, when asked to read Manual.
-- A T3 thread that the [connector](CONNECTOR.md) woke. It runs next to T3 and fetches the queue over outbound
-  HTTPS; the space never learns T3's address, sign-in, projects or thread ids.
+- Any MCP client, T3 Code included, when asked to read Manual.
 - A connected MCP client that asked for [events](EVENTS.md).
+
+The T3 connector was removed in 0.1.0-alpha.2. `/v1/connector/*` and the operator's `connector-token` answer
+`410 connector_removed` with where to connect T3 Code instead (`<origin>/mcp`).
 
 ## Limits
 
@@ -254,15 +251,15 @@ these reads them:
   `(document, revision)` and one plan at a time per space (both because measuring is CPU-bound on one
   thread and because of Cloudflare's 128 MB per-isolate memory limit); a second plan opened meanwhile
   waits and may need a second tap. Spaces do not wait for each other.
-- A section embeds at most 12 MiB of images and 8 million source pixels, against 40 MiB and 16 million
-  on a local Manual: one image at the protocol's limit, or three full pages.
+- A section embeds at most 12 MiB of images and 8 million source pixels: one image at the protocol's
+  limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`
   says how many notes are left.
 - The wrong-pairing-code counter is in memory: it restarts when Cloudflare unloads an idle space. Codes have 40
   random bits and live ten minutes.
 - No command deletes a space. Documents can be exported (clean/annotated PDF or ZIP archive) and a
-  whole workspace can be backed up and restored into an empty one (including between a local Manual
-  and Manual Cloud); see [EXPORT.md](EXPORT.md). Backups are on demand, not scheduled automatically.
+  whole workspace can be backed up and restored into an empty one (including from the Node server of
+  versions before 0.1.0-alpha.2); see [EXPORT.md](EXPORT.md). Backups are on demand, not scheduled automatically.
   Single-request restore uploads on Cloudflare Free and Pro plans are capped at 100 MB (Cloudflare
   returns `413` above that before the request reaches the Worker).
 - The operator can issue a token for any space, and so read it. Notes are not end-to-end encrypted.

@@ -2,8 +2,8 @@
 
 People own their pages. Any document can leave Manual as a PDF (clean or with handwriting) or as a
 self-contained ZIP archive, and an entire workspace can be backed up and restored into an empty one.
-The same MCP tools and `/v1/files/…` routes work on both [Manual Cloud](CLOUD.md) and a local
-Manual.
+The MCP tools and `/v1/files/…` routes are the same on every [Manual Cloud](CLOUD.md) deployment.
+A backup made by the Node server before 0.1.0-alpha.2 restores too.
 
 ## MCP tools
 
@@ -64,10 +64,10 @@ not the reason.)
   restores as before. Review PDFs are not exports: they are served to the tablet only.
 - **No secrets, sign-in state or event logs**: backups never export or restore credentials, tokens,
   pairing codes, passkeys, WebAuthn challenges, recovery keys, browser sessions, OAuth codes, OAuth
-  grants, OAuth access/refresh tokens, connector state, delivery queues, or the event tables
+  grants, OAuth access/refresh tokens, state of the removed T3 connector and wake-ups, or the event tables
   (`events`, `event_state`, `event_subscriptions`, `event_deliveries`, `event_verifications`,
-  including webhook signing secrets). Host-specific session bindings (`thread_id`, connector
-  ownership) are cleared on restore, restoring never emits events for restored notes or revisions,
+  including webhook signing secrets). T3 fields in an older backup (`thread_id`, wake-up state) are
+  ignored on restore, restoring never emits events for restored notes or revisions,
   and restoring never alters the sign-in or credentials of the target workspace.
 - **Validated atomic restore & upload limit**: the streaming ZIP reader checks path safety,
   compression method, CRC-32, Central Directory/EOCD consistency, zip-bomb expansion ratios,
@@ -82,8 +82,8 @@ not the reason.)
 
 ## Download and upload link security
 
-- Links live under `/v1/files/<token>` (`https://` on Manual Cloud). Tokens carry 256 random bits
-  (routed by workspace suffix in Cloud), are stored only as SHA-256 digests, and expire after 10
+- Links live under `https://<origin>/v1/files/<token>`. Tokens carry 256 random bits (routed by
+  workspace suffix), are stored only as SHA-256 digests, and expire after 10
   minutes.
 - Every download sends `Content-Disposition: attachment`, `Cache-Control: no-store`,
   `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.

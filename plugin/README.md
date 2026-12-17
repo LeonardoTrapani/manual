@@ -22,7 +22,7 @@ into dedicated, annotatable `.note` files without ever overwriting user original
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
     user gesture (full drawn page or lasso selection), never per single stroke.
 - **Core protocol, outbox & DOC ink engine** (`src/core/`):
-  - `origin.ts`: strict HTTPS origin pinning (e.g. `https://machine.example.ts.net:8443`), blocking
+  - `origin.ts`: strict HTTPS origin pinning (e.g. `https://manual.example.com`), blocking
     cross-origin URLs, embedded credentials, and HTTP 3xx redirects so the bearer token cannot leak.
   - `crypto.ts`: pure-TS SHA-256 producing path-free local slot keys (`slot_<32 hex>`) for index
     lookup, fresh random opaque `pageKey` values (`pk_<32 hex>`) per association (never reusing
@@ -95,7 +95,7 @@ The native module build fetches and SHA-256 verifies three pinned Maven artifact
 into `plugin/.cache/android-deps` (or `MANUAL_ANDROID_CACHE_DIR` if set).
 
 ```sh
-pnpm install --frozen-lockfile   # in the repository root: the E2E tests start the real server
+pnpm install --frozen-lockfile   # in the repository root: the E2E tests run Manual in process
 cd plugin
 pnpm install --frozen-lockfile
 
@@ -133,7 +133,7 @@ Private HTTPS, pairing and a first round trip are in the [Nomad quick start](../
 
 ## On-Device Hardware Verification Checklist
 
-Automated tests cover the full protocol against the real local Manual HTTP server, real PNG pixel
+Automated tests cover the full protocol against Manual's real HTTP handler (in the test process), real PNG pixel
 compositing, multi-page template slicing, Java path/origin guards, and `.snplg` packaging, but the
 following Supernote firmware behaviors must be verified directly on physical Nomad/Manta hardware:
 
@@ -155,9 +155,9 @@ following Supernote firmware behaviors must be verified directly on physical Nom
    omits ink on the current firmware, verify composited strokes align with the underlying document
    pixels (portrait and rotated pages), and confirm ambiguous pages block cleanly and work via
    Lasso (`generateLassoPreview`).
-6. **Tailscale Serve HTTPS**: pair against `https://<machine>.<tailnet>.ts.net:8443` with a code
-   from `pnpm cli pair`, confirm TLS certificate verification succeeds on Nomad Android, and test
-   offline send -> reconnect retry -> revocation (`pnpm cli revoke <id>`).
+6. **HTTPS to Manual Cloud**: pair against your Manual's `https://` address with a code from
+   `manual_setup`, confirm TLS certificate verification succeeds on Nomad Android, and test
+   offline send -> reconnect retry -> revocation (`pnpm operator revoke <space> <id>`).
 7. **Whole-plan PDF review (firmware behaviors requiring physical device verification)**:
    - In **Plans**, tap **Open plan PDF**, write on several pages, then tap **Send review**.
    - Real PDF ink coordinates when zoomed, cropped, or in landscape (plugin fails closed if the page

@@ -1,7 +1,7 @@
 # Set up Manual
 
 You need a Supernote Nomad with **Settings → Apps → Plugins**, an invite, and an AI agent that can add a remote MCP
-server and read images. No Mac, Tailscale or build is needed.
+server and read images. No build or server of your own is needed.
 
 > **Private alpha, invite only.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
 > Start with a test notebook.
@@ -83,8 +83,7 @@ have **Send**, PDFs have **Send page**, and both have **Lasso › Send** for a s
 
 ## Optional: run Manual yourself
 
-To run Manual on your own Mac over Tailscale, or to build the plugin from source, follow
-[Self-hosted on a Mac](SETUP.md#self-hosted-on-a-mac). To run it on your own Cloudflare account, deploy
-[Manual Cloud](CLOUD.md), then follow this guide with your own address.
+To run Manual on your own Cloudflare account, follow [Self-host](SETUP.md#self-host-on-your-own-cloudflare-account),
+then this guide with your own address. To build the plugin from source, see [Build the plugin](SETUP.md#build-the-plugin).
 
 [Troubleshooting](SETUP.md#troubleshooting) · [Everyday use](SETUP.md#everyday-use) · [Examples](OVERVIEW.md)
