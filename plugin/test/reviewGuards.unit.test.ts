@@ -1440,9 +1440,15 @@ describe("review: audit regression guards", () => {
       assert.equal(droppedSnap.reviewOutbox.length, 0);
       assert.equal(droppedSnap.reviewNotice?.outcome, "error");
       assert.deepEqual(droppedSnap.reviewNotice?.pages, [3]);
-      assert.match(droppedSnap.reviewNotice?.message ?? "", /review_file_unknown/);
+      assert.equal(
+        droppedSnap.reviewNotice?.message,
+        "Not sent: Unknown review PDF hash for document/revision",
+      );
       assert.equal(droppedSnap.banner?.kind, "error");
-      assert.match(droppedSnap.banner?.text ?? "", /review_file_unknown/);
+      assert.equal(
+        droppedSnap.banner?.text,
+        "Not sent: Unknown review PDF hash for document/revision",
+      );
       assert.equal(readFileSync(`${plan.path}.mark`, "utf8"), "poll ink sidecar");
     });
   });

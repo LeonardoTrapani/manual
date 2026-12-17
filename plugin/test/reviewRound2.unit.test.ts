@@ -851,7 +851,10 @@ describe("review round 2: P8 review notices carry title, revision, all refused, 
       assert.equal(snapAfterSend.reviewNotice?.refused?.[0]?.title, "Open plan");
       assert.equal(snapAfterSend.reviewNotice?.refused?.[0]?.revision, 1);
       assert.deepEqual(snapAfterSend.reviewNotice?.refused?.[0]?.pages, [0]);
-      assert.match(snapAfterSend.reviewNotice?.refused?.[0]?.message ?? "", /review_file_unknown/);
+      assert.equal(
+        snapAfterSend.reviewNotice?.refused?.[0]?.message,
+        "Not sent: Unknown review PDF hash for document/revision",
+      );
       assert.equal(snapAfterSend.reviewRefusals.length, 1);
 
       plan.controller.clearReviewRefusals();
@@ -947,10 +950,10 @@ describe("review round 2: P8 review notices carry title, revision, all refused, 
 
       // Confirmation opens for B without being wiped by the refusals.
       assert.equal(retrySnap.reviewPrompt?.title, "Plan B");
-      // Every held review (both B and C) is reported.
+      // Other held reviews (excluding Plan B, whose confirmation is currently open) are reported.
       assert.deepEqual(
         retrySnap.reviewNotice?.held?.map((h) => h.title),
-        ["Plan B", "Plan C"],
+        ["Plan C"],
       );
       // Every refused review (both A and D) is reported in both reviewNotice.refused and reviewRefusals.
       assert.deepEqual(
@@ -1152,7 +1155,7 @@ describe("review round 2: P11 cap review at server limit of 200 pages", () => {
       const res = await plan.controller.sendReview();
       assert.equal(res.outcome, "error");
       assert.match(res.message, /200/);
-      assert.match(res.message, /in parts/i);
+      assert.match(res.message, /Send page for some pages/i);
       assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
       assert.equal(plan.outboxFiles().length, 0);
       assert.equal(plan.server.submittedReviews.length, 0);

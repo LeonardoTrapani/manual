@@ -32,9 +32,13 @@ import {
 import { identifyOpenReviewPdf, readReviewFingerprints } from "./reviewFile";
 import {
   collectActiveQueuedFingerprints,
+  collectNonReplaceableDraftPagesWithNoInk,
   collectReplaceableQueuedPages,
-  deleteReviewOutboxFiles,
+  collectReviewOutboxFileRelPaths,
+  deletePendingPrivateFiles,
   isReplaceableQueuedReview,
+  queuePendingPrivateDeletes,
+  reconcileReplaceableDraftsWithNoInk,
   type ReviewFlushResult,
   type ReviewOutboxManager,
 } from "./reviewOutbox";
@@ -107,6 +111,26 @@ interface OutcomeExtras extends Pick<ReviewActionResult, "review" | "outboxItem"
   held?: HeldReviewDetail[];
 }
 
+function formatRefusalMessage(error: ManualApiError): string {
+  const detail = error.message.trim();
+
+  if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
+    return "Not sent: the server refused this review. Tap Refresh and send again.";
+  }
+
+  return `Not sent: ${detail}`;
+}
+
+function formatPagesPhrase(pages: number[]): string {
+  const sorted = [...new Set(pages)].sort((a, b) => a - b);
+
+  if (sorted.length === 1 && sorted[0] !== undefined) {
+    return `page ${sorted[0] + 1}`;
+  }
+
+  return `pages ${sorted.map((p) => p + 1).join(", ")}`;
+}
+
 export function toRefusedReviewDetail(
   item: ReviewOutboxItem,
   error: ManualApiError,
@@ -115,7 +139,7 @@ export function toRefusedReviewDetail(
     title: item.title,
     revision: item.revision,
     pages: item.pages.map((p) => p.page),
-    message: `Review rejected (${error.code}): ${error.message}`,
+    message: formatRefusalMessage(error),
   };
 }
 
@@ -128,7 +152,7 @@ export function toHeldReviewDetail(item: ReviewOutboxItem): HeldReviewDetail {
     revision: item.revision,
     latestRevision,
     pages: item.pages.map((p) => p.page),
-    message: `A newer revision (v${latestRevision}) exists; this review is about v${item.revision}.`,
+    message: `A newer version (v${latestRevision}) exists; this review is about v${item.revision}.`,
   };
 }
 
@@ -175,7 +199,7 @@ function confirmationMessage(prompt: ReviewPrompt): string {
   }
 
   const stale = prompt.reason.includes("stale_revision")
-    ? `A newer revision (v${prompt.latestRevision}) exists; this review is about v${prompt.revision}. `
+    ? `A newer version (v${prompt.latestRevision}) exists; this review is about v${prompt.revision}. `
     : "";
 
   const left = unreadable > 0 ? `${marked} cannot be read and would be left out. ` : "";
@@ -290,8 +314,18 @@ export class ReviewSender {
         this.notice.refused = cloneRefusals(this.refusals);
       }
 
-      if (opts.held && opts.held.length > 0) {
-        this.notice.held = cloneHeld(opts.held);
+      if (opts.held) {
+        const openClientId = this.pending?.kind === "queued" ? this.pending.clientId : null;
+
+        const filteredHeld = openClientId
+          ? opts.held.filter((h) => h.clientId !== openClientId)
+          : opts.held;
+
+        if (filteredHeld.length > 0) {
+          this.notice.held = cloneHeld(filteredHeld);
+        } else {
+          delete this.notice.held;
+        }
       }
     }
 
@@ -452,10 +486,11 @@ export class ReviewSender {
       notice.refused = cloneRefusals(this.refusals);
     }
 
-    const heldList =
-      opts.allHeld && opts.allHeld.length > 0 ? opts.allHeld : [toHeldReviewDetail(item)];
+    const otherHeld = (opts.allHeld ?? []).filter((h) => h.clientId !== item.clientId);
 
-    notice.held = cloneHeld(heldList);
+    if (otherHeld.length > 0) {
+      notice.held = cloneHeld(otherHeld);
+    }
 
     this.notice = notice;
     this.pending = {
@@ -517,6 +552,42 @@ export class ReviewSender {
     }
   }
 
+  /** Updates the review notice and banner when a queued review was dropped at flush because its ink was already sent. */
+  reportAlreadySentQueuedReview(
+    item: ReviewOutboxItem,
+    opts: { held?: HeldReviewDetail[] } = {},
+  ): void {
+    const pages = item.pages.map((p) => p.page);
+    const message = "All annotated pages of this plan were already sent.";
+
+    this.progress = null;
+    this.queuedNoticeClientId = null;
+
+    const notice: ReviewNotice = {
+      outcome: "already_sent",
+      title: item.title,
+      revision: item.revision,
+      message,
+      pages,
+    };
+
+    if (this.refusals.length > 0) {
+      notice.refused = cloneRefusals(this.refusals);
+    }
+
+    if (opts.held && opts.held.length > 0) {
+      notice.held = cloneHeld(opts.held);
+    }
+
+    this.notice = notice;
+
+    if (this.refusals.length > 0) {
+      this.deps.showBanner("error", formatRefusalsBanner(this.refusals));
+    } else {
+      this.deps.showBanner("info", message);
+    }
+  }
+
   /** Surfaces one or more permanently rejected queued reviews truthfully while keeping the user's ink. */
   reportDroppedQueuedReviews(
     dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>,
@@ -532,7 +603,7 @@ export class ReviewSender {
 
     const message =
       dropped.length === 1
-        ? `Review rejected (${first.error.code}): ${first.error.message}`
+        ? formatRefusalMessage(first.error)
         : formatRefusalsBanner(this.refusals);
 
     this.progress = null;
@@ -772,9 +843,13 @@ export class ReviewSender {
       return this.finish("file_changed", scan.message, { banner: "warn" });
     }
 
+    const noInkSet = new Set(scan.conclusivelyNoInkPages);
+
     const overLimit = this.checkPageLimit(target, scan);
 
     if (overLimit) {
+      await this.reconcileReplaceableDrafts(auth, target, noInkSet);
+
       return overLimit;
     }
 
@@ -789,14 +864,53 @@ export class ReviewSender {
     }
 
     if (reason.length > 0) {
+      await this.reconcileReplaceableDrafts(auth, target, noInkSet);
+
       return this.ask(auth, target, scan, reason, latestRevision);
     }
 
     if (scan.readyPages.length === 0) {
-      return this.reportNothingNew(target, scan, reconciled.reconciled);
+      const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, target, noInkSet);
+
+      const nonReplaceableErasedPages = collectNonReplaceableDraftPagesWithNoInk(
+        this.deps.getState(),
+        auth,
+        target.fileSha256,
+        target.filePath,
+        noInkSet,
+      );
+
+      return this.reportNothingNew(target, scan, {
+        reconciledReviews: reconciled.reconciled,
+        removedDraftCount: reconciledDrafts.removedDrafts.length,
+        nonReplaceableErasedPages,
+      });
     }
 
     return this.captureAndSend(auth, target, scan);
+  }
+
+  private async reconcileReplaceableDrafts(
+    auth: AuthState,
+    target: ReviewTarget,
+    conclusivelyNoInkPages: Set<number>,
+  ) {
+    const res = await reconcileReplaceableDraftsWithNoInk({
+      state: this.deps.getState(),
+      auth,
+      fileSha256: target.fileSha256,
+      filePath: target.filePath,
+      conclusivelyNoInkPages,
+      storage: this.deps.storage,
+      privateRoot: this.deps.getPrivateRoot(),
+      persist: this.deps.persist,
+    });
+
+    for (const cid of res.affectedClientIds) {
+      this.clearQueuedPrompt(cid);
+    }
+
+    return res;
   }
 
   private async confirmPending(pending: PendingConfirmation | null): Promise<ReviewActionResult> {
@@ -842,33 +956,47 @@ export class ReviewSender {
       return this.finish("file_changed", `The PDF changed. ${startOver}`, { banner: "warn" });
     }
 
-    const scan = await this.scan(auth, pending);
+    const scan = await this.scan(auth, pending, new Set(pending.readyPages.map((p) => p.page)));
 
     if (scan.status === "file_changed") {
       return this.finish("file_changed", scan.message, { banner: "warn" });
     }
 
+    const noInkSet = new Set(scan.conclusivelyNoInkPages);
+
     if (
       !sameReadyPages(pending.readyPages, scan.readyPages) ||
       !sameUnreadablePages(pending.unreadablePages, scan.unreadablePages)
     ) {
+      await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
+
       return this.finish("file_changed", `The annotated pages changed. ${startOver}`, {
         banner: "warn",
       });
     }
 
     if (scan.readyPages.length === 0) {
-      return this.finish("nothing_to_send", "No page of this plan is ready to send.", {
-        banner: "info",
-        title: pending.binding.title,
-        revision: pending.binding.revision,
-        skippedPages: scan.skippedPages,
-      });
+      const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
+
+      return this.finish(
+        "nothing_to_send",
+        reconciledDrafts.removedDrafts.length > 0
+          ? "The waiting review was removed because its pages no longer have ink. Nothing was sent."
+          : "No page of this plan is ready to send.",
+        {
+          banner: "info",
+          title: pending.binding.title,
+          revision: pending.binding.revision,
+          skippedPages: scan.skippedPages,
+        },
+      );
     }
 
     const overLimit = this.checkPageLimit(pending, scan);
 
     if (overLimit) {
+      await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
+
       return overLimit;
     }
 
@@ -879,7 +1007,7 @@ export class ReviewSender {
     if (scan.readyPages.length > MAX_REVIEW_PAGES) {
       return this.finish(
         "error",
-        `This review has ${scan.readyPages.length} marked pages, over the ${MAX_REVIEW_PAGES}-page limit per review. Send it in parts.`,
+        `This review has ${scan.readyPages.length} marked pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send page for some pages, or send before marking more.`,
         {
           banner: "warn",
           title: target.binding.title,
@@ -894,7 +1022,7 @@ export class ReviewSender {
     if (scan.unreadablePages.length > MAX_REVIEW_PAGES) {
       return this.finish(
         "error",
-        `This review has ${scan.unreadablePages.length} unreadable pages, over the ${MAX_REVIEW_PAGES}-page limit per review. Send it in parts.`,
+        `This review has ${scan.unreadablePages.length} unreadable pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send page for some pages, or send before marking more.`,
         {
           banner: "warn",
           title: target.binding.title,
@@ -929,21 +1057,23 @@ export class ReviewSender {
     this.dismissedQueuedPrompts.delete(item.clientId);
     await this.deps.persist();
 
-    const pages = item.pages.map((p) => p.page);
-    this.showProgress("sending", 0, pages.length);
+    const initialPages = item.pages.map((p) => p.page);
+    this.showProgress("sending", 0, initialPages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
-    const delivered = flush.sent.find((s) => s.item.clientId === item.clientId);
+    const delivered = flush.sent.find((s) => s.item === item || s.item.clientId === item.clientId);
 
     if (delivered) {
+      const sentPages = delivered.item.pages.map((p) => p.page);
+
       return this.finish(
         "sent",
-        `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        `Review of v${item.revision} sent (${sentPages.length} ${sentPages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         {
           banner: "ok",
           title: item.title,
           revision: item.revision,
-          pages,
+          pages: sentPages,
           unreadablePages: item.unreadable.map((u) => u.page),
           held: allHeld,
           review: delivered.review,
@@ -951,12 +1081,30 @@ export class ReviewSender {
       );
     }
 
-    const heldAgain = flush.needsConfirmation.find((h) => h.clientId === item.clientId);
+    const alreadySentItem = flush.alreadySent.find(
+      (a) => a === item || a.clientId === item.clientId,
+    );
+
+    if (alreadySentItem) {
+      return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
+        banner: "info",
+        title: item.title,
+        revision: item.revision,
+        pages: initialPages,
+        held: allHeld,
+      });
+    }
+
+    const pages = item.pages.map((p) => p.page);
+
+    const heldAgain = flush.needsConfirmation.find(
+      (h) => h === item || h.clientId === item.clientId,
+    );
 
     if (heldAgain) {
       return (
         this.promptForQueuedStale(heldAgain, { force: true, allHeld }) ??
-        this.finish("needs_confirmation", "A newer revision is available.", {
+        this.finish("needs_confirmation", "A newer version is available.", {
           banner: "warn",
           title: item.title,
           revision: item.revision,
@@ -977,20 +1125,16 @@ export class ReviewSender {
       });
     }
 
-    const refused = flush.dropped.find((d) => d.item.clientId === item.clientId);
+    const refused = flush.dropped.find((d) => d.item === item || d.item.clientId === item.clientId);
 
     if (refused) {
-      return this.finish(
-        "error",
-        `Review rejected (${refused.error.code}): ${refused.error.message}`,
-        {
-          banner: "error",
-          title: item.title,
-          revision: item.revision,
-          pages,
-          held: allHeld,
-        },
-      );
+      return this.finish("error", formatRefusalMessage(refused.error), {
+        banner: "error",
+        title: item.title,
+        revision: item.revision,
+        pages,
+        held: allHeld,
+      });
     }
 
     return this.finish(
@@ -1007,7 +1151,11 @@ export class ReviewSender {
     );
   }
 
-  private async scan(auth: AuthState, target: ReviewTarget): Promise<ReviewScanResult> {
+  private async scan(
+    auth: AuthState,
+    target: ReviewTarget,
+    carryOverReplaceablePages?: Set<number>,
+  ): Promise<ReviewScanResult> {
     const sentFingerprints = await readReviewFingerprints(
       this.deps.storage,
       this.deps.getPrivateRoot(),
@@ -1032,6 +1180,7 @@ export class ReviewSender {
         target.fileSha256,
         target.filePath,
       ),
+      carryOverReplaceablePages,
       onProgress: (done, total) => this.showProgress("checking", done, total),
     });
   }
@@ -1111,11 +1260,26 @@ export class ReviewSender {
   private async reportNothingNew(
     target: ReviewTarget,
     scan: ReviewScan,
-    reconciledReviews: Review[] = [],
+    opts: {
+      reconciledReviews?: Review[];
+      removedDraftCount?: number;
+      nonReplaceableErasedPages?: number[];
+    } = {},
   ): Promise<ReviewActionResult> {
     const { binding, fileSha256 } = target;
     const normalizedPath = normalizeDevicePath(target.filePath);
     const { skippedPages } = scan;
+    const reconciledReviews = opts.reconciledReviews ?? [];
+    const removedDraftCount = opts.removedDraftCount ?? 0;
+    const nonReplaceableErasedPages = opts.nonReplaceableErasedPages ?? [];
+
+    const matchSamePathOrHash = <T extends ReviewOutboxItem>(items: T[]): T | undefined =>
+      items.find(
+        (h) =>
+          h.fileSha256 === fileSha256 &&
+          h.sourcePath !== undefined &&
+          normalizeDevicePath(h.sourcePath) === normalizedPath,
+      ) ?? items.find((h) => h.fileSha256 === fileSha256);
 
     if (scan.alreadyQueuedPages.length > 0) {
       const pages = scan.alreadyQueuedPages;
@@ -1133,13 +1297,7 @@ export class ReviewSender {
         });
       }
 
-      const held =
-        flush.needsConfirmation.find(
-          (h) =>
-            h.fileSha256 === fileSha256 &&
-            h.sourcePath !== undefined &&
-            normalizeDevicePath(h.sourcePath) === normalizedPath,
-        ) ?? flush.needsConfirmation.find((h) => h.fileSha256 === fileSha256);
+      const held = matchSamePathOrHash(flush.needsConfirmation);
 
       if (held) {
         const prompted = this.promptForQueuedStale(held, { force: true, allHeld });
@@ -1149,10 +1307,16 @@ export class ReviewSender {
         }
       }
 
-      const refused = flush.dropped.find((d) => d.item.fileSha256 === fileSha256);
+      const refused =
+        flush.dropped.find(
+          (d) =>
+            d.item.fileSha256 === fileSha256 &&
+            d.item.sourcePath !== undefined &&
+            normalizeDevicePath(d.item.sourcePath) === normalizedPath,
+        ) ?? flush.dropped.find((d) => d.item.fileSha256 === fileSha256);
 
       if (refused) {
-        return this.finish("error", `Review rejected (${refused.error.code}).`, {
+        return this.finish("error", formatRefusalMessage(refused.error), {
           banner: "error",
           title: binding.title,
           revision: binding.revision,
@@ -1161,7 +1325,15 @@ export class ReviewSender {
         });
       }
 
-      if (flush.deferred.some((d) => d.item.fileSha256 === fileSha256)) {
+      const isDeferred =
+        flush.deferred.some(
+          (d) =>
+            d.item.fileSha256 === fileSha256 &&
+            d.item.sourcePath !== undefined &&
+            normalizeDevicePath(d.item.sourcePath) === normalizedPath,
+        ) || flush.deferred.some((d) => d.item.fileSha256 === fileSha256);
+
+      if (isDeferred) {
         return this.finish(
           "already_queued",
           "These pages are already queued. Manual keeps retrying until they are delivered.",
@@ -1176,7 +1348,26 @@ export class ReviewSender {
         );
       }
 
-      const sentEntry = flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop();
+      const sentEntry =
+        flush.sent
+          .filter(
+            (s) =>
+              s.item.fileSha256 === fileSha256 &&
+              s.item.sourcePath !== undefined &&
+              normalizeDevicePath(s.item.sourcePath) === normalizedPath,
+          )
+          .pop() ?? flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop();
+
+      if (!sentEntry && matchSamePathOrHash(flush.alreadySent)) {
+        return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
+          banner: "info",
+          title: binding.title,
+          revision: binding.revision,
+          pages,
+          skippedPages,
+          held: allHeld,
+        });
+      }
 
       return this.finish(
         "sent",
@@ -1212,21 +1403,47 @@ export class ReviewSender {
       );
     }
 
-    if (scan.alreadySentPages.length > 0) {
-      return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
+    const nonReplaceableNote =
+      nonReplaceableErasedPages.length > 0
+        ? `A saved review of ${formatPagesPhrase(nonReplaceableErasedPages)} may already have been sent and stays in Outbox.`
+        : "";
+
+    if (removedDraftCount > 0) {
+      const msg = nonReplaceableNote
+        ? `The waiting review was removed because its pages no longer have ink, and nothing was sent. ${nonReplaceableNote}`
+        : "The waiting review was removed because its pages no longer have ink. Nothing was sent.";
+
+      return this.finish("nothing_to_send", msg, {
         banner: "info",
         title: binding.title,
         revision: binding.revision,
-        pages: scan.alreadySentPages,
         skippedPages,
       });
     }
 
+    if (scan.alreadySentPages.length > 0) {
+      return this.finish(
+        "already_sent",
+        nonReplaceableNote
+          ? `All annotated pages of this plan were already sent. ${nonReplaceableNote}`
+          : "All annotated pages of this plan were already sent.",
+        {
+          banner: "info",
+          title: binding.title,
+          revision: binding.revision,
+          pages: scan.alreadySentPages,
+          skippedPages,
+        },
+      );
+    }
+
     return this.finish(
       "nothing_to_send",
-      skippedPages.length > 0
-        ? "No visible strokes left to send."
-        : "No handwritten notes found on this plan.",
+      nonReplaceableNote
+        ? `Nothing new to send. ${nonReplaceableNote}`
+        : skippedPages.length > 0
+          ? "No visible strokes left to send."
+          : "No handwritten notes found on this plan.",
       {
         banner: "info",
         title: binding.title,
@@ -1261,6 +1478,14 @@ export class ReviewSender {
     });
 
     if (!capture.ok) {
+      if (capture.outcome === "error") {
+        await this.reconcileReplaceableDrafts(
+          auth,
+          target,
+          new Set(scan.conclusivelyNoInkPages),
+        ).catch(() => {});
+      }
+
       return this.finish(capture.outcome, capture.message, {
         banner: capture.outcome === "file_changed" ? "warn" : "error",
       });
@@ -1296,18 +1521,25 @@ export class ReviewSender {
     // Replace only unsubmitted queued reviews captured from the exact same path and file hash.
     const state = this.deps.getState();
     const before = state.reviewOutbox ?? [];
+    const beforePendingDeletes = (state.pendingPrivateDeletes ?? []).slice();
 
     const superseded = before.filter((x) =>
       isReplaceableQueuedReview(x, auth, fileSha256, target.filePath),
     );
 
+    const supersededRelPaths = superseded.flatMap((oldItem) =>
+      collectReviewOutboxFileRelPaths(oldItem.pages),
+    );
+
     const remaining = before.filter((x) => !superseded.includes(x));
     state.reviewOutbox = [...remaining, outboxItem];
+    queuePendingPrivateDeletes(state, supersededRelPaths);
 
     try {
       await this.deps.persist();
     } catch (err) {
       state.reviewOutbox = before;
+      state.pendingPrivateDeletes = beforePendingDeletes;
       await cleanupReviewFiles(
         this.deps.storage,
         this.deps.getPrivateRoot(),
@@ -1316,25 +1548,34 @@ export class ReviewSender {
       throw err;
     }
 
-    for (const oldItem of superseded) {
-      await deleteReviewOutboxFiles(this.deps.storage, this.deps.getPrivateRoot(), oldItem);
+    const clearedPending = await deletePendingPrivateFiles(
+      this.deps.storage,
+      this.deps.getPrivateRoot(),
+      state,
+      supersededRelPaths,
+    );
+
+    if (clearedPending) {
+      await this.deps.persist().catch(() => {});
     }
 
-    const pages = capture.pages.map((p) => p.page);
-    this.showProgress("sending", 0, pages.length);
+    const initialPages = capture.pages.map((p) => p.page);
+    this.showProgress("sending", 0, initialPages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
-    const delivered = flush.sent.find((s) => s.item.clientId === clientId);
+    const delivered = flush.sent.find((s) => s.item === outboxItem || s.item.clientId === clientId);
 
     if (delivered) {
+      const sentPages = delivered.item.pages.map((p) => p.page);
+
       return this.finish(
         "sent",
-        `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        `Review of v${binding.revision} sent (${sentPages.length} ${sentPages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         {
           banner: "ok",
           title: binding.title,
           revision: binding.revision,
-          pages,
+          pages: sentPages,
           skippedPages,
           unreadablePages: scan.unreadablePages.map(({ page }) => page),
           held: allHeld,
@@ -1342,6 +1583,19 @@ export class ReviewSender {
         },
       );
     }
+
+    if (flush.alreadySent.some((a) => a === outboxItem || a.clientId === clientId)) {
+      return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
+        banner: "info",
+        title: binding.title,
+        revision: binding.revision,
+        pages: initialPages,
+        skippedPages,
+        held: allHeld,
+      });
+    }
+
+    const pages = outboxItem.pages.map((p) => p.page);
 
     if (flush.authRevoked) {
       return this.finish("auth_required", REVOKED, {
@@ -1354,23 +1608,21 @@ export class ReviewSender {
       });
     }
 
-    const refused = flush.dropped.find((d) => d.item.clientId === clientId);
+    const refused = flush.dropped.find(
+      (d) => d.item === outboxItem || d.item.clientId === clientId,
+    );
 
     if (refused) {
-      return this.finish(
-        "error",
-        `Review rejected (${refused.error.code}): ${refused.error.message}`,
-        {
-          banner: "error",
-          title: binding.title,
-          revision: binding.revision,
-          pages,
-          held: allHeld,
-        },
-      );
+      return this.finish("error", formatRefusalMessage(refused.error), {
+        banner: "error",
+        title: binding.title,
+        revision: binding.revision,
+        pages,
+        held: allHeld,
+      });
     }
 
-    const held = flush.needsConfirmation.find((h) => h.clientId === clientId);
+    const held = flush.needsConfirmation.find((h) => h === outboxItem || h.clientId === clientId);
 
     if (held) {
       const prompted = this.promptForQueuedStale(held, { force: true, allHeld });

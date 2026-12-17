@@ -10,6 +10,7 @@ import type {
   OpenPlanForReviewResult,
   OutboxItem,
   PageBinding,
+  PersistedRecentReview,
   PersistedState,
   ProjectItem,
   PromptKind,
@@ -43,7 +44,12 @@ import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
 import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
-import { ReviewOutboxManager } from "./reviewOutbox";
+import {
+  hydratePersistedRecentReview,
+  normalizePersistedRecentReview,
+  ReviewOutboxManager,
+  toPersistedRecentReview,
+} from "./reviewOutbox";
 import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
 export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
@@ -207,6 +213,7 @@ function emptyState(): PersistedState {
     reviewCreatedPaths: {},
     localWrittenPdfs: {},
     reviewOutbox: [],
+    pendingPrivateDeletes: [],
     recentReviews: [],
   };
 }
@@ -430,7 +437,7 @@ export function describePromptStatus(prompt: PromptRecord): PromptStatusDescript
       return {
         label: prompt.resolvedRevision ? `Resolved in v${prompt.resolvedRevision}` : "Resolved",
         detail: prompt.resolvedRevision
-          ? `Changes applied in revision v${prompt.resolvedRevision}.`
+          ? `Changes applied in version v${prompt.resolvedRevision}.`
           : "Changes applied by the agent.",
         tone: "ok",
       };
@@ -1182,6 +1189,75 @@ export class ManualController {
         }
       }
     }
+
+    // Keep recentReviews compact: no prompt records, and drop promptIds no longer in activePrompts.
+    if (Array.isArray(this.state.recentReviews) && this.state.recentReviews.length > 0) {
+      const activeIds = new Set(Object.keys(this.state.activePrompts));
+      const compacted: PersistedRecentReview[] = [];
+
+      for (const raw of this.state.recentReviews) {
+        const normalized = normalizePersistedRecentReview(raw);
+
+        if (!normalized) {
+          continue;
+        }
+
+        const { summary } = normalized;
+
+        if (summary.promptIds) {
+          const keptIds = summary.promptIds.filter((id) => activeIds.has(id));
+
+          if (keptIds.length > 0) {
+            summary.promptIds = keptIds;
+          } else {
+            delete summary.promptIds;
+          }
+        }
+
+        compacted.push(summary);
+
+        if (compacted.length >= MAX_PERSISTED_RECENT_REVIEWS) {
+          break;
+        }
+      }
+
+      this.state.recentReviews = compacted;
+    }
+  }
+
+  private async cleanupPendingPrivateDeletes(): Promise<void> {
+    const pending = this.state.pendingPrivateDeletes ?? [];
+
+    if (!this.privateRoot || pending.length === 0) {
+      return;
+    }
+
+    const protectedPaths = this.collectOutboxProtectedPaths();
+    const normRoot = normalizeDevicePath(this.privateRoot).replace(/\/+$/, "");
+    const stillPending: string[] = [];
+
+    for (const rel of pending) {
+      if (!rel) {
+        continue;
+      }
+
+      const normAbs = normalizeDevicePath(`${normRoot}/${rel}`);
+
+      if (protectedPaths.has(normAbs)) {
+        continue;
+      }
+
+      try {
+        await this.storage.deletePrivateFile(this.privateRoot, rel);
+      } catch {
+        stillPending.push(rel);
+      }
+    }
+
+    if (stillPending.length !== pending.length) {
+      this.state.pendingPrivateDeletes = stillPending;
+      await this.persist().catch(() => {});
+    }
   }
 
   private async persist(): Promise<void> {
@@ -1299,6 +1375,28 @@ export class ManualController {
         };
       }
 
+      const rawRecentReviews = Array.isArray(parsed.recentReviews) ? parsed.recentReviews : [];
+
+      const normalizedRecent: Array<{
+        summary: PersistedRecentReview;
+        legacyPrompts: PromptRecord[];
+      }> = [];
+
+      for (const entry of rawRecentReviews) {
+        const normalized = normalizePersistedRecentReview(entry);
+
+        if (normalized) {
+          normalizedRecent.push(normalized);
+        }
+
+        if (normalizedRecent.length >= MAX_PERSISTED_RECENT_REVIEWS) {
+          break;
+        }
+      }
+
+      const activePrompts =
+        parsed.activePrompts && !Array.isArray(parsed.activePrompts) ? parsed.activePrompts : {};
+
       this.state = {
         version: 1,
         auth,
@@ -1306,10 +1404,7 @@ export class ManualController {
         bindings: normalizedBindings,
         recentNotes: Array.isArray(parsed.recentNotes) ? parsed.recentNotes : [],
         outbox: Array.isArray(parsed.outbox) ? parsed.outbox : [],
-        activePrompts:
-          parsed.activePrompts && typeof parsed.activePrompts === "object"
-            ? parsed.activePrompts
-            : {},
+        activePrompts,
         cachedSectionPngs:
           parsed.cachedSectionPngs && typeof parsed.cachedSectionPngs === "object"
             ? parsed.cachedSectionPngs
@@ -1322,10 +1417,15 @@ export class ManualController {
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
-        recentReviews: Array.isArray(parsed.recentReviews) ? parsed.recentReviews : [],
+        pendingPrivateDeletes: Array.isArray(parsed.pendingPrivateDeletes)
+          ? parsed.pendingPrivateDeletes.filter((p) => Boolean(p))
+          : [],
+        recentReviews: normalizedRecent.map((n) => n.summary),
       };
 
-      this.reviews = (this.state.recentReviews ?? []).slice();
+      this.reviews = normalizedRecent.map((n) =>
+        hydratePersistedRecentReview(n.summary, activePrompts, n.legacyPrompts),
+      );
 
       // Seed the account-free written-PDF safety record from older persisted state if absent.
       const seededWritten = this.state.localWrittenPdfs ?? {};
@@ -1340,6 +1440,7 @@ export class ManualController {
     }
 
     this.initialized = true;
+    await this.cleanupPendingPrivateDeletes();
     this.emit();
   }
 
@@ -2652,6 +2753,7 @@ export class ManualController {
 
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
+    const lastAlreadySentReview = reviewRes.alreadySent[reviewRes.alreadySent.length - 1];
     const hasDroppedReviews = reviewRes.dropped.length > 0;
     const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
     const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
@@ -2665,6 +2767,8 @@ export class ManualController {
       this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (lastAlreadySentReview) {
+      this.reviewSender.reportAlreadySentQueuedReview(lastAlreadySentReview, { held: allHeld });
     } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
@@ -2800,6 +2904,7 @@ export class ManualController {
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
     const hasDroppedReviews = reviewFlush.dropped.length > 0;
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
+    const lastAlreadySentReview = reviewFlush.alreadySent[reviewFlush.alreadySent.length - 1];
 
     const hasUndismissedFinalNotice =
       this.reviewSender.notice !== null && this.reviewSender.notice.outcome !== "queued_offline";
@@ -2817,6 +2922,8 @@ export class ManualController {
       } else {
         this.reviewSender.reportDroppedQueuedReviews(reviewFlush.dropped, { held: allHeld });
       }
+    } else if (lastAlreadySentReview && !hasUndismissedFinalNotice) {
+      this.reviewSender.reportAlreadySentQueuedReview(lastAlreadySentReview, { held: allHeld });
     } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
       this.setBanner(
         "error",
@@ -3064,9 +3171,26 @@ export class ManualController {
         0,
         MAX_PERSISTED_RECENT_REVIEWS,
       );
+
+      const existingTitles = new Map<string, string>();
+
+      for (const rec of this.state.recentReviews ?? []) {
+        if (rec.title) {
+          existingTitles.set(rec.id, rec.title);
+        }
+      }
+
+      const activeIds = new Set(Object.keys(this.state.activePrompts));
+
       this.state.recentReviews = this.reviews
         .filter((r) => r.state === "submitted")
-        .slice(0, MAX_PERSISTED_RECENT_REVIEWS);
+        .slice(0, MAX_PERSISTED_RECENT_REVIEWS)
+        .map((r) =>
+          toPersistedRecentReview(r, {
+            title: this.resolveReviewTitle(r.documentId) ?? existingTitles.get(r.id),
+            activePromptIds: activeIds,
+          }),
+        );
     } catch (err) {
       if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
         throw err;
@@ -3249,7 +3373,7 @@ export class ManualController {
 
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
-      "Manual reads the dedicated Note/Manual folder to open the revision.",
+      "Manual reads the dedicated Note/Manual folder to open the version.",
     );
 
     const hasWrite = await this.ensurePermission(
@@ -3277,7 +3401,7 @@ export class ManualController {
       const section = revView.sections.find((s) => s.id === params.sectionId);
 
       if (!section) {
-        throw new Error("Section not found in the selected revision.");
+        throw new Error("Section not found in the selected version.");
       }
 
       // Reuse ONLY a verified, completely bound note created by this account for this exact section & revision.
@@ -3479,13 +3603,40 @@ export class ManualController {
     });
   }
 
+  private resolveReviewTitle(documentId: string): string | undefined {
+    const doc = this.documents.find((d) => d.id === documentId);
+
+    if (doc?.title) {
+      return doc.title;
+    }
+
+    if (this.reviewFile?.documentId === documentId && this.reviewFile.title) {
+      return this.reviewFile.title;
+    }
+
+    for (const file of Object.values(this.state.reviewFiles ?? {})) {
+      if (file.documentId === documentId && file.title) {
+        return file.title;
+      }
+    }
+
+    return undefined;
+  }
+
   private upsertReview(review: Review): void {
     const others = this.reviews.filter((r) => r.id !== review.id);
     this.reviews = [review, ...others].slice(0, MAX_PERSISTED_RECENT_REVIEWS);
 
     if (review.state === "submitted") {
+      const existingEntry = (this.state.recentReviews ?? []).find((r) => r.id === review.id);
       const persistedOthers = (this.state.recentReviews ?? []).filter((r) => r.id !== review.id);
-      this.state.recentReviews = [review, ...persistedOthers].slice(
+
+      const compact = toPersistedRecentReview(review, {
+        title: this.resolveReviewTitle(review.documentId) ?? existingEntry?.title,
+        activePromptIds: new Set(Object.keys(this.state.activePrompts)),
+      });
+
+      this.state.recentReviews = [compact, ...persistedOthers].slice(
         0,
         MAX_PERSISTED_RECENT_REVIEWS,
       );
