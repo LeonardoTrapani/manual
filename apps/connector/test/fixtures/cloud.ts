@@ -2,6 +2,7 @@
 // own in-memory SQLite, behind Node's HTTP on 127.0.0.1. It keeps what the connector routes carried,
 // and spoils chosen answers as a network does.
 
+import { type AuthGateway, AuthService } from "@manual/cloud/src/gateway/betterAuth.ts";
 import { Gateway } from "@manual/cloud/src/gateway/gateway.ts";
 import { Spaces } from "@manual/cloud/src/gateway/spaces.ts";
 import { SpaceHost } from "@manual/cloud/src/space/host.ts";
@@ -129,39 +130,22 @@ const localSpaces = (clock: Clock.Clock) =>
           inside(id, (host) => host.configure(id, settings)),
           true,
         ),
-      createInvite: () => unsupported,
-      listInvites: unsupported,
-      revokeInvite: () => unsupported,
-      beginInviteRegistration: () => unsupported,
-      consumeRegistrationChallenge: () => unsupported,
-      completeInvite: () => unsupported,
-      beginPasskeyLogin: unsupported,
-      consumePasskeyLoginChallenge: () => unsupported,
+      reserve: () => unsupported,
+      removeFromRegistry: () => unsupported,
+      ensureProvisioned: () => unsupported,
       isProvisioned: (id) => inside(id, (host) => host.isProvisioned),
-      provisionWithPasskey: (id, input) => inside(id, (host) => host.provisionWithPasskey(input)),
-      verifyPasskeyLogin: (id, input) => inside(id, (host) => host.verifyPasskeyLogin(input)),
-      beginRecovery: (id, input) => inside(id, (host) => host.beginRecovery(input)),
-      completeRecovery: (id, input) => inside(id, (host) => host.completeRecovery(input)),
-      beginNewRecoveryKey: (id, input) => inside(id, (host) => host.beginNewRecoveryKey(input)),
-      completeNewRecoveryKey: (id, input) =>
-        inside(id, (host) => host.completeNewRecoveryKey(input)),
-      inspectSession: (id, secret) =>
-        Effect.map(
-          inside(id, (host) => host.inspectSession(secret)),
-          Option.fromNullOr,
-        ),
-      revokeSession: (id, secret) => inside(id, (host) => host.revokeSession(secret)),
-      revokeGrantBySession: (id, secret, grantId) =>
-        inside(id, (host) => host.revokeGrantBySession(secret, grantId)),
-      issueAuthCode: (id, input) => inside(id, (host) => host.issueAuthCode(input)),
-      exchangeAuthCode: (id, input) => inside(id, (host) => host.exchangeAuthCode(input)),
-      exchangeRefreshToken: (id, input) => inside(id, (host) => host.exchangeRefreshToken(input)),
-      revokeOAuthToken: (id, input) => inside(id, (host) => host.revokeOAuthToken(input)),
+      ensureOAuthGrant: (id, input) => inside(id, (host) => host.ensureOAuthGrant(input)),
       createPairingCode: (id) => inside(id, (host) => host.createPairingCode),
       createAgentToken: (id, name) => inside(id, (host) => host.createAgentToken(name)),
       createConnectorToken: (id, name) => inside(id, (host) => host.createConnectorToken(name)),
       listCredentials: (id) => inside(id, (host) => host.listCredentials),
       revokeCredential: (id, credential) => inside(id, (host) => host.revokeCredential(credential)),
+      destroy: (id) =>
+        Effect.gen(function* () {
+          yield* inside(id, (host) => host.destroy(id));
+
+          return spaces.delete(id);
+        }),
     });
 
     return { layer, dump: () => Arr.join(Arr.map([...spaces.values()], stored), "\n") };
@@ -196,6 +180,28 @@ export const localCloud = Effect.gen(function* () {
     return Option.map(fault, ({ how }) => how);
   };
 
+  const noAuth: AuthGateway = {
+    handleAuth: () => Effect.succeed(new Response(null, { status: 404 })),
+    getSession: () => Effect.succeedNone,
+    startGoogleSignIn: () => Effect.succeed(new Response(null, { status: 404 })),
+    signOut: () => Effect.succeed(new Response(null, { status: 404 })),
+    verifyOAuthQuery: () => Effect.succeed(false),
+    lookupOAuthClient: () => Effect.succeedNone,
+    submitConsent: () => Effect.succeed({ redirectUrl: "/", grant: Option.none() }),
+    verifyMcpRequest: () =>
+      Effect.succeed({ kind: "challenge", response: new Response(null, { status: 401 }) }),
+    lookupUserSpace: () => Effect.succeedNone,
+    ensureUserSpace: () => Effect.succeed({ kind: "full", limit: 0 }),
+    listUserGrants: () => Effect.succeed([]),
+    revokeUserGrant: () => Effect.succeedNone,
+    revokeGrantBySpace: () => Effect.succeed(false),
+    deleteUserForSpace: () => Effect.succeed(false),
+    deleteUserById: () => Effect.void,
+  };
+
+  const handleGateway = (request: Request) =>
+    gateway.handle(request).pipe(Effect.provideService(AuthService, noAuth));
+
   const carried = Effect.fnUntraced(function* (incoming: Request) {
     const { pathname, search } = new URL(incoming.url);
     const request = `${incoming.method} ${pathname}${search}`;
@@ -204,7 +210,7 @@ export const localCloud = Effect.gen(function* () {
 
     if (Predicate.hasProperty(how, "first")) yield* how.first;
 
-    const real = how === "down" ? unavailable() : yield* gateway.handle(incoming);
+    const real = how === "down" ? unavailable() : yield* handleGateway(incoming);
     const answer = yield* textOf(real);
 
     exchanges.push({
@@ -226,11 +232,18 @@ export const localCloud = Effect.gen(function* () {
 
     return Str.startsWith(CONNECTOR_PATH)(pathname)
       ? Effect.orDie(carried(here))
-      : gateway.handle(here);
+      : handleGateway(here);
   };
 
   const { listener } = yield* Layer.build(
-    NodeRequests.layer.pipe(Layer.provide(Layer.succeed(ManualApi, { handle }))),
+    NodeRequests.layer.pipe(
+      Layer.provide(
+        Layer.succeed(ManualApi, {
+          handle,
+          handleMcpForAgent: (incoming) => handle(incoming),
+        }),
+      ),
+    ),
   ).pipe(Effect.flatMap((context) => Effect.provide(NodeRequests, context)));
 
   const server = nodeServer(listener);
