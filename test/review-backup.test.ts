@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem, Order, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Order, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
@@ -533,9 +533,16 @@ describe("reviews across versions of Manual", () => {
         assert.equal(status4, 422);
 
         // Case 5 (R2-12): wrong section_id on a review prompt.
+        const pageZeroPrompt = Arr.findFirst(promptRows, (row) => row["review_page"] === 0);
+
+        assert.ok(Option.isSome(pageZeroPrompt));
+        assert.notEqual(pageZeroPrompt.value["section_id"], "s1");
+
         const wrongSectionZip = yield* rewriteBackup(zip, {
           "data/prompts.ndjson": toNdjson(
-            Arr.map(promptRows, (row, index) => (index === 0 ? { ...row, section_id: "s1" } : row)),
+            Arr.map(promptRows, (row) =>
+              row["review_page"] === 0 ? { ...row, section_id: "s1" } : row,
+            ),
           ),
         });
 
