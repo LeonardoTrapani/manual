@@ -114,7 +114,7 @@ describe("The gateway", () => {
 
       const home = yield* publicPage("/");
 
-      assert.match(home, /href="\/signin">Sign in</u);
+      assert.match(home, /href="\/signin\/google">Sign in with Google</u);
       assert.doesNotMatch(home, /id="workspace-title"/u);
 
       const privacy = yield* publicPage("/privacy");

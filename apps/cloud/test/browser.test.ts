@@ -403,31 +403,28 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       yield* interceptMockGoogle(page, () => currentUser);
 
-      // 1. Signed out, `/` is the public homepage; its sign-in link leads to `/signin`, which omits
-      //    CSP `form-action` so the Google redirect succeeds in Chromium.
+      // 1. Signed out, `/` is the public homepage. `/signin` omits CSP `form-action` so the Google
+      //    redirect succeeds in Chromium.
+      const signInRes = yield* Effect.promise(() => page.goto(`${url}/signin`));
+
+      assert.ok(signInRes !== null);
+      assertPageSecurityHeaders(signInRes.headers(), { formAction: Option.none() });
+
       const homeRes = yield* Effect.promise(() => page.goto(`${url}/`));
 
       assert.ok(homeRes !== null);
       assert.equal(homeRes.status(), 200);
-      assert.equal(new URL(page.url()).pathname, "/");
 
-      const [signInRes] = yield* Effect.promise(() =>
-        Promise.all([
-          page.waitForResponse((response) => new URL(response.url()).pathname === "/signin"),
-          page.getByRole("link", { name: "Sign in" }).click(),
-        ]),
-      );
-
-      assert.equal(new URL(page.url()).pathname, "/signin");
-      assertPageSecurityHeaders(signInRes.headers(), { formAction: Option.none() });
-
-      // 2. Click "Continue with Google" -> intercepted Google callback -> `/` workspace page.
+      // 2. Click "Sign in with Google" on the homepage -> intercepted Google callback -> `/` workspace.
       yield* Effect.promise(() =>
         Promise.all([
-          page.waitForURL((u) => u.pathname === "/"),
-          page.getByRole("button", { name: "Continue with Google" }).click(),
+          page.waitForResponse(
+            (response) => new URL(response.url()).pathname === "/api/auth/callback/google",
+          ),
+          page.getByRole("link", { name: "Sign in with Google" }).click(),
         ]),
       );
+      yield* Effect.promise(() => page.waitForSelector("#workspace-title"));
 
       const workspaceBody = yield* Effect.promise(() => page.content());
 

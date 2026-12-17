@@ -162,6 +162,13 @@ export class AuthPages extends Context.Service<
       return yield* auth.startGoogleSignIn(request, rawOAuthQuery, "/");
     });
 
+    /** The homepage's "Sign in with Google" link: a plain sign-in, with no OAuth request to resume. */
+    const signInGoogleLink = Effect.fn("AuthPages.signInGoogleLink")(function* (request: Request) {
+      const auth = yield* AuthService;
+
+      return yield* auth.startGoogleSignIn(request, Option.none(), "/");
+    });
+
     const consentGet = Effect.fn("AuthPages.consentGet")(function* (
       request: Request,
       info: PublicOriginInfo,
@@ -332,6 +339,8 @@ export class AuthPages extends Context.Service<
           return Option.some(Effect.sync(renderTermsPage));
         case "GET /signin":
           return Option.some(signInPage(request, info));
+        case "GET /signin/google":
+          return Option.some(signInGoogleLink(request));
         case "POST /signin/google":
           return Option.some(signInGoogle(request, info));
         case "GET /consent":

@@ -202,6 +202,22 @@ describe("Better Auth Google sign-in + MCP OAuth 2.1 on workerd", () => {
 
         assert.equal(directSocial.status, 404);
 
+        // The homepage's "Sign in with Google" link starts the same Google request.
+        const linkJar = yield* openBrowserJar;
+        const linkStart = yield* linkJar.send(`${url}/signin/google`);
+        const linkGoogle = new URL(Option.getOrThrow(linkStart.location));
+
+        assert.equal(linkStart.status, 302);
+        assert.equal(linkGoogle.hostname, "accounts.google.com");
+        assert.equal(linkGoogle.searchParams.get("scope"), google.get("scope"));
+        assert.equal(linkGoogle.searchParams.get("access_type"), null);
+        assert.equal(linkGoogle.searchParams.get("prompt"), null);
+        assert.equal(linkGoogle.searchParams.get("include_granted_scopes"), null);
+        assert.equal(
+          linkGoogle.searchParams.get("redirect_uri"),
+          `${url}/api/auth/callback/google`,
+        );
+
         const missingPkce = new URL(asMeta.authorization_endpoint);
 
         missingPkce.searchParams.set("response_type", "code");

@@ -211,7 +211,7 @@ export const renderPublicHomePage = (): Response => {
         a revised version. Your ink stays on the earlier one.</p>
     </header>
     <div class="manual-actions">
-      <a class="manual-btn manual-btn-primary" href="/signin">Sign in</a>
+      <a class="manual-btn manual-btn-primary" href="/signin/google">Sign in with Google</a>
     </div>
     <p>Manual is in early access, with a limited number of workspaces. Each person gets one private
       workspace. You can also run Manual on your own computer or server:

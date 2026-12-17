@@ -68,7 +68,8 @@ operator     ──HTTPS──▶    /v1/admin
 
 Sign-in is [Better Auth](https://www.better-auth.com/) with Google as its only provider, and Better Auth's
 official MCP OAuth provider (`@better-auth/mcp`) serves the MCP clients. Its routes live under
-`/api/auth`; the pages around them (`/signin`, `/consent`, `/`, `/full`) are Manual's.
+`/api/auth`; the pages around them (`/signin`, `/consent`, `/`, `/full`) are Manual's. Signed out, `/` is
+the public homepage, whose **Sign in with Google** button goes straight to Google (`/signin/google`).
 
 An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `https://<origin>/mcp`:
 
@@ -90,7 +91,7 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
 
 **Hardening**: the session-to-JWT endpoint `/api/auth/token` is disabled, `/get-session` sends no
 `set-auth-jwt` header, the endpoints that would use or link provider tokens are disabled, and Google
-sign-in starts only from `/signin` (a direct `POST /api/auth/sign-in/social` is refused).
+sign-in starts only from `/signin/google` (a direct `POST /api/auth/sign-in/social` is refused).
 
 **Revoking** a client on the workspace page (`/`) deletes its consent, revokes its refresh tokens and
 revokes the shadow grant, which ends its event streams. `pnpm operator revoke <space> <credential>` does the
