@@ -40,8 +40,8 @@ describe("manual install-skill", () => {
     assert.equal(readFileSync(join(skills, "manual", "SKILL.md"), "utf8"), "my own manual skill\n");
   });
 
-  it("the skill triggers only on the structured wake-up or an explicit request", () => {
-    // The value contains ": " (manual-wake: v1), so it must be a quoted scalar: a JSON
+  it("the skill triggers only on a Manual event or an explicit request", () => {
+    // The value contains ": " (for example: …), so it must be a quoted scalar: a JSON
     // string on one line is a valid YAML double-quoted scalar.
     const frontmatter = /^---\n([\s\S]*?)\n---\n/.exec(SKILL)![1]!;
     assert.deepEqual(
@@ -56,11 +56,10 @@ describe("manual install-skill", () => {
     );
     const description = JSON.parse(raw) as string;
     assert.equal(typeof description, "string");
-    assert.match(description, /"manual-wake: v1"/);
-    assert.match(description, /"manual-session:"/);
+    assert.match(description, /MCP event from the Manual server, such as "annotation.created"/);
+    assert.doesNotMatch(SKILL, /T3|threadId|manual-wake/);
     assert.match(description, /explicitly asks/);
     assert.match(description, /Do not use it because a message merely mentions the Nomad/);
-    assert.match(SKILL, /t3_thread_configure/);
     assert.match(SKILL, /"includePageImages": true/);
     assert.match(SKILL, /"status": "unresolved"/);
   });

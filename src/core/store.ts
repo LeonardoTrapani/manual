@@ -54,11 +54,9 @@ interface PromptMeta {
   readonly text?: string | undefined;
 }
 
-/** An agent thread asking to publish without a device-created session. */
+/** An agent asking to publish without a device-created session. */
 interface AgentBinding {
   readonly projectKey: string;
-  /** Host thread id, already verified against the project's thread list; null only without a host. */
-  readonly threadId: string | null;
   /** Agent credential that created the binding. */
   readonly agentId: string;
 }
@@ -76,16 +74,6 @@ interface SessionRow {
   id: string;
   project_key: string;
   title: string;
-  thread_id: string | null;
-  wake_pending: number;
-  /** 1: an unidentified launch may exist; never launch again for this session (see `manual recover`). */
-  launch_blocked: number;
-  /** Manual Cloud: the connector installation allowed to wake the session's thread, if any. */
-  wake_owner: string | SqlNull;
-  /** Manual Cloud: 1 when that installation has a thread for the session. */
-  wake_linked: number;
-  agent_state: string | null;
-  agent_state_at: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -130,48 +118,6 @@ export type PromptSummaryRow = Pick<
 
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
-
-export interface DeliveryRow {
-  id: string;
-  session_id: string;
-  kind: "start" | "send";
-  state: "pending" | "dispatching" | "held" | "sent" | "failed";
-  reason: string | null;
-  attempts: number;
-  next_attempt_at: number;
-  consumed_at: number | null;
-  fingerprint: string | null;
-  /** clientRequestId sent with every attempt of this wake-up. */
-  request_key: string;
-  request_namespace: string | null;
-  /** T3 project (launch) or thread (send) the latest attempt wrote to. */
-  request_target: string | null;
-  unconfirmed: number;
-  created_at: number;
-  updated_at: number;
-}
-
-/**
- * Device-visible delivery reasons. A fixed vocabulary: host stderr, paths and
- * other diagnostics stay in the server log.
- */
-export type DeliveryReason =
-  | "needs_input"
-  | "agent_busy"
-  | "status_unknown"
-  | "host_unavailable"
-  | "host_timeout"
-  | "host_failed"
-  | "host_invalid_output"
-  | "host_auth_required"
-  | "host_permission_denied"
-  | "host_unsupported"
-  | "thread_not_sendable"
-  | "delivery_unconfirmed"
-  | "reconcile_pending"
-  | "project_not_configured"
-  | "thread_already_bound"
-  | "already_read";
 
 interface DocumentRow {
   id: string;
@@ -425,93 +371,27 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return { doc, row, source: sourceOf(row) };
   };
 
-  // ---------------------------------------------------------------- sessions & wake scheduling
+  // ---------------------------------------------------------------- sessions
 
   const getSessionRow = (id: string) =>
     db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
 
-  /**
-   * Ensures exactly one outstanding wake-up per session. A new note joins an
-   * outstanding delivery. Otherwise follow-ups wait silently while the agent
-   * has an unread wake-up, except for an explicit gesture on the device: it
-   * always gets a delivery, which the dispatcher holds while the thread is
-   * busy, closes as `already_read` once the agent has read everything, and
-   * sends only when the thread is idle with notes still unread (the turn ended
-   * or was interrupted without reading the last wake-up).
-   *
-   * A session whose launch could not be confirmed gets no new delivery: its
-   * notes are kept, and a second launch would risk a second thread.
-   */
-  const scheduleWake = (sessionId: string, explicit = false): boolean => {
-    const session = getSessionRow(sessionId)!;
-
-    const open = db.get<{ id: string }>(
-      "SELECT id FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
-      sessionId,
-    );
-
-    if (open) return false;
-
-    if (session.thread_id === null && session.launch_blocked === 1) return false;
-
-    if (session.wake_pending === 1 && !explicit) return false;
-    const t = now();
-    const id = newId("dlv");
-    db.run(
-      "INSERT INTO deliveries (id, session_id, kind, state, request_key, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)",
-      id,
-      sessionId,
-      session.thread_id ? "send" : "start",
-      `manual:${id}`,
-      t,
-      t,
-      t,
-    );
-
-    return true;
-  };
-
-  const latestDelivery = (sessionId: string) =>
-    db.get<DeliveryRow>(
-      "SELECT * FROM deliveries WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-      sessionId,
-    );
-
   // ---------------------------------------------------------------- prompts (device)
 
-  const promptView = (p: PromptSummaryRow) => {
-    let status: string = p.status;
-    let reason: string | null = null;
-
-    if (p.status === "received") {
-      const d = latestDelivery(p.session_id);
-
-      if (!d || d.state === "pending" || d.state === "sent") status = "queued";
-      else if (d.state === "dispatching") status = "delivering";
-      else if (d.state === "held" && d.reason === "agent_busy") {
-        // The agent is working: the note goes out with the next wake-up once it is idle.
-        status = "queued";
-        reason = d.reason;
-      } else {
-        status = d.state; // held | failed
-        reason = d.reason;
-      }
-    }
-
-    return {
-      id: p.id,
-      clientId: p.client_id,
-      kind: p.kind,
-      status,
-      reason,
-      sessionId: p.session_id,
-      documentId: p.document_id,
-      revision: p.revision,
-      sectionId: p.section_id,
-      resolvedRevision: p.resolved_revision,
-      createdAt: iso(p.created_at),
-    };
-  };
+  /** A stored note waits for an agent to read it; `delivered` is only in rows of older versions. */
+  const promptView = (p: PromptSummaryRow) => ({
+    id: p.id,
+    clientId: p.client_id,
+    kind: p.kind,
+    status: p.status === "received" ? "queued" : p.status,
+    reason: null,
+    sessionId: p.session_id,
+    documentId: p.document_id,
+    revision: p.revision,
+    sectionId: p.section_id,
+    resolvedRevision: p.resolved_revision,
+    createdAt: iso(p.created_at),
+  });
 
   const resolveTarget = (deviceId: string, meta: PromptMeta) => {
     const t = meta.target;
@@ -621,7 +501,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       });
     }
 
-    return { prompt: promptView(existing), replayed: true, wakeScheduled: false };
+    return { prompt: promptView(existing), replayed: true };
   };
 
   const createPrompt = (
@@ -667,7 +547,6 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ts,
       );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
-      const wakeScheduled = scheduleWake(target.sessionId, true);
 
       recordEvent(db, ts, {
         name: "annotation.created",
@@ -687,7 +566,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
 
-      return { prompt: promptView(row), replayed: false, wakeScheduled };
+      return { prompt: promptView(row), replayed: false };
     });
 
   const getPromptRow = (id: string) => db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id);
@@ -723,19 +602,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       id,
     );
 
-    const d = latestDelivery(id);
-
     return {
       id: s.id,
       projectKey: s.project_key,
       projectLabel: project(s.project_key)?.label ?? s.project_key,
       title: s.title,
-      threadLinked: s.thread_id !== null || s.wake_linked === 1,
-      agent: {
-        state: s.agent_state ?? "unknown",
-        observedAt: iso(s.agent_state_at),
-        delivery: d ? { state: d.state, reason: d.reason, attempts: d.attempts } : null,
-      },
       documents: docs.map(documentSummary),
       prompts: prompts.map(promptView),
       createdAt: iso(s.created_at),
@@ -784,7 +655,6 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     requireRevision,
     putBlob,
     promptView,
-    scheduleWake,
     unreadCount: (sessionId) => unreadCount(sessionId),
   });
 
@@ -980,7 +850,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       return { annotations: Arr.map(rows, annotationView), remaining: total - rows.length, rows };
     });
 
-  /** Marks the unread ones of these annotations seen and consumes their sessions' wake-ups. */
+  /** Marks the unread ones of these annotations seen. */
   const markSeen = (ids: ReadonlyArray<string>) =>
     db.tx(() => {
       const unread = Arr.flatMap(ids, (id) =>
@@ -990,25 +860,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ),
       );
 
-      if (unread.length === 0) return;
       const t = now();
-      const sessions = new Set(Arr.map(unread, (row) => row.session_id));
 
       for (const r of unread)
         db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
-
-      for (const s of sessions) {
-        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", s);
-        // A wake-up still in flight (or written, then held for reconciliation) was answered early:
-        // markSent must not re-arm wake_pending for it.
-        db.run(
-          "UPDATE deliveries SET consumed_at = ? WHERE session_id = ? AND (state = 'dispatching' OR (state = 'held' AND unconfirmed = 1))",
-          t,
-          s,
-        );
-
-        if (unreadCount(s) > 0) scheduleWake(s);
-      }
     });
 
   const pendingIn = (sessionId: string) =>
@@ -1080,39 +935,19 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const viewPath = (documentId: string, revision: number) =>
     `/v1/device/documents/${documentId}/revisions/${revision}`;
 
-  /**
-   * Session for a plan published from an agent thread that has none yet. The
-   * caller has already verified with the host that `threadId` belongs to the
-   * project's configured host project. One session per thread: a second plan
-   * from the same thread joins the existing session.
-   */
+  /** A new session for a plan an agent publishes in an allowlisted project. */
   const bindAgentSession = (binding: AgentBinding): SessionRow => {
     const p =
       project(binding.projectKey) ??
       forbidden("project_not_allowed", `Project ${binding.projectKey} is not in the allowlist`);
 
-    if (binding.threadId) {
-      const existing = db.get<SessionRow>(
-        "SELECT * FROM sessions WHERE thread_id = ?",
-        binding.threadId,
-      );
-
-      if (existing) {
-        if (existing.project_key !== p.key)
-          forbidden("thread_project_mismatch", "This thread belongs to another project's session");
-
-        return existing;
-      }
-    }
-
     const id = newId("ses");
     const ts = now();
     db.run(
-      "INSERT INTO sessions (id, project_key, title, thread_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
       id,
       p.key,
       `Manual: ${p.label} [${id}]`,
-      binding.threadId,
       binding.agentId,
       ts,
       ts,
@@ -1143,7 +978,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
           ? bindAgentSession(input.binding)
           : unprocessable(
               "session_required",
-              "Pass sessionId, or threadId + projectKey to publish from an agent thread",
+              "Pass sessionId, or projectKey to publish in an allowlisted project",
             );
 
       const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
@@ -1353,7 +1188,6 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         sessionId: s.id,
         project: s.project_key,
         title: s.title,
-        threadId: s.thread_id,
         pendingAnnotations: s.pending,
         /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
         seenUnresolvedAnnotations: s.seen,
@@ -1447,259 +1281,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return p?.session_id === sessionId ? getBlob(p.image_blob_id) : undefined;
   };
 
-  // ---------------------------------------------------------------- deliveries (dispatcher)
-
-  const dueDeliveries = (t: number, staleDispatchMs: number) =>
-    db.all<DeliveryRow>(
-      `SELECT * FROM deliveries
-       WHERE (state IN ('pending', 'held') AND next_attempt_at <= ?)
-          OR (state = 'dispatching' AND updated_at <= ?)
-       ORDER BY created_at`,
-      t,
-      t - staleDispatchMs,
-    );
-
-  const setDelivery = (
-    id: string,
-    state: DeliveryRow["state"],
-    fields: {
-      reason?: DeliveryReason | null;
-      nextAt?: number;
-      attempt?: boolean;
-      /** Counts a replay of an unconfirmed write as an attempt, keeping its receipt window. */
-      replayAttempt?: boolean;
-      /** Gives back the attempt counted for a write that was refused pending the operator. */
-      refundAttempt?: boolean;
-      hostResult?: unknown;
-      fingerprint?: string | null;
-      /** Namespace the write about to be made (or replayed) runs under. */
-      namespace?: string | undefined;
-      /** T3 project (launch) or thread (send) the write about to be made goes to. */
-      target?: string;
-      unconfirmed?: boolean;
-    } = {},
-  ) => {
-    db.run(
-      `UPDATE deliveries SET state = ?, reason = ?, next_attempt_at = coalesce(?, next_attempt_at),
-         attempts = max(0, attempts + ? - ?), host_result = coalesce(?, host_result),
-         consumed_at = CASE WHEN ? THEN NULL ELSE consumed_at END,
-         fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
-         request_namespace = coalesce(?, request_namespace),
-         request_target = coalesce(?, request_target),
-         unconfirmed = coalesce(?, unconfirmed),
-         updated_at = ? WHERE id = ?`,
-      state,
-      fields.reason ?? null,
-      fields.nextAt ?? null,
-      fields.attempt || fields.replayAttempt ? 1 : 0,
-      fields.refundAttempt ? 1 : 0,
-      fields.hostResult === undefined ? null : JSON.stringify(fields.hostResult),
-      // A new attempt starts a new receipt window.
-      fields.attempt ? 1 : 0,
-      fields.fingerprint !== undefined ? 1 : 0,
-      fields.fingerprint ?? null,
-      fields.namespace ?? null,
-      fields.target ?? null,
-      fields.unconfirmed === undefined ? null : fields.unconfirmed ? 1 : 0,
-      now(),
-      id,
-    );
-
-    if (state === "failed") {
-      // A wake-up that ends without knowing whether its launch created a thread
-      // blocks further launches for the session (a second one could duplicate it).
-      db.run(
-        `UPDATE sessions SET launch_blocked = 1
-          WHERE thread_id IS NULL
-            AND id = (SELECT session_id FROM deliveries WHERE id = ? AND (reason = 'delivery_unconfirmed' OR unconfirmed = 1))`,
-        id,
-      );
-    }
-  };
-
   const unreadCount = (sessionId: string) =>
     db.get<{ n: number }>(
       "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
       sessionId,
     )!.n;
-
-  /**
-   * Records a delivered wake-up. wake_pending (which suppresses further
-   * wake-ups) is only armed when the agent still has notes to read from this
-   * wake-up. If the agent already read the session while the call was in
-   * flight, notes that arrived after that read get a wake-up of their own.
-   */
-  const markSent = (
-    delivery: DeliveryRow,
-    threadId: string | null,
-    hostResult: unknown,
-    reason: DeliveryReason | null = null,
-  ): { readonly rescheduled: boolean } =>
-    db.tx(() => {
-      if (threadId) {
-        const other = db.get<{ id: string }>(
-          "SELECT id FROM sessions WHERE thread_id = ? AND id != ?",
-          threadId,
-          delivery.session_id,
-        );
-
-        if (other) {
-          setDelivery(delivery.id, "failed", {
-            reason: "thread_already_bound",
-            hostResult,
-            unconfirmed: false,
-          });
-
-          return { rescheduled: false };
-        }
-
-        db.run(
-          "UPDATE sessions SET thread_id = coalesce(thread_id, ?) WHERE id = ?",
-          threadId,
-          delivery.session_id,
-        );
-      }
-
-      setDelivery(delivery.id, "sent", { hostResult, reason, unconfirmed: false });
-      const consumed = getDelivery(delivery.id)?.consumed_at ?? null;
-
-      if (unreadCount(delivery.session_id) === 0) {
-        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
-
-        return { rescheduled: false };
-      }
-
-      if (consumed !== null) {
-        db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
-
-        return { rescheduled: scheduleWake(delivery.session_id) };
-      }
-
-      db.run("UPDATE sessions SET wake_pending = 1 WHERE id = ?", delivery.session_id);
-      db.run(
-        "UPDATE prompts SET status = 'delivered' WHERE session_id = ? AND status = 'received'",
-        delivery.session_id,
-      );
-
-      return { rescheduled: false };
-    });
-
-  /**
-   * Ends a wake-up because every note was read when someone looked. That may have been a while ago
-   * (a connector's report, sent again): notes that arrived since joined this wake-up, nobody was told
-   * of them, and they get one of their own.
-   */
-  const closeRead = (delivery: DeliveryRow) =>
-    db.tx(() => {
-      setDelivery(delivery.id, "sent", { reason: "already_read", unconfirmed: false });
-      db.run("UPDATE sessions SET wake_pending = 0 WHERE id = ?", delivery.session_id);
-
-      if (unreadCount(delivery.session_id) > 0) scheduleWake(delivery.session_id);
-    });
-
-  const recordAgentState = (sessionId: string, state: string) =>
-    db.run(
-      "UPDATE sessions SET agent_state = ?, agent_state_at = ? WHERE id = ?",
-      state,
-      now(),
-      sessionId,
-    );
-
-  const getDelivery = (id: string) =>
-    db.get<DeliveryRow>("SELECT * FROM deliveries WHERE id = ?", id);
-
-  /** Every delivery id of a session (their markers prove which thread got a wake-up). */
-  const sessionDeliveryIds = (sessionId: string) =>
-    db
-      .all<{ id: string }>(
-        "SELECT id FROM deliveries WHERE session_id = ? ORDER BY created_at, rowid",
-        sessionId,
-      )
-      .map((r) => r.id);
-
-  /**
-   * Why `manual recover` must not touch a session now, or null. Only a session
-   * whose launch was left unconfirmed (launch_blocked) and that has no wake-up
-   * in progress can be settled: otherwise the operator's decision could race a
-   * delivery that is still binding or launching.
-   */
-  const recoverRefusal = (sessionId: string): AppError | null => {
-    const s = getSessionRow(sessionId);
-
-    if (!s) return new AppError({ status: 404, code: "not_found", message: "Session not found" });
-
-    if (s.thread_id !== null)
-      return new AppError({
-        status: 409,
-        code: "session_bound",
-        message: `Session ${sessionId} is already bound to a thread`,
-      });
-
-    if (s.launch_blocked !== 1) {
-      return new AppError({
-        status: 409,
-        code: "nothing_to_recover",
-        message: `Session ${sessionId} has no unconfirmed launch to recover; nothing was changed`,
-      });
-    }
-
-    const open = db.get<{ state: string }>(
-      "SELECT state FROM deliveries WHERE session_id = ? AND state IN ('pending', 'dispatching', 'held') LIMIT 1",
-      sessionId,
-    );
-
-    if (open) {
-      return new AppError({
-        status: 409,
-        code: "delivery_in_progress",
-        message: `Session ${sessionId} has a wake-up in progress (${open.state}); nothing was changed. Retry once it has ended.`,
-      });
-    }
-
-    return null;
-  };
-
-  /**
-   * Operator recovery of a session whose launch was not confirmed (`manual recover`).
-   * `threadId`: bind the thread the caller verified in T3; null: the operator
-   * checked T3 and there is no such thread, so launching again is allowed.
-   * Either way unread notes get a wake-up.
-   */
-  const recoverSession = (sessionId: string, threadId: string | null) =>
-    db.tx(() => {
-      const refusal = recoverRefusal(sessionId);
-
-      if (refusal) throw refusal;
-
-      if (threadId !== null) {
-        const other = db.get<{ id: string }>(
-          "SELECT id FROM sessions WHERE thread_id = ?",
-          threadId,
-        );
-
-        if (other)
-          throw new AppError({
-            status: 409,
-            code: "thread_already_bound",
-            message: `Thread ${threadId} belongs to session ${other.id}`,
-          });
-      }
-
-      db.run(
-        "UPDATE sessions SET thread_id = ?, launch_blocked = 0, wake_pending = 0, updated_at = ? WHERE id = ?",
-        threadId,
-        now(),
-        sessionId,
-      );
-      // Uncertain launches of this session are settled by the operator's decision.
-      db.run(
-        "UPDATE deliveries SET unconfirmed = 0, updated_at = ? WHERE session_id = ? AND state = 'failed'",
-        now(),
-        sessionId,
-      );
-
-      return { wakeScheduled: unreadCount(sessionId) > 0 && scheduleWake(sessionId, true) };
-    });
 
   /** Allowlisted projects as agents and devices may see them: key and label, never the configured path. */
   const listProjects = () => config.projects.map((p) => ({ key: p.key, label: p.label }));
@@ -1736,15 +1322,6 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     update,
     listSessions,
     agentDocument,
-    dueDeliveries,
-    setDelivery,
-    markSent,
-    closeRead,
-    recordAgentState,
-    getDelivery,
-    sessionDeliveryIds,
-    recoverSession,
-    recoverRefusal,
   };
 };
 

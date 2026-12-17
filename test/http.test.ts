@@ -25,7 +25,7 @@ const Failure = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) })
 const oneConnection = NodeHttpClient.layerNodeHttpOptions({ keepAlive: true, maxSockets: 1 });
 
 const harness = Effect.acquireRelease(
-  Effect.promise(() => startHarness({ host: "none" })),
+  Effect.promise(() => startHarness()),
   (h) => Effect.promise(() => h.close()),
 );
 

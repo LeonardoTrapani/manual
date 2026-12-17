@@ -537,7 +537,7 @@ describe("The sample document", () => {
 
         yield* removeEverything;
         store.publish({
-          binding: { projectKey: "locus", threadId: null, agentId: "agt_old" },
+          binding: { projectKey: "locus", agentId: "agt_old" },
           title: "Rollout plan",
           sections: [{ title: "Plan", body: "Start small" }],
           resolves: [],

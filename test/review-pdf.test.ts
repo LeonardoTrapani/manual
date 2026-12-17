@@ -80,7 +80,7 @@ const run = <A, E>(program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpCli
   program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
 
 const local = Effect.acquireRelease(
-  Effect.promise(() => startHarness({ host: "none" })),
+  Effect.promise(() => startHarness()),
   (h) => Effect.promise(() => h.close()),
 );
 

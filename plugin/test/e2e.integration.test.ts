@@ -16,7 +16,7 @@ import { after, before, describe, it } from "node:test";
 import { startHarness, tool, type Harness } from "../../test/helpers.ts";
 
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
-import { describePromptStatus, ManualController } from "../build/test-dist/core/controller.js";
+import { ManualController } from "../build/test-dist/core/controller.js";
 import { makeUniqueFileToken } from "../build/test-dist/core/crypto.js";
 import { decodePng, makeSyntheticSketchPng, makeUnmarkedDocPagePng } from "./pngCodec.ts";
 import {
@@ -29,13 +29,13 @@ import {
 
 /**
  * Full reproducible end-to-end integration test against the real local Manual HTTP server
- * using synthetic data and local simulated T3 MCP OAuth server:
+ * using synthetic data:
  *  - Pairing via real /v1/pair (one-time code)
  *  - Blank NOTE page -> allowlisted project picker -> saveCurrentNote + generateNotePng -> send
  *  - Agent reads real PNG over MCP -> publishes rev 1 with a tall section + Total section
  *  - Plugin polls -> caches section PNGs -> creates multi-page annotatable .note without overwriting originals
  *  - Round 2 Lasso on published section -> offline failure -> persisted private outbox retry (idempotent!)
- *  - Verifies lasso rect, page context, zero text, zero file paths, same thread resumed
+ *  - Verifies lasso rect, page context, zero text, zero file paths, same session kept
  *  - Agent updates to rev 2 -> plugin polls and displays rev 2 while preserving rev 1 & recent notes
  *  - DOC page ink compositing send -> server receives PNG with overlaid ink
  *  - Origin/device mismatch safety: outbox items from an old device/origin are NEVER retransmitted
@@ -129,7 +129,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     ]);
   });
 
-  it("round 1: blank NOTE asks for project, saves note, sends PNG, and wakes a new thread", async () => {
+  it("round 1: blank NOTE asks for project, saves note, sends PNG, and starts a new session", async () => {
     host.currentFilePath = originalNotePath;
     host.currentPage = 0;
     host.pageSize = { width: 1404, height: 1872 };
@@ -156,12 +156,11 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
       `expected saveCurrentNote before generateNotePng: ${host.callLog}`,
     );
 
-    // Dispatch wake-up to fake T3 and poll status
-    await h.app.dispatcher.runOnce();
+    // The note waits, unread, until an agent asks for it
     await controller.pollOnce();
     const afterPoll = controller.getSnapshot();
     const p1 = afterPoll.activePrompts.find((p) => p.id === round1PromptId);
-    assert.equal(p1?.status, "delivered");
+    assert.equal(p1?.status, "queued");
 
     // Agent reads image over MCP and verifies no text / no paths leaked
     const { result, data } = await tool(h, "manual_annotations", {
@@ -184,9 +183,6 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
 
     // Repeat send on a bound free .note asks visible destination confirmation (no silent auto-send,
     // protecting against page insert/delete/move/reorder), and confirming "Continue" reuses the same session!
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) t.status = "completed";
-    });
     const confirmFree = await controller.sendGesture("page");
     assert.equal(confirmFree.outcome, "needs_project");
     assert.equal(controller.getSnapshot().pendingProjectPick?.existingBinding?.projectKey, "locus");
@@ -262,12 +258,9 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
       assert.equal(tileImg.height, 1872);
     }
 
-    // Verify multi-page tall section keeps one-tap Send on page 1 (second page) in the same thread!
+    // Verify multi-page tall section keeps one-tap Send on page 1 (second page) in the same session!
     host.currentFilePath = openedTall.notePath;
     host.currentPage = 1;
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) t.status = "completed";
-    });
     const tallPage2Send = await controller.sendGesture("page");
     assert.equal(
       tallPage2Send.outcome,
@@ -291,10 +284,6 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
   });
 
   it("round 2: lasso on Total handles offline queue, idempotent retry, and receives rev 2 while preserving rev 1", async () => {
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) t.status = "completed";
-    });
-
     // Simulate network outage during explicit lasso send gesture
     simulateOffline = true;
     const queued = await controller.sendGesture("lasso");
@@ -319,14 +308,6 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
       writeFileSync(savedPageBackup, readFileSync(savedOutboxItem.pageAbsPath));
     }
 
-    // Put thread in waiting/needs_input BEFORE flushing round 2 so we also verify needs_input hold!
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) {
-        t.status = "waiting";
-        t.pendingRequestCount = 1;
-      }
-    });
-
     // Network comes back -> flush sends using the EXACT SAME clientId
     simulateOffline = false;
     await reloaded.flushOutbox(true);
@@ -349,31 +330,10 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.equal(prompt2!.revision, 1);
     assert.equal(prompt2!.sectionId, "total");
 
-    await h.app.dispatcher.runOnce();
     await reloaded.pollOnce();
-    const heldPrompt = reloaded.getSnapshot().activePrompts.find((p) => p.id === prompt2!.id);
-    assert.equal(heldPrompt?.status, "held");
-    assert.equal(heldPrompt?.reason, "needs_input");
-
-    // Once user answers in T3, dispatcher delivers automatically on the same thread
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) {
-        t.status = "completed";
-        t.pendingRequestCount = 0;
-      }
-    });
-    h.app.db.run("UPDATE deliveries SET next_attempt_at = 0");
-    await h.app.dispatcher.runOnce();
-    const calls = h.t3.read().calls;
-    assert.equal(
-      calls.filter((c) => c.argv[1] === "start").length,
-      1,
-      "never starts a second thread",
-    );
-    assert.ok(
-      calls.filter((c) => c.argv[1] === "send").length >= 1,
-      "resumes same thread via send",
-    );
+    const waiting = reloaded.getSnapshot().activePrompts.find((p) => p.id === prompt2?.id);
+    assert.equal(waiting?.status, "queued");
+    assert.equal(waiting?.reason, null);
 
     // Verify lasso rect + page context + no text received by MCP agent
     const { result, data } = await tool(h, "manual_annotations", {
@@ -390,17 +350,18 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     const imgs2 = result.content.filter((c: { type: string }) => c.type === "image");
     assert.equal(imgs2.length, 2, "lasso PNG + full page context PNG");
 
-    // Verify one-tap resend from the same unaltered dedicated section note stays in the exact same thread!
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) t.status = "completed";
-    });
+    // Verify one-tap resend from the same unaltered dedicated section note stays in the exact same session!
     const resendSection = await reloaded.sendGesture("page");
     assert.equal(
       resendSection.outcome,
       "sent",
       "unaltered dedicated section note keeps one-tap Send",
     );
-    assert.equal(resendSection.prompt!.sessionId, sessionId, "section resend stays in same thread");
+    assert.equal(
+      resendSection.prompt?.sessionId,
+      sessionId,
+      "section resend stays in same session",
+    );
     assert.equal(resendSection.prompt!.documentId, documentId);
     assert.equal(resendSection.prompt!.sectionId, "total");
     await tool(h, "manual_annotations", { sessionId });
@@ -943,7 +904,7 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
     assert.notEqual(promptRaceA!.sessionId, promptRaceB!.sessionId);
     assert.equal(raceBinding?.sessionId, promptRaceB!.sessionId);
 
-    // 6. Dedicated Manual section note: unaltered keeps one-tap & same thread; altered structure blocks auto-send
+    // 6. Dedicated Manual section note: unaltered keeps one-tap & same session; altered structure blocks auto-send
     const pubSec = await tool(h, "manual_publish", {
       sessionId: sessionA,
       title: "Structure Check Plan",
@@ -981,30 +942,5 @@ describe("Manual plugin end-to-end against real local HTTP server", () => {
 
     assert.equal(reopenedFresh.reusedExisting, false, "altered section note must not be reused");
     assert.notEqual(reopenedFresh.notePath, openedSec.notePath);
-  });
-
-  it("surfaces real server held host_auth_required with computer t3-login / t3-check guidance", async () => {
-    const { code } = h.app.store.createPairingCode();
-    await controller.pairDevice(h.url, code, "Nomad T3 Auth Check");
-
-    const authCheckNote = join(storage.externalStorageDir, "Note", "T3AuthHeld.note");
-    host.currentFilePath = authCheckNote;
-    host.currentPage = 0;
-
-    h.t3.revokeAll();
-    const sent = await controller.sendGesture("page", { projectKey: "locus" });
-    assert.equal(sent.outcome, "sent");
-    await h.app.dispatcher.runOnce();
-    await controller.pollOnce();
-
-    const p = controller.getSnapshot().activePrompts.find((x) => x.id === sent.prompt!.id);
-    assert.equal(p?.status, "held");
-    assert.equal(p?.reason, "host_auth_required");
-    assert.ok(p);
-    const desc = describePromptStatus(p);
-    assert.equal(desc.label, "T3 sign-in required");
-    assert.match(desc.detail, /t3-login/);
-    assert.match(desc.detail, /t3-check/);
-    assert.match(desc.detail, /no T3 OAuth on the tablet/i);
   });
 });

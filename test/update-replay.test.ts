@@ -61,7 +61,7 @@ const marked = (page: number) => {
 
 const started = (options: Parameters<typeof startHarness>[0] = {}) =>
   Effect.acquireRelease(
-    Effect.promise(() => startHarness({ host: "none", ...options })),
+    Effect.promise(() => startHarness({ ...options })),
     (h) => Effect.promise(() => h.close()),
   );
 

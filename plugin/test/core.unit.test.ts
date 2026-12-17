@@ -1048,7 +1048,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
     );
   });
 
-  it("describes all service statuses and fixed delivery reasons from latest server contract", () => {
+  it("describes every prompt status, including those older servers still report", () => {
     const base = {
       id: "ann_1",
       clientId: "cid_12345678",
@@ -1061,99 +1061,22 @@ describe("state resilience, section ink isolation & service status mapping", () 
       createdAt: "2026-12-15T10:00:00Z",
     };
 
-    assert.equal(
-      describePromptStatus({ ...base, status: "queued", reason: "agent_busy" }).label,
-      "Agent busy",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "reconcile_pending" }).label,
-      "Verifying delivery",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "needs_input" }).label,
-      "Waiting for reply",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "status_unknown" }).label,
-      "Thread status uncertain",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "host_timeout" }).label,
-      "Host timeout",
-    );
+    // Servers before 0.1.0-alpha.2 woke T3 threads and could still report these states.
+    for (const status of ["queued", "delivering", "held"] as const) {
+      const waiting = describePromptStatus({ ...base, status, reason: "needs_input" });
+      assert.equal(waiting.label, "Queued");
+      assert.doesNotMatch(waiting.detail, /T3|thread|t3-login|recover/);
+    }
 
-    // Operator-wait T3 MCP OAuth / contract reasons (both held and delivering reconciliation):
-    // must point to t3-login / t3-check on the computer and explicitly exclude T3 OAuth on the tablet.
-    const authHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_auth_required",
-    });
-
-    assert.equal(authHeld.label, "T3 sign-in required");
-    assert.equal(authHeld.tone, "warn");
-    assert.match(authHeld.detail, /t3-login/);
-    assert.match(authHeld.detail, /t3-check/);
-    assert.match(authHeld.detail, /computer/i);
-    assert.match(authHeld.detail, /no T3 OAuth on the tablet/i);
-
-    const permHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_permission_denied",
-    });
-
-    assert.equal(permHeld.label, "T3 permissions insufficient");
-    assert.equal(permHeld.tone, "warn");
-    assert.match(permHeld.detail, /t3-login/);
-    assert.match(permHeld.detail, /t3-check/);
-    assert.match(permHeld.detail, /computer/i);
-    assert.match(permHeld.detail, /no T3 OAuth on the tablet/i);
-
-    const unsupHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_unsupported",
-    });
-
-    assert.equal(unsupHeld.label, "T3 incompatible");
-    assert.equal(unsupHeld.tone, "warn");
-    assert.match(unsupHeld.detail, /t3-check/);
-    assert.match(unsupHeld.detail, /computer/i);
-    assert.match(unsupHeld.detail, /no T3 OAuth on the tablet/i);
-
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_auth_required" }).label,
-      "T3 sign-in required",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_permission_denied" })
-        .label,
-      "T3 permissions insufficient",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_unsupported" }).label,
-      "T3 incompatible",
-    );
-
-    const notSendable = describePromptStatus({
+    const failed = describePromptStatus({
       ...base,
       status: "failed",
       reason: "thread_not_sendable",
     });
 
-    assert.equal(notSendable.label, "Thread not writable");
-    assert.equal(notSendable.tone, "error");
-    assert.match(notSendable.detail, /read-only|archived/i);
-
-    const unconfirmed = describePromptStatus({
-      ...base,
-      status: "failed",
-      reason: "delivery_unconfirmed",
-    });
-
-    assert.equal(unconfirmed.label, "Delivery unconfirmed");
-    assert.match(unconfirmed.detail, /manual recover/);
+    assert.equal(failed.label, "Not delivered");
+    assert.equal(failed.tone, "error");
+    assert.match(failed.detail, /remains unread/);
 
     const delivered = describePromptStatus({ ...base, status: "delivered", reason: null });
     assert.equal(delivered.label, "Delivered");
@@ -1164,15 +1087,6 @@ describe("state resilience, section ink isolation & service status mapping", () 
     assert.equal(seen.label, "Seen by agent");
     assert.match(seen.detail, /read your drawing/i);
     assert.ok(!/revision/i.test(seen.detail));
-
-    assert.equal(
-      describePromptStatus({ ...base, status: "failed", reason: "project_not_configured" }).label,
-      "Project removed",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "failed", reason: "thread_already_bound" }).label,
-      "Thread already bound",
-    );
   });
 });
 

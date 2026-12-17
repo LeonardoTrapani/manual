@@ -9,7 +9,6 @@ import * as Str from "effect/String";
 
 import { Blobs, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
-import { Dispatcher } from "../core/dispatcher.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { FileLinks, FILES_PATH } from "../files/links.ts";
@@ -70,7 +69,6 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
 interface Services {
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
-  readonly dispatcher: (typeof Dispatcher)["Service"];
   readonly mcp: (typeof McpEndpoint)["Service"];
   readonly inbox: (typeof Inbox)["Service"];
   readonly events: (typeof WebhookEvents)["Service"];
@@ -122,8 +120,6 @@ const createPrompt = (services: Services, request: Request, deviceId: string) =>
       yield* services.inbox.changed;
       yield* services.events.wake;
     }
-
-    if (result.wakeScheduled) yield* services.dispatcher.kick;
 
     return yield* jsonResponse(
       { prompt: result.prompt, replayed: result.replayed },
@@ -458,7 +454,6 @@ export class ManualApi extends Context.Service<
     const services: Services = {
       store: yield* Repository,
       blobs: yield* Blobs,
-      dispatcher: yield* Dispatcher,
       mcp: yield* McpEndpoint,
       inbox: yield* Inbox,
       events: yield* WebhookEvents,

@@ -47,9 +47,7 @@ const Document = Schema.Struct({
 
 const Session = Schema.Struct({
   session: Schema.Struct({
-    agent: Schema.Struct({
-      delivery: Schema.Struct({ state: Schema.String, attempts: Schema.Finite }),
-    }),
+    prompts: Schema.Array(Schema.Struct({ id: Schema.String, status: Schema.String })),
   }),
 });
 
@@ -201,10 +199,13 @@ describe("Manual Cloud on workerd", () => {
         const again = yield* runningStack(directory);
         const session = yield* deviceGet(again, device, `/sessions/${prompt.sessionId}`);
 
-        assert.deepEqual((yield* decoded(session, Session)).session.agent.delivery, {
-          state: "pending",
-          attempts: 0,
-        });
+        const { prompts } = (yield* decoded(session, Session)).session;
+
+        // Still unread after the restart: it waits for an agent to read it.
+        assert.deepEqual(
+          Arr.filter(prompts, ({ id }) => id === prompt.id),
+          [{ id: prompt.id, status: "queued" }],
+        );
 
         const replay = yield* sendNote(again, device, {
           meta: pageNote("waiting-0001"),

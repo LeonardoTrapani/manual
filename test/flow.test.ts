@@ -7,10 +7,10 @@ import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./
 
 /**
  * Two full rounds with synthetic data:
- *  1. a blank NOTE page with a hand-drawn "Locus" wireframe starts a new T3 thread;
+ *  1. a blank NOTE page with a hand-drawn "Locus" wireframe starts a new session;
  *     the agent reads the drawing over MCP and publishes a document;
- *  2. a lasso arrow on the "Total" section ("move total to the top") resumes the same
- *     thread; the agent updates the document and resolves the note.
+ *  2. a lasso arrow on the "Total" section ("move total to the top") joins the same
+ *     session; the agent updates the document and resolves the note.
  */
 describe("Locus wireframe: two rounds", () => {
   let h: Harness;
@@ -86,27 +86,12 @@ describe("Locus wireframe: two rounds", () => {
     assert.equal(again.body.replayed, true);
     assert.equal(again.body.prompt.id, promptId);
 
-    await h.app.dispatcher.runOnce();
-    const calls = h.t3.read().calls;
-    assert.equal(calls.length, 1, "exactly one T3 tool call");
-    const [call] = calls;
-    assert.equal(call!.tool, "t3_thread_launch");
-    assert.deepEqual(Object.keys(call!.args).sort(), [
-      "clientRequestId",
-      "message",
-      "projectId",
-      "title",
-    ]);
-    assert.equal(call!.args.title, `Nomad: Locus [${sessionId}]`);
-    assert.equal(call!.args.projectId, "proj-locus", "only the allowlisted T3 project");
-    assert.match(String(call!.args.clientRequestId), /^manual:dlv_/);
-    assert.match(call!.stdin!, new RegExp(`manual-session: ${sessionId}`));
-    assert.match(call!.stdin!, /manual_annotations/);
-
+    // It waits, unread, until an agent asks for it.
     const p = await deviceGet(h, `/v1/device/prompts/${promptId}`);
-    assert.equal(p.body.prompt.status, "delivered");
+    assert.equal(p.body.prompt.status, "queued");
+    assert.equal(p.body.prompt.reason, null);
     const s = await deviceGet(h, `/v1/device/sessions/${sessionId}`);
-    assert.equal(s.body.session.threadLinked, true);
+    assert.equal(s.body.session.title, `Nomad: Locus [${sessionId}]`);
     assert.equal(s.body.session.projectKey, "locus");
   });
 
@@ -208,10 +193,6 @@ describe("Locus wireframe: two rounds", () => {
   });
 
   it("round 2: a lasso arrow on the Total section resumes the same thread", async () => {
-    h.t3.write((s) => {
-      for (const t of Object.values(s.threads)) t.status = "completed";
-    });
-
     const r = await sendPrompt(
       h,
       {
@@ -227,21 +208,6 @@ describe("Locus wireframe: two rounds", () => {
     assert.equal(r.status, 202);
     assert.equal(r.body.prompt.sessionId, sessionId, "routed to the document's session");
     const id2 = r.body.prompt.id;
-
-    await h.app.dispatcher.runOnce();
-    const calls = h.t3.read().calls;
-    const sends = calls.filter((c) => c.argv[1] === "send");
-    assert.equal(sends.length, 1);
-    assert.equal(calls.filter((c) => c.argv[1] === "start").length, 1, "no second thread");
-    assert.deepEqual(Object.keys(sends[0]!.args).sort(), [
-      "clientRequestId",
-      "message",
-      "mode",
-      "threadId",
-    ]);
-    assert.equal(sends[0]!.args.threadId, "thread-1");
-    assert.equal(sends[0]!.args.mode, "queue", "a new turn: never an answer to a pending question");
-    assert.match(sends[0]!.stdin!, /manual_update/);
 
     const { result, data } = await tool(h, "manual_annotations", { sessionId });
     assert.equal(data.annotations.length, 1);
@@ -307,7 +273,6 @@ describe("Locus wireframe: two rounds", () => {
     );
 
     assert.equal(r.status, 202);
-    await h.app.dispatcher.runOnce();
     const { data } = await tool(h, "manual_annotations", { documentId });
     const ann = data.annotations[0];
     assert.equal(ann.target.stale, true);

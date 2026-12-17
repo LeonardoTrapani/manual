@@ -18,7 +18,7 @@ const starting = SetupTools.layer.pipe(
   Layer.provide(
     Layer.succeed(ManualConfig, {
       publicBaseUrl: Option.none(),
-      projects: [{ key: "notes", label: "Notes", hostProject: Option.none() }],
+      projects: [{ key: "notes", label: "Notes" }],
     }),
   ),
 );

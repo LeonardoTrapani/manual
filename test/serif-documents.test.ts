@@ -18,12 +18,12 @@ const run = <A, E>(program: Effect.Effect<A, E, HttpClient.HttpClient | Scope.Sc
   program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
 
 const manual = Effect.acquireRelease(
-  Effect.promise(() => startHarness({ host: "none" })),
+  Effect.promise(() => startHarness()),
   (harness) => Effect.promise(() => harness.close()),
 );
 
 const manualWithSample = Effect.acquireRelease(
-  Effect.promise(() => startHarness({ host: "none", sample: true })),
+  Effect.promise(() => startHarness({ sample: true })),
   (harness) => Effect.promise(() => harness.close()),
 );
 

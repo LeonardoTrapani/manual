@@ -108,7 +108,7 @@ export interface PendingProjectPick {
 }
 
 export interface SendGestureOptions {
-  /** Explicitly choose a project for a new page or new thread (always generates a fresh opaque pageKey). */
+  /** Explicitly choose a project for a new page or new session (always generates a fresh opaque pageKey). */
   projectKey?: string;
   /** Explicitly confirm continuing the existing binding on an uncertain page/section. */
   continueBinding?: boolean;
@@ -245,181 +245,23 @@ export interface PromptStatusDescription {
   tone: "info" | "warn" | "error" | "ok";
 }
 
-function describeOperatorHostReason(reason: string | null): PromptStatusDescription | null {
-  if (reason === "host_auth_required") {
-    return {
-      label: "T3 sign-in required",
-      detail:
-        "T3 sign-in is missing, expired, or revoked on the server. Run `manual t3-login` (and verify with `manual t3-check`) on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_permission_denied") {
-    return {
-      label: "T3 permissions insufficient",
-      detail:
-        "T3 access was approved read-only or without send permissions. Run `manual t3-login` and verify with `manual t3-check` on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_unsupported") {
-    return {
-      label: "T3 incompatible",
-      detail:
-        "T3 on your computer does not support the tools or queue mode required by Manual. Check with `manual t3-check` on your computer and update T3 (no T3 OAuth on the tablet).",
-      tone: "warn",
-    };
-  }
-
-  return null;
-}
-
 export function describePromptStatus(prompt: PromptRecord): PromptStatusDescription {
   switch (prompt.status) {
+    // `delivering` and `held` come only from servers older than 0.1.0-alpha.2, which woke T3 threads.
     case "queued":
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agent busy",
-          detail:
-            "The agent is busy and will receive this note with any others waiting as soon as the thread is free.",
-          tone: "info",
-        };
-      }
-
+    case "delivering":
+    case "held":
       return {
         label: "Queued",
-        detail: "Saved on the server, waiting for delivery.",
+        detail: "Saved on the server. Your agent reads it when you ask, or when an event tells it.",
         tone: "info",
       };
-    case "delivering": {
-      const operatorWait = describeOperatorHostReason(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "reconcile_pending") {
-        return {
-          label: "Verifying delivery",
-          detail: "Checking wake-up status after an interruption.",
-          tone: "info",
-        };
-      }
-
-      return {
-        label: "Sending to agent",
-        detail: "Waking the thread.",
-        tone: "info",
-      };
-    }
-
-    case "held": {
-      const operatorWait = describeOperatorHostReason(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "needs_input") {
-        return {
-          label: "Waiting for reply",
-          detail:
-            "The thread is waiting for a reply or approval in T3. Manual does not answer on your behalf: reply in T3 and delivery will resume automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agent busy",
-          detail: "The thread is busy; Manual will deliver this note as soon as it is free.",
-          tone: "info",
-        };
-      }
-
-      if (prompt.reason === "status_unknown") {
-        return {
-          label: "Thread status uncertain",
-          detail: "Thread status could not be determined: no blind resend, retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_timeout") {
-        return {
-          label: "Host timeout",
-          detail: "The agent host timed out. Retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_unavailable") {
-        return {
-          label: "Host unreachable",
-          detail: "Agent host is unreachable. Retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_failed" || prompt.reason === "host_invalid_output") {
-        return {
-          label: "Host error",
-          detail: `Temporary agent host error (${prompt.reason}). Retrying automatically.`,
-          tone: "warn",
-        };
-      }
-
-      return {
-        label: "Paused",
-        detail: prompt.reason
-          ? `Delivery paused (${prompt.reason}). Retrying automatically.`
-          : "Delivery paused; retrying automatically.",
-        tone: "warn",
-      };
-    }
-
     case "failed":
-      if (prompt.reason === "thread_not_sendable") {
-        return {
-          label: "Thread not writable",
-          detail:
-            "The T3 thread is read-only, archived, deleted, or outside the configured project: no message was sent.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "delivery_unconfirmed") {
-        return {
-          label: "Delivery unconfirmed",
-          detail:
-            "Wake-up was interrupted without confirmation and was not resent blindly. The note stays unread; run `manual recover` on your computer if the session remains blocked.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "project_not_configured") {
-        return {
-          label: "Project removed",
-          detail: "This project is no longer configured on the Manual server.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "thread_already_bound") {
-        return {
-          label: "Thread already bound",
-          detail: "This T3 thread is already linked to another Manual session.",
-          tone: "error",
-        };
-      }
-
       return {
         label: "Not delivered",
         detail: prompt.reason
           ? `Delivery failed (${prompt.reason}). The note remains unread and is still available on the server.`
-          : "Delivery failed after multiple attempts. The note remains unread and is still available on the server.",
+          : "Delivery failed. The note remains unread and is still available on the server.",
         tone: "error",
       };
     case "delivered":
@@ -2286,7 +2128,7 @@ export class ManualController {
 
       // Build target: never include local file paths or recognized text.
       // Any explicit projectKey choice starts a fresh opaque random pageKey (never reusing an old index key).
-      const startingNewThread = Boolean(opts.projectKey);
+      const startingNewSession = Boolean(opts.projectKey);
 
       const reuseReviewSlotKey =
         reviewPageBinding &&
@@ -2298,7 +2140,7 @@ export class ManualController {
           ? binding.pageKey
           : null;
 
-      const effectivePageKey = startingNewThread
+      const effectivePageKey = startingNewSession
         ? generatePageKey()
         : reviewPageBinding
           ? (reuseReviewSlotKey ?? generatePageKey())
@@ -2308,7 +2150,7 @@ export class ManualController {
         pageKey: effectivePageKey,
       };
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         target.projectKey = opts.projectKey;
       } else if (reviewPageBinding) {
         target.documentId = reviewPageBinding.documentId;
@@ -2347,7 +2189,7 @@ export class ManualController {
       // Update local slot binding (rolled back if persist fails).
       const previousSlotBinding = this.state.bindings[ctx.slotKey];
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
 
         const nextBinding: PageBinding = {

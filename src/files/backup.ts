@@ -2002,10 +2002,8 @@ export class WorkspaceBackup extends Context.Service<
             );
 
             db.run(
-              `INSERT INTO sessions (id, project_key, title, thread_id, wake_pending, launch_blocked,
-                 wake_owner, wake_linked, agent_state, agent_state_at, created_by, created_at, updated_at)
-               SELECT ${field("id")}, ${field("project_key")}, ${field("title")}, NULL, 0, 0, NULL, 0,
-                      NULL, NULL, ${fields(["created_by", "created_at", "updated_at"])}
+              `INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at)
+               SELECT ${fields(["id", "project_key", "title", "created_by", "created_at", "updated_at"])}
                ${fromStaged("sessions")}`,
               restoreId,
             );

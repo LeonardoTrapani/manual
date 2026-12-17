@@ -6,8 +6,6 @@ import { BlobStore } from "../../src/cloudflare/blobStore.ts";
 import { durableObjectDatabaseLayer } from "../../src/cloudflare/durableObjectSql.ts";
 import { R2Blobs } from "../../src/cloudflare/r2Blobs.ts";
 import { ManualConfig, type ServiceConfig } from "../../src/core/config.ts";
-import { DispatchSettings } from "../../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../../src/core/host.ts";
 import { jsonText } from "../../src/core/json.ts";
 import { Repository } from "../../src/core/store.ts";
 import { FileLinkRouter } from "../../src/files/links.ts";
@@ -26,7 +24,7 @@ export const ORIGIN = "https://manual.example";
 const config: ServiceConfig & { readonly pluginUrl: Option.Option<string> } = {
   publicBaseUrl: Option.some(ORIGIN),
   pluginUrl: Option.none(),
-  projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+  projects: [{ key: "locus", label: "Locus" }],
 };
 
 /** Another rasterizer than resvg: the portable layout, "drawn" as a blank PNG of its height. */
@@ -61,13 +59,10 @@ export const workerHost = (
 
 type WorkerHost = ReturnType<typeof workerHost>;
 
-/** The service as a Worker composes it: storage binding and configuration in, no T3 anywhere. */
+/** The service as a Worker composes it: storage binding and configuration in. */
 const workerLayer = (host: WorkerHost) => {
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, host.config),
-    Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 30_000 }),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
     FileLinkRouter.localLayer,
     SetupEnvironment.localLayer(host.config),
   );

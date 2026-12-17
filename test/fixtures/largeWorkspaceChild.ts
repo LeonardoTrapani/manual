@@ -215,7 +215,7 @@ const makeWorkspaceLayer = (bucketDir: string, spacePrefix: string) => {
 
   const config = Layer.succeed(ManualConfig, {
     publicBaseUrl: Option.none(),
-    projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+    projects: [{ key: "locus", label: "Locus" }],
   });
 
   return WorkspaceBackup.layer.pipe(

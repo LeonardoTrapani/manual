@@ -152,7 +152,7 @@ export const TOOLS = [
       properties: {
         sessionId: {
           type: "string",
-          description: "The manual-session id from the wake-up message.",
+          description: "A session id (`ses_…`) from manual_list or an event.",
         },
         documentId: { type: "string" },
         reviewId: {
@@ -182,21 +182,15 @@ export const TOOLS = [
     name: "manual_publish",
     title: "Publish a document to the Nomad",
     description:
-      "Publishes a new document as revision 1. The Nomad renders each section as its own page image; section ids stay stable across revisions so notes can target them. Pass sessionId when answering a Manual wake-up or the notes of a session. Without a session (only when the user explicitly asked for Manual), pass instead an allowlisted projectKey from `manual_list`, in one of two ways. (1) projectKey alone, from any MCP client, when no agent host wakes the project (`manual_list` says host `none`, or the project is served to MCP clients only): nothing wakes you, so read the user's notes later with `manual_annotations`. (2) projectKey + your own threadId (from T3 `t3_thread_configure` with no arguments), from a T3 thread, when T3 wakes the project: the server checks with T3 that the thread belongs to that project and binds it, so the user's notes on the document wake this same thread. The server never guesses: `thread_binding_unavailable` means omit threadId, `thread_required` means the project needs it; nothing was published in either case.",
+      "Publishes a new document as revision 1. The Nomad renders each section as its own page image; section ids stay stable across revisions so notes can target them. Pass sessionId when answering the notes of a session. Without a session (only when the user explicitly asked for Manual), pass instead an allowlisted projectKey from `manual_list`. Read the user's notes on it later with `manual_annotations`.",
     inputSchema: {
       type: "object",
       required: ["title", "sections"],
       properties: {
-        sessionId: { type: "string", description: "The manual-session id from a wake-up message." },
-        threadId: {
-          type: "string",
-          description:
-            "Your own T3 thread id, with projectKey, only for a project T3 wakes. Omit it otherwise.",
-        },
+        sessionId: { type: "string", description: "A session id (`ses_…`) to answer." },
         projectKey: {
           type: "string",
-          description:
-            "Allowlisted project key (manual_list), when there is no sessionId. Enough on its own for a project no agent host wakes.",
+          description: "Allowlisted project key (manual_list), when there is no sessionId.",
         },
         title: { type: "string", maxLength: 200 },
         typeface: TYPEFACE_SCHEMA,
@@ -242,7 +236,7 @@ export const TOOLS = [
     name: "manual_list",
     title: "List sessions, documents and revisions",
     description:
-      "No arguments: the agent host kind, allowlisted projects (key, label) and recent sessions with pending / seen-but-unresolved counts and documents. sessionId: that session's documents. documentId: revision history, annotation status per section, and the editable source of `revision` (default latest).",
+      "No arguments: allowlisted projects (key, label) and recent sessions with pending / seen-but-unresolved counts and documents. sessionId: that session's documents. documentId: revision history, annotation status per section, and the editable source of `revision` (default latest).",
     inputSchema: {
       type: "object",
       properties: {

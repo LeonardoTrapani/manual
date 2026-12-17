@@ -20,15 +20,14 @@ into dedicated, annotatable `.note` files without ever overwriting user original
   - Attaches button, config-button, and lifecycle listeners at module load via `HostActionQueue` so
     both cold-start and warm-start button presses are delivered reliably without duplicates.
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
-    user gesture (full drawn page or lasso selection), never per single stroke and never as T3
-    answers/approvals.
+    user gesture (full drawn page or lasso selection), never per single stroke.
 - **Core protocol, outbox & DOC ink engine** (`src/core/`):
   - `origin.ts`: strict HTTPS origin pinning (e.g. `https://machine.example.ts.net:8443`), blocking
     cross-origin URLs, embedded credentials, and HTTP 3xx redirects so the bearer token cannot leak.
   - `crypto.ts`: pure-TS SHA-256 producing path-free local slot keys (`slot_<32 hex>`) for index
     lookup, fresh random opaque `pageKey` values (`pk_<32 hex>`) per association (never reusing
     index-derived keys on the server after page insertion/removal/reorder or binding eviction), and
-    single-use-per-gesture `clientId` values; no local paths or T3 identifiers ever leave the device.
+    single-use-per-gesture `clientId` values; no local paths ever leave the device.
   - `outbox.ts`: durable private offline queue persisted before POSTing. Retries with exponential
     backoff using the original `clientId` (idempotent per server `(device, clientId)`), handles
     `200 replayed`, pauses on `401` revocation, drops permanent `4xx`, and **refuses** to retransmit
@@ -78,8 +77,7 @@ when a previous "Allow this time only" session expires):
   PNGs live exclusively under `<PluginManager.getPluginDirPath()>/data` (`files/plugins/<pluginID>/data`).
 - `plugin.permission.INTERNET` — HTTPS pairing, prompt uploads, status polling, and section PNG
   downloads. On plugin reopen, requested at most once per foreground session if missing (never
-  looping automatic dialogs on periodic polling ticks). T3 OAuth sign-in (`manual t3-login` /
-  `manual t3-check`) always runs on the computer, never on the tablet.
+  looping automatic dialogs on periodic polling ticks).
 - `plugin.permission.FILE:READ` — reading the active page/elements when the user taps **Send**.
 - `plugin.permission.FILE:WRITE` — saving the active note (`PluginNoteAPI.saveCurrentNote()`)
   before NOTE capture, and creating dedicated annotatable `.note` files in `Note/Manual/` plus

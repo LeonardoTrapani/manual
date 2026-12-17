@@ -100,7 +100,7 @@ const makeInstrumentedLayer = () => {
 
   const config = Layer.succeed(ManualConfig, {
     publicBaseUrl: Option.none(),
-    projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+    projects: [{ key: "locus", label: "Locus" }],
   });
 
   const services = Repository.layer.pipe(
@@ -123,7 +123,7 @@ describe("whole-plan review bounded memory", () => {
       const paired = store.redeemPairingCode(code, "Nomad");
 
       const published = store.publish({
-        binding: { projectKey: "locus", threadId: null, agentId: "agent" },
+        binding: { projectKey: "locus", agentId: "agent" },
         title: "Bounded Memory Plan",
         sections: Arr.makeBy(PAGES_PER_REVIEW, (index) => ({
           id: `sec-${index}`,

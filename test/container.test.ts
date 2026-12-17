@@ -35,7 +35,6 @@ describe("the container's bind", () => {
       const config = yield* example;
       const served = yield* Effect.fromResult(containerConfig(config));
 
-      assert.deepEqual(config.agentHost, { kind: "none" });
       assert.deepEqual(served, { ...config, host: "0.0.0.0" });
       assert.match(refusal(containerConfig({ ...config, port: 9000 })), /port must be 8787/u);
       assert.match(refusal(containerConfig({ ...config, dataDir: "/tmp/x" })), /dataDir must be/u);

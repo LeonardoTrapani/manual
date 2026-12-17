@@ -625,12 +625,12 @@ describe("Local Manual export, backup, restore and link security", () => {
     runTest(
       Effect.gen(function* () {
         const src = yield* Effect.acquireRelease(
-          Effect.promise(() => startHarness({ host: "none" })),
+          Effect.promise(() => startHarness()),
           (h) => Effect.promise(() => h.close()),
         );
 
         const dst = yield* Effect.acquireRelease(
-          Effect.promise(() => startHarness({ host: "none", sample: true })),
+          Effect.promise(() => startHarness({ sample: true })),
           (h) => Effect.promise(() => h.close()),
         );
 
@@ -1425,7 +1425,7 @@ describe("Local Manual export, backup, restore and link security", () => {
     runTest(
       Effect.gen(function* () {
         const h = yield* Effect.acquireRelease(
-          Effect.promise(() => startHarness({ host: "none" })),
+          Effect.promise(() => startHarness()),
           (harness) => Effect.promise(() => harness.close()),
         );
 

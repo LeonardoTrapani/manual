@@ -89,7 +89,6 @@ const runManual = <A, E>(
 const OPERATOR_SCRIPT = `${import.meta.dirname}/../scripts/operator.ts`;
 
 const ListResult = Schema.Struct({
-  host: Schema.String,
   projects: Schema.Array(Schema.Struct({ key: Schema.String, label: Schema.String })),
   sessions: Schema.Array(Schema.Struct({ sessionId: Schema.String })),
 });
@@ -355,7 +354,6 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
           // 7. Default workspace has project "Notes" and manual_list does not mention T3 as required
           const listed = yield* call(authedClient, "manual_list", {}, ListResult);
 
-          assert.equal(listed.data.host, "none");
           assert.deepEqual(listed.data.projects, [{ key: "notes", label: "Notes" }]);
 
           const tools = yield* Effect.promise(() => authedClient.listTools());

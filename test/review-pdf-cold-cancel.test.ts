@@ -12,8 +12,6 @@ import { ManualApi } from "../src/api/handler.ts";
 import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
-import { DispatchSettings } from "../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
 import { nodeDatabaseLayer } from "../src/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
@@ -80,11 +78,8 @@ const makeHarness = (delayMs: number, maxConcurrentMeasurements?: number) => {
     database,
     Layer.succeed(ManualConfig, {
       publicBaseUrl: Option.none(),
-      projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+      projects: [{ key: "locus", label: "Locus" }],
     }),
-    Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
     FileLinkRouter.localLayer,
     SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
     WebhookEvents.disabledLayer,
@@ -147,7 +142,7 @@ const publishPlan = (
   title = "Single Flight Plan",
 ) =>
   store.publish({
-    binding: { projectKey: "locus", threadId: null, agentId: "agent" },
+    binding: { projectKey: "locus", agentId: "agent" },
     title,
     sections: Arr.makeBy(sections, (index) => ({
       id: `sec-${index + 1}`,
@@ -545,8 +540,6 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
               host: "127.0.0.1",
               dataDir,
               projects: [{ key: "locus", label: "Locus" }],
-              agentHost: { kind: "none" },
-              dispatch: { intervalMs: 0 },
             }),
           ),
         ),

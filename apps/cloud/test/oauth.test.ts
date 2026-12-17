@@ -8,8 +8,6 @@ import { ServiceLayer } from "manual/src/api/layer.ts";
 import { Blobs } from "manual/src/core/blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { Database, type SqlPort, type SqlRow, type SqlValue } from "manual/src/core/db.ts";
-import { DispatchSettings } from "manual/src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { newId, newToken, sha256 } from "manual/src/core/ids.ts";
 import { jsonText } from "manual/src/core/json.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
@@ -409,11 +407,8 @@ describe("Stateless OAuth client metadata and config validation", () => {
       Database.layer(Effect.sync(() => memorySqlPort(raw))),
       Layer.succeed(ManualConfig, {
         publicBaseUrl: Option.none(),
-        projects: [{ key: "notes", label: "Notes", hostProject: Option.none() }],
+        projects: [{ key: "notes", label: "Notes" }],
       }),
-      Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
-      Layer.succeed(ThreadWaker, NoHost),
-      Layer.succeed(ThreadBinder, NoHost),
       FileLinkRouter.localLayer,
       SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
       WebhookEvents.disabledLayer,

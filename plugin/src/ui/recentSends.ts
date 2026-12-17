@@ -15,10 +15,8 @@ function singleSend(prompt: PromptRecord): RecentSend {
   const section = prompt.sectionId ? ` · ${prompt.sectionId}` : "";
   const version = prompt.revision ? ` v${prompt.revision}` : "";
 
-  const status =
-    prompt.status === "queued" || (prompt.status === "delivering" && !prompt.reason)
-      ? { label: "Sent" }
-      : describePromptStatus(prompt);
+  const described = describePromptStatus(prompt);
+  const status = described.label === "Queued" ? { label: "Sent" } : described;
 
   return { id: prompt.id, title: kind + section + version, ...status };
 }

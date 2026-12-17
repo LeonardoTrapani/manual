@@ -16,8 +16,6 @@ import { call, mcpClient } from "../../../apps/cloud/test/fixtures/clients.ts";
 import { ServiceLayer } from "../../../src/api/layer.ts";
 import { Blobs } from "../../../src/core/blobs.ts";
 import { ManualConfig } from "../../../src/core/config.ts";
-import { DispatchSettings } from "../../../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../../../src/core/host.ts";
 import { Repository } from "../../../src/core/store.ts";
 import { nodeDatabaseLayer } from "../../../src/db.ts";
 import { FileLinkRouter } from "../../../src/files/links.ts";
@@ -333,15 +331,12 @@ const clockedManual = (origin: string) =>
     const config = {
       publicBaseUrl: Option.some(origin),
       pluginUrl: Option.some(PLUGIN_URL),
-      projects: [{ key: "notes", label: "Notes", hostProject: Option.none() }],
+      projects: [{ key: "notes", label: "Notes" }],
     };
 
     const platform = Layer.mergeAll(
       nodeDatabaseLayer(path.join(directory, "data")),
       Layer.succeed(ManualConfig, config),
-      Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
-      Layer.succeed(ThreadWaker, NoHost),
-      Layer.succeed(ThreadBinder, NoHost),
       Blobs.inlineLayer,
       FileLinkRouter.localLayer,
       SetupEnvironment.localLayer(config),

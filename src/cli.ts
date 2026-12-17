@@ -19,8 +19,6 @@ import { containerConfig, requireIsolation, type NetworkView } from "./container
 import { ManualConfig } from "./core/config.ts";
 import { Repository, type Store } from "./core/store.ts";
 import { nodeDatabaseLayer } from "./db.ts";
-import { loginT3 } from "./t3/auth.ts";
-import { agentHostFor, checkT3, recoverSession, type T3CheckReport } from "./t3/host.ts";
 
 const HELP = `manual — Supernote Nomad ⇄ coding agent bridge
 
@@ -34,16 +32,6 @@ Usage: manual <command> [--config <path>]
   agent-token [name]   Create an MCP bearer token for an agent host
   credentials          List device and agent credentials
   revoke <id>          Revoke a credential
-  t3-login [--timeout <seconds>]
-                       Sign Manual in to T3 Code's MCP endpoint (OAuth). Prints the
-                       sign-in URL for you to open; waits on a 127.0.0.1 callback.
-  t3-check             Read-only: check the sign-in, T3's tools and scopes, list
-                       every T3 project id and check the configured ones.
-                       Starts and sends nothing.
-  recover <sessionId> (--thread <threadId> | --relaunch)
-                       Settle a session whose launch is \`delivery_unconfirmed\`:
-                       bind the T3 thread that carries its wake-up marker, or,
-                       after checking T3 (archived threads too), allow a new launch.
   install-skill <dir>  Copy the manual skill to <dir>/manual/SKILL.md (your agent's
                        skills directory). Never overwrites an existing, different skill.
 
@@ -53,9 +41,6 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     config: { type: "string" },
-    timeout: { type: "string" },
-    thread: { type: "string" },
-    relaunch: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
 });
@@ -66,13 +51,6 @@ const configPath = values.config ?? defaultConfigPath();
 
 /** Prints one line of command output. */
 const say = (line: string) => Effect.runSync(Console.log(line));
-
-/** A configured project's T3 id as `manual t3-check` reports it. */
-const projectLine = (hostProject: Option.Option<string>, found: T3CheckReport["projects"]) =>
-  Option.match(hostProject, {
-    onNone: () => "no T3 project (MCP clients poll its notes)",
-    onSome: (id) => `${id} → ${found[id] ?? "NOT FOUND"}`,
-  });
 
 /** The store of the configured data directory, for one command; its database closes after it. */
 const storeLayer = (config: AppConfig) =>
@@ -138,7 +116,7 @@ const main = async () => {
       const config = command === "serve" ? loadConfig(configPath) : isolatedConfig();
       const app = makeApp(config);
       const { url } = await app.listen();
-      console.log(`manual listening on ${url} (host adapter: ${app.host.kind})`);
+      say(`manual listening on ${url}`);
 
       Option.map(config.publicBaseUrl, (url) => say(`public URL: ${url}`));
       const stop = () => void app.close().then(() => process.exit(0));
@@ -193,142 +171,14 @@ const main = async () => {
       return;
     }
 
-    case "t3-login": {
-      const config = loadConfig(configPath);
+    case "t3-login":
 
-      if (config.agentHost.kind !== "t3")
-        throw new Error("agentHost.kind is not t3; nothing to sign in to.");
-      const seconds = values.timeout === undefined ? 300 : Number(values.timeout);
+    case "t3-check":
 
-      if (!Number.isFinite(seconds) || seconds < 10 || seconds > 3600)
-        throw new Error("--timeout must be 10..3600 seconds");
-
-      const r = await loginT3({
-        endpoint: config.agentHost.url,
-        file: config.agentHost.credentialsFile,
-        timeoutMs: seconds * 1000,
-        onAuthorizationUrl: (url, callback) => {
-          console.log(`Open this URL in a browser on this machine and approve Manual in T3 Code`);
-          console.log(
-            `(Supervised or higher: "Read only" cannot wake threads):\n\n  ${url.href}\n`,
-          );
-          console.log(
-            "The access you approve is a ceiling: Manual can only wake threads running at or below it",
-          );
-          console.log(
-            "(approve Full access to also reach threads you switch to Full access in T3).",
-          );
-          console.log(
-            `On a headless machine, forward the callback port first: ssh -L ${new URL(callback).port}:127.0.0.1:${new URL(callback).port} <this host>`,
-          );
-          console.log(`Waiting up to ${seconds} s for the redirect to ${callback} …`);
-        },
-      });
-
-      console.log(
-        `Signed in. Credentials saved to ${config.agentHost.credentialsFile} (mode 0600).`,
+    case "recover":
+      throw new Error(
+        `\`manual ${command}\` was removed with T3 connector support in 0.1.0-alpha.2. Connect T3 Code as a normal MCP client at this server's /mcp URL.`,
       );
-      console.log(
-        `Scopes: ${r.scopes?.join(" ") ?? "(not stated)"}; expires: ${r.expiresAt ? new Date(r.expiresAt).toISOString() : "(not stated)"}`,
-      );
-
-      if (!r.canWrite) {
-        console.error(
-          "Approved read-only: wake-ups stay held. Run `manual t3-login` again and approve Supervised or higher.",
-        );
-        process.exitCode = 1;
-      }
-
-      return;
-    }
-
-    case "t3-check": {
-      const config = loadConfig(configPath);
-
-      if (config.agentHost.kind !== "t3") {
-        console.log("agentHost.kind is not t3; nothing to check.");
-
-        return;
-      }
-
-      const report = await checkT3(
-        config.agentHost,
-        Arr.getSomes(Arr.map(config.projects, (project) => project.hostProject)),
-      );
-
-      console.log(
-        `Signed in (receipt namespace ${report.namespace}); scopes: ${report.scopes?.join(" ") ?? "(not stated)"}`,
-      );
-      const available = Object.entries(report.available);
-      console.log(
-        available.length
-          ? 'T3 projects visible to this sign-in (put an id in a project\'s "t3Project"):'
-          : "T3 lists no projects to this sign-in.",
-      );
-
-      for (const [id, title] of available) {
-        const used = Arr.map(
-          Arr.filter(config.projects, (p) => Option.contains(p.hostProject, id)),
-          (p) => p.key,
-        );
-
-        console.log(`  ${id}  ${title}${used.length ? `  (configured: ${used.join(", ")})` : ""}`);
-      }
-
-      if (config.projects.length) console.log("Configured projects:");
-
-      for (const p of config.projects)
-        say(`  ${p.key}: ${projectLine(p.hostProject, report.projects)}`);
-
-      if (report.problems.length) {
-        console.error(
-          `Problems (wake-ups are held until fixed):\n  ${report.problems.join("\n  ")}`,
-        );
-        process.exitCode = 1;
-      } else
-        console.log(
-          "T3 exposes t3_thread_launch / t3_thread_send (queue, clientRequestId) / t3_thread_read / t3_thread_list.",
-        );
-
-      return;
-    }
-
-    case "recover": {
-      const sessionId = rest[0];
-
-      if (!sessionId || (values.thread === undefined) === (values.relaunch !== true)) {
-        throw new Error("Usage: manual recover <sessionId> (--thread <threadId> | --relaunch)");
-      }
-
-      const config = loadConfig(configPath);
-
-      if (config.agentHost.kind !== "t3")
-        throw new Error("agentHost.kind is not t3; there are no launches to recover.");
-      const host = agentHostFor(config.agentHost);
-
-      const recovered = Effect.gen(function* () {
-        const store = yield* Repository;
-        const threadId = Option.fromUndefinedOr(values.thread);
-
-        return yield* recoverSession(store, host, { sessionId, threadId });
-      });
-
-      const r = await Effect.runPromise(Effect.provide(recovered, storeLayer(config)));
-
-      say(
-        r.status === "bound"
-          ? `Bound session ${sessionId} to thread ${r.threadId}.`
-          : `Session ${sessionId} may launch a new thread.`,
-      );
-
-      say(
-        r.wakeScheduled
-          ? "Its unread notes go out at the next dispatcher pass of the running server."
-          : "No unread notes.",
-      );
-
-      return;
-    }
 
     case "install-skill": {
       const target = rest[0];

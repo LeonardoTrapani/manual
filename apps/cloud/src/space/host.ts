@@ -34,9 +34,7 @@ import {
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { Database, type Db } from "manual/src/core/db.ts";
-import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { makeRestoreLease, RestoreLease, type RestoreLeaseState } from "manual/src/files/backup.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
@@ -113,9 +111,6 @@ export interface SpacePorts {
   readonly waitUntil?: (promise: Promise<unknown>) => void;
 }
 
-/** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
-const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
-
 /**
  * Routes that hold an image, or several, in memory. One runs at a time: each may take tens of
  * megabytes of the isolate's 128. Everything else answers alongside. File links (`/v1/files/`) stay
@@ -154,10 +149,7 @@ const serviceLayer = (
   const config = {
     // No browser calls a space directly, so no page's origin is allowed.
     publicBaseUrl: Option.none(),
-    projects: Arr.map(settings.projects, (project) => ({
-      ...project,
-      hostProject: Option.none(),
-    })),
+    projects: settings.projects,
   };
 
   const events = WebhookEvents.layer({
@@ -173,9 +165,6 @@ const serviceLayer = (
 
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
-    Layer.succeed(DispatchSettings, PULL_ONLY),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
     Layer.succeed(RestoreLease, shared.restoreLease),
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
     SetupEnvironment.layer({
