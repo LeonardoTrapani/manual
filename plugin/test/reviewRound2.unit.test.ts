@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
 import type { PersistedState, Review } from "../src/core/types";
-import { makeNodeMultipartBuilder } from "./nodeAdapters.ts";
+import { makeNodeMultipartBuilder, makeSdkAccessor } from "./nodeAdapters.ts";
 import {
   makeErasedPageElements,
   makeFakePdfBytes,
@@ -981,6 +981,82 @@ describe("review round 2: P8 review notices carry title, revision, all refused, 
 
       plan.controller.clearReviewRefusals();
       assert.deepEqual(plan.controller.getSnapshot().reviewRefusals, []);
+    });
+  });
+});
+
+describe("review round 2: P9 ambiguous eraser trail references fail closed", () => {
+  it("R2-13: marks a page unreadable when an eraser trail number matches more than one stroke (Send review and Send page)", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(0, 200);
+
+      // Page 1 has two non-eraser strokes sharing numInPage: 1 plus an eraser referencing [1].
+      plan.host.docElementsByPage[1] = [
+        {
+          uuid: "stroke-dup-1a",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 100, y: 100 },
+              { x: 200, y: 200 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+        {
+          uuid: "stroke-dup-1b",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 300, y: 300 },
+              { x: 400, y: 400 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+        {
+          uuid: "eraser-dup-1",
+          type: 0,
+          numInPage: 2,
+          thickness: 10,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([]),
+            flagDraw: makeSdkAccessor([]),
+            eraseLineTrailNums: makeSdkAccessor([1]),
+          },
+        },
+      ];
+
+      // Send review must mark page 1 unreadable and ask the user (nothing sent automatically).
+      const reviewRes = await plan.controller.sendReview();
+      assert.equal(reviewRes.outcome, "needs_confirmation");
+      assert.deepEqual(reviewRes.prompt?.readyPages, [0]);
+      assert.deepEqual(
+        reviewRes.prompt?.unreadablePages.map((u) => u.page),
+        [1],
+      );
+      assert.equal(plan.server.submittedReviews.length, 0);
+
+      await plan.controller.cancelReview();
+
+      // Send page on page 1 must also block instead of silently erasing both strokes.
+      plan.host.currentPage = 1;
+      const pageRes = await plan.controller.sendGesture("page");
+      assert.equal(pageRes.outcome, "blocked_doc_ink");
+      assert.equal(pageRes.blockedDoc?.reason, "incomplete_erase_trails");
+      assert.equal(plan.server.recordedPrompts.length, 0);
     });
   });
 });

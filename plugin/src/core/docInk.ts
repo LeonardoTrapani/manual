@@ -258,7 +258,7 @@ async function collectReviewErasedTrails(
 > {
   const erasedTrailNums = new Set<number>();
   const eraserElementUuids = new Set<string>();
-  const nonEraserTrailNums = new Set<number>();
+  const nonEraserTrailCounts = new Map<number, number>();
   let hasInvalidNonEraserTrailNum = false;
 
   for (const el of elements) {
@@ -300,7 +300,7 @@ async function collectReviewErasedTrails(
         erasedTrailNums.add(num);
       }
     } else if (isValidTrailNum(el.numInPage)) {
-      nonEraserTrailNums.add(el.numInPage);
+      nonEraserTrailCounts.set(el.numInPage, (nonEraserTrailCounts.get(el.numInPage) ?? 0) + 1);
     } else {
       hasInvalidNonEraserTrailNum = true;
     }
@@ -316,7 +316,7 @@ async function collectReviewErasedTrails(
     }
 
     for (const num of erasedTrailNums) {
-      if (!nonEraserTrailNums.has(num)) {
+      if (nonEraserTrailCounts.get(num) !== 1) {
         return {
           ok: false,
           reason: "incomplete_erase_trails",
@@ -685,7 +685,7 @@ export async function extractDocPageInk(
     // Pass 1: collect erased trail numbers from eraser trails.
     const erasedTrailNums = new Set<number>();
     const eraserElementUuids = new Set<string>();
-    const nonEraserTrailNums = new Set<number>();
+    const nonEraserTrailCounts = new Map<number, number>();
     let hasInvalidNonEraserTrailNum = false;
 
     for (const el of elements) {
@@ -731,7 +731,7 @@ export async function extractDocPageInk(
           erasedTrailNums.add(num);
         }
       } else if (isValidTrailNum(el.numInPage)) {
-        nonEraserTrailNums.add(el.numInPage);
+        nonEraserTrailCounts.set(el.numInPage, (nonEraserTrailCounts.get(el.numInPage) ?? 0) + 1);
       } else {
         hasInvalidNonEraserTrailNum = true;
       }
@@ -740,7 +740,7 @@ export async function extractDocPageInk(
     if (
       erasedTrailNums.size > 0 &&
       (hasInvalidNonEraserTrailNum ||
-        Array.from(erasedTrailNums).some((num) => !nonEraserTrailNums.has(num)))
+        Array.from(erasedTrailNums).some((num) => nonEraserTrailCounts.get(num) !== 1))
     ) {
       return {
         ok: false,
