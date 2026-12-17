@@ -271,7 +271,7 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.tap("Dismiss");
         yield* device.tap("Settings");
         yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
-        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.ciao-d0a.workers.dev");
+        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
         yield* device.type("https://manual.example.com", "https://manual.sim.local");
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
 

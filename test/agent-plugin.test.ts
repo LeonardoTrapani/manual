@@ -98,7 +98,7 @@ describe("The Supernote plugin's version", () => {
           { concurrency: 2 },
         );
 
-        assert.equal(config["versionName"], "0.1.0-alpha.1");
+        assert.equal(config["versionName"], "0.1.0-alpha.2");
         Arr.forEach(others, (other) => {
           assert.equal(other["version"], config["versionName"]);
         });
