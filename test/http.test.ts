@@ -8,7 +8,7 @@ import * as Arr from "effect/Array";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Str from "effect/String";
 import { ManualApi } from "../src/api/handler.ts";
-import { NodeRequests, nodeServer } from "../src/http.ts";
+import { NodeRequests, nodeServer } from "./fixtures/node/http.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { startHarness } from "./helpers.ts";
 
@@ -25,7 +25,7 @@ const Failure = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) })
 const oneConnection = NodeHttpClient.layerNodeHttpOptions({ keepAlive: true, maxSockets: 1 });
 
 const harness = Effect.acquireRelease(
-  Effect.promise(() => startHarness({ host: "none" })),
+  Effect.promise(() => startHarness()),
   (h) => Effect.promise(() => h.close()),
 );
 
@@ -248,4 +248,56 @@ describe("backpressure", () => {
         assert.equal(size, `${total}`, "a late reader still gets every byte");
       }).pipe(Effect.scoped);
     }).pipe(Effect.provide(NodeHttpClient.layerNodeHttp), Effect.runPromise));
+
+  it("interrupts an in-flight handler when the client disconnects before headers are sent", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+
+      const api = Layer.succeed(ManualApi, {
+        handle: (request) => {
+          const { pathname } = new URL(request.url);
+
+          if (pathname === "/fast") return Effect.succeed(new Response("ok"));
+
+          return Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+          );
+        },
+      });
+
+      const server = yield* serving(api);
+
+      // SAFETY: a server listening on a host and port reports an AddressInfo.
+      const { port } = server.address() as AddressInfo;
+
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(() => connect(port, "127.0.0.1")),
+        (open) => Effect.sync(() => open.destroy()),
+      );
+
+      socket.write("GET /slow HTTP/1.1\r\nHost: manual\r\n\r\n");
+
+      yield* Deferred.await(entered);
+      socket.destroy();
+
+      const caught = yield* Deferred.await(interrupted).pipe(
+        Effect.as(true),
+        Effect.timeoutOption("2 seconds"),
+      );
+
+      assert.equal(
+        Option.isSome(caught),
+        true,
+        "expected client disconnect before response headers to interrupt api.handle",
+      );
+
+      const fast = yield* Effect.flatMap(
+        HttpClient.get(`http://127.0.0.1:${port}/fast`),
+        (response) => response.text,
+      );
+
+      assert.equal(fast, "ok");
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpClient.layerNodeHttp), Effect.runPromise));
 });

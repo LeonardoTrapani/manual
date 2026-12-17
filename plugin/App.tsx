@@ -1,8 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
-import { ManualController, type ControllerSnapshot } from "./src/core/controller";
+import {
+  ManualController,
+  PREPARING_PLAN_PDF_MESSAGE,
+  type ControllerSnapshot,
+} from "./src/core/controller";
+import type { OpenPlanForReviewParams } from "./src/core/types";
+import { getErrorMessage } from "./src/core/errors";
 import { formatOriginHost } from "./src/core/origin";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
@@ -12,7 +18,8 @@ import {
   createSupernoteHostBridge,
 } from "./src/runtime/supernoteBridge";
 import { OutboxView } from "./src/ui/OutboxView";
-import { PlansView } from "./src/ui/PlansView";
+import { availablePlans, PlansView } from "./src/ui/PlansView";
+import { ReviewRefusals } from "./src/ui/ReviewView";
 import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
@@ -37,6 +44,7 @@ function App(): React.JSX.Element {
 
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
   const [tab, setTab] = useState<MainTab>("sheet");
+  const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
@@ -76,6 +84,13 @@ function App(): React.JSX.Element {
         return;
       }
 
+      if (action.type === "send_review") {
+        setTab("sheet");
+        await controller.sendReview();
+
+        return;
+      }
+
       if (action.type === "send_page") {
         setTab("sheet");
         const res = await controller.sendGesture("page");
@@ -102,16 +117,24 @@ function App(): React.JSX.Element {
     };
 
     const detachQueue = hostActionQueue.attach((action) => {
-      handleAction(action).catch((err) => reportError(err, "Errore durante l’azione richiesta."));
+      handleAction(action).catch((err) => reportError(err, "Action failed."));
     });
 
     (async () => {
-      await controller.init();
+      try {
+        await controller.init();
+      } catch {
+        // The controller already reported the load error. Permissions are still available.
+        setPermissions(await controller.checkPermissions());
+
+        return;
+      }
+
       setPermissions(await controller.checkPermissions());
       await controller.refreshActivePage();
       await controller.pollOnce({ permissionPrompt: "once_per_session" });
       setPermissions(await controller.checkPermissions());
-    })().catch((err) => reportError(err, "Impossibile inizializzare il plugin Manual."));
+    })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
     return () => {
       detachQueue();
@@ -119,6 +142,7 @@ function App(): React.JSX.Element {
     };
   }, [controller]);
 
+  const pending = snap.outbox.length + snap.reviewOutbox.length;
   const authToken = snap.auth?.token ?? null;
   const authRevoked = Boolean(snap.auth?.revoked);
 
@@ -131,19 +155,101 @@ function App(): React.JSX.Element {
 
     const timer = setInterval(() => {
       controller.pollOnce().catch((err) => {
-        controller.setErrorBanner(
-          err instanceof Error && err.message ? err.message : "Errore durante la sincronizzazione.",
-        );
+        controller.setErrorBanner(getErrorMessage(err, "Sync failed."));
       });
     }, FOREGROUND_POLL_MS);
 
     return () => clearInterval(timer);
   }, [controller, isForeground, authToken, authRevoked]);
 
+  // clearReviewNotice also clears refusals for standalone errors. Closing the
+  // result card must leave those refusals available on every tab.
+  const [closedError, setClosedError] = useState<string | null>(null);
+
+  const error =
+    snap.reviewNotice?.outcome === "error" && snap.reviewRefusals.length
+      ? snap.reviewNotice.message
+      : null;
+
+  const hideError = error !== null && closedError === error;
+  const bannerText = snap.banner?.text;
+
+  const summaryPrefix = `${snap.reviewRefusals.length} reviews rejected:`;
+
+  const refusalSummary =
+    snap.reviewRefusals.length > 0 &&
+    (snap.reviewRefusals.some(
+      (item) => bannerText === `${item.title} v${item.revision}: ${item.message}`,
+    ) ||
+      bannerText?.startsWith(summaryPrefix));
+
+  useLayoutEffect(() => {
+    if (closedError !== error) setClosedError(null);
+
+    const showingResult =
+      tab === "sheet" && !snap.reviewPrompt && !snap.reviewProgress && !hideError;
+
+    if (
+      refusalSummary ||
+      (showingResult &&
+        bannerText &&
+        bannerText === snap.reviewNotice?.message &&
+        (snap.banner?.kind !== "error" || snap.reviewNotice.outcome === "error"))
+    ) {
+      controller.clearBanner();
+    }
+  }, [
+    controller,
+    tab,
+    bannerText,
+    snap.reviewNotice?.message,
+    snap.reviewNotice?.outcome,
+    snap.reviewPrompt,
+    snap.reviewProgress,
+    snap.banner?.kind,
+    refusalSummary,
+    closedError,
+    error,
+    hideError,
+  ]);
+
+  const dismissRefusals = () => {
+    controller.clearReviewRefusals();
+
+    if (
+      hideError ||
+      (error &&
+        (snap.reviewRefusals.some((item) => item.message === error) ||
+          error.startsWith(summaryPrefix)))
+    ) {
+      controller.clearReviewNotice();
+    }
+  };
+
+  const dismissReview = () => {
+    if (snap.reviewPrompt) controller.cancelReview();
+
+    if (error) setClosedError(error);
+    else if (snap.reviewNotice) controller.clearReviewNotice();
+  };
+
   const handleClose = () => {
+    dismissReview();
     setIsForeground(false);
     controller.onForegroundSessionEnd();
     PluginManager.closePluginView().catch(() => {});
+  };
+
+  const handleOpenPlan = (params: OpenPlanForReviewParams) => {
+    if (openingPlan) return;
+
+    setOpeningPlan(true);
+    controller
+      .openPlanForReview(params)
+      .catch((err) => {
+        controller.setErrorBanner(getErrorMessage(err, "Could not open the plan PDF."));
+      })
+      .finally(() => setOpeningPlan(false));
   };
 
   const handleManualRefresh = async () => {
@@ -152,9 +258,7 @@ function App(): React.JSX.Element {
       await controller.pollOnce({ permissionPrompt: "always" });
       setPermissions(await controller.checkPermissions());
     } catch (err) {
-      controller.setErrorBanner(
-        err instanceof Error && err.message ? err.message : "Impossibile aggiornare lo stato.",
-      );
+      controller.setErrorBanner(getErrorMessage(err, "Could not refresh status."));
     }
   };
 
@@ -168,14 +272,14 @@ function App(): React.JSX.Element {
           <Text style={styles.hostLabel} numberOfLines={1}>
             {snap.auth
               ? snap.auth.revoked
-                ? "Token revocato"
+                ? "Token revoked"
                 : formatOriginHost(snap.auth.origin)
-              : "Non associato"}
+              : "Not paired"}
           </Text>
         </View>
         <View style={sharedStyles.row}>
           <Pressable style={styles.headerBtn} onPress={handleManualRefresh}>
-            <Text style={styles.headerBtnText}>Aggiorna</Text>
+            <Text style={styles.headerBtnText}>Refresh</Text>
           </Pressable>
           <Pressable style={styles.closeBtn} onPress={handleClose}>
             <Text style={styles.closeBtnText}>✕</Text>
@@ -186,51 +290,82 @@ function App(): React.JSX.Element {
       <View style={styles.navBar}>
         {(
           [
-            ["sheet", "Foglio"],
-            ["plans", `Piani (${snap.documents.length})`],
-            ["outbox", snap.outbox.length > 0 ? `Coda (${snap.outbox.length})` : "Coda"],
-            ["settings", "Impostazioni"],
+            ["sheet", "Sheet"],
+            ["plans", `Plans (${availablePlans(snap).length})`],
+            ["outbox", pending > 0 ? `Outbox (${pending})` : "Outbox"],
+            ["settings", "Settings"],
           ] as Array<[MainTab, string]>
         ).map(([key, label]) => (
           <Pressable
             key={key}
             style={[styles.navTab, tab === key && styles.navTabActive]}
-            onPress={() => setTab(key)}
+            onPress={() => {
+              if (tab === "sheet" && key !== tab) dismissReview();
+
+              setTab(key);
+            }}
           >
             <Text style={[styles.navTabText, tab === key && styles.navTabTextActive]}>{label}</Text>
           </Pressable>
         ))}
       </View>
 
-      {snap.banner ? (
+      {openingPlan ? (
         <View style={styles.banner}>
-          <Text style={styles.bannerText}>{snap.banner.text}</Text>
-          <Pressable onPress={() => controller.clearBanner()}>
-            <Text style={styles.bannerDismiss}>Chiudi</Text>
+          <Text style={styles.bannerText} accessibilityLiveRegion="polite">
+            {PREPARING_PLAN_PDF_MESSAGE}
+          </Text>
+        </View>
+      ) : snap.banner ? (
+        <View style={styles.banner}>
+          <Text style={styles.bannerText}>
+            {snap.reviewNotice?.title &&
+            bannerText === snap.reviewNotice.message &&
+            snap.banner.kind !== "error"
+              ? `${snap.reviewNotice.title} · ${snap.banner.text}`
+              : snap.banner.text}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.dismissBtn}
+            onPress={() => controller.clearBanner()}
+          >
+            <Text style={sharedStyles.secondaryBtnText}>Dismiss</Text>
           </Pressable>
         </View>
       ) : null}
 
+      <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
         {tab === "sheet" ? (
           <SheetView
-            snap={snap}
+            snap={hideError ? { ...snap, reviewNotice: null } : snap}
+            onOpenPlan={handleOpenPlan}
+            onConfirmReview={() => {
+              controller
+                .confirmReview()
+                .catch(() => controller.setErrorBanner("Could not send the review."));
+            }}
+            onCancelReview={dismissReview}
+            onFinishReview={(destination) => {
+              dismissReview();
+              setTab(destination);
+            }}
+            onSendReview={() => {
+              controller
+                .sendReview()
+                .catch(() => controller.setErrorBanner("Could not send the review."));
+            }}
             onSendPage={() => {
               controller.sendGesture("page").catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message ? err.message : "Invio pagina non riuscito.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not send page."));
               });
             }}
             onSelectProject={(projectKey) => {
               const kind = snap.pendingProjectPick?.kind ?? "page";
               const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
               controller.sendGesture(kind, { projectKey, expectedSlotKey }).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Invio con progetto non riuscito.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not send to project."));
               });
             }}
             onContinueBinding={() => {
@@ -241,9 +376,7 @@ function App(): React.JSX.Element {
                 .sendGesture(kind, { continueBinding: true, expectedSlotKey, expectedPageKey })
                 .catch((err) => {
                   controller.setErrorBanner(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : "Invio sul thread esistente non riuscito.",
+                    getErrorMessage(err, "Could not send to existing session."),
                   );
                 });
             }}
@@ -252,15 +385,13 @@ function App(): React.JSX.Element {
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
+                  getErrorMessage(err, "Could not open section for annotation."),
                 );
               });
             }}
             onOpenRecentNote={(notePath) => {
               controller.openRecentNote(notePath).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la nota selezionata.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not open selected note."));
               });
             }}
             onGoToSettings={() => setTab("settings")}
@@ -272,32 +403,17 @@ function App(): React.JSX.Element {
             snap={snap}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Impossibile caricare il piano.",
-                );
+                controller.setErrorBanner(getErrorMessage(err, "Could not load plan."));
               });
             }}
             onOpenSectionNote={(params) => {
               controller.openSectionForAnnotation(params).catch((err) => {
                 controller.setErrorBanner(
-                  err instanceof Error ? err.message : "Impossibile aprire la sezione annotabile.",
+                  getErrorMessage(err, "Could not open section for annotation."),
                 );
               });
             }}
-            onRefresh={() => {
-              controller
-                .pollOnce({ permissionPrompt: "always" })
-                .then(async () => setPermissions(await controller.checkPermissions()))
-                .catch((err) => {
-                  controller.setErrorBanner(
-                    err instanceof Error && err.message
-                      ? err.message
-                      : "Aggiornamento piani non riuscito.",
-                  );
-                });
-            }}
+            onOpenPlan={handleOpenPlan}
           />
         ) : null}
 
@@ -305,12 +421,20 @@ function App(): React.JSX.Element {
           <OutboxView
             snap={snap}
             onRetryAll={() => {
-              controller.flushOutbox(true).catch((err) => {
-                controller.setErrorBanner(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "Impossibile ritentare la coda.",
-                );
+              controller
+                .flushOutbox(true)
+                .then(() => {
+                  if (controller.getSnapshot().reviewPrompt) {
+                    setTab("sheet");
+                  }
+                })
+                .catch((err) => {
+                  controller.setErrorBanner(getErrorMessage(err, "Could not retry outbox."));
+                });
+            }}
+            onRemoveReview={(clientId) => {
+              controller.dismissReviewOutboxItem(clientId).catch(() => {
+                controller.setErrorBanner("Could not remove the review from Outbox.");
               });
             }}
             onDismissOutboxItem={(id) => {
@@ -318,7 +442,7 @@ function App(): React.JSX.Element {
                 controller.setErrorBanner(
                   err instanceof Error && err.message
                     ? err.message
-                    : "Impossibile rimuovere dalla coda.",
+                    : "Could not remove item from outbox.",
                 );
               });
             }}
@@ -434,6 +558,12 @@ const styles = StyleSheet.create({
   navTabTextActive: {
     color: EINK.inverseFg,
   },
+  dismissBtn: {
+    ...sharedStyles.secondaryBtn,
+    minHeight: sharedStyles.primaryBtn.minHeight,
+    paddingHorizontal: sharedStyles.primaryBtn.paddingHorizontal,
+    paddingVertical: sharedStyles.primaryBtn.paddingVertical,
+  },
   banner: {
     flexDirection: "row",
     alignItems: "center",
@@ -450,12 +580,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
     color: EINK.fg,
-  },
-  bannerDismiss: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: EINK.fg,
-    textDecorationLine: "underline",
   },
   content: {
     flex: 1,

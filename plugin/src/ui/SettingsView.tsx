@@ -1,11 +1,13 @@
 import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
+  isManualCloudOrigin,
   PERM_FILE_READ,
   PERM_FILE_WRITE,
   PERM_INTERNET,
   type ControllerSnapshot,
 } from "../core/controller";
+import { getErrorMessage, isErrorValue } from "../core/errors";
 import { formatOriginHost } from "../core/origin";
 import { EINK, sharedStyles } from "./theme";
 
@@ -19,11 +21,27 @@ interface SettingsViewProps {
 }
 
 function permLabel(status: number): string {
-  if (status === 2) return "Sempre consentito";
+  if (status === 2) return "Always allowed";
 
-  if (status === 1) return "Consentito questa volta";
+  if (status === 1) return "Allowed this time";
 
-  return "Non concesso";
+  return "Not granted";
+}
+
+function pairingError(cause: unknown): string {
+  if (isErrorValue(cause)) {
+    if ("status" in cause && cause.status === 429)
+      return "Too many attempts. Wait before trying again with a fresh code.";
+
+    if ("code" in cause && cause.code === "invalid_pairing_code") {
+      return "Pairing code is invalid, used or expired. Ask your agent for a new code.";
+    }
+
+    if ("isNetworkError" in cause && cause.isNetworkError === true)
+      return "Could not reach Manual. Check Wi-Fi and the server URL, then try again.";
+  }
+
+  return getErrorMessage(cause, "Pairing failed");
 }
 
 export function SettingsView({
@@ -34,40 +52,48 @@ export function SettingsView({
   onUnpair,
   onRequestPermission,
 }: SettingsViewProps): React.JSX.Element {
-  const [origin, setOrigin] = useState(snap.auth?.origin ?? "https://machine.example.ts.net:8443");
+  const [customOrigin, setOrigin] = useState<string>();
+  const origin = customOrigin ?? snap.pairingOrigin;
+  const hosted = isManualCloudOrigin(origin);
+  const [pairing, setPairing] = useState(false);
   const [code, setCode] = useState("");
-  const [deviceName, setDeviceName] = useState(snap.auth?.deviceName ?? "Nomad");
+  const [customName, setDeviceName] = useState<string>();
+  const deviceName = customName ?? snap.auth?.deviceName ?? "Nomad";
   const [localError, setLocalError] = useState<string | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
 
+  if (!snap.initialized && !snap.stateLoadFailed) {
+    return <Text style={sharedStyles.bodyText}>Loading saved settings…</Text>;
+  }
+
+  const busy = pairing || snap.busy || healthStatus === "Checking…";
+  const canPair = !busy && code.trim() !== "" && origin.trim() !== "";
+
   const handleHealth = async () => {
     setLocalError(null);
-    setHealthStatus("Verifica in corso…");
+    setHealthStatus("Checking…");
 
     try {
       await onCheckHealth(origin);
-      setHealthStatus("Server Manual raggiungibile via HTTPS.");
+      setHealthStatus("Manual server reachable over HTTPS.");
     } catch (err) {
       setHealthStatus(null);
-      setLocalError(err instanceof Error ? err.message : "Server non raggiungibile");
+      setLocalError(getErrorMessage(err, "Server unreachable"));
     }
   };
 
   const handlePair = async () => {
     setLocalError(null);
-
-    if (!code.trim()) {
-      setLocalError("Inserisci il codice dispositivo generato da `manual pair`.");
-
-      return;
-    }
+    setHealthStatus(null);
+    setPairing(true);
 
     try {
       await onPair(origin, code, deviceName);
       setCode("");
-      setHealthStatus(null);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Associazione non riuscita");
+      setLocalError(pairingError(err));
+    } finally {
+      setPairing(false);
     }
   };
 
@@ -77,7 +103,7 @@ export function SettingsView({
     try {
       await onUnpair();
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Dissociazione non riuscita");
+      setLocalError(getErrorMessage(err, "Unpairing failed"));
     }
   };
 
@@ -87,63 +113,81 @@ export function SettingsView({
     try {
       await onRequestPermission(perm, rationale);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Richiesta permesso non riuscita");
+      setLocalError(getErrorMessage(err, "Permission request failed"));
     }
   };
 
   return (
-    <ScrollView contentContainerStyle={styles.scroll}>
+    <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
       {snap.auth ? (
         <View style={sharedStyles.card}>
-          <Text style={sharedStyles.eyebrow}>DISPOSITIVO ASSOCIATO</Text>
+          <Text style={sharedStyles.eyebrow}>PAIRED DEVICE</Text>
           <Text style={sharedStyles.sectionTitle}>{formatOriginHost(snap.auth.origin)}</Text>
-          <Text style={sharedStyles.mutedText}>Origine vincolata: {snap.auth.origin}</Text>
+          <Text style={sharedStyles.mutedText}>Pinned origin: {snap.auth.origin}</Text>
           <Text style={sharedStyles.mutedText}>
-            ID dispositivo: {snap.auth.deviceId} · Stato:{" "}
-            {snap.auth.revoked ? "Revocato (riassocia)" : "Attivo"}
+            Device ID: {snap.auth.deviceId} · Status:{" "}
+            {snap.auth.revoked ? "Revoked (pair again)" : "Active"}
           </Text>
           <View style={styles.spacer} />
-          <Pressable style={sharedStyles.secondaryBtn} onPress={handleUnpair}>
-            <Text style={sharedStyles.secondaryBtnText}>Dissocia dispositivo</Text>
+          <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleUnpair}>
+            <Text style={sharedStyles.secondaryBtnText}>Unpair device</Text>
           </Pressable>
         </View>
       ) : null}
 
       <View style={sharedStyles.card}>
-        <Text style={sharedStyles.eyebrow}>ASSOCIAZIONE HTTPS</Text>
+        <Text style={sharedStyles.eyebrow}>
+          {hosted ? "Manual Cloud · private alpha" : "Custom server"}
+        </Text>
         <Text style={sharedStyles.sectionTitle}>
-          {snap.auth ? "Riassocia o cambia server" : "Collega server Manual"}
+          {snap.auth ? "Re-pair or switch server" : "Connect Manual server"}
         </Text>
         <Text style={sharedStyles.mutedText}>
-          Esegui `manual pair` sul computer per ottenere un codice monouso valido 10 minuti.
+          Enter the one-time code from your agent. It expires in 10 minutes.
         </Text>
 
-        <Text style={styles.label}>Indirizzo HTTPS del server</Text>
+        {snap.stateLoadFailed ? (
+          <Text style={styles.errorText}>
+            Couldn’t load saved settings. Tap Refresh to try again.
+          </Text>
+        ) : null}
+
+        <Text style={styles.label}>Server HTTPS URL · edit to use your own server</Text>
         <TextInput
           style={styles.input}
           value={origin}
-          onChangeText={setOrigin}
-          placeholder="https://machine.example.ts.net:8443"
+          editable={!busy}
+          onChangeText={(value) => {
+            setOrigin(value);
+            setLocalError(null);
+            setHealthStatus(null);
+          }}
+          placeholder="https://manual.example.com"
           placeholderTextColor={EINK.muted}
           autoCapitalize="none"
           autoCorrect={false}
         />
 
-        <Text style={styles.label}>Codice dispositivo</Text>
+        <Text style={styles.label}>Device code</Text>
         <TextInput
           style={styles.input}
           value={code}
-          onChangeText={setCode}
-          placeholder="HA6S-JSAY"
+          editable={!busy}
+          onChangeText={(value) => {
+            setCode(value);
+            setLocalError(null);
+          }}
+          placeholder={hosted ? "7K2M9Q-ABCD-EFGH" : "HA6S-JSAY"}
           placeholderTextColor={EINK.muted}
           autoCapitalize="characters"
           autoCorrect={false}
         />
 
-        <Text style={styles.label}>Nome dispositivo</Text>
+        <Text style={styles.label}>Device name</Text>
         <TextInput
           style={styles.input}
           value={deviceName}
+          editable={!busy}
           onChangeText={setDeviceName}
           placeholder="Nomad"
           placeholderTextColor={EINK.muted}
@@ -154,45 +198,47 @@ export function SettingsView({
 
         <View style={[sharedStyles.row, styles.spacer]}>
           <Pressable
-            style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
-            disabled={snap.busy}
+            style={[
+              sharedStyles.primaryBtn,
+              styles.pair,
+              !canPair && !pairing && sharedStyles.disabledBtn,
+            ]}
+            disabled={!canPair}
             onPress={handlePair}
           >
-            <Text style={sharedStyles.primaryBtnText}>
-              {snap.busy ? "Associazione…" : "Associa"}
-            </Text>
+            <Text style={sharedStyles.primaryBtnText}>{pairing ? "Pairing…" : "Pair"}</Text>
           </Pressable>
-          <Pressable style={sharedStyles.secondaryBtn} onPress={handleHealth}>
-            <Text style={sharedStyles.secondaryBtnText}>Verifica HTTPS</Text>
+          <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleHealth}>
+            <Text style={sharedStyles.secondaryBtnText}>Check HTTPS</Text>
           </Pressable>
         </View>
       </View>
 
       <View style={sharedStyles.card}>
-        <Text style={sharedStyles.eyebrow}>PERMESSI SUPERNOTE</Text>
+        <Text style={sharedStyles.eyebrow}>SUPERNOTE PERMISSIONS</Text>
         <Text style={sharedStyles.mutedText}>
-          Manual dichiara i permessi nel manifest e li richiede solo quando servono.
+          Manual declares permissions in its manifest and requests them only when needed.
         </Text>
 
         {[
           {
             key: PERM_INTERNET,
-            title: "Rete HTTPS (INTERNET)",
+            title: "HTTPS network (INTERNET)",
             status: permissions.internet,
-            rationale: "Serve per associare il Nomad e comunicare con il server Manual via HTTPS.",
+            rationale: "Needed to pair Nomad and communicate with the Manual server over HTTPS.",
           },
           {
             key: PERM_FILE_READ,
-            title: "Lettura file (FILE:READ)",
+            title: "Read files (FILE:READ)",
             status: permissions.fileRead,
-            rationale: "Serve per acquisire la pagina corrente o i tratti DOC quando premi Invia.",
+            rationale: "Needed to capture the page or handwriting you choose to send.",
           },
           {
             key: PERM_FILE_WRITE,
-            title: "Scrittura note dedicate (FILE:WRITE)",
+            title: "Save plan PDFs and notes (FILE:WRITE)",
             status: permissions.fileWrite,
             rationale:
-              "Serve per creare nuovi fogli annotabili in Note/Manual senza toccare i tuoi originali.",
+              "Needed to save plan PDFs and create notes you can write on without changing your originals.",
           },
         ].map((item) => (
           <View key={item.key} style={styles.permRow}>
@@ -200,12 +246,14 @@ export function SettingsView({
               <Text style={sharedStyles.bodyText}>{item.title}</Text>
               <Text style={sharedStyles.mutedText}>{permLabel(item.status)}</Text>
             </View>
-            <Pressable
-              style={sharedStyles.secondaryBtn}
-              onPress={() => handleRequestPermission(item.key, item.rationale)}
-            >
-              <Text style={sharedStyles.secondaryBtnText}>Richiedi</Text>
-            </Pressable>
+            {item.status === 0 ? (
+              <Pressable
+                style={sharedStyles.secondaryBtn}
+                onPress={() => handleRequestPermission(item.key, item.rationale)}
+              >
+                <Text style={sharedStyles.secondaryBtnText}>Request</Text>
+              </Pressable>
+            ) : null}
           </View>
         ))}
       </View>
@@ -225,19 +273,21 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   label: {
-    fontSize: 13,
+    fontSize: 15,
     fontWeight: "700",
     color: EINK.fg,
     marginTop: 12,
     marginBottom: 4,
   },
+  pair: { minWidth: 150, minHeight: 52 },
   input: {
+    minHeight: 50,
     borderWidth: 1.5,
     borderColor: EINK.border,
     borderRadius: 6,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 15,
+    fontSize: 17,
     color: EINK.fg,
     backgroundColor: EINK.bg,
   },

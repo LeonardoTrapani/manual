@@ -1,0 +1,2973 @@
+{
+  "rich": {
+    "width": 1404,
+    "height": 1482,
+    "truncated": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1404\" height=\"1482\" viewBox=\"0 0 1404 1482\" font-family=\"DejaVu Sans Mono\"><rect width=\"1404\" height=\"1482\" fill=\"#fff\"/><g fill=\"#000\"><clipPath id=\"fig\"><rect width=\"900\" height=\"220\"/></clipPath><g transform=\"translate(72 222)\" clip-path=\"url(#fig)\"><rect x=\"0\" y=\"0\" width=\"900\" height=\"220\" fill=\"#fff\" stroke=\"none\" stroke-width=\"3\"/><rect x=\"20\" y=\"40\" width=\"220\" height=\"100\" rx=\"8\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/><ellipse cx=\"450\" cy=\"90\" rx=\"40\" ry=\"25\" fill=\"#888\" stroke=\"#000\" stroke-width=\"3\"/><line x1=\"240\" y1=\"90\" x2=\"400\" y2=\"90\" stroke=\"#000\" stroke-width=\"3\" stroke-linecap=\"round\"/><polygon points=\"400,90 386.5,83.5 386.5,96.5\" fill=\"#000\"/><text x=\"40\" y=\"100\" font-size=\"28\" font-weight=\"normal\" text-anchor=\"start\" fill=\"#000\" xml:space=\"preserve\">Tablet</text><text x=\"450\" y=\"98\" font-size=\"28\" font-weight=\"bold\" text-anchor=\"middle\" fill=\"#000\" xml:space=\"preserve\">API</text><text x=\"860\" y=\"100\" font-size=\"24\" font-weight=\"normal\" text-anchor=\"end\" fill=\"#000\" xml:space=\"preserve\">Storage</text></g><text x=\"72\" y=\"105.6\" font-size=\"24\" font-weight=\"normal\" xml:space=\"preserve\">Design review · 26 March 2026</text><text x=\"72\" y=\"170.0\" font-size=\"46\" font-weight=\"bold\" xml:space=\"preserve\">Architecture overview &amp; notes</text><line x1=\"72\" x2=\"1332\" y1=\"186\" y2=\"186\" stroke=\"#000\" stroke-width=\"3\"/><text x=\"72\" y=\"475.6\" font-size=\"24\" font-weight=\"normal\" xml:space=\"preserve\">Figure 1: request flow between tablet and server.</text><text x=\"72\" y=\"552.4\" font-size=\"42\" font-weight=\"bold\" xml:space=\"preserve\">Heading one</text><text x=\"72\" y=\"615.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">«È già qui», dice l’editor. Più tardi, il caffè costa 3 € —</text><text x=\"72\" y=\"660.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">caffè, città, perché, più, così, ò, ù. Visit</text><text x=\"72\" y=\"704.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">https://example.invalid/very/long/path/segment/without/any/spaces</text><text x=\"72\" y=\"749.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">/for/wrapping/verification/1234567890 for details.</text><text x=\"72\" y=\"820.8\" font-size=\"38\" font-weight=\"bold\" xml:space=\"preserve\">Heading two</text><text x=\"72\" y=\"883.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">• First bullet item with enough text to wrap across more than one</text><text x=\"120\" y=\"928.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">monospace line cleanly on the Nomad portrait page.</text><text x=\"72\" y=\"973.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">• Second bullet with Italian à è é ì ò ù</text><text x=\"72\" y=\"1038.8\" font-size=\"34\" font-weight=\"bold\" xml:space=\"preserve\">Heading three</text><text x=\"72\" y=\"1101.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">1. Close the lid while the connection is down.</text><text x=\"72\" y=\"1146.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">2. Open the same draft after a restart.</text><text x=\"88\" y=\"1210.2\" font-size=\"28\" font-weight=\"normal\" xml:space=\"preserve\">const x = 1;</text><text x=\"88\" y=\"1248.0\" font-size=\"28\" font-weight=\"normal\" xml:space=\"preserve\">console.log(&quot;hello&quot;, x);</text><text x=\"88\" y=\"1285.8\" font-size=\"28\" font-weight=\"normal\" xml:space=\"preserve\"></text><text x=\"88\" y=\"1323.6\" font-size=\"28\" font-weight=\"normal\" xml:space=\"preserve\">// long line that wraps inside the box:</text><text x=\"88\" y=\"1361.4\" font-size=\"28\" font-weight=\"normal\" xml:space=\"preserve\">0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz</text><rect x=\"72\" y=\"1172.3999999999996\" width=\"1260\" height=\"205.0\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/><line x1=\"72\" x2=\"1332\" y1=\"1417.3999999999994\" y2=\"1417.3999999999994\" stroke=\"#000\" stroke-width=\"1\"/><text x=\"72\" y=\"1445.4\" font-size=\"20\" font-weight=\"normal\" xml:space=\"preserve\">doc_golden · rev 2 · sec_mono_golden</text></g></svg>",
+    "lines": [
+      "Design review · 26 March 2026",
+      "Architecture overview & notes",
+      "Tablet",
+      "API",
+      "Storage",
+      "Figure 1: request flow between tablet and server.",
+      "Heading one",
+      "«È già qui», dice l’editor. Più tardi, il caffè costa 3 € —",
+      "caffè, città, perché, più, così, ò, ù. Visit",
+      "https://example.invalid/very/long/path/segment/without/any/spaces",
+      "/for/wrapping/verification/1234567890 for details.",
+      "Heading two",
+      "• First bullet item with enough text to wrap across more than one",
+      "monospace line cleanly on the Nomad portrait page.",
+      "• Second bullet with Italian à è é ì ò ù",
+      "Heading three",
+      "1. Close the lid while the connection is down.",
+      "2. Open the same draft after a restart.",
+      "const x = 1;",
+      "console.log(\"hello\", x);",
+      "// long line that wraps inside the box:",
+      "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz",
+      "doc_golden · rev 2 · sec_mono_golden"
+    ],
+    "textRuns": [
+      {
+        "x": 72,
+        "y": 105.6,
+        "size": 24,
+        "text": "Design review · 26 March 2026",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 170,
+        "size": 46,
+        "text": "Architecture overview & notes",
+        "anchor": "start"
+      },
+      {
+        "x": 112,
+        "y": 322,
+        "size": 28,
+        "text": "Tablet",
+        "anchor": "start"
+      },
+      {
+        "x": 522,
+        "y": 320,
+        "size": 28,
+        "text": "API",
+        "anchor": "middle"
+      },
+      {
+        "x": 932,
+        "y": 322,
+        "size": 24,
+        "text": "Storage",
+        "anchor": "end"
+      },
+      {
+        "x": 72,
+        "y": 475.6,
+        "size": 24,
+        "text": "Figure 1: request flow between tablet and server.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 552.4,
+        "size": 42,
+        "text": "Heading one",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 615.1999999999999,
+        "size": 32,
+        "text": "«È già qui», dice l’editor. Più tardi, il caffè costa 3 € —",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 659.9999999999999,
+        "size": 32,
+        "text": "caffè, città, perché, più, così, ò, ù. Visit",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 704.7999999999998,
+        "size": 32,
+        "text": "https://example.invalid/very/long/path/segment/without/any/spaces",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 749.5999999999998,
+        "size": 32,
+        "text": "/for/wrapping/verification/1234567890 for details.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 820.7999999999998,
+        "size": 38,
+        "text": "Heading two",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 883.5999999999998,
+        "size": 32,
+        "text": "• First bullet item with enough text to wrap across more than one",
+        "anchor": "start"
+      },
+      {
+        "x": 120,
+        "y": 928.3999999999997,
+        "size": 32,
+        "text": "monospace line cleanly on the Nomad portrait page.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 973.1999999999997,
+        "size": 32,
+        "text": "• Second bullet with Italian à è é ì ò ù",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1038.7999999999997,
+        "size": 34,
+        "text": "Heading three",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1101.5999999999997,
+        "size": 32,
+        "text": "1. Close the lid while the connection is down.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1146.3999999999996,
+        "size": 32,
+        "text": "2. Open the same draft after a restart.",
+        "anchor": "start"
+      },
+      {
+        "x": 88,
+        "y": 1210.1999999999996,
+        "size": 28,
+        "text": "const x = 1;",
+        "anchor": "start"
+      },
+      {
+        "x": 88,
+        "y": 1247.9999999999995,
+        "size": 28,
+        "text": "console.log(\"hello\", x);",
+        "anchor": "start"
+      },
+      {
+        "x": 88,
+        "y": 1323.5999999999995,
+        "size": 28,
+        "text": "// long line that wraps inside the box:",
+        "anchor": "start"
+      },
+      {
+        "x": 88,
+        "y": 1361.3999999999994,
+        "size": 28,
+        "text": "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1445.3999999999994,
+        "size": 20,
+        "text": "doc_golden · rev 2 · sec_mono_golden",
+        "anchor": "start"
+      }
+    ]
+  },
+  "truncated": {
+    "width": 1404,
+    "height": 9307,
+    "truncated": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1404\" height=\"9307\" viewBox=\"0 0 1404 9307\" font-family=\"DejaVu Sans Mono\"><rect width=\"1404\" height=\"9307\" fill=\"#fff\"/><g fill=\"#000\"><text x=\"72\" y=\"105.6\" font-size=\"24\" font-weight=\"normal\" xml:space=\"preserve\">Long mono doc</text><text x=\"72\" y=\"170.0\" font-size=\"46\" font-weight=\"bold\" xml:space=\"preserve\">Overflow section</text><line x1=\"72\" x2=\"1332\" y1=\"186\" y2=\"186\" stroke=\"#000\" stroke-width=\"3\"/><text x=\"72\" y=\"260.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 1 with steady text.</text><text x=\"72\" y=\"323.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 2 with steady text.</text><text x=\"72\" y=\"386.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 3 with steady text.</text><text x=\"72\" y=\"449.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 4 with steady text.</text><text x=\"72\" y=\"512.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 5 with steady text.</text><text x=\"72\" y=\"574.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 6 with steady text.</text><text x=\"72\" y=\"637.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 7 with steady text.</text><text x=\"72\" y=\"700.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 8 with steady text.</text><text x=\"72\" y=\"763.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 9 with steady text.</text><text x=\"72\" y=\"826.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 10 with steady text.</text><text x=\"72\" y=\"888.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 11 with steady text.</text><text x=\"72\" y=\"951.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 12 with steady text.</text><text x=\"72\" y=\"1014.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 13 with steady text.</text><text x=\"72\" y=\"1077.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 14 with steady text.</text><text x=\"72\" y=\"1140.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 15 with steady text.</text><text x=\"72\" y=\"1202.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 16 with steady text.</text><text x=\"72\" y=\"1265.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 17 with steady text.</text><text x=\"72\" y=\"1328.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 18 with steady text.</text><text x=\"72\" y=\"1391.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 19 with steady text.</text><text x=\"72\" y=\"1454.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 20 with steady text.</text><text x=\"72\" y=\"1516.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 21 with steady text.</text><text x=\"72\" y=\"1579.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 22 with steady text.</text><text x=\"72\" y=\"1642.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 23 with steady text.</text><text x=\"72\" y=\"1705.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 24 with steady text.</text><text x=\"72\" y=\"1768.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 25 with steady text.</text><text x=\"72\" y=\"1830.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 26 with steady text.</text><text x=\"72\" y=\"1893.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 27 with steady text.</text><text x=\"72\" y=\"1956.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 28 with steady text.</text><text x=\"72\" y=\"2019.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 29 with steady text.</text><text x=\"72\" y=\"2082.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 30 with steady text.</text><text x=\"72\" y=\"2144.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 31 with steady text.</text><text x=\"72\" y=\"2207.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 32 with steady text.</text><text x=\"72\" y=\"2270.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 33 with steady text.</text><text x=\"72\" y=\"2333.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 34 with steady text.</text><text x=\"72\" y=\"2396.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 35 with steady text.</text><text x=\"72\" y=\"2458.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 36 with steady text.</text><text x=\"72\" y=\"2521.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 37 with steady text.</text><text x=\"72\" y=\"2584.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 38 with steady text.</text><text x=\"72\" y=\"2647.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 39 with steady text.</text><text x=\"72\" y=\"2710.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 40 with steady text.</text><text x=\"72\" y=\"2772.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 41 with steady text.</text><text x=\"72\" y=\"2835.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 42 with steady text.</text><text x=\"72\" y=\"2898.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 43 with steady text.</text><text x=\"72\" y=\"2961.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 44 with steady text.</text><text x=\"72\" y=\"3024.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 45 with steady text.</text><text x=\"72\" y=\"3086.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 46 with steady text.</text><text x=\"72\" y=\"3149.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 47 with steady text.</text><text x=\"72\" y=\"3212.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 48 with steady text.</text><text x=\"72\" y=\"3275.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 49 with steady text.</text><text x=\"72\" y=\"3338.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 50 with steady text.</text><text x=\"72\" y=\"3400.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 51 with steady text.</text><text x=\"72\" y=\"3463.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 52 with steady text.</text><text x=\"72\" y=\"3526.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 53 with steady text.</text><text x=\"72\" y=\"3589.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 54 with steady text.</text><text x=\"72\" y=\"3652.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 55 with steady text.</text><text x=\"72\" y=\"3714.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 56 with steady text.</text><text x=\"72\" y=\"3777.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 57 with steady text.</text><text x=\"72\" y=\"3840.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 58 with steady text.</text><text x=\"72\" y=\"3903.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 59 with steady text.</text><text x=\"72\" y=\"3966.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 60 with steady text.</text><text x=\"72\" y=\"4028.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 61 with steady text.</text><text x=\"72\" y=\"4091.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 62 with steady text.</text><text x=\"72\" y=\"4154.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 63 with steady text.</text><text x=\"72\" y=\"4217.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 64 with steady text.</text><text x=\"72\" y=\"4280.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 65 with steady text.</text><text x=\"72\" y=\"4342.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 66 with steady text.</text><text x=\"72\" y=\"4405.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 67 with steady text.</text><text x=\"72\" y=\"4468.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 68 with steady text.</text><text x=\"72\" y=\"4531.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 69 with steady text.</text><text x=\"72\" y=\"4594.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 70 with steady text.</text><text x=\"72\" y=\"4656.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 71 with steady text.</text><text x=\"72\" y=\"4719.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 72 with steady text.</text><text x=\"72\" y=\"4782.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 73 with steady text.</text><text x=\"72\" y=\"4845.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 74 with steady text.</text><text x=\"72\" y=\"4908.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 75 with steady text.</text><text x=\"72\" y=\"4970.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 76 with steady text.</text><text x=\"72\" y=\"5033.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 77 with steady text.</text><text x=\"72\" y=\"5096.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 78 with steady text.</text><text x=\"72\" y=\"5159.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 79 with steady text.</text><text x=\"72\" y=\"5222.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 80 with steady text.</text><text x=\"72\" y=\"5284.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 81 with steady text.</text><text x=\"72\" y=\"5347.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 82 with steady text.</text><text x=\"72\" y=\"5410.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 83 with steady text.</text><text x=\"72\" y=\"5473.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 84 with steady text.</text><text x=\"72\" y=\"5536.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 85 with steady text.</text><text x=\"72\" y=\"5598.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 86 with steady text.</text><text x=\"72\" y=\"5661.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 87 with steady text.</text><text x=\"72\" y=\"5724.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 88 with steady text.</text><text x=\"72\" y=\"5787.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 89 with steady text.</text><text x=\"72\" y=\"5850.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 90 with steady text.</text><text x=\"72\" y=\"5912.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 91 with steady text.</text><text x=\"72\" y=\"5975.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 92 with steady text.</text><text x=\"72\" y=\"6038.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 93 with steady text.</text><text x=\"72\" y=\"6101.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 94 with steady text.</text><text x=\"72\" y=\"6164.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 95 with steady text.</text><text x=\"72\" y=\"6226.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 96 with steady text.</text><text x=\"72\" y=\"6289.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 97 with steady text.</text><text x=\"72\" y=\"6352.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 98 with steady text.</text><text x=\"72\" y=\"6415.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 99 with steady text.</text><text x=\"72\" y=\"6478.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 100 with steady text.</text><text x=\"72\" y=\"6540.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 101 with steady text.</text><text x=\"72\" y=\"6603.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 102 with steady text.</text><text x=\"72\" y=\"6666.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 103 with steady text.</text><text x=\"72\" y=\"6729.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 104 with steady text.</text><text x=\"72\" y=\"6792.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 105 with steady text.</text><text x=\"72\" y=\"6854.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 106 with steady text.</text><text x=\"72\" y=\"6917.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 107 with steady text.</text><text x=\"72\" y=\"6980.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 108 with steady text.</text><text x=\"72\" y=\"7043.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 109 with steady text.</text><text x=\"72\" y=\"7106.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 110 with steady text.</text><text x=\"72\" y=\"7168.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 111 with steady text.</text><text x=\"72\" y=\"7231.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 112 with steady text.</text><text x=\"72\" y=\"7294.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 113 with steady text.</text><text x=\"72\" y=\"7357.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 114 with steady text.</text><text x=\"72\" y=\"7420.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 115 with steady text.</text><text x=\"72\" y=\"7482.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 116 with steady text.</text><text x=\"72\" y=\"7545.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 117 with steady text.</text><text x=\"72\" y=\"7608.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 118 with steady text.</text><text x=\"72\" y=\"7671.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 119 with steady text.</text><text x=\"72\" y=\"7734.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 120 with steady text.</text><text x=\"72\" y=\"7796.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 121 with steady text.</text><text x=\"72\" y=\"7859.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 122 with steady text.</text><text x=\"72\" y=\"7922.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 123 with steady text.</text><text x=\"72\" y=\"7985.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 124 with steady text.</text><text x=\"72\" y=\"8048.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 125 with steady text.</text><text x=\"72\" y=\"8110.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 126 with steady text.</text><text x=\"72\" y=\"8173.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 127 with steady text.</text><text x=\"72\" y=\"8236.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 128 with steady text.</text><text x=\"72\" y=\"8299.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 129 with steady text.</text><text x=\"72\" y=\"8362.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 130 with steady text.</text><text x=\"72\" y=\"8424.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 131 with steady text.</text><text x=\"72\" y=\"8487.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 132 with steady text.</text><text x=\"72\" y=\"8550.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 133 with steady text.</text><text x=\"72\" y=\"8613.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 134 with steady text.</text><text x=\"72\" y=\"8676.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 135 with steady text.</text><text x=\"72\" y=\"8738.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 136 with steady text.</text><text x=\"72\" y=\"8801.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 137 with steady text.</text><text x=\"72\" y=\"8864.4\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 138 with steady text.</text><text x=\"72\" y=\"8927.2\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 139 with steady text.</text><text x=\"72\" y=\"8990.0\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 140 with steady text.</text><text x=\"72\" y=\"9052.8\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 141 with steady text.</text><text x=\"72\" y=\"9115.6\" font-size=\"32\" font-weight=\"normal\" xml:space=\"preserve\">Paragraph number 142 with steady text.</text><text x=\"72\" y=\"9202.4\" font-size=\"32\" font-weight=\"bold\" xml:space=\"preserve\">… section truncated: too long for one render</text><line x1=\"72\" x2=\"1332\" y1=\"9242.400000000005\" y2=\"9242.400000000005\" stroke=\"#000\" stroke-width=\"1\"/><text x=\"72\" y=\"9270.4\" font-size=\"20\" font-weight=\"normal\" xml:space=\"preserve\">doc_trunc · rev 1 · sec_trunc</text></g></svg>",
+    "lines": [
+      "Long mono doc",
+      "Overflow section",
+      "Paragraph number 1 with steady text.",
+      "Paragraph number 2 with steady text.",
+      "Paragraph number 3 with steady text.",
+      "Paragraph number 4 with steady text.",
+      "Paragraph number 5 with steady text.",
+      "Paragraph number 6 with steady text.",
+      "Paragraph number 7 with steady text.",
+      "Paragraph number 8 with steady text.",
+      "Paragraph number 9 with steady text.",
+      "Paragraph number 10 with steady text.",
+      "Paragraph number 11 with steady text.",
+      "Paragraph number 12 with steady text.",
+      "Paragraph number 13 with steady text.",
+      "Paragraph number 14 with steady text.",
+      "Paragraph number 15 with steady text.",
+      "Paragraph number 16 with steady text.",
+      "Paragraph number 17 with steady text.",
+      "Paragraph number 18 with steady text.",
+      "Paragraph number 19 with steady text.",
+      "Paragraph number 20 with steady text.",
+      "Paragraph number 21 with steady text.",
+      "Paragraph number 22 with steady text.",
+      "Paragraph number 23 with steady text.",
+      "Paragraph number 24 with steady text.",
+      "Paragraph number 25 with steady text.",
+      "Paragraph number 26 with steady text.",
+      "Paragraph number 27 with steady text.",
+      "Paragraph number 28 with steady text.",
+      "Paragraph number 29 with steady text.",
+      "Paragraph number 30 with steady text.",
+      "Paragraph number 31 with steady text.",
+      "Paragraph number 32 with steady text.",
+      "Paragraph number 33 with steady text.",
+      "Paragraph number 34 with steady text.",
+      "Paragraph number 35 with steady text.",
+      "Paragraph number 36 with steady text.",
+      "Paragraph number 37 with steady text.",
+      "Paragraph number 38 with steady text.",
+      "Paragraph number 39 with steady text.",
+      "Paragraph number 40 with steady text.",
+      "Paragraph number 41 with steady text.",
+      "Paragraph number 42 with steady text.",
+      "Paragraph number 43 with steady text.",
+      "Paragraph number 44 with steady text.",
+      "Paragraph number 45 with steady text.",
+      "Paragraph number 46 with steady text.",
+      "Paragraph number 47 with steady text.",
+      "Paragraph number 48 with steady text.",
+      "Paragraph number 49 with steady text.",
+      "Paragraph number 50 with steady text.",
+      "Paragraph number 51 with steady text.",
+      "Paragraph number 52 with steady text.",
+      "Paragraph number 53 with steady text.",
+      "Paragraph number 54 with steady text.",
+      "Paragraph number 55 with steady text.",
+      "Paragraph number 56 with steady text.",
+      "Paragraph number 57 with steady text.",
+      "Paragraph number 58 with steady text.",
+      "Paragraph number 59 with steady text.",
+      "Paragraph number 60 with steady text.",
+      "Paragraph number 61 with steady text.",
+      "Paragraph number 62 with steady text.",
+      "Paragraph number 63 with steady text.",
+      "Paragraph number 64 with steady text.",
+      "Paragraph number 65 with steady text.",
+      "Paragraph number 66 with steady text.",
+      "Paragraph number 67 with steady text.",
+      "Paragraph number 68 with steady text.",
+      "Paragraph number 69 with steady text.",
+      "Paragraph number 70 with steady text.",
+      "Paragraph number 71 with steady text.",
+      "Paragraph number 72 with steady text.",
+      "Paragraph number 73 with steady text.",
+      "Paragraph number 74 with steady text.",
+      "Paragraph number 75 with steady text.",
+      "Paragraph number 76 with steady text.",
+      "Paragraph number 77 with steady text.",
+      "Paragraph number 78 with steady text.",
+      "Paragraph number 79 with steady text.",
+      "Paragraph number 80 with steady text.",
+      "Paragraph number 81 with steady text.",
+      "Paragraph number 82 with steady text.",
+      "Paragraph number 83 with steady text.",
+      "Paragraph number 84 with steady text.",
+      "Paragraph number 85 with steady text.",
+      "Paragraph number 86 with steady text.",
+      "Paragraph number 87 with steady text.",
+      "Paragraph number 88 with steady text.",
+      "Paragraph number 89 with steady text.",
+      "Paragraph number 90 with steady text.",
+      "Paragraph number 91 with steady text.",
+      "Paragraph number 92 with steady text.",
+      "Paragraph number 93 with steady text.",
+      "Paragraph number 94 with steady text.",
+      "Paragraph number 95 with steady text.",
+      "Paragraph number 96 with steady text.",
+      "Paragraph number 97 with steady text.",
+      "Paragraph number 98 with steady text.",
+      "Paragraph number 99 with steady text.",
+      "Paragraph number 100 with steady text.",
+      "Paragraph number 101 with steady text.",
+      "Paragraph number 102 with steady text.",
+      "Paragraph number 103 with steady text.",
+      "Paragraph number 104 with steady text.",
+      "Paragraph number 105 with steady text.",
+      "Paragraph number 106 with steady text.",
+      "Paragraph number 107 with steady text.",
+      "Paragraph number 108 with steady text.",
+      "Paragraph number 109 with steady text.",
+      "Paragraph number 110 with steady text.",
+      "Paragraph number 111 with steady text.",
+      "Paragraph number 112 with steady text.",
+      "Paragraph number 113 with steady text.",
+      "Paragraph number 114 with steady text.",
+      "Paragraph number 115 with steady text.",
+      "Paragraph number 116 with steady text.",
+      "Paragraph number 117 with steady text.",
+      "Paragraph number 118 with steady text.",
+      "Paragraph number 119 with steady text.",
+      "Paragraph number 120 with steady text.",
+      "Paragraph number 121 with steady text.",
+      "Paragraph number 122 with steady text.",
+      "Paragraph number 123 with steady text.",
+      "Paragraph number 124 with steady text.",
+      "Paragraph number 125 with steady text.",
+      "Paragraph number 126 with steady text.",
+      "Paragraph number 127 with steady text.",
+      "Paragraph number 128 with steady text.",
+      "Paragraph number 129 with steady text.",
+      "Paragraph number 130 with steady text.",
+      "Paragraph number 131 with steady text.",
+      "Paragraph number 132 with steady text.",
+      "Paragraph number 133 with steady text.",
+      "Paragraph number 134 with steady text.",
+      "Paragraph number 135 with steady text.",
+      "Paragraph number 136 with steady text.",
+      "Paragraph number 137 with steady text.",
+      "Paragraph number 138 with steady text.",
+      "Paragraph number 139 with steady text.",
+      "Paragraph number 140 with steady text.",
+      "Paragraph number 141 with steady text.",
+      "Paragraph number 142 with steady text.",
+      "… section truncated: too long for one render",
+      "doc_trunc · rev 1 · sec_trunc"
+    ],
+    "textRuns": [
+      {
+        "x": 72,
+        "y": 105.6,
+        "size": 24,
+        "text": "Long mono doc",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 170,
+        "size": 46,
+        "text": "Overflow section",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 260.8,
+        "size": 32,
+        "text": "Paragraph number 1 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 323.6,
+        "size": 32,
+        "text": "Paragraph number 2 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 386.40000000000003,
+        "size": 32,
+        "text": "Paragraph number 3 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 449.20000000000005,
+        "size": 32,
+        "text": "Paragraph number 4 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 512,
+        "size": 32,
+        "text": "Paragraph number 5 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 574.8,
+        "size": 32,
+        "text": "Paragraph number 6 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 637.5999999999999,
+        "size": 32,
+        "text": "Paragraph number 7 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 700.3999999999999,
+        "size": 32,
+        "text": "Paragraph number 8 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 763.1999999999998,
+        "size": 32,
+        "text": "Paragraph number 9 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 825.9999999999998,
+        "size": 32,
+        "text": "Paragraph number 10 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 888.7999999999997,
+        "size": 32,
+        "text": "Paragraph number 11 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 951.5999999999997,
+        "size": 32,
+        "text": "Paragraph number 12 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1014.3999999999996,
+        "size": 32,
+        "text": "Paragraph number 13 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1077.1999999999996,
+        "size": 32,
+        "text": "Paragraph number 14 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1139.9999999999995,
+        "size": 32,
+        "text": "Paragraph number 15 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1202.7999999999995,
+        "size": 32,
+        "text": "Paragraph number 16 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1265.5999999999995,
+        "size": 32,
+        "text": "Paragraph number 17 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1328.3999999999994,
+        "size": 32,
+        "text": "Paragraph number 18 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1391.1999999999994,
+        "size": 32,
+        "text": "Paragraph number 19 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1453.9999999999993,
+        "size": 32,
+        "text": "Paragraph number 20 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1516.7999999999993,
+        "size": 32,
+        "text": "Paragraph number 21 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1579.5999999999992,
+        "size": 32,
+        "text": "Paragraph number 22 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1642.3999999999992,
+        "size": 32,
+        "text": "Paragraph number 23 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1705.1999999999991,
+        "size": 32,
+        "text": "Paragraph number 24 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1767.999999999999,
+        "size": 32,
+        "text": "Paragraph number 25 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1830.799999999999,
+        "size": 32,
+        "text": "Paragraph number 26 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1893.599999999999,
+        "size": 32,
+        "text": "Paragraph number 27 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 1956.399999999999,
+        "size": 32,
+        "text": "Paragraph number 28 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2019.199999999999,
+        "size": 32,
+        "text": "Paragraph number 29 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2081.999999999999,
+        "size": 32,
+        "text": "Paragraph number 30 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2144.7999999999993,
+        "size": 32,
+        "text": "Paragraph number 31 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2207.5999999999995,
+        "size": 32,
+        "text": "Paragraph number 32 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2270.3999999999996,
+        "size": 32,
+        "text": "Paragraph number 33 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2333.2,
+        "size": 32,
+        "text": "Paragraph number 34 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2396,
+        "size": 32,
+        "text": "Paragraph number 35 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2458.8,
+        "size": 32,
+        "text": "Paragraph number 36 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2521.6000000000004,
+        "size": 32,
+        "text": "Paragraph number 37 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2584.4000000000005,
+        "size": 32,
+        "text": "Paragraph number 38 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2647.2000000000007,
+        "size": 32,
+        "text": "Paragraph number 39 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2710.000000000001,
+        "size": 32,
+        "text": "Paragraph number 40 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2772.800000000001,
+        "size": 32,
+        "text": "Paragraph number 41 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2835.6000000000013,
+        "size": 32,
+        "text": "Paragraph number 42 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2898.4000000000015,
+        "size": 32,
+        "text": "Paragraph number 43 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 2961.2000000000016,
+        "size": 32,
+        "text": "Paragraph number 44 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3024.000000000002,
+        "size": 32,
+        "text": "Paragraph number 45 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3086.800000000002,
+        "size": 32,
+        "text": "Paragraph number 46 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3149.600000000002,
+        "size": 32,
+        "text": "Paragraph number 47 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3212.4000000000024,
+        "size": 32,
+        "text": "Paragraph number 48 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3275.2000000000025,
+        "size": 32,
+        "text": "Paragraph number 49 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3338.0000000000027,
+        "size": 32,
+        "text": "Paragraph number 50 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3400.800000000003,
+        "size": 32,
+        "text": "Paragraph number 51 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3463.600000000003,
+        "size": 32,
+        "text": "Paragraph number 52 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3526.4000000000033,
+        "size": 32,
+        "text": "Paragraph number 53 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3589.2000000000035,
+        "size": 32,
+        "text": "Paragraph number 54 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3652.0000000000036,
+        "size": 32,
+        "text": "Paragraph number 55 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3714.800000000004,
+        "size": 32,
+        "text": "Paragraph number 56 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3777.600000000004,
+        "size": 32,
+        "text": "Paragraph number 57 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3840.400000000004,
+        "size": 32,
+        "text": "Paragraph number 58 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3903.2000000000044,
+        "size": 32,
+        "text": "Paragraph number 59 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 3966.0000000000045,
+        "size": 32,
+        "text": "Paragraph number 60 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4028.8000000000047,
+        "size": 32,
+        "text": "Paragraph number 61 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4091.600000000005,
+        "size": 32,
+        "text": "Paragraph number 62 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4154.400000000005,
+        "size": 32,
+        "text": "Paragraph number 63 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4217.200000000005,
+        "size": 32,
+        "text": "Paragraph number 64 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4280.0000000000055,
+        "size": 32,
+        "text": "Paragraph number 65 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4342.800000000006,
+        "size": 32,
+        "text": "Paragraph number 66 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4405.600000000006,
+        "size": 32,
+        "text": "Paragraph number 67 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4468.400000000006,
+        "size": 32,
+        "text": "Paragraph number 68 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4531.200000000006,
+        "size": 32,
+        "text": "Paragraph number 69 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4594.000000000006,
+        "size": 32,
+        "text": "Paragraph number 70 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4656.800000000007,
+        "size": 32,
+        "text": "Paragraph number 71 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4719.600000000007,
+        "size": 32,
+        "text": "Paragraph number 72 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4782.400000000007,
+        "size": 32,
+        "text": "Paragraph number 73 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4845.200000000007,
+        "size": 32,
+        "text": "Paragraph number 74 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4908.000000000007,
+        "size": 32,
+        "text": "Paragraph number 75 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 4970.8000000000075,
+        "size": 32,
+        "text": "Paragraph number 76 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5033.600000000008,
+        "size": 32,
+        "text": "Paragraph number 77 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5096.400000000008,
+        "size": 32,
+        "text": "Paragraph number 78 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5159.200000000008,
+        "size": 32,
+        "text": "Paragraph number 79 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5222.000000000008,
+        "size": 32,
+        "text": "Paragraph number 80 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5284.800000000008,
+        "size": 32,
+        "text": "Paragraph number 81 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5347.600000000009,
+        "size": 32,
+        "text": "Paragraph number 82 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5410.400000000009,
+        "size": 32,
+        "text": "Paragraph number 83 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5473.200000000009,
+        "size": 32,
+        "text": "Paragraph number 84 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5536.000000000009,
+        "size": 32,
+        "text": "Paragraph number 85 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5598.800000000009,
+        "size": 32,
+        "text": "Paragraph number 86 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5661.6000000000095,
+        "size": 32,
+        "text": "Paragraph number 87 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5724.40000000001,
+        "size": 32,
+        "text": "Paragraph number 88 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5787.20000000001,
+        "size": 32,
+        "text": "Paragraph number 89 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5850.00000000001,
+        "size": 32,
+        "text": "Paragraph number 90 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5912.80000000001,
+        "size": 32,
+        "text": "Paragraph number 91 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 5975.60000000001,
+        "size": 32,
+        "text": "Paragraph number 92 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6038.400000000011,
+        "size": 32,
+        "text": "Paragraph number 93 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6101.200000000011,
+        "size": 32,
+        "text": "Paragraph number 94 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6164.000000000011,
+        "size": 32,
+        "text": "Paragraph number 95 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6226.800000000011,
+        "size": 32,
+        "text": "Paragraph number 96 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6289.600000000011,
+        "size": 32,
+        "text": "Paragraph number 97 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6352.4000000000115,
+        "size": 32,
+        "text": "Paragraph number 98 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6415.200000000012,
+        "size": 32,
+        "text": "Paragraph number 99 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6478.000000000012,
+        "size": 32,
+        "text": "Paragraph number 100 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6540.800000000012,
+        "size": 32,
+        "text": "Paragraph number 101 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6603.600000000012,
+        "size": 32,
+        "text": "Paragraph number 102 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6666.400000000012,
+        "size": 32,
+        "text": "Paragraph number 103 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6729.200000000013,
+        "size": 32,
+        "text": "Paragraph number 104 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6792.000000000013,
+        "size": 32,
+        "text": "Paragraph number 105 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6854.800000000013,
+        "size": 32,
+        "text": "Paragraph number 106 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6917.600000000013,
+        "size": 32,
+        "text": "Paragraph number 107 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 6980.400000000013,
+        "size": 32,
+        "text": "Paragraph number 108 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7043.2000000000135,
+        "size": 32,
+        "text": "Paragraph number 109 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7106.000000000014,
+        "size": 32,
+        "text": "Paragraph number 110 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7168.800000000014,
+        "size": 32,
+        "text": "Paragraph number 111 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7231.600000000014,
+        "size": 32,
+        "text": "Paragraph number 112 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7294.400000000014,
+        "size": 32,
+        "text": "Paragraph number 113 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7357.200000000014,
+        "size": 32,
+        "text": "Paragraph number 114 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7420.000000000015,
+        "size": 32,
+        "text": "Paragraph number 115 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7482.800000000015,
+        "size": 32,
+        "text": "Paragraph number 116 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7545.600000000015,
+        "size": 32,
+        "text": "Paragraph number 117 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7608.400000000015,
+        "size": 32,
+        "text": "Paragraph number 118 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7671.200000000015,
+        "size": 32,
+        "text": "Paragraph number 119 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7734.0000000000155,
+        "size": 32,
+        "text": "Paragraph number 120 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7796.800000000016,
+        "size": 32,
+        "text": "Paragraph number 121 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7859.600000000016,
+        "size": 32,
+        "text": "Paragraph number 122 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7922.400000000016,
+        "size": 32,
+        "text": "Paragraph number 123 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 7985.200000000016,
+        "size": 32,
+        "text": "Paragraph number 124 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8048.000000000016,
+        "size": 32,
+        "text": "Paragraph number 125 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8110.800000000017,
+        "size": 32,
+        "text": "Paragraph number 126 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8173.600000000017,
+        "size": 32,
+        "text": "Paragraph number 127 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8236.400000000016,
+        "size": 32,
+        "text": "Paragraph number 128 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8299.200000000015,
+        "size": 32,
+        "text": "Paragraph number 129 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8362.000000000015,
+        "size": 32,
+        "text": "Paragraph number 130 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8424.800000000014,
+        "size": 32,
+        "text": "Paragraph number 131 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8487.600000000013,
+        "size": 32,
+        "text": "Paragraph number 132 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8550.400000000012,
+        "size": 32,
+        "text": "Paragraph number 133 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8613.200000000012,
+        "size": 32,
+        "text": "Paragraph number 134 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8676.000000000011,
+        "size": 32,
+        "text": "Paragraph number 135 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8738.80000000001,
+        "size": 32,
+        "text": "Paragraph number 136 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8801.60000000001,
+        "size": 32,
+        "text": "Paragraph number 137 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8864.400000000009,
+        "size": 32,
+        "text": "Paragraph number 138 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8927.200000000008,
+        "size": 32,
+        "text": "Paragraph number 139 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 8990.000000000007,
+        "size": 32,
+        "text": "Paragraph number 140 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 9052.800000000007,
+        "size": 32,
+        "text": "Paragraph number 141 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 9115.600000000006,
+        "size": 32,
+        "text": "Paragraph number 142 with steady text.",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 9202.400000000005,
+        "size": 32,
+        "text": "… section truncated: too long for one render",
+        "anchor": "start"
+      },
+      {
+        "x": 72,
+        "y": 9270.400000000005,
+        "size": 20,
+        "text": "doc_trunc · rev 1 · sec_trunc",
+        "anchor": "start"
+      }
+    ]
+  },
+  "pdf": {
+    "widthPt": 336.96,
+    "heightPt": 355.68,
+    "text": "Design review · 26 March 2026\nArchitecture overview & notes\nTablet API Storage\nFigure 1: request flow between tablet and server.\nHeading one\n«È già qui», dice l’editor. Più tardi, il caffè costa 3 € —\ncaffè, città, perché, più, così, ò, ù. Visit\nhttps://example.invalid/very/long/path/segment/without/any/spaces\n/for/wrapping/verification/1234567890 for details.\nHeading two\n• First bullet item with enough text to wrap across more than one\nmonospace line cleanly on the Nomad portrait page.\n• Second bullet with Italian à è é ì ò ù\nHeading three\n1. Close the lid while the connection is down.\n2. Open the same draft after a restart.\nconst x = 1;\nconsole.log(\"hello\", x);\n// long line that wraps inside the box:\n0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\ndoc_golden · rev 2 · sec_mono_golden",
+    "textItems": [
+      {
+        "str": "Design",
+        "x": 17.28,
+        "y": 330.34,
+        "width": 20.74,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 38.02,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "review",
+        "x": 41.47,
+        "y": 330.34,
+        "width": 20.74,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 62.21,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "·",
+        "x": 65.66,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 69.12,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "26",
+        "x": 72.58,
+        "y": 330.34,
+        "width": 6.91,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 79.49,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "March",
+        "x": 82.94,
+        "y": 330.34,
+        "width": 17.28,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 100.22,
+        "y": 330.34,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "2026",
+        "x": 103.68,
+        "y": 330.34,
+        "width": 13.82,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 314.88,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "Architecture overview & notes",
+        "x": 17.28,
+        "y": 314.88,
+        "width": 192.1,
+        "height": 11.04,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 26.88,
+        "y": 278.4,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "Tablet",
+        "x": 26.88,
+        "y": 278.4,
+        "width": 24.19,
+        "height": 6.72,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 51.07,
+        "y": 278.4,
+        "width": 68.16,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "API",
+        "x": 119.23,
+        "y": 278.88,
+        "width": 12.1,
+        "height": 6.72,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 131.33,
+        "y": 278.88,
+        "width": 68.16,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Storage",
+        "x": 199.49,
+        "y": 278.4,
+        "width": 24.19,
+        "height": 5.76,
+        "hasEOL": true
+      },
+      {
+        "str": "Figure",
+        "x": 17.28,
+        "y": 241.54,
+        "width": 20.74,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 38.02,
+        "y": 241.54,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "1:",
+        "x": 41.47,
+        "y": 241.54,
+        "width": 6.91,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 48.38,
+        "y": 241.54,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "request",
+        "x": 51.84,
+        "y": 241.54,
+        "width": 24.19,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 76.03,
+        "y": 241.54,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "flow",
+        "x": 79.49,
+        "y": 241.54,
+        "width": 13.82,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 93.31,
+        "y": 241.54,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "between",
+        "x": 96.77,
+        "y": 241.54,
+        "width": 24.19,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 120.96,
+        "y": 241.54,
+        "width": 3.46,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "tablet and server.",
+        "x": 124.42,
+        "y": 241.54,
+        "width": 62.21,
+        "height": 5.76,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 223.1,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "Heading",
+        "x": 17.28,
+        "y": 223.1,
+        "width": 42.34,
+        "height": 10.08,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 59.62,
+        "y": 223.1,
+        "width": 6.05,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "one",
+        "x": 65.66,
+        "y": 223.1,
+        "width": 18.14,
+        "height": 10.08,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 208.03,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "«È",
+        "x": 17.28,
+        "y": 208.03,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 26.5,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "già",
+        "x": 31.1,
+        "y": 208.03,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 44.93,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "qui»,",
+        "x": 49.54,
+        "y": 208.03,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 72.58,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "dice",
+        "x": 77.18,
+        "y": 208.03,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 95.62,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "l’editor.",
+        "x": 100.22,
+        "y": 208.03,
+        "width": 41.47,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 141.7,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Più",
+        "x": 146.3,
+        "y": 208.03,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 160.13,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "tardi,",
+        "x": 164.74,
+        "y": 208.03,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 192.38,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "il",
+        "x": 196.99,
+        "y": 208.03,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 206.21,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "caffè",
+        "x": 210.82,
+        "y": 208.03,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 233.86,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "costa",
+        "x": 238.46,
+        "y": 208.03,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 261.5,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "3",
+        "x": 266.11,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 270.72,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "€",
+        "x": 275.33,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 279.94,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "—",
+        "x": 284.54,
+        "y": 208.03,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "caffè,",
+        "x": 17.28,
+        "y": 197.28,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 44.93,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "città,",
+        "x": 49.54,
+        "y": 197.28,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 77.18,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "perché,",
+        "x": 81.79,
+        "y": 197.28,
+        "width": 32.26,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 114.05,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "più,",
+        "x": 118.66,
+        "y": 197.28,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 137.09,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "così,",
+        "x": 141.7,
+        "y": 197.28,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 164.74,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "ò,",
+        "x": 169.34,
+        "y": 197.28,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 178.56,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "ù.",
+        "x": 183.17,
+        "y": 197.28,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 192.38,
+        "y": 197.28,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Visit",
+        "x": 196.99,
+        "y": 197.28,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "https://example.invalid/very/long/path/segment/without/any/spaces",
+        "x": 17.28,
+        "y": 186.53,
+        "width": 299.52,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "/for/wrapping/verification/1234567890",
+        "x": 17.28,
+        "y": 175.78,
+        "width": 170.5,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 187.78,
+        "y": 175.78,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "for",
+        "x": 192.38,
+        "y": 175.78,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 206.21,
+        "y": 175.78,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "details.",
+        "x": 210.82,
+        "y": 175.78,
+        "width": 36.86,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 158.69,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "Heading",
+        "x": 17.28,
+        "y": 158.69,
+        "width": 38.3,
+        "height": 9.12,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 55.58,
+        "y": 158.69,
+        "width": 5.47,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "two",
+        "x": 61.06,
+        "y": 158.69,
+        "width": 16.42,
+        "height": 9.12,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 143.62,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "•",
+        "x": 17.28,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 21.89,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "First",
+        "x": 26.5,
+        "y": 143.62,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 49.54,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "bullet",
+        "x": 54.14,
+        "y": 143.62,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 81.79,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "item",
+        "x": 86.4,
+        "y": 143.62,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 104.83,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "with enough",
+        "x": 109.44,
+        "y": 143.62,
+        "width": 50.69,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 160.13,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "text",
+        "x": 164.74,
+        "y": 143.62,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 183.17,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "to",
+        "x": 187.78,
+        "y": 143.62,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 196.99,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "wrap",
+        "x": 201.6,
+        "y": 143.62,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 220.03,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "across",
+        "x": 224.64,
+        "y": 143.62,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 252.29,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "more",
+        "x": 256.9,
+        "y": 143.62,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 275.33,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "than",
+        "x": 279.94,
+        "y": 143.62,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 298.37,
+        "y": 143.62,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "one",
+        "x": 302.98,
+        "y": 143.62,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "monospace",
+        "x": 28.8,
+        "y": 132.86,
+        "width": 41.47,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 70.27,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "line",
+        "x": 74.88,
+        "y": 132.86,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 93.31,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "cleanly",
+        "x": 97.92,
+        "y": 132.86,
+        "width": 32.26,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 130.18,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "on",
+        "x": 134.78,
+        "y": 132.86,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 144,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "the",
+        "x": 148.61,
+        "y": 132.86,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 162.43,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Nomad",
+        "x": 167.04,
+        "y": 132.86,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 190.08,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "portrait",
+        "x": 194.69,
+        "y": 132.86,
+        "width": 36.86,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 231.55,
+        "y": 132.86,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "page.",
+        "x": 236.16,
+        "y": 132.86,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "•",
+        "x": 17.28,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 21.89,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Second",
+        "x": 26.5,
+        "y": 122.11,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 54.14,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "bullet",
+        "x": 58.75,
+        "y": 122.11,
+        "width": 27.65,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 86.4,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "with",
+        "x": 91.01,
+        "y": 122.11,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 109.44,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Italian",
+        "x": 114.05,
+        "y": 122.11,
+        "width": 32.26,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 146.3,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "à",
+        "x": 150.91,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 155.52,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "è",
+        "x": 160.13,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 164.74,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "é",
+        "x": 169.34,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 173.95,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "ì",
+        "x": 178.56,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 183.17,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "ò",
+        "x": 187.78,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 192.38,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "ù",
+        "x": 196.99,
+        "y": 122.11,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 106.37,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "Heading",
+        "x": 17.28,
+        "y": 106.37,
+        "width": 34.27,
+        "height": 8.16,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 51.55,
+        "y": 106.37,
+        "width": 4.9,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "three",
+        "x": 56.45,
+        "y": 106.37,
+        "width": 24.48,
+        "height": 8.16,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 91.3,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "1.",
+        "x": 17.28,
+        "y": 91.3,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 26.5,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Close",
+        "x": 31.1,
+        "y": 91.3,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 54.14,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "the",
+        "x": 58.75,
+        "y": 91.3,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 72.58,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "lid",
+        "x": 77.18,
+        "y": 91.3,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 91.01,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "while",
+        "x": 95.62,
+        "y": 91.3,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 118.66,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "the",
+        "x": 123.26,
+        "y": 91.3,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 137.09,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "connection",
+        "x": 141.7,
+        "y": 91.3,
+        "width": 46.08,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 187.78,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "is",
+        "x": 192.38,
+        "y": 91.3,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 201.6,
+        "y": 91.3,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "down.",
+        "x": 206.21,
+        "y": 91.3,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": true
+      },
+      {
+        "str": "2.",
+        "x": 17.28,
+        "y": 80.54,
+        "width": 9.22,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 26.5,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "Open",
+        "x": 31.1,
+        "y": 80.54,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 49.54,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "the",
+        "x": 54.14,
+        "y": 80.54,
+        "width": 13.82,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 67.97,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "same",
+        "x": 72.58,
+        "y": 80.54,
+        "width": 18.43,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 91.01,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "draft",
+        "x": 95.62,
+        "y": 80.54,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 118.66,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "after",
+        "x": 123.26,
+        "y": 80.54,
+        "width": 23.04,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 146.3,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "a",
+        "x": 150.91,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 155.52,
+        "y": 80.54,
+        "width": 4.61,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "restart.",
+        "x": 160.13,
+        "y": 80.54,
+        "width": 36.86,
+        "height": 7.68,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 21.12,
+        "y": 65.23,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "const x = 1;",
+        "x": 21.12,
+        "y": 65.23,
+        "width": 48.38,
+        "height": 6.72,
+        "hasEOL": true
+      },
+      {
+        "str": "console.log(\"hello\", x);",
+        "x": 21.12,
+        "y": 56.16,
+        "width": 96.77,
+        "height": 6.72,
+        "hasEOL": true
+      },
+      {
+        "str": "// long line that wraps inside",
+        "x": 21.12,
+        "y": 38.02,
+        "width": 120.96,
+        "height": 6.72,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 142.08,
+        "y": 38.02,
+        "width": 4.03,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "the",
+        "x": 146.11,
+        "y": 38.02,
+        "width": 12.1,
+        "height": 6.72,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 158.21,
+        "y": 38.02,
+        "width": 4.03,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "box:",
+        "x": 162.24,
+        "y": 38.02,
+        "width": 16.13,
+        "height": 6.72,
+        "hasEOL": true
+      },
+      {
+        "str": "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz",
+        "x": 21.12,
+        "y": 28.94,
+        "width": 290.3,
+        "height": 6.72,
+        "hasEOL": false
+      },
+      {
+        "str": "",
+        "x": 17.28,
+        "y": 8.78,
+        "width": 0,
+        "height": 0,
+        "hasEOL": true
+      },
+      {
+        "str": "doc_golden",
+        "x": 17.28,
+        "y": 8.78,
+        "width": 28.8,
+        "height": 4.8,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 46.08,
+        "y": 8.78,
+        "width": 2.88,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "·",
+        "x": 48.96,
+        "y": 8.78,
+        "width": 2.88,
+        "height": 4.8,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 51.84,
+        "y": 8.78,
+        "width": 2.88,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "rev",
+        "x": 54.72,
+        "y": 8.78,
+        "width": 8.64,
+        "height": 4.8,
+        "hasEOL": false
+      },
+      {
+        "str": " ",
+        "x": 63.36,
+        "y": 8.78,
+        "width": 2.88,
+        "height": 0,
+        "hasEOL": false
+      },
+      {
+        "str": "2 · sec_mono_golden",
+        "x": 66.24,
+        "y": 8.78,
+        "width": 54.72,
+        "height": 4.8,
+        "hasEOL": false
+      }
+    ]
+  }
+}

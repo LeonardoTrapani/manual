@@ -214,7 +214,6 @@ export const runLocusScenario = async (h: Harness): Promise<ScenarioResult> => {
 
   if (r1.status !== 202) throw new Error(`round 1 upload failed: ${JSON.stringify(r1.body)}`);
   const sessionId = r1.body.prompt.sessionId as string;
-  await h.app.dispatcher.runOnce();
 
   const a1 = await tool(h, "manual_annotations", { sessionId, includePageImages: true });
   const ann1 = a1.data.annotations[0];
@@ -243,10 +242,7 @@ export const runLocusScenario = async (h: Harness): Promise<ScenarioResult> => {
     await deviceGet(h, `/v1/device/documents/${documentId}/revisions/1/sections/screen.png`)
   ).body as Uint8Array;
 
-  // Round 2: lasso arrow on the screen section, no text; the thread finished round 1.
-  h.t3.write((s) => {
-    for (const t of Object.values(s.threads)) t.status = "completed";
-  });
+  // Round 2: lasso arrow on the screen section, no text.
 
   const r2 = await sendPrompt(
     h,
@@ -261,7 +257,6 @@ export const runLocusScenario = async (h: Harness): Promise<ScenarioResult> => {
   );
 
   if (r2.status !== 202) throw new Error(`round 2 upload failed: ${JSON.stringify(r2.body)}`);
-  await h.app.dispatcher.runOnce();
   const a2 = await tool(h, "manual_annotations", { sessionId, includePageImages: true });
   const ann2 = a2.data.annotations[0];
   const current = (await tool(h, "manual_list", { documentId })).data;

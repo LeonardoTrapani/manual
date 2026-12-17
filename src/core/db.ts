@@ -7,7 +7,7 @@ import { Context, Effect, Layer } from "effect";
 import * as Arr from "effect/Array";
 
 /** SQL NULL: a column value of the driver, not a missing TypeScript value. */
-type SqlNull = null;
+export type SqlNull = null;
 
 /** A value SQLite binds or returns. */
 export type SqlValue = SqlNull | number | bigint | string | Uint8Array;
@@ -201,6 +201,244 @@ const MIGRATIONS: ReadonlyArray<string> = [
      AND EXISTS (SELECT 1 FROM deliveries d WHERE d.session_id = sessions.id AND d.state = 'failed'
                  AND (d.reason = 'delivery_unconfirmed' OR d.unconfirmed = 1));
   `,
+  `
+  -- The connector of a Manual Cloud space: the one authority that wakes threads for it. Its
+  -- credential opens the connector routes only, so it is not in the credentials table.
+  CREATE TABLE connectors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER,
+    -- The installation that claimed the credential, for good.
+    installation TEXT,
+    -- Replaced at every start of the installation: a copy or an old backup of it is found out.
+    fence TEXT,
+    one INTEGER NOT NULL DEFAULT 1 CHECK (one = 1)
+  );
+  CREATE UNIQUE INDEX connectors_active ON connectors(one) WHERE revoked_at IS NULL;
+  -- The installation that was allowed to write to a host for this session: its thread, if any, is
+  -- known to that installation alone.
+  ALTER TABLE sessions ADD COLUMN wake_owner TEXT;
+  ALTER TABLE sessions ADD COLUMN wake_linked INTEGER NOT NULL DEFAULT 0;
+  -- MCP sessions, only of the clients that asked for events (docs/EVENTS.md).
+  CREATE TABLE mcp_sessions (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    subscribed INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER NOT NULL
+  );
+  CREATE INDEX mcp_sessions_agent ON mcp_sessions(agent_id, last_used_at);
+  `,
+  `
+  -- Passkeys (WebAuthn credentials) for this workspace.
+  CREATE TABLE passkeys (
+    id TEXT PRIMARY KEY,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key BLOB NOT NULL,
+    counter INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '[]',
+    device_type TEXT NOT NULL DEFAULT 'singleDevice',
+    backed_up INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT 'Passkey',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  );
+  -- Single active recovery key digest for this workspace, with persisted rate-limit state.
+  CREATE TABLE recovery_keys (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    key_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    rotated_at INTEGER,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    window_started_at INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0
+  );
+  -- Short-lived single-use WebAuthn challenges scoped to this workspace (recovery registration).
+  CREATE TABLE passkey_challenges (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('recover')),
+    challenge TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  -- Short-lived browser sessions for consent and workspace status pages.
+  CREATE TABLE browser_sessions (
+    token_hash TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  -- OAuth 2.1 grants: one per approved authorization. Revoking a grant stops all its tokens.
+  CREATE TABLE oauth_grants (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+  );
+  -- Single-use 60 s authorization codes (only SHA-256 digest stored).
+  CREATE TABLE oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    grant_id TEXT REFERENCES oauth_grants(id),
+    created_at INTEGER NOT NULL
+  );
+  -- Short-lived (1 h) OAuth access tokens (only SHA-256 digest stored).
+  CREATE TABLE oauth_access_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES oauth_grants(id),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX oauth_access_tokens_grant ON oauth_access_tokens(grant_id);
+  -- Rotating OAuth refresh tokens (only SHA-256 digest stored); rotated_at detects replay.
+  CREATE TABLE oauth_refresh_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES oauth_grants(id),
+    expires_at INTEGER NOT NULL,
+    rotated_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX oauth_refresh_tokens_grant ON oauth_refresh_tokens(grant_id);
+  `,
+  `
+  -- Durable event log, webhook subscriptions, delivery queue and verification cache (docs/EVENTS.md).
+  CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL CHECK (name IN ('device.paired', 'annotation.created', 'document.updated')),
+    session_id TEXT,
+    document_id TEXT,
+    data_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX events_created ON events(created_at);
+  CREATE INDEX events_name_seq ON events(name, seq);
+
+  CREATE TABLE event_state (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    pruned_through_seq INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT OR IGNORE INTO event_state (one, pruned_through_seq) VALUES (1, 0);
+
+  CREATE TABLE event_subscriptions (
+    id TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    name TEXT NOT NULL CHECK (name IN ('device.paired', 'annotation.created', 'document.updated')),
+    arguments_json TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    previous_secret TEXT,
+    previous_secret_until INTEGER,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX event_subscriptions_principal ON event_subscriptions(principal_id);
+  CREATE INDEX event_subscriptions_name ON event_subscriptions(name);
+  CREATE INDEX event_subscriptions_expires ON event_subscriptions(expires_at) WHERE expires_at IS NOT NULL;
+
+  CREATE TABLE event_deliveries (
+    subscription_id TEXT NOT NULL REFERENCES event_subscriptions(id) ON DELETE CASCADE,
+    event_seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'delivering', 'delivered', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_status INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (subscription_id, event_seq)
+  );
+  CREATE INDEX event_deliveries_due ON event_deliveries(state, next_attempt_at);
+
+  CREATE TABLE event_verifications (
+    principal_id TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    verified_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (principal_id, callback_url)
+  );
+  `,
+  `
+  -- Whole-plan PDF review files, staged review uploads, and prompt grouping (migration 8).
+  CREATE TABLE review_files (
+    sha256 TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(id),
+    revision INTEGER NOT NULL,
+    byte_length INTEGER NOT NULL,
+    page_count INTEGER NOT NULL,
+    page_width INTEGER NOT NULL,
+    page_height INTEGER NOT NULL,
+    pages_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX review_files_doc_rev ON review_files(document_id, revision, created_at DESC);
+
+  CREATE TABLE reviews (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('uploading', 'submitted', 'expired')),
+    document_id TEXT NOT NULL REFERENCES documents(id),
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    revision INTEGER NOT NULL,
+    file_sha256 TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    pages_map_json TEXT NOT NULL,
+    expected_json TEXT NOT NULL,
+    unreadable_json TEXT NOT NULL DEFAULT '[]',
+    device_created_at TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    submitted_at INTEGER,
+    UNIQUE (device_id, client_id)
+  );
+  CREATE INDEX reviews_device_doc ON reviews(device_id, document_id, created_at DESC);
+  CREATE INDEX reviews_state_updated ON reviews(state, updated_at);
+
+  CREATE TABLE review_pages (
+    review_id TEXT NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL,
+    client_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    ink_json TEXT,
+    image_blob_id TEXT NOT NULL REFERENCES blobs(id),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (review_id, page)
+  );
+
+  ALTER TABLE prompts ADD COLUMN review_id TEXT REFERENCES reviews(id);
+  ALTER TABLE prompts ADD COLUMN review_page INTEGER;
+  CREATE UNIQUE INDEX prompts_review ON prompts(review_id, review_page) WHERE review_id IS NOT NULL;
+
+  ALTER TABLE revisions ADD COLUMN request_hash TEXT;
+  CREATE UNIQUE INDEX revisions_request_hash ON revisions(document_id, request_hash) WHERE request_hash IS NOT NULL;
+  `,
+  // Grants of the retired OAuth server (`grt_…` ids; Better Auth shadow grants have plain
+  // alphanumeric ids) are revoked, not deleted: their tokens no longer authenticate, and nothing
+  // keyed on them (event subscriptions, inbox, file links) may stay live.
+  `
+  UPDATE oauth_grants SET revoked_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+   WHERE id LIKE 'grt!_%' ESCAPE '!' AND revoked_at IS NULL;
+  `,
 ];
 
 interface VersionRow {
@@ -209,20 +447,24 @@ interface VersionRow {
 
 /** Applies every migration the database has not seen, each in its own transaction. */
 const migrate = (db: Db): void => {
-  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
+  db.tx(() => {
+    db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
+  });
 
-  const applied = db.get<VersionRow>(
-    "SELECT coalesce(max(version), 0) AS version FROM schema_version",
+  const applied = new Set(
+    Arr.map(db.all<VersionRow>("SELECT version FROM schema_version"), (row) => Number(row.version)),
   );
 
-  const current = Number(applied?.version ?? 0);
-
   Arr.forEach(MIGRATIONS, (statements, index) => {
-    if (index < current) return;
+    const version = index + 1;
+
+    if (applied.has(version)) return;
 
     db.tx(() => {
+      if (db.get("SELECT 1 FROM schema_version WHERE version = ?", version) !== undefined) return;
+
       db.exec(statements);
-      db.run("INSERT INTO schema_version (version) VALUES (?)", index + 1);
+      db.run("INSERT INTO schema_version (version) VALUES (?)", version);
     });
   });
 };

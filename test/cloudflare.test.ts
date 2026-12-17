@@ -2,136 +2,33 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Layer, ManagedRuntime, Option, Schema, Stream } from "effect";
+import { Effect, ManagedRuntime, Option, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
-import { ManualApi } from "../src/api/handler.ts";
-import { ServiceLayer } from "../src/api/layer.ts";
 import { BlobStore, type R2BucketLike } from "../src/cloudflare/blobStore.ts";
-import {
-  durableObjectDatabaseLayer,
-  type DurableObjectStorageLike,
-} from "../src/cloudflare/durableObjectSql.ts";
-import { ManualConfig, type ServiceConfig } from "../src/core/config.ts";
 import { Database } from "../src/core/db.ts";
-import { DispatchSettings } from "../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
-import { jsonText } from "../src/core/json.ts";
-import { Repository } from "../src/core/store.ts";
+import { sha256 } from "../src/core/ids.ts";
 import { LIMITS } from "../src/protocol/device.ts";
-import { Rasterizer } from "../src/render/rasterizer.ts";
 import { pngInfo } from "../src/render/png.ts";
-import { layoutSection } from "../src/render/render.ts";
-import { durableObjectStorage, pngOfSize } from "./fixtures/memory.ts";
+import { pngOfSize } from "./fixtures/memory.ts";
+import { memoryBucket } from "./fixtures/r2.ts";
+import {
+  bearer,
+  bodyOf,
+  credentials,
+  Failure,
+  inWorker,
+  rpc,
+  send,
+  upload,
+} from "./fixtures/worker.ts";
 
 /**
  * The ports a Worker host needs, driven without node:http: the portable handler takes Web Requests,
  * the store runs on Durable-Object-shaped storage (no BEGIN, transactionSync only) and blobs fit an
- * R2-shaped bucket. The host itself (Worker entry, bindings, deploy) is not part of this.
+ * R2-shaped bucket. The host itself (Worker entry, bindings, deploy) is apps/cloud.
  */
-
-const ORIGIN = "https://manual.example";
-
-const config: ServiceConfig = {
-  publicBaseUrl: Option.some(ORIGIN),
-  projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
-};
-
-/** Another rasterizer than resvg: the portable layout, "drawn" as a blank PNG of its height. */
-const BlankRasterizer = Layer.succeed(Rasterizer, {
-  sectionPng: (input) =>
-    Effect.sync(() => {
-      const bytes = pngOfSize(64);
-      const { height, svg } = layoutSection(input, "monospace");
-
-      assert.match(svg, /data:image\/png;base64,iVBORw0KGgo/u);
-      new DataView(bytes.buffer).setUint32(20, height);
-
-      return bytes;
-    }),
-});
-
-/** The service as a Worker composes it: storage binding and configuration in, no T3 anywhere. */
-const workerLayer = (storage: DurableObjectStorageLike) => {
-  const platform = Layer.mergeAll(
-    Layer.succeed(ManualConfig, config),
-    Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 30_000 }),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
-    durableObjectDatabaseLayer(storage),
-  );
-
-  return ServiceLayer.pipe(Layer.provideMerge(BlankRasterizer), Layer.provideMerge(platform));
-};
-
-/** Runs `program` on a fresh Worker-shaped service, then releases it: the test's entry point. */
-const inWorker = <A, E>(program: Effect.Effect<A, E, ManualApi | Repository | Database>) => {
-  const runtime = ManagedRuntime.make(workerLayer(durableObjectStorage()));
-
-  return runtime.runPromise(program).finally(() => runtime.dispose());
-};
-
-const send = (path: string, init: RequestInit) =>
-  Effect.flatMap(ManualApi, (api) => api.handle(new Request(`${ORIGIN}${path}`, init)));
-
-const bodyOf = <S extends Schema.Top & Schema.Decoder<unknown>>(response: Response, schema: S) =>
-  Effect.flatMap(
-    Effect.promise(() => response.json()),
-    Schema.decodeUnknownEffect(schema),
-  );
-
-const Failure = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) });
-
-const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
-
-const upload = (token: string, clientId: string, image: Uint8Array) =>
-  Effect.gen(function* () {
-    const form = new FormData();
-
-    const meta = yield* jsonText({
-      clientId,
-      kind: "page",
-      target: { pageKey: `pk_${clientId}`, projectKey: "locus" },
-      page: { fileKind: "NOTE", page: 0 },
-    });
-
-    form.set("meta", meta);
-    form.set("image", new Blob([image], { type: "image/png" }), "lasso.png");
-
-    return yield* send("/v1/device/prompts", {
-      method: "POST",
-      headers: bearer(token),
-      body: form,
-    });
-  });
-
-const rpc = (token: string, name: string, args: Readonly<Record<string, Schema.Json>>) =>
-  Effect.gen(function* () {
-    const body = yield* jsonText({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name, arguments: args },
-    });
-
-    return yield* send("/mcp", {
-      method: "POST",
-      headers: { ...bearer(token), "content-type": "application/json", origin: ORIGIN },
-      body,
-    });
-  });
-
-/** Pairs a tablet and creates an agent token, both over the portable surface. */
-const credentials = Effect.gen(function* () {
-  const store = yield* Repository;
-  const { code } = store.createPairingCode();
-  const body = yield* jsonText({ code, deviceName: "Nomad" });
-  const response = yield* send("/v1/pair", { method: "POST", body });
-  const paired = yield* bodyOf(response, Schema.Struct({ token: Schema.String }));
-
-  return { device: paired.token, agent: store.createAgentToken("worker-agent").token };
-});
 
 describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
   it("serves the device and MCP surface; a 10 MiB image passes and one byte more is refused", () =>
@@ -316,7 +213,7 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
             hash,
           );
 
-        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 4);
+        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 9);
 
         assert.throws(() =>
           db.tx(() => {
@@ -335,35 +232,11 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
     ));
 });
 
-describe("R2 blob port", () => {
-  const bucket = () => {
-    const objects = new Map<string, { bytes: Uint8Array; contentType: string }>();
+const pngObject = (bytes: Uint8Array) => ({ bytes, mime: "image/png", sha256: sha256(bytes) });
 
-    const binding: R2BucketLike = {
-      put: (key, value, options) => {
-        objects.set(key, { bytes: value, contentType: options.httpMetadata.contentType });
-
-        return Promise.resolve({ key });
-      },
-      get: (key) => {
-        const found = objects.get(key);
-
-        return Promise.resolve(
-          found === undefined
-            ? null
-            : {
-                httpMetadata: { contentType: found.contentType },
-                arrayBuffer: () => Promise.resolve(new Uint8Array(found.bytes).buffer),
-              },
-        );
-      },
-    };
-
-    return { objects, binding };
-  };
-
+describe("R2 object store", () => {
   it("keeps a 10 MiB image with its type, refuses a larger one before R2, and reports a miss", () => {
-    const { binding, objects } = bucket();
+    const { binding, objects } = memoryBucket();
 
     const runtime = ManagedRuntime.make(BlobStore.layer(binding));
 
@@ -373,7 +246,7 @@ describe("R2 blob port", () => {
           const blobs = yield* BlobStore;
           const image = pngOfSize(LIMITS.imageBytes);
 
-          yield* blobs.put("blob-1", { bytes: image, mime: "image/png" });
+          yield* blobs.put("blob-1", pngObject(image));
 
           const found = yield* blobs.get("blob-1");
           const stored = Option.getOrThrow(found);
@@ -381,7 +254,7 @@ describe("R2 blob port", () => {
           assert.equal(stored.mime, "image/png");
           assert.equal(stored.bytes.byteLength, LIMITS.imageBytes);
 
-          const tooBig = { bytes: pngOfSize(LIMITS.imageBytes + 1), mime: "image/png" };
+          const tooBig = pngObject(pngOfSize(LIMITS.imageBytes + 1));
           const refused = yield* Effect.flip(blobs.put("blob-2", tooBig));
 
           assert.deepEqual([refused.status, refused.code], [413, "image_too_large"]);
@@ -395,7 +268,7 @@ describe("R2 blob port", () => {
   });
 
   it("fails when R2 answers null: the object was not written", () => {
-    const { binding } = bucket();
+    const { binding } = memoryBucket();
 
     const refusing: R2BucketLike = { ...binding, put: () => Promise.resolve(null) };
     const runtime = ManagedRuntime.make(BlobStore.layer(refusing));
@@ -404,8 +277,7 @@ describe("R2 blob port", () => {
       .runPromise(
         Effect.gen(function* () {
           const blobs = yield* BlobStore;
-          const blob = { bytes: pngOfSize(64), mime: "image/png" };
-          const failure = yield* Effect.flip(blobs.put("blob-1", blob));
+          const failure = yield* Effect.flip(blobs.put("blob-1", pngObject(pngOfSize(64))));
 
           assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
         }),

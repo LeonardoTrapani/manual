@@ -1,47 +1,41 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { after, describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, FileSystem } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 
-const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const BIN = fileURLToPath(new URL("../bin/manual.js", import.meta.url));
 
-const SKILL = readFileSync(
-  fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url)),
-  "utf8",
+const SKILL = await Effect.runPromise(
+  Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.readFileString(fileURLToPath(new URL("../skills/manual/SKILL.md", import.meta.url))),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-const run = (...args: string[]) =>
-  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+describe("manual", () => {
+  it("tells whoever starts the removed Node server where Manual runs now", () => {
+    const removed = Arr.map([["serve"], ["t3-login"], ["install-skill", "skills"]], (args) =>
+      spawnSync(process.execPath, [BIN, ...args], { encoding: "utf8" }),
+    );
 
-describe("manual install-skill", () => {
-  const dir = mkdtempSync(join(tmpdir(), "manual-skill-"));
-  after(() => rmSync(dir, { recursive: true, force: true }));
-
-  it("installs into an empty skills directory and is idempotent", () => {
-    const skills = join(dir, "fresh");
-    const r = run("install-skill", skills);
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(readFileSync(join(skills, "manual", "SKILL.md"), "utf8"), SKILL);
-    const again = run("install-skill", skills);
-    assert.equal(again.status, 0);
-    assert.match(again.stdout, /already up to date/);
+    assert.deepEqual(
+      Arr.map(removed, ({ status }) => status),
+      [1, 1, 1],
+    );
+    assert.ok(
+      Arr.every(removed, ({ stderr }) =>
+        Str.includes(
+          "The Node standalone server was removed. Self-host on your own Cloudflare account: see docs/SETUP.md.",
+        )(stderr),
+      ),
+    );
   });
 
-  it("never overwrites an existing, different skill", () => {
-    const skills = join(dir, "existing");
-    mkdirSync(join(skills, "manual"), { recursive: true });
-    writeFileSync(join(skills, "manual", "SKILL.md"), "my own manual skill\n");
-    const r = run("install-skill", skills);
-    assert.equal(r.status, 1);
-    assert.match(r.stderr, /nothing was written/);
-    assert.equal(readFileSync(join(skills, "manual", "SKILL.md"), "utf8"), "my own manual skill\n");
-  });
-
-  it("the skill triggers only on the structured wake-up or an explicit request", () => {
-    // The value contains ": " (manual-wake: v1), so it must be a quoted scalar: a JSON
+  it("the skill triggers only on a Manual event or an explicit request", () => {
+    // The value contains ": " (for example: …), so it must be a quoted scalar: a JSON
     // string on one line is a valid YAML double-quoted scalar.
     const frontmatter = /^---\n([\s\S]*?)\n---\n/.exec(SKILL)![1]!;
     assert.deepEqual(
@@ -56,11 +50,10 @@ describe("manual install-skill", () => {
     );
     const description = JSON.parse(raw) as string;
     assert.equal(typeof description, "string");
-    assert.match(description, /"manual-wake: v1"/);
-    assert.match(description, /"manual-session:"/);
+    assert.match(description, /MCP event from the Manual server, such as "annotation.created"/);
+    assert.doesNotMatch(SKILL, /T3|threadId|manual-wake/);
     assert.match(description, /explicitly asks/);
     assert.match(description, /Do not use it because a message merely mentions the Nomad/);
-    assert.match(SKILL, /t3_thread_configure/);
     assert.match(SKILL, /"includePageImages": true/);
     assert.match(SKILL, /"status": "unresolved"/);
   });

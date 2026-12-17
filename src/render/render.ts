@@ -1,14 +1,26 @@
-import { Option } from "effect";
+import { Predicate, Result } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { Base64 } from "effect/encoding";
 import {
   MAX_IMAGES_PER_SECTION,
   parseBody,
-  type Figure,
-  type Paint,
   type Section,
-  type Shape,
+  type Typeface,
 } from "../core/document.ts";
-import { pngInfo } from "./png.ts";
+import { LIMITS } from "../protocol/device.ts";
+import { imageBudget } from "./embeddedImages.ts";
+import {
+  escapeXml as esc,
+  figureSvg,
+  labelsOf,
+  onWhite,
+  paint,
+  px,
+  type FigureLabel,
+} from "./figure.ts";
+import { layoutSerifSection } from "./serif.ts";
+import type { TextSegment } from "./serifMetrics.ts";
 
 /** Nomad portrait width in pixels; height grows with the section. */
 const PAGE_WIDTH = 1404;
@@ -21,45 +33,78 @@ const CHAR_EM = 0.6; // advance width of a monospace glyph, in em
  * Hard caps checked while laying out, before anything is rasterized, so a
  * hostile or careless source cannot make one render arbitrarily expensive.
  */
-export const RENDER_LIMITS = {
+export interface RenderLimits {
+  readonly maxHeight: number;
+  readonly maxImages: number;
+  readonly maxEmbeddedPixels: number;
+  readonly maxEmbeddedBytes: number;
+  readonly maxImageHeight: number;
+}
+
+export const RENDER_LIMITS: RenderLimits = {
   /** Five Nomad pages (1872 px each): at most 1404 x 9360 RGBA pixels per render. */
   maxHeight: 5 * 1872,
   /** Rendered `![](annotation:…)` images per section, repeated references included. */
   maxImages: MAX_IMAGES_PER_SECTION,
   /** Decoded source pixels of all embedded images together. */
   maxEmbeddedPixels: 16_000_000,
+  /** PNG bytes of all embedded images together: every image at the protocol's own limit. */
+  maxEmbeddedBytes: MAX_IMAGES_PER_SECTION * LIMITS.imageBytes,
   /** Displayed height of one embedded image (scaled down to fit). */
   maxImageHeight: 2 * 1872,
-} as const;
+};
+
+/**
+ * One image budget for serif everywhere (local, hosted and PDF export), so a published serif
+ * revision always lays out identically and fits a 128 MB renderer isolate.
+ */
+export const SERIF_LIMITS: RenderLimits = {
+  ...RENDER_LIMITS,
+  maxEmbeddedPixels: 8_000_000,
+  maxEmbeddedBytes: 12 * 1024 * 1024,
+};
+
+/** How a platform draws the layout, where it differs from resvg's native binding. */
+export interface LayoutOptions {
+  readonly limits: RenderLimits;
+  /** The `href` of an embedded image: its bytes as a data URI, or a name the platform resolves. */
+  readonly href: (annotationId: string, png: Uint8Array) => string;
+}
+
+const INLINE_LAYOUT: LayoutOptions = {
+  limits: RENDER_LIMITS,
+  href: (_annotationId, png) => `data:image/png;base64,${Base64.encode(png)}`,
+};
 
 export interface SectionRenderInput {
   readonly docTitle: string;
   readonly documentId: string;
   readonly revision: number;
+  readonly typeface?: Typeface;
   readonly section: Section;
   /** Resolves `![](annotation:<id>)` blocks to the stored PNG. */
   readonly annotationImage: (id: string) => Uint8Array | null;
 }
 
-const esc = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/** Font size of a heading, by level. */
+const HEADING_SIZE = { 1: 42, 2: 38, 3: 34 } as const;
 
 export const wrap = (text: string, cols: number): string[] => {
   const out: string[] = [];
 
-  for (const rawLine of text.split("\n")) {
+  for (const rawLine of Str.split(text, "\n")) {
     let line = "";
 
-    for (const word of rawLine.split(/\s+/).filter(Boolean)) {
+    for (const word of Arr.filter(Str.split(rawLine, /\s+/), (part) => part !== "")) {
       let w = word;
 
       while (w.length > cols) {
-        if (line) (out.push(line), (line = ""));
-        out.push(w.slice(0, cols));
-        w = w.slice(cols);
+        if (line !== "") (out.push(line), (line = ""));
+        out.push(Str.slice(0, cols)(w));
+        w = Str.slice(cols)(w);
       }
 
-      if (!line) line = w;
+      if (line === "") line = w;
       else if (line.length + 1 + w.length <= cols) line += ` ${w}`;
       else (out.push(line), (line = w));
     }
@@ -70,69 +115,31 @@ export const wrap = (text: string, cols: number): string[] => {
   return out;
 };
 
-const PAINT_HEX: Record<Exclude<Paint, "none">, string> = {
-  black: "#000",
-  gray: "#888",
-  white: "#fff",
-};
+const LABEL_SIZE = 28;
 
-const paint = (p: Paint | undefined, fallback: Paint) => {
-  const v = p ?? fallback;
+const labelSvg = (item: FigureLabel) =>
+  `<text x="${px(item.x)}" y="${px(item.y)}" font-size="${px(item.size ?? LABEL_SIZE)}" font-weight="${item.weight ?? "normal"}" text-anchor="${item.anchor ?? "start"}" fill="${paint(item.fill)}" xml:space="preserve">${esc(item.text)}</text>`;
 
-  return v === "none" ? "none" : PAINT_HEX[v];
-};
-
-const n = (v: number) => (Math.round(v * 10) / 10).toString();
-
-const shapeSvg = (s: Shape): string => {
-  const stroke = (fallback: Paint, sw: number | undefined, dashed: boolean | undefined) => {
-    const w = sw ?? 3;
-
-    return ` stroke="${paint("stroke" in s ? s.stroke : undefined, fallback)}" stroke-width="${n(w)}"${dashed ? ` stroke-dasharray="${n(w * 4)} ${n(w * 3)}"` : ""}`;
-  };
-
-  switch (s.type) {
-    case "rect":
-      return `<rect x="${n(s.x)}" y="${n(s.y)}" width="${n(s.width)}" height="${n(s.height)}"${s.radius ? ` rx="${n(s.radius)}"` : ""} fill="${paint(s.fill, "none")}"${stroke("black", s.strokeWidth, s.dashed)}/>`;
-    case "ellipse":
-      return `<ellipse cx="${n(s.cx)}" cy="${n(s.cy)}" rx="${n(s.rx)}" ry="${n(s.ry)}" fill="${paint(s.fill, "none")}"${stroke("black", s.strokeWidth, s.dashed)}/>`;
-    case "line": {
-      const parts = [
-        `<line x1="${n(s.x1)}" y1="${n(s.y1)}" x2="${n(s.x2)}" y2="${n(s.y2)}"${stroke("black", s.strokeWidth, s.dashed)} stroke-linecap="round"/>`,
-      ];
-
-      const head = (fx: number, fy: number, tx: number, ty: number) => {
-        const a = Math.atan2(ty - fy, tx - fx);
-        const len = Math.max(14, (s.strokeWidth ?? 3) * 5);
-
-        const p = (d: number) =>
-          `${n(tx - len * Math.cos(a + d))},${n(ty - len * Math.sin(a + d))}`;
-
-        parts.push(
-          `<polygon points="${n(tx)},${n(ty)} ${p(0.45)} ${p(-0.45)}" fill="${paint(s.stroke, "black")}"/>`,
-        );
-      };
-
-      if (s.arrow === "end" || s.arrow === "both") head(s.x1, s.y1, s.x2, s.y2);
-
-      if (s.arrow === "start" || s.arrow === "both") head(s.x2, s.y2, s.x1, s.y1);
-
-      return parts.join("");
-    }
-
-    case "text":
-      return `<text x="${n(s.x)}" y="${n(s.y)}" font-size="${n(s.size ?? 28)}" font-weight="${s.weight ?? "normal"}" text-anchor="${s.anchor ?? "start"}" fill="${paint(s.fill, "black")}" xml:space="preserve">${esc(s.text)}</text>`;
-  }
-};
-
-/** SVG for a validated figure, clipped to its own box. Never contains source markup. */
-export const figureSvg = (figure: Figure, x: number, y: number, clipId: string): string =>
-  `<clipPath id="${clipId}"><rect width="${figure.width}" height="${figure.height}"/></clipPath>` +
-  `<g transform="translate(${n(x)} ${n(y)})" clip-path="url(#${clipId})">${figure.shapes.map(shapeSvg).join("")}</g>`;
+export interface TextRun {
+  readonly x: number;
+  readonly y: number;
+  readonly size: number;
+  readonly text: string;
+  readonly anchor: "start" | "middle" | "end";
+  /** The measured width of a serif run, in pixels. A mono run has 0.6 em per character. */
+  readonly width?: number;
+  /** A serif run's words and spaces, placed from where the run starts: the PDF follows them. */
+  readonly segments?: ReadonlyArray<TextSegment>;
+}
 
 export interface SectionLayout {
   readonly svg: string;
+  readonly width: number;
   readonly height: number;
+  /** The part of the section from `top` down, for a platform that draws it a band at a time. */
+  readonly band: (top: number, rows: number) => string;
+  /** Exact text positions placed on the section, in pixels, for searchable PDF export. */
+  readonly textRuns: ReadonlyArray<TextRun>;
   /** true when blocks were dropped to stay within RENDER_LIMITS. */
   readonly truncated: boolean;
   readonly embeddedImages: number;
@@ -143,16 +150,25 @@ export interface SectionLayout {
  * expensive parts (height, embedded images) are budgeted here, before the
  * rasterizer sees anything.
  */
-export const layoutSection = (input: SectionRenderInput, fontFamily: string): SectionLayout => {
+export const layoutSection = (
+  input: SectionRenderInput,
+  fontFamily: string,
+  options: LayoutOptions = INLINE_LAYOUT,
+): SectionLayout => {
+  if (input.typeface === "serif") {
+    return layoutSerifSection(input, { ...options, limits: SERIF_LIMITS });
+  }
+
+  const { limits: L, href } = options;
   const inner = PAGE_WIDTH - 2 * MARGIN;
-  const L = RENDER_LIMITS;
   // Room kept free at the bottom for the truncation notice and the footer.
   const budget = L.maxHeight - 200;
   const parts: string[] = [];
+  const textRuns: TextRun[] = [];
   let y = MARGIN;
   let truncated = false;
-  let images = 0;
-  let embeddedPixels = 0;
+  const images = imageBudget(input, L, inner);
+  let drawing = { top: 0, bottom: 0, svg: "" };
   const fits = (h: number) => y + h <= budget;
 
   const text = (x: number, size: number, weight: string, lines: string[], lh = 1.4) => {
@@ -167,6 +183,8 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
       parts.push(
         `<text x="${x}" y="${y.toFixed(1)}" font-size="${size}" font-weight="${weight}" xml:space="preserve">${esc(l)}</text>`,
       );
+
+      if (l.length > 0) textRuns.push({ x, y, size, text: l, anchor: "start" });
     }
 
     return true;
@@ -184,12 +202,28 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
   const figure = input.section.figure;
 
-  if (figure) {
+  if (Predicate.isNotNullish(figure)) {
     y += 24;
-    parts.push(figureSvg(figure, MARGIN, y, "fig"));
+    drawing = {
+      top: y,
+      bottom: y + figure.height,
+      svg: figureSvg(onWhite(figure), { x: MARGIN, y, clipId: "fig" }, labelSvg),
+    };
+
+    for (const item of labelsOf(figure)) {
+      textRuns.push({
+        x: MARGIN + item.x,
+        y: drawing.top + item.y,
+        size: item.size ?? LABEL_SIZE,
+        text: item.text,
+        anchor: item.anchor ?? "start",
+      });
+    }
+
     y += figure.height;
 
-    if (figure.caption) text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
+    if (figure.caption !== undefined && figure.caption !== "")
+      text(MARGIN, 24, "normal", wrap(figure.caption, cols(24)).slice(0, 3));
   }
 
   for (const block of parseBody(input.section.body)) {
@@ -204,7 +238,7 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
     switch (block.type) {
       case "heading": {
-        const size = block.level === 1 ? 42 : block.level === 2 ? 38 : 34;
+        const size = HEADING_SIZE[block.level];
         text(MARGIN, size, "bold", wrap(block.text, cols(size)));
         break;
       }
@@ -213,11 +247,11 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
         text(MARGIN, 32, "normal", wrap(block.text, cols(32)));
         break;
       case "list":
-        block.items.every((item, i) => {
+        Arr.every(block.items, (item, i) => {
           const bullet = block.ordered ? `${i + 1}. ` : "• ";
           const lines = wrap(item, cols(32, inner - 48));
 
-          return lines.every((l, j) =>
+          return Arr.every(lines, (l, j) =>
             text(MARGIN + (j === 0 ? 0 : 48), 32, "normal", [j === 0 ? bullet + l : l]),
           );
         });
@@ -225,9 +259,9 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
       case "code": {
         const top = y + 8;
 
-        const lines = block.text
-          .split("\n")
-          .flatMap((l) => (l.length === 0 ? [""] : wrap(l, cols(28, inner - 32))));
+        const lines = Arr.flatMap(Str.split(block.text, "\n"), (l) =>
+          l.length === 0 ? [""] : wrap(l, cols(28, inner - 32)),
+        );
 
         y += 8;
         text(MARGIN + 16, 28, "normal", lines, 1.35);
@@ -239,45 +273,29 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
       }
 
       case "image": {
-        if (images >= L.maxImages) {
-          text(MARGIN, 28, "normal", [`[image omitted: at most ${L.maxImages} per section]`]);
+        const found = images.find(block.annotationId);
+
+        if (Result.isFailure(found)) {
+          text(MARGIN, 28, "normal", [found.failure]);
           break;
         }
 
-        const png = input.annotationImage(block.annotationId);
-        const info = Option.fromNullOr(png).pipe(Option.flatMap(pngInfo), Option.getOrNull);
-
-        if (!png || !info) {
-          text(MARGIN, 28, "normal", [`[missing image ${block.annotationId}]`]);
-          break;
-        }
-
-        const pixels = info.width * info.height;
-
-        if (embeddedPixels + pixels > L.maxEmbeddedPixels) {
-          text(MARGIN, 28, "normal", [`[image omitted: too large to embed]`]);
-          break;
-        }
-
-        const scale = Math.min(1, inner / info.width, L.maxImageHeight / info.height);
-        const w = info.width * scale;
-        const h = info.height * scale;
+        const { height: h, png, width: w } = found.success;
 
         if (!fits(h + 8)) {
           truncated = true;
           break;
         }
 
-        images++;
-        embeddedPixels += pixels;
+        images.spend(found.success);
         y += 8;
         parts.push(
-          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="data:image/png;base64,${Base64.encode(png)}"/>`,
+          `<image x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" href="${esc(href(block.annotationId, png))}"/>`,
           `<rect x="${MARGIN}" y="${y}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="#000" stroke-width="2"/>`,
         );
         y += h;
 
-        if (block.alt) text(MARGIN, 24, "normal", wrap(block.alt, cols(24)).slice(0, 3));
+        if (block.alt !== "") text(MARGIN, 24, "normal", wrap(block.alt, cols(24)).slice(0, 3));
         break;
       }
     }
@@ -285,9 +303,12 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
 
   if (truncated) {
     y += 24;
+    const notice = "… section truncated: too long for one render";
+    y += 32 * 1.4;
     parts.push(
-      `<text x="${MARGIN}" y="${(y += 32 * 1.4).toFixed(1)}" font-size="32" font-weight="bold" xml:space="preserve">${esc("… section truncated: too long for one render")}</text>`,
+      `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="32" font-weight="bold" xml:space="preserve">${esc(notice)}</text>`,
     );
+    textRuns.push({ x: MARGIN, y, size: 32, text: notice, anchor: "start" });
   }
 
   y += 40;
@@ -295,11 +316,25 @@ export const layoutSection = (input: SectionRenderInput, fontFamily: string): Se
     `<line x1="${MARGIN}" x2="${PAGE_WIDTH - MARGIN}" y1="${y}" y2="${y}" stroke="#000" stroke-width="1"/>`,
   );
   y += 20 * 1.4;
+  const footer = `${input.documentId} · rev ${input.revision} · ${input.section.id}`;
   parts.push(
-    `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="20" font-weight="normal" xml:space="preserve">${esc(`${input.documentId} · rev ${input.revision} · ${input.section.id}`)}</text>`,
+    `<text x="${MARGIN}" y="${y.toFixed(1)}" font-size="20" font-weight="normal" xml:space="preserve">${esc(footer)}</text>`,
   );
+  textRuns.push({ x: MARGIN, y, size: 20, text: footer, anchor: "start" });
   const height = Math.min(L.maxHeight, Math.ceil(y + MARGIN / 2));
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PAGE_WIDTH}" height="${height}" viewBox="0 0 ${PAGE_WIDTH} ${height}" font-family="${esc(fontFamily)}"><rect width="100%" height="100%" fill="#fff"/><g fill="#000">${parts.join("")}</g></svg>`;
+  const ground = `<rect width="${PAGE_WIDTH}" height="${height}" fill="#fff"/>`;
 
-  return { svg, height, truncated, embeddedImages: images };
+  // resvg aborts on a clipped group that is wholly outside what it draws: only the figure is one.
+  const band = (top: number, rows: number) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${PAGE_WIDTH}" height="${rows}" viewBox="0 ${top} ${PAGE_WIDTH} ${rows}" font-family="${esc(fontFamily)}">${ground}<g fill="#000">${drawing.bottom > top && drawing.top < top + rows ? drawing.svg : ""}${Arr.join(parts, "")}</g></svg>`;
+
+  return {
+    svg: band(0, height),
+    width: PAGE_WIDTH,
+    height,
+    band,
+    textRuns,
+    truncated,
+    embeddedImages: images.drawn(),
+  };
 };

@@ -1,10 +1,12 @@
 // The SQL port over a Durable Object's SQLite storage. Only the ports and their tests live here:
-// hosting Manual in a Worker (bindings, routing to the object, R2 for blobs) is a later step.
+// the Worker that hosts them (bindings, routing to the object, provisioning) is apps/cloud.
 //
 // Durable Objects refuse BEGIN/COMMIT through `sql.exec`; a transaction is `transactionSync`, and a
 // throw inside it rolls it back, which is the contract the store already relies on.
 
-import { Effect } from "effect";
+import { Effect, Predicate } from "effect";
+import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
 
 import { Database, type SqlPort, type SqlRow, type SqlValue } from "../core/db.ts";
 
@@ -15,12 +17,22 @@ export interface DurableObjectStorageLike {
       query: string,
       ...bindings: ReadonlyArray<SqlValue>
     ) => {
-      toArray: () => Array<SqlRow>;
+      /** Durable Objects return a BLOB as an ArrayBuffer. */
+      toArray: () => Array<Readonly<Record<string, SqlValue | ArrayBuffer>>>;
       readonly rowsWritten: number;
     };
   };
   transactionSync: <T>(closure: () => T) => T;
 }
+
+const isScalar = (value: SqlValue | ArrayBuffer) =>
+  Predicate.isNull(value) ||
+  Predicate.isString(value) ||
+  Predicate.isNumber(value) ||
+  Predicate.isBigInt(value);
+
+const columnOf = (value: SqlValue | ArrayBuffer): SqlValue =>
+  isScalar(value) || Predicate.isUint8Array(value) ? value : new Uint8Array(value);
 
 const durableObjectSql = (storage: DurableObjectStorageLike): SqlPort => {
   let depth = 0;
@@ -36,9 +48,14 @@ const durableObjectSql = (storage: DurableObjectStorageLike): SqlPort => {
   };
 
   return {
-    // SAFETY: callers name the columns their SELECT returns; SQLite returns exactly those.
-    all: <T>(sql: string, ...params: ReadonlyArray<SqlValue>) =>
-      storage.sql.exec(sql, ...params).toArray() as Array<T>,
+    all: <T>(sql: string, ...params: ReadonlyArray<SqlValue>) => {
+      const rows: Array<SqlRow> = Arr.map(storage.sql.exec(sql, ...params).toArray(), (row) =>
+        Rec.map(row, columnOf),
+      );
+
+      // SAFETY: callers name the columns their SELECT returns; SQLite returns exactly those.
+      return rows as Array<T>;
+    },
     run: (sql, ...params) => ({ changes: storage.sql.exec(sql, ...params).rowsWritten }),
     exec: (sql) => {
       storage.sql.exec(sql);

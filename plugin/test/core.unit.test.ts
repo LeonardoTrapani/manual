@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { after, before, describe, it } from "node:test";
 
 import {
@@ -24,9 +25,10 @@ import {
 import { normalizeOrigin, resolvePinnedUrl } from "../build/test-dist/core/origin.js";
 import { extractDocPageInk, safeAccessorSize } from "../build/test-dist/core/docInk.js";
 import {
-  describePromptStatusIt,
+  describePromptStatus,
   evaluateBindingCertainty,
   getLatestSectionAnnotation,
+  isManualCloudOrigin,
   ManualController,
   PERM_FILE_WRITE,
   PERM_INTERNET,
@@ -35,6 +37,8 @@ import {
   selectSheetSection,
 } from "../build/test-dist/core/controller.js";
 import { ManualApiClient, ManualApiError } from "../build/test-dist/core/apiClient.js";
+import { getErrorMessage, isErrorValue } from "../build/test-dist/core/errors.js";
+import { formatOutboxState } from "../build/test-dist/core/outbox.js";
 import {
   BUTTON_ID_MANUAL,
   BUTTON_ID_SEND_LASSO,
@@ -103,8 +107,9 @@ describe("crypto & origin security guards", () => {
     const readmeSrc = readFileSync(join(PLUGIN_ROOT, "README.md"), "utf8");
     assert.ok(readmeSrc.includes("MyStyle"), "README must mention MyStyle folder");
     assert.ok(
-      readmeSrc.includes("Settings → Apps → Plugins → Add Plugin"),
-      "README must include Settings → Apps → Plugins → Add Plugin instructions",
+      readmeSrc.includes("Settings > Apps > Plugins") &&
+        readmeSrc.includes("Select Plugin Package"),
+      "README must include Settings > Apps > Plugins and Select Plugin Package instructions",
     );
     assert.match(
       readmeSrc,
@@ -566,6 +571,103 @@ describe("DOC ink extraction & PNG pixel compositing", () => {
 });
 
 describe("state resilience, section ink isolation & service status mapping", () => {
+  it("defaults to Manual Cloud only until a server is saved, including after unpair and restart", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "manual-pairing-"));
+
+    try {
+      const storage = new NodeNativeStorage(join(tmp, "files"), join(tmp, "external"));
+      const host = new FakeSupernoteHost(storage.pluginDir);
+      const origin = "https://manual.example.org:8443";
+      const requests: string[] = [];
+
+      const api = new ManualApiClient({
+        fetchImpl: async (url) => {
+          requests.push(url);
+
+          return Response.json({
+            deviceId: "dev_test",
+            token: "synthetic",
+            projects: [],
+            documents: [],
+          });
+        },
+      });
+
+      const start = async () => {
+        const controller = new ManualController(host, storage, api);
+        await controller.init();
+
+        return controller;
+      };
+
+      const fresh = await start();
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
+      await assert.rejects(() => api.pair("http://manual.example.org", "TEST", "Nomad"), /HTTPS/);
+
+      assert.deepEqual(requests, []);
+      await fresh.pairDevice(origin, "TEST", "Nomad");
+      assert.equal(requests[0], `${origin}/v1/pair`);
+
+      const paired = await start();
+      assert.equal(paired.getSnapshot().pairingOrigin, origin);
+      await paired.unpairDevice();
+      const restarted = await start();
+      assert.equal(restarted.getSnapshot().auth, null);
+      assert.equal(restarted.getSnapshot().pairingOrigin, origin);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a saved Manual Cloud address of 0.1.0-alpha.1 as it is, across restart and unpair", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "manual-legacy-origin-"));
+
+    try {
+      const storage = new NodeNativeStorage(join(tmp, "files"), join(tmp, "external"));
+      const host = new FakeSupernoteHost(storage.pluginDir);
+      const legacy = "https://manual.ciao-d0a.workers.dev";
+      const requests: string[] = [];
+
+      const api = new ManualApiClient({
+        fetchImpl: async (url) => {
+          requests.push(url);
+
+          return Response.json({
+            deviceId: "dev_test",
+            token: "synthetic",
+            projects: [],
+            documents: [],
+          });
+        },
+      });
+
+      const start = async () => {
+        const controller = new ManualController(host, storage, api);
+        await controller.init();
+
+        return controller;
+      };
+
+      const fresh = await start();
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
+      await fresh.pairDevice(legacy, "TEST", "Nomad");
+      assert.equal(requests[0], `${legacy}/v1/pair`);
+
+      const paired = await start();
+      assert.equal(paired.getSnapshot().auth?.origin, legacy);
+      assert.equal(paired.getSnapshot().pairingOrigin, legacy);
+      await paired.unpairDevice();
+
+      const restarted = await start();
+      assert.equal(restarted.getSnapshot().pairingOrigin, legacy);
+      assert.ok(isManualCloudOrigin(legacy));
+      assert.ok(isManualCloudOrigin(" https://manual.leotrapani.com "));
+      assert.ok(!isManualCloudOrigin("https://manual.example.org"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to wipe corrupted or oversized state on init and blocks writing >4MB state", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "manual-state-guard-"));
 
@@ -580,15 +682,32 @@ describe("state resilience, section ink isolation & service status mapping", () 
       writeFileSync(stateFile, "{corrupted_json", "utf8");
 
       const ctrl = new ManualController(h, st, api);
-      await assert.rejects(() => ctrl.init(), /corrotto/i);
+      await assert.rejects(() => ctrl.init(), /corrupted/i);
+      ctrl.clearBanner();
+      assert.equal(ctrl.getSnapshot().stateLoadFailed, true);
+      assert.equal(ctrl.getSnapshot().initialized, false);
+      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
       // Original file must remain intact (never overwritten with emptyState!)
       assert.equal(readFileSync(stateFile, "utf8"), "{corrupted_json");
 
       // Oversized (>4MB) state file must also reject init without wiping
       writeFileSync(stateFile, "x".repeat(4 * 1024 * 1024 + 64), "utf8");
       const ctrl2 = new ManualController(h, st, api);
-      await assert.rejects(() => ctrl2.init(), /maximum allowed size|leggere lo stato/i);
+      await assert.rejects(() => ctrl2.init(), /maximum allowed size|read local state/i);
       assert.ok(readFileSync(stateFile).byteLength > 4 * 1024 * 1024);
+      assert.equal(ctrl2.getSnapshot().stateLoadFailed, true);
+
+      // A retry can recover a saved custom origin without writing a fresh state.
+      const saved = JSON.stringify({
+        version: 1,
+        lastAccount: { origin: "https://manual.example.org", deviceId: "dev_test" },
+      });
+
+      writeFileSync(stateFile, saved);
+      await ctrl2.init();
+      assert.equal(ctrl2.getSnapshot().stateLoadFailed, false);
+      assert.equal(ctrl2.getSnapshot().pairingOrigin, "https://manual.example.org");
+      assert.equal(readFileSync(stateFile, "utf8"), saved);
 
       // Direct writePrivateText > 4MB is rejected before writing
       await assert.rejects(
@@ -979,7 +1098,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
     );
   });
 
-  it("describes all service statuses and fixed delivery reasons from latest server contract", () => {
+  it("describes every prompt status, including those older servers still report", () => {
     const base = {
       id: "ann_1",
       clientId: "cid_12345678",
@@ -992,103 +1111,32 @@ describe("state resilience, section ink isolation & service status mapping", () 
       createdAt: "2026-12-15T10:00:00Z",
     };
 
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "queued", reason: "agent_busy" }).label,
-      "Agente occupato",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "reconcile_pending" }).label,
-      "Verifica consegna",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "needs_input" }).label,
-      "In attesa di risposta",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "status_unknown" }).label,
-      "Stato thread incerto",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "held", reason: "host_timeout" }).label,
-      "Timeout host",
-    );
+    // Servers before 0.1.0-alpha.2 woke T3 threads and could still report these states.
+    for (const status of ["queued", "delivering", "held"] as const) {
+      const waiting = describePromptStatus({ ...base, status, reason: "needs_input" });
+      assert.equal(waiting.label, "Queued");
+      assert.doesNotMatch(waiting.detail, /T3|thread|t3-login|recover/);
+    }
 
-    // Operator-wait T3 MCP OAuth / contract reasons (both held and delivering reconciliation):
-    // must point to t3-login / t3-check on the computer and explicitly exclude T3 OAuth on the tablet.
-    const authHeld = describePromptStatusIt({
-      ...base,
-      status: "held",
-      reason: "host_auth_required",
-    });
-
-    assert.equal(authHeld.label, "Accesso T3 richiesto");
-    assert.equal(authHeld.tone, "warn");
-    assert.match(authHeld.detail, /t3-login/);
-    assert.match(authHeld.detail, /t3-check/);
-    assert.match(authHeld.detail, /computer/i);
-    assert.match(authHeld.detail, /nessun OAuth T3 sul tablet/i);
-
-    const permHeld = describePromptStatusIt({
-      ...base,
-      status: "held",
-      reason: "host_permission_denied",
-    });
-
-    assert.equal(permHeld.label, "Permessi T3 insufficienti");
-    assert.equal(permHeld.tone, "warn");
-    assert.match(permHeld.detail, /t3-login/);
-    assert.match(permHeld.detail, /t3-check/);
-    assert.match(permHeld.detail, /computer/i);
-    assert.match(permHeld.detail, /nessun OAuth T3 sul tablet/i);
-
-    const unsupHeld = describePromptStatusIt({
-      ...base,
-      status: "held",
-      reason: "host_unsupported",
-    });
-
-    assert.equal(unsupHeld.label, "T3 non compatibile");
-    assert.equal(unsupHeld.tone, "warn");
-    assert.match(unsupHeld.detail, /t3-check/);
-    assert.match(unsupHeld.detail, /computer/i);
-    assert.match(unsupHeld.detail, /nessun OAuth T3 sul tablet/i);
-
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_auth_required" }).label,
-      "Accesso T3 richiesto",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_permission_denied" })
-        .label,
-      "Permessi T3 insufficienti",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "delivering", reason: "host_unsupported" }).label,
-      "T3 non compatibile",
-    );
-
-    const notSendable = describePromptStatusIt({
+    const failed = describePromptStatus({
       ...base,
       status: "failed",
       reason: "thread_not_sendable",
     });
 
-    assert.equal(notSendable.label, "Thread non scrivibile");
-    assert.equal(notSendable.tone, "error");
-    assert.match(notSendable.detail, /sola lettura|archiviato/i);
+    assert.equal(failed.label, "Not delivered");
+    assert.equal(failed.tone, "error");
+    assert.match(failed.detail, /remains unread/);
 
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "delivery_unconfirmed" }).label,
-      "Consegna non confermata",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "project_not_configured" }).label,
-      "Progetto rimosso",
-    );
-    assert.equal(
-      describePromptStatusIt({ ...base, status: "failed", reason: "thread_already_bound" }).label,
-      "Thread già associato",
-    );
+    const delivered = describePromptStatus({ ...base, status: "delivered", reason: null });
+    assert.equal(delivered.label, "Delivered");
+    assert.match(delivered.detail, /available for the agent to read/i);
+    assert.ok(!/woken/i.test(delivered.detail));
+
+    const seen = describePromptStatus({ ...base, status: "seen", reason: null });
+    assert.equal(seen.label, "Seen by agent");
+    assert.match(seen.detail, /read your drawing/i);
+    assert.ok(!/revision/i.test(seen.detail));
   });
 });
 
@@ -1867,15 +1915,15 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     const rev2 = {
       documentId: "doc_1",
       sessionId: "ses_1",
-      title: "Piano",
+      title: "Plan",
       revision: 2,
       latestRevision: 2,
       createdAt: "2026-12-15T10:00:00Z",
       sections: [
         {
           id: "intro",
-          title: "Introduzione",
-          body: "Testo intro",
+          title: "Introduction",
+          body: "Intro text",
           png: "/v1/device/documents/doc_1/revisions/2/sections/intro.png",
           annotations: [],
         },
@@ -1891,7 +1939,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
       documentId: "doc_1",
       revision: 1,
       sectionId: "old_removed_sec",
-      sectionTitle: "Vecchia Sezione",
+      sectionTitle: "Old Section",
       sessionId: "ses_1",
       updatedAt: "2026-12-15T09:00:00Z",
     };
@@ -1900,7 +1948,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     assert.equal(selRemoved.section, null, "must NOT fall back to sections[0]");
     assert.equal(selRemoved.removedInRevision, 2);
     assert.equal(selRemoved.removedSectionId, "old_removed_sec");
-    assert.equal(selRemoved.removedSectionTitle, "Vecchia Sezione");
+    assert.equal(selRemoved.removedSectionTitle, "Old Section");
 
     // Present section resolves normally
     const selPresent = selectSheetSection(rev2, { ...boundToRemoved, sectionId: "intro" });
@@ -1915,7 +1963,7 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
     // SheetView renders explicit removed-section message without opening another section
     const sheetSrc = readFileSync(join(PLUGIN_ROOT, "src", "ui", "SheetView.tsx"), "utf8");
     assert.match(sheetSrc, /selectSheetSection/);
-    assert.match(sheetSrc, /Sezione rimossa in v\{sectionSelection\.removedInRevision\}/);
+    assert.match(sheetSrc, /Section removed in v\{sectionSelection\.removedInRevision\}/);
   });
 
   it("P6: App.tsx foreground polling effect depends on stable primitive authToken/authRevoked", () => {
@@ -1927,5 +1975,77 @@ describe("review round 1 guards (P1 certainty, P3 nativeHttp wiring, P4 removed 
       !/\}, \[controller, isForeground, snap\.auth\]\);/.test(appSrc),
       "polling effect must not depend on recreated snap.auth object reference",
     );
+  });
+
+  it("extracts Error messages safely without instanceof, rejects arbitrary objects, and preserves token redaction", async () => {
+    assert.equal(getErrorMessage(new Error("boom"), "fallback"), "boom");
+    assert.equal(getErrorMessage(new TypeError("bad type"), "fallback"), "bad type");
+    assert.equal(
+      getErrorMessage(
+        new ManualApiError({ status: 500, code: "err", message: "api failure" }),
+        "fallback",
+      ),
+      "api failure",
+    );
+    assert.equal(getErrorMessage(new DOMException("aborted", "AbortError"), "fallback"), "aborted");
+    assert.equal(
+      getErrorMessage(runInNewContext('new Error("cross-realm")'), "fallback"),
+      "cross-realm",
+    );
+    assert.equal(getErrorMessage(new Error(""), "fallback"), "fallback");
+
+    // Plain objects, forged toStringTag, and mutated non-string error messages must fall back safely.
+    assert.equal(isErrorValue({ message: "spoofed" }), false);
+    assert.equal(getErrorMessage({ message: "spoofed" }, "fallback"), "fallback");
+    assert.equal(
+      getErrorMessage({ [Symbol.toStringTag]: "Error", message: "forged" }, "fallback"),
+      "fallback",
+    );
+    assert.equal(
+      getErrorMessage(Object.assign(new Error("ok"), { message: { leaked: true } }), "fallback"),
+      "fallback",
+    );
+    assert.equal(getErrorMessage("raw string", "fallback"), "fallback");
+    assert.equal(getErrorMessage(null, "fallback"), "fallback");
+
+    const secretToken = "mnl_dev_secret_token_999";
+
+    const client = new ManualApiClient({
+      allowLoopbackHttp: true,
+      fetchImpl: async () => {
+        throw new Error(`request failed with Bearer ${secretToken}`);
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        client.listProjects({
+          origin: "http://127.0.0.1:8787",
+          deviceId: "dev_1",
+          token: secretToken,
+          deviceName: "Nomad",
+          pairedAt: "2026-12-16T00:00:00Z",
+        }),
+      (cause: unknown) => {
+        const msg = getErrorMessage(cause, "");
+        assert.ok(msg.includes("[redacted]"));
+        assert.ok(!msg.includes(secretToken));
+
+        return true;
+      },
+    );
+  });
+
+  it("formats all five outbox states cleanly without exposing raw enum values or retry jargon", () => {
+    assert.equal(formatOutboxState("pending"), "Waiting");
+    assert.equal(formatOutboxState("sending"), "Sending");
+    assert.equal(formatOutboxState("error"), "Failed");
+    assert.equal(formatOutboxState("blocked_origin_mismatch"), "Blocked");
+    assert.equal(formatOutboxState("auth_required"), "Pair again");
+
+    const outboxSrc = readFileSync(join(PLUGIN_ROOT, "src", "ui", "OutboxView.tsx"), "utf8");
+    assert.match(outboxSrc, /formatOutboxState\(item\.state\)/);
+    assert.ok(!/\{item\.state\}/.test(outboxSrc));
+    assert.ok(!/idempotent/i.test(outboxSrc));
   });
 });

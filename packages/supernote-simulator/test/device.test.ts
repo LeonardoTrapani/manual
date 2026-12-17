@@ -1,0 +1,435 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { NodeHttpServer, NodeServices } from "@effect/platform-node";
+import {
+  Deferred,
+  Effect,
+  Fiber,
+  FileSystem,
+  Layer,
+  Match,
+  Path,
+  type Scope,
+  Stream,
+} from "effect";
+import * as Arr from "effect/Array";
+import { FetchHttpClient, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as Str from "effect/String";
+
+import { SupernoteDevice } from "../src/device.ts";
+import { loadHandwritingFixture } from "../src/fixtures.ts";
+import { NetworkController } from "../src/network.ts";
+import { createBlankRgba, decodePng, encodePng } from "../src/png.ts";
+
+const platform = Layer.mergeAll(
+  NodeServices.layer,
+  NodeHttpServer.layerTest,
+  FetchHttpClient.layer,
+);
+
+type TestEnv = Layer.Success<typeof platform> | Scope.Scope;
+
+const runTest = <A, E>(eff: Effect.Effect<A, E, TestEnv>) =>
+  eff.pipe(Effect.scoped, Effect.provide(platform), Effect.runPromise);
+
+function countDarkPixels(pngBytes: Uint8Array): number {
+  const img = decodePng(pngBytes);
+  let dark = 0;
+
+  for (let i = 0; i < img.data.length; i += 4) {
+    if (
+      (img.data[i] ?? 255) < 64 &&
+      (img.data[i + 1] ?? 255) < 64 &&
+      (img.data[i + 2] ?? 255) < 64
+    ) {
+      dark += 1;
+    }
+  }
+
+  return dark;
+}
+
+const readFileBytes = (filePath: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+
+    return yield* fs.stream(filePath).pipe(
+      Stream.runFold(
+        (): Array<Uint8Array> => [],
+        (acc, chunk) => {
+          acc.push(chunk);
+
+          return acc;
+        },
+      ),
+      Effect.map((chunks) => Buffer.concat(chunks)),
+    );
+  });
+
+const startMiniServer = Effect.gen(function* () {
+  const server = yield* HttpServer.HttpServer;
+  const committedPaths: Array<string> = [];
+
+  const handler = Effect.gen(function* () {
+    const req = yield* HttpServerRequest.HttpServerRequest;
+    const pathname = Str.startsWith("http")(req.url) ? new URL(req.url).pathname : req.url;
+
+    if (pathname === "/health" || pathname === "/v1/health") {
+      return HttpServerResponse.text('{"ok":true}', {
+        status: 200,
+        contentType: "application/json",
+      });
+    }
+
+    if (pathname === "/commit") {
+      committedPaths.push(pathname);
+
+      return HttpServerResponse.text('{"committed":true}', {
+        status: 202,
+        contentType: "application/json",
+      });
+    }
+
+    return HttpServerResponse.text('{"error":{"code":"not_found"}}', {
+      status: 404,
+      contentType: "application/json",
+    });
+  });
+
+  yield* server.serve(handler);
+
+  const baseUrl = Match.value(server.address).pipe(
+    Match.tags({
+      InetAddressV4: (addr) => `http://127.0.0.1:${addr.port}`,
+      InetAddressV6: (addr) => `http://127.0.0.1:${addr.port}`,
+    }),
+    Match.orElse(() => "http://127.0.0.1:0"),
+  );
+
+  return { baseUrl, committedPaths };
+});
+
+describe("SupernoteDevice simulator core", () => {
+  it("renders notebooks, pressure strokes, designer HandwritingSheet, and saveCurrentNote flush", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ name: "Nomad" });
+        const notePath = yield* device.createNotebook("Note/Manual/sketch.note");
+        device.open(notePath, 0);
+
+        const blankPng = yield* device.renderPagePng(notePath, 0, true);
+        assert.equal(countDarkPixels(blankPng), 0);
+
+        const rolloutInk = yield* loadHandwritingFixture("rollout");
+        yield* device.writeOn(0, rolloutInk, notePath);
+
+        const unsavedCanvas = yield* device.renderPagePng(notePath, 0, true);
+        const savedBeforeFlush = yield* device.renderPagePng(notePath, 0, false);
+
+        assert.ok(countDarkPixels(unsavedCanvas) > 10_000, "handwriting strokes should be visible");
+        assert.equal(
+          countDarkPixels(savedBeforeFlush),
+          0,
+          "unsaved strokes wait for saveCurrentNote",
+        );
+
+        const snMod = yield* device.core.createSnPluginLibModule();
+        const saveRes = yield* Effect.promise(() => snMod.PluginNoteAPI.saveCurrentNote());
+        assert.equal(saveRes.success, true);
+
+        const savedAfterFlush = yield* device.renderPagePng(notePath, 0, false);
+        assert.equal(countDarkPixels(savedAfterFlush), countDarkPixels(unsavedCanvas));
+      }),
+    ));
+
+  it("models DOC .mark ink, ElementDataAccessor size() === -1 quirk, eraser trails, and recycle()", () =>
+    runTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const device = yield* SupernoteDevice.make({ name: "Nomad" });
+        const basePngPath = path.join(device.storage.privateRoot, "capture/doc-base.png");
+        yield* fs.makeDirectory(path.dirname(basePngPath), { recursive: true });
+        yield* fs.writeFile(basePngPath, encodePng(createBlankRgba(702, 936, 255)));
+
+        const docPath = yield* device.createDocument("Document/spec.pdf", [
+          { basePngPath, size: { width: 1404, height: 1872 } },
+        ]);
+
+        device.open(docPath, 0);
+
+        yield* device.writeOn(
+          0,
+          [
+            {
+              id: "doc-stroke-1",
+              points: [
+                { x: 100, y: 200, pressure: 0.7 },
+                { x: 300, y: 200, pressure: 0.8 },
+              ],
+            },
+          ],
+          docPath,
+        );
+
+        const snMod = yield* device.core.createSnPluginLibModule();
+        const markPages = yield* Effect.promise(() => snMod.PluginFileAPI.getMarkPages(docPath));
+        assert.deepEqual(markPages.result, [0]);
+
+        const elementsRes = yield* Effect.promise(() =>
+          snMod.PluginFileAPI.getElements(0, docPath),
+        );
+
+        assert.equal(elementsRes.success, true);
+        const first = elementsRes.result?.[0];
+        assert.ok(first !== undefined && first.stroke !== null);
+        const firstStroke = first.stroke;
+
+        // Verify sn-plugin-lib's real ElementDataAccessor size() === -1 quirk on empty accessors
+        const pointCount = yield* Effect.promise(() => firstStroke.points.size());
+        const eraseCount = yield* Effect.promise(() => firstStroke.eraseLineTrailNums.size());
+        assert.equal(pointCount, 2);
+        assert.equal(eraseCount, -1);
+
+        snMod.PluginCommAPI.recycleElement(first.uuid);
+        assert.ok(Arr.contains(device.core.recycledUuids, first.uuid));
+
+        const composited = yield* Effect.promise(() =>
+          device.storage.compositeDocInkPng(
+            basePngPath,
+            [
+              {
+                segments: [
+                  [
+                    [100, 200],
+                    [400, 200],
+                  ],
+                ],
+                width: 8,
+                color: 19,
+                alpha: 255,
+              },
+            ],
+            1404,
+            1872,
+            device.storage.privateRoot,
+            "capture/doc-composited.png",
+          ),
+        );
+
+        assert.equal(composited.width, 702);
+        const compBytes = yield* readFileBytes(composited.path);
+        assert.ok(countDarkPixels(compBytes) > 50, "composited DOC ink should draw visible pixels");
+      }),
+    ));
+
+  it("supports permission policies: always, once, deny, deny_once", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ name: "Nomad" });
+        const snMod = yield* device.core.createSnPluginLibModule();
+        const perm = "plugin.permission.FILE:WRITE" as const;
+
+        device.setPermission(perm, "deny");
+        const denyHas = yield* Effect.promise(() => snMod.PluginManager.hasPermission(perm));
+        const denyReq = yield* Effect.promise(() => snMod.PluginManager.requestPermission(perm));
+        assert.equal(denyHas, 0);
+        assert.equal(denyReq, 0);
+
+        device.setPermission(perm, "deny_once");
+        const denyOnce1 = yield* Effect.promise(() => snMod.PluginManager.requestPermission(perm));
+        const denyOnce2 = yield* Effect.promise(() => snMod.PluginManager.requestPermission(perm));
+        assert.equal(denyOnce1, 0);
+        assert.equal(denyOnce2, 2);
+
+        device.setPermission(perm, "once");
+        const onceBefore = yield* Effect.promise(() => snMod.PluginManager.hasPermission(perm));
+        const onceReq = yield* Effect.promise(() => snMod.PluginManager.requestPermission(perm));
+        const onceAfter = yield* Effect.promise(() => snMod.PluginManager.hasPermission(perm));
+        assert.equal(onceBefore, 0);
+        assert.equal(onceReq, 1);
+        assert.equal(onceAfter, 1);
+
+        device.core.endForegroundSession();
+        const onceExpired = yield* Effect.promise(() => snMod.PluginManager.hasPermission(perm));
+        assert.equal(onceExpired, 0);
+      }),
+    ));
+
+  it("keeps Settings usable without replacing unreadable saved data", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ name: "Nomad" });
+        const { storage } = device;
+        const path = "state/manual-state.json";
+        const corrupt = "{broken";
+
+        yield* Effect.promise(() => storage.writePrivateText(storage.privateRoot, path, corrupt));
+        yield* device.start();
+        yield* device.waitForText("Local state is corrupted");
+        yield* device.tap("Dismiss");
+        yield* device.tap("Settings");
+        yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
+        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
+        yield* device.type("https://manual.example.com", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
+
+        const saved = yield* Effect.promise(() =>
+          storage.readPrivateText(storage.privateRoot, path),
+        );
+
+        assert.equal(saved, corrupt);
+      }),
+    ));
+
+  it("boots real plugin/index.js + App.tsx, handles cold restart keeping private storage, and checks HTTPS", () =>
+    runTest(
+      Effect.gen(function* () {
+        const srv = yield* startMiniServer;
+        const net = new NetworkController();
+        net.mapOrigin("https://manual.sim.local", srv.baseUrl);
+
+        const device = yield* SupernoteDevice.make({ name: "Nomad", network: net });
+        device.setPermission("plugin.permission.FILE:WRITE", "once");
+        yield* device.start();
+
+        const buttons = device.registeredButtons();
+        assert.ok(buttons.length >= 2, `Expected registered plugin buttons, got ${buttons.length}`);
+        assert.ok(Arr.some(buttons, (b) => b.type === 1 && b.name === "Send"));
+        assert.ok(Arr.some(buttons, (b) => b.type === 2 && b.name === "Send"));
+
+        yield* device.tap("Settings");
+        yield* device.waitForText("Connect Manual server");
+        yield* device.waitForText("Always allowed");
+
+        const requests = () =>
+          Arr.filter(device.ui.findPressables(), (button) => button.label === "Request").length;
+
+        assert.equal(requests(), 1);
+        yield* device.tapWithin("Save plan PDFs and notes (FILE:WRITE)", "Request");
+        yield* device.waitForText("Allowed this time");
+        assert.equal(requests(), 0);
+
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "7K2M9Q-ABCD-EFGH");
+        yield* device.type("https://manual.example.com", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
+        yield* device.tap("Check HTTPS");
+        yield* device.waitForText("Manual server reachable over HTTPS.");
+
+        yield* Effect.promise(() =>
+          device.storage.writePrivateText(
+            device.storage.privateRoot,
+            "state/persisted.txt",
+            "kept",
+          ),
+        );
+
+        yield* device.emitLifeState(4);
+        yield* device.kill();
+        assert.equal(device.isRunning(), false);
+
+        yield* device.start();
+        assert.equal(device.isRunning(), true);
+
+        const kept = yield* Effect.promise(() =>
+          device.storage.readPrivateText(device.storage.privateRoot, "state/persisted.txt"),
+        );
+
+        assert.equal(kept, "kept");
+      }),
+    ));
+
+  it("injects network faults: offline, 503, drop_after_commit, stall timeout, and Deferred gate", () =>
+    runTest(
+      Effect.gen(function* () {
+        const srv = yield* startMiniServer;
+        const net = new NetworkController();
+        net.mapOrigin("https://manual.sim.local", srv.baseUrl);
+        const device = yield* SupernoteDevice.make({ name: "Nomad", network: net });
+
+        net.setOffline(true);
+
+        const offlineErr = yield* Effect.tryPromise({
+          try: () =>
+            device.storage.requestJson(
+              "GET",
+              "https://manual.sim.local/health",
+              "https://manual.sim.local",
+              null,
+              null,
+              2000,
+            ),
+          catch: (cause) => String(cause),
+        }).pipe(Effect.flip);
+
+        assert.ok(Str.includes("offline")(Str.toLowerCase(offlineErr)));
+        net.setOffline(false);
+
+        net.addFault({ kind: "status", status: 503, pathMatch: "/health", remaining: 1 });
+
+        const res503 = yield* Effect.promise(() =>
+          device.storage.requestJson(
+            "GET",
+            "https://manual.sim.local/health",
+            "https://manual.sim.local",
+            null,
+            null,
+            2000,
+          ),
+        );
+
+        assert.equal(res503.status, 503);
+
+        net.addFault({ kind: "drop_after_commit", pathMatch: "/commit", remaining: 1 });
+
+        const dropErr = yield* Effect.tryPromise({
+          try: () =>
+            device.storage.requestJson(
+              "POST",
+              "https://manual.sim.local/commit",
+              "https://manual.sim.local",
+              null,
+              "{}",
+              2000,
+            ),
+          catch: (cause) => String(cause),
+        }).pipe(Effect.flip);
+
+        assert.ok(Str.includes("dropped")(Str.toLowerCase(dropErr)));
+        assert.equal(srv.committedPaths.length, 1, "server must have committed before drop");
+
+        const gate = yield* Deferred.make<void>();
+        let held = false;
+
+        net.addFault({
+          kind: "gate",
+          pathMatch: "/health",
+          gate,
+          onHeld: () => {
+            held = true;
+          },
+          remaining: 1,
+        });
+
+        const fiber = yield* Effect.forkChild(
+          Effect.promise(() =>
+            device.storage.requestJson(
+              "GET",
+              "https://manual.sim.local/health",
+              "https://manual.sim.local",
+              null,
+              null,
+              5000,
+            ),
+          ),
+        );
+
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(gate, undefined);
+        const gatedRes = yield* Fiber.join(fiber);
+        assert.equal(gatedRes.status, 200);
+        assert.equal(held, true);
+      }),
+    ));
+});

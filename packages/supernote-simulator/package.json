@@ -1,0 +1,37 @@
+{
+  "name": "@manual/supernote-simulator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "In-memory Supernote device simulator at the sn-plugin-lib, React Native, and ManualNativeStorage boundary.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "simulate": "node scripts/simulate.ts",
+    "simulate:review": "node scripts/simulateReview.ts",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "@resvg/resvg-js": "catalog:",
+    "effect": "catalog:",
+    "pdfjs-dist": "catalog:",
+    "react": "catalog:",
+    "react-test-renderer": "catalog:",
+    "typescript": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-test-renderer": "catalog:",
+    "tsrs": "catalog:"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

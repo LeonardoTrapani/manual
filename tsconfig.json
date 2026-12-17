@@ -4,8 +4,6 @@
     "types": ["node"]
   },
   "include": [
-    "alchemy.run.ts",
-    "deploy/**/*.ts",
     "src/**/*.ts",
     "test/**/*.ts",
     "scripts/**/*.ts",

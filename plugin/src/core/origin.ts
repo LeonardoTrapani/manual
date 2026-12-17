@@ -22,19 +22,20 @@ function parseOriginStrict(raw: string): ParsedOrigin {
   const match = /^(https?):\/\/([^/?#]+)(\/.*)?$/i.exec(trimmed);
 
   if (!match) {
-    throw new Error("Inserisci un URL HTTPS valido, es. https://machine.example.ts.net:8443");
+    throw new Error("Enter a valid HTTPS URL, e.g. https://manual.example.com");
   }
 
+  // SAFETY: the pattern only matches http or https (any case), lowercased here.
   const protocol = `${match[1].toLowerCase()}:` as "https:" | "http:";
   const authority = match[2];
   const trailing = match[3] ?? "";
 
   if (trailing && trailing !== "/") {
-    throw new Error("Inserisci solo l’origine HTTPS senza percorsi o parametri");
+    throw new Error("Enter only the HTTPS origin without paths or query parameters");
   }
 
   if (authority.includes("@")) {
-    throw new Error("L’URL non può contenere credenziali");
+    throw new Error("URL cannot contain credentials");
   }
 
   let hostname = authority;
@@ -44,7 +45,7 @@ function parseOriginStrict(raw: string): ParsedOrigin {
     const endBracket = authority.indexOf("]");
 
     if (endBracket === -1) {
-      throw new Error("Indirizzo IPv6 non valido");
+      throw new Error("Invalid IPv6 address");
     }
 
     hostname = authority.slice(0, endBracket + 1).toLowerCase();
@@ -53,7 +54,7 @@ function parseOriginStrict(raw: string): ParsedOrigin {
     if (rest.startsWith(":")) {
       port = rest.slice(1);
     } else if (rest.length > 0) {
-      throw new Error("Porta non valida");
+      throw new Error("Invalid port");
     }
   } else {
     const colonIdx = authority.lastIndexOf(":");
@@ -67,18 +68,18 @@ function parseOriginStrict(raw: string): ParsedOrigin {
   }
 
   if (!hostname || /\s/.test(hostname)) {
-    throw new Error("Host non valido");
+    throw new Error("Invalid host");
   }
 
   if (port) {
     if (!/^\d{1,5}$/.test(port)) {
-      throw new Error("Porta non valida");
+      throw new Error("Invalid port");
     }
 
     const portNum = Number(port);
 
     if (portNum < 1 || portNum > 65535) {
-      throw new Error("Porta fuori intervallo");
+      throw new Error("Port out of range");
     }
   }
 
@@ -98,7 +99,7 @@ export function normalizeOrigin(raw: string, opts: OriginOptions = {}): string {
 
   if (parsed.protocol !== "https:") {
     if (!(opts.allowLoopbackHttp && LOOPBACK_HOSTS.has(parsed.hostname))) {
-      throw new Error("Manual richiede HTTPS (es. https://machine.example.ts.net:8443)");
+      throw new Error("Manual requires HTTPS (e.g. https://manual.example.com)");
     }
   }
 
@@ -122,11 +123,11 @@ export function resolvePinnedUrl(
     relativePath.startsWith("//") ||
     /[\r\n\s]/.test(relativePath)
   ) {
-    throw new Error("Percorso API non valido o fuori origine");
+    throw new Error("Invalid or off-origin API path");
   }
 
   if (/^[a-z][a-z0-9+.-]*:/i.test(relativePath)) {
-    throw new Error("URL assoluto non consentito");
+    throw new Error("Absolute URL not allowed");
   }
 
   return `${normalizedOrigin}${relativePath}`;

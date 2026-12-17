@@ -17,7 +17,7 @@ it(
     skip: built ? false : "Run pnpm build:native first",
   },
   async () => {
-    const h = await startHarness({ host: "none" });
+    const h = await startHarness();
 
     try {
       const image = makeSyntheticSketchPng(40, 52);

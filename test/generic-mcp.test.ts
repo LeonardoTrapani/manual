@@ -6,12 +6,11 @@ import { Effect, Option, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
-import { PROJECTS, sendPrompt, startHarness, type Harness } from "./helpers.ts";
+import { sendPrompt, startHarness, type Harness } from "./helpers.ts";
 
 /**
- * A second MCP client, unrelated to T3: the official SDK client over Streamable HTTP. It reads
- * notes with their images, publishes and revises a document over several rounds, with no agent
- * host at all and with a T3-configured service whose project only MCP clients poll.
+ * A plain MCP client: the official SDK client over Streamable HTTP. It reads notes with their
+ * images, publishes and revises a document over several rounds.
  */
 
 const Text = Schema.Struct({ type: Schema.Literal("text"), text: Schema.String });
@@ -42,7 +41,6 @@ const Conflict = Schema.Struct({
 });
 
 const Listed = Schema.Struct({
-  host: Schema.String,
   sessions: Schema.Array(Schema.Struct({ sessionId: Schema.String })),
 });
 
@@ -55,6 +53,11 @@ const Prompt = Schema.Struct({
 type ToolArgs = Readonly<Record<string, Schema.Json>>;
 
 const ErrorBody = Schema.Struct({ error: Schema.String });
+
+/** A tool answer that may or may not be an error. */
+const MaybeError = Schema.Struct({ error: Schema.optionalKey(Schema.String) });
+
+const SessionDocuments = Schema.Struct({ documents: Schema.Array(Schema.Unknown) });
 
 const harness = (options: Parameters<typeof startHarness>[0]) =>
   Effect.acquireRelease(
@@ -122,7 +125,6 @@ const rounds = (h: Harness, client: Client, projectKey: string) =>
     const sessionId = first.body.prompt.sessionId;
 
     assert.equal(first.status, 202);
-    yield* Effect.promise(() => h.app.dispatcher.runOnce());
 
     const listed = yield* call(client, "manual_list", {}, Listed);
 
@@ -169,7 +171,6 @@ const rounds = (h: Harness, client: Client, projectKey: string) =>
     );
 
     assert.equal(second.body.prompt.sessionId, sessionId, "the note joins the document's session");
-    yield* Effect.promise(() => h.app.dispatcher.runOnce());
 
     const notes = yield* call(client, "manual_annotations", { sessionId }, Annotations);
 
@@ -198,8 +199,6 @@ const rounds = (h: Harness, client: Client, projectKey: string) =>
 
     assert.equal(stale.output.isError, true);
     assert.equal(stale.data.currentRevision, 2);
-
-    return listed.data.host;
   });
 
 const Publish = Schema.Struct({
@@ -213,38 +212,37 @@ const Publish = Schema.Struct({
   }),
 });
 
-describe("a generic MCP client (official SDK, no T3)", () => {
+describe("a generic MCP client (official SDK)", () => {
   it("is told it can publish with projectKey alone, before it calls anything", () =>
     Effect.gen(function* () {
-      const h = yield* harness({ host: "none" });
+      const h = yield* harness({});
       const client = yield* sdkClient(h);
       const listed = yield* Effect.promise(() => client.listTools());
       const tool = Arr.findFirst(listed.tools, ({ name }) => name === "manual_publish");
       const publish = yield* tool.pipe(Option.getOrThrow, Schema.decodeUnknownEffect(Publish));
       const { projectKey, threadId } = publish.inputSchema.properties;
 
-      assert.match(client.getInstructions() ?? "", /projectKey .*threadId only when .*T3/u);
-      assert.match(publish.description, /projectKey alone, from any MCP client/u);
-      assert.match(projectKey?.description ?? "", /Enough on its own/u);
-      assert.match(threadId?.description ?? "", /only for a project T3 wakes/u);
+      assert.match(client.getInstructions() ?? "", /an allowlisted projectKey from manual_list/u);
+      assert.doesNotMatch(client.getInstructions() ?? "", /T3|threadId|wake-up/u);
+      assert.match(publish.description, /pass instead an allowlisted projectKey/u);
+      assert.match(projectKey?.description ?? "", /when there is no sessionId/u);
+      assert.equal(threadId, undefined);
       assert.deepEqual(publish.inputSchema.required, ["title", "sections"]);
     }).pipe(Effect.scoped, Effect.runPromise));
 
-  it("publishes, reads images and revises over several rounds with no agent host", () =>
+  it("publishes, reads images and revises over several rounds", () =>
     Effect.gen(function* () {
-      const h = yield* harness({ host: "none" });
+      const h = yield* harness({});
       const client = yield* sdkClient(h);
-      const host = yield* rounds(h, client, "locus");
 
-      assert.equal(host, "none");
-      assert.equal(h.t3.read().calls.length, 0, "nothing reached T3");
+      yield* rounds(h, client, "locus");
     }).pipe(Effect.scoped, Effect.runPromise));
 
   it("treats null optional binding fields as omitted for both publication modes", () =>
     Effect.gen(function* () {
-      const h = yield* harness({ host: "none" });
+      const h = yield* harness({});
       const client = yield* sdkClient(h);
-      const source = { title: "Plan", sections: sections("Total"), threadId: null };
+      const source = { title: "Plan", sections: sections("Total") };
 
       const first = yield* call(
         client,
@@ -265,7 +263,7 @@ describe("a generic MCP client (official SDK, no T3)", () => {
 
   it("keeps database diagnostics out of MCP tool responses", () =>
     Effect.gen(function* () {
-      const h = yield* harness({ host: "none" });
+      const h = yield* harness({});
       const client = yield* sdkClient(h);
 
       h.app.db.exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON documents
@@ -285,37 +283,52 @@ describe("a generic MCP client (official SDK, no T3)", () => {
       ]);
     }).pipe(Effect.scoped, Effect.runPromise));
 
-  it("on a T3-configured service, a project without t3Project is served to MCP clients only", () =>
+  it("tells an agent that still passes threadId what to do instead, and publishes nothing", () =>
     Effect.gen(function* () {
-      const projects = [...PROJECTS, { key: "notes", label: "Notes" }];
-      const h = yield* harness({ projects });
+      const h = yield* harness({});
       const client = yield* sdkClient(h);
-      const host = yield* rounds(h, client, "notes");
-
-      assert.equal(host, "t3");
-
-      const sessionless = yield* call(
-        client,
-        "manual_publish",
-        { projectKey: "notes", title: "Plan", sections: sections("Total") },
-        Published,
-      );
-
-      assert.equal(sessionless.data.revision, 1);
 
       const withThread = yield* call(
         client,
         "manual_publish",
-        {
-          projectKey: "notes",
-          threadId: "thread-1",
-          title: "Plan",
-          sections: sections("Total"),
-        },
-        ErrorBody,
+        { projectKey: "locus", threadId: "thread-1", title: "Plan", sections: sections("Total") },
+        Schema.Struct({ error: Schema.String, message: Schema.String }),
       );
 
-      assert.equal(withThread.data.error, "thread_binding_unavailable");
-      assert.equal(h.t3.read().calls.length, 0, "a poll-only project never calls T3");
+      assert.equal(withThread.output.isError, true);
+      assert.equal(withThread.data.error, "thread_binding_removed");
+      assert.equal(
+        withThread.data.message,
+        "T3 connector support was removed in 0.1.0-alpha.2, and with it thread binding: omit threadId and publish with projectKey alone.",
+      );
+
+      const listed = yield* call(client, "manual_list", {}, Listed);
+
+      assert.deepEqual(listed.data.sessions, []);
+
+      // A session does not make threadId acceptable: it is refused on every path.
+      const note = yield* prompt(h, pageNote("generic-thread", "locus"), locusWireframePng());
+      const { sessionId } = note.body.prompt;
+
+      const refusals = yield* Effect.forEach(
+        [
+          { sessionId, threadId: "thread-1", title: "Plan", sections: sections("Total") },
+          { sessionId, projectKey: "locus", threadId: "thread-1", title: "Plan", sections: [] },
+        ],
+        (args) =>
+          call(client, "manual_publish", args, MaybeError).pipe(
+            Effect.map(({ data, output }) => [output.isError, data.error]),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(refusals, [
+        [true, "thread_binding_removed"],
+        [true, "thread_binding_removed"],
+      ]);
+
+      const session = yield* call(client, "manual_list", { sessionId }, SessionDocuments);
+
+      assert.deepEqual(session.data.documents, []);
     }).pipe(Effect.scoped, Effect.runPromise));
 });

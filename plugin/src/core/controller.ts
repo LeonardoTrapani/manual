@@ -1,11 +1,16 @@
 import type {
+  ActiveReviewFile,
   AuthState,
   DocumentDetail,
   DocumentSummary,
   FileKind,
+  LocalPlanEntry,
   NativeStorageBridge,
+  OpenPlanForReviewParams,
+  OpenPlanForReviewResult,
   OutboxItem,
   PageBinding,
+  PersistedRecentReview,
   PersistedState,
   ProjectItem,
   PromptKind,
@@ -13,6 +18,13 @@ import type {
   PromptRecord,
   PromptRect,
   RecentNoteEntry,
+  RefusedReviewDetail,
+  Review,
+  ReviewActionResult,
+  ReviewNotice,
+  ReviewOutboxItem,
+  ReviewProgress,
+  ReviewPrompt,
   RevisionView,
   SectionView,
   SessionView,
@@ -27,9 +39,42 @@ import {
   utf8ByteLength,
 } from "./crypto";
 import { extractDocPageInk, type DocInkExtractionBlocked } from "./docInk";
-import { ManualApiClient, ManualApiError } from "./apiClient";
+import { getErrorMessage, isErrorValue } from "./errors";
+import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
+import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
+import {
+  hydratePersistedRecentReview,
+  normalizePersistedRecentReview,
+  ReviewOutboxManager,
+  toPersistedRecentReview,
+} from "./reviewOutbox";
+import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
+
+/** Whether a page's binding still holds, and whether the note's structure changed under it. */
+export interface BindingCertainty {
+  readonly bindingUncertain: boolean;
+  readonly structureChanged: boolean;
+}
+
+/** Manual Cloud, pre-filled on a tablet that has never saved a server. */
+export const MANUAL_CLOUD_ORIGIN = "https://manual.leotrapani.com";
+
+/**
+ * Manual Cloud's first address, pre-filled by 0.1.0-alpha.1. It still serves tablets, so a tablet
+ * that saved it keeps it: nothing rewrites a saved server.
+ */
+export const LEGACY_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+
+/** Whether `origin` is Manual Cloud, at its current address or its first one. */
+export const isManualCloudOrigin = (origin: string): boolean => {
+  const trimmed = origin.trim();
+
+  return trimmed === MANUAL_CLOUD_ORIGIN || trimmed === LEGACY_CLOUD_ORIGIN;
+};
+
+export const PREPARING_PLAN_PDF_MESSAGE = "Preparing plan PDF…";
 
 export const PERM_INTERNET = "plugin.permission.INTERNET";
 
@@ -48,6 +93,12 @@ const MAX_PERSISTED_PROMPTS = 120;
 const MAX_CACHED_SECTION_PNGS = 100;
 
 const MAX_CACHED_PROMPT_IMAGES = 60;
+
+const MAX_PERSISTED_REVIEW_FILES = 60;
+
+const MAX_PERSISTED_REVIEW_PATHS = 120;
+
+const MAX_PERSISTED_RECENT_REVIEWS = 40;
 
 export interface ActivePageContext {
   filePath: string;
@@ -77,7 +128,7 @@ export interface PendingProjectPick {
 }
 
 export interface SendGestureOptions {
-  /** Explicitly choose a project for a new page or new thread (always generates a fresh opaque pageKey). */
+  /** Explicitly choose a project for a new page or new session (always generates a fresh opaque pageKey). */
   projectKey?: string;
   /** Explicitly confirm continuing the existing binding on an uncertain page/section. */
   continueBinding?: boolean;
@@ -124,9 +175,11 @@ export interface PollOptions {
 
 export interface ControllerSnapshot {
   initialized: boolean;
+  stateLoadFailed: boolean;
   privateRoot: string;
   externalRoot: string;
   auth: AuthState | null;
+  pairingOrigin: string;
   activePage: ActivePageContext | null;
   projects: ProjectItem[];
   documents: DocumentSummary[];
@@ -141,8 +194,29 @@ export interface ControllerSnapshot {
   cachedPromptImages: PersistedState["cachedPromptImages"];
   pendingProjectPick: PendingProjectPick | null;
   blockedDocNotice: DocInkExtractionBlocked | null;
+  reviewFile: ActiveReviewFile | null;
+  reviewProgress: ReviewProgress | null;
+  reviewPrompt: ReviewPrompt | null;
+  reviewNotice: ReviewNotice | null;
+  /** Undismissed refused queued reviews, kept apart from reviewPrompt and reviewNotice so neither can hide them. */
+  reviewRefusals: RefusedReviewDetail[];
+  reviewOutbox: ReviewOutboxItem[];
+  reviews: Review[];
+  localPlans: LocalPlanEntry[];
   banner: { kind: "info" | "warn" | "error" | "ok"; text: string } | null;
   busy: boolean;
+}
+
+function asRecordOrEmpty<T>(value: Record<string, T> | undefined): Record<string, T> {
+  if (
+    value !== null &&
+    value !== undefined &&
+    Object.prototype.toString.call(value) === "[object Object]"
+  ) {
+    return value;
+  }
+
+  return {};
 }
 
 function emptyState(): PersistedState {
@@ -156,6 +230,12 @@ function emptyState(): PersistedState {
     activePrompts: {},
     cachedSectionPngs: {},
     cachedPromptImages: {},
+    reviewFiles: {},
+    reviewCreatedPaths: {},
+    localWrittenPdfs: {},
+    reviewOutbox: [],
+    pendingPrivateDeletes: [],
+    recentReviews: [],
   };
 }
 
@@ -170,7 +250,13 @@ export function basenameOf(filePath: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
-export function targetScreenPixels(deviceType: number): { width: number; height: number } {
+/** A device's screen, in pixels. */
+export interface ScreenPixels {
+  readonly width: number;
+  readonly height: number;
+}
+
+export function targetScreenPixels(deviceType: number): ScreenPixels {
   // 5 = A5X2 (Manta): 1920x2560; 4 = A6X2 (Nomad) & others: 1404x1872
   if (deviceType === 5) {
     return { width: 1920, height: 2560 };
@@ -179,210 +265,49 @@ export function targetScreenPixels(deviceType: number): { width: number; height:
   return { width: 1404, height: 1872 };
 }
 
-function describeOperatorHostReasonIt(reason: string | null): {
+export interface PromptStatusDescription {
   label: string;
   detail: string;
   tone: "info" | "warn" | "error" | "ok";
-} | null {
-  if (reason === "host_auth_required") {
-    return {
-      label: "Accesso T3 richiesto",
-      detail:
-        "Accesso a T3 mancante, scaduto o revocato sul server. Esegui `manual t3-login` (e verifica con `manual t3-check`) sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_permission_denied") {
-    return {
-      label: "Permessi T3 insufficienti",
-      detail:
-        "Accesso a T3 approvato in sola lettura o senza permessi di invio. Esegui `manual t3-login` e controlla con `manual t3-check` sul computer: nessun OAuth T3 sul tablet. La consegna riprenderà in automatico.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_unsupported") {
-    return {
-      label: "T3 non compatibile",
-      detail:
-        "T3 sul computer non supporta gli strumenti o la modalità coda richiesti da Manual. Verifica con `manual t3-check` sul computer e aggiorna T3 (nessun OAuth T3 sul tablet).",
-      tone: "warn",
-    };
-  }
-
-  return null;
 }
 
-export function describePromptStatusIt(prompt: PromptRecord): {
-  label: string;
-  detail: string;
-  tone: "info" | "warn" | "error" | "ok";
-} {
+export function describePromptStatus(prompt: PromptRecord): PromptStatusDescription {
   switch (prompt.status) {
+    // `delivering` and `held` come only from servers older than 0.1.0-alpha.2, which woke T3 threads.
     case "queued":
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agente occupato",
-          detail:
-            "L’agente sta lavorando: riceverà questa nota insieme alle altre in attesa appena il thread torna libero.",
-          tone: "info",
-        };
-      }
-
+    case "delivering":
+    case "held":
       return {
-        label: "In coda",
-        detail: "Salvato sul server, in attesa di svegliare l’agente.",
+        label: "Queued",
+        detail: "Saved on the server. Your agent reads it when you ask, or when an event tells it.",
         tone: "info",
       };
-    case "delivering": {
-      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "reconcile_pending") {
-        return {
-          label: "Verifica consegna",
-          detail: "Verifica dello stato del risveglio dopo un’interruzione.",
-          tone: "info",
-        };
-      }
-
-      return {
-        label: "Invio all’agente",
-        detail: "Risveglio del thread in corso.",
-        tone: "info",
-      };
-    }
-
-    case "held": {
-      const operatorWait = describeOperatorHostReasonIt(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "needs_input") {
-        return {
-          label: "In attesa di risposta",
-          detail:
-            "Il thread attende una risposta o approvazione in T3. Manual non risponde al posto tuo: rispondi in T3 e riprenderà in automatico.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agente occupato",
-          detail: "Il thread è occupato: Manual consegnerà la nota appena torna libero.",
-          tone: "info",
-        };
-      }
-
-      if (prompt.reason === "status_unknown") {
-        return {
-          label: "Stato thread incerto",
-          detail:
-            "Lo stato del thread non è determinabile: nessun invio alla cieca, nuovo controllo automatico.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_timeout") {
-        return {
-          label: "Timeout host",
-          detail: "L’host agente ha superato il tempo limite. Nuovo tentativo automatico.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_unavailable") {
-        return {
-          label: "Host non raggiungibile",
-          detail: "Host agente non raggiungibile. Nuovo tentativo automatico.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_failed" || prompt.reason === "host_invalid_output") {
-        return {
-          label: "Errore host",
-          detail: `Errore temporaneo dell’host agente (${prompt.reason}). Nuovo tentativo automatico.`,
-          tone: "warn",
-        };
-      }
-
-      return {
-        label: "In pausa",
-        detail: prompt.reason
-          ? `Consegna in pausa (${prompt.reason}). Nuovo tentativo automatico.`
-          : "Consegna in pausa, riproverà in automatico.",
-        tone: "warn",
-      };
-    }
-
     case "failed":
-      if (prompt.reason === "thread_not_sendable") {
-        return {
-          label: "Thread non scrivibile",
-          detail:
-            "Il thread T3 è in sola lettura, archiviato, rimosso o fuori dal progetto configurato: nessun messaggio è stato inviato.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "delivery_unconfirmed") {
-        return {
-          label: "Consegna non confermata",
-          detail:
-            "Risveglio interrotto senza conferma certa: non reinviato alla cieca. La nota resta non letta e arriverà con il prossimo invio.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "project_not_configured") {
-        return {
-          label: "Progetto rimosso",
-          detail: "Il progetto non è più configurato sul server Manual.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "thread_already_bound") {
-        return {
-          label: "Thread già associato",
-          detail: "Il thread T3 è già collegato a un’altra sessione Manual.",
-          tone: "error",
-        };
-      }
-
       return {
-        label: "Non consegnato",
+        label: "Not delivered",
         detail: prompt.reason
-          ? `Consegna fallita (${prompt.reason}). La nota resta non letta: il prossimo invio sveglierà l’agente con tutte le note in sospeso.`
-          : "Consegna fallita dopo vari tentativi. Il prossimo invio consegnerà anche questa nota.",
+          ? `Delivery failed (${prompt.reason}). The note remains unread and is still available on the server.`
+          : "Delivery failed. The note remains unread and is still available on the server.",
         tone: "error",
       };
     case "delivered":
       return {
-        label: "Consegnato",
-        detail: "L’agente è stato svegliato.",
+        label: "Delivered",
+        detail: "Saved on the server and available for the agent to read.",
         tone: "info",
       };
     case "seen":
       return {
-        label: "Letto dall’agente",
-        detail: "L’agente ha visto il tuo disegno e sta preparando la revisione.",
+        label: "Seen by agent",
+        detail: "The agent read your drawing.",
         tone: "info",
       };
     case "resolved":
       return {
-        label: prompt.resolvedRevision ? `Risolto in v${prompt.resolvedRevision}` : "Risolto",
+        label: prompt.resolvedRevision ? `Resolved in v${prompt.resolvedRevision}` : "Resolved",
         detail: prompt.resolvedRevision
-          ? `Modifica applicata nella revisione v${prompt.resolvedRevision}.`
-          : "Modifica applicata dall’agente.",
+          ? `Changes applied in version v${prompt.resolvedRevision}.`
+          : "Changes applied by the agent.",
         tone: "ok",
       };
   }
@@ -530,7 +455,7 @@ export function evaluateBindingCertainty(
   page: number,
   totalPages: number | undefined,
   binding: PageBinding | null,
-): { bindingUncertain: boolean; structureChanged: boolean } {
+): BindingCertainty {
   if (!binding) {
     return { bindingUncertain: false, structureChanged: false };
   }
@@ -567,6 +492,16 @@ export function evaluateBindingCertainty(
     bindingUncertain: true,
     structureChanged,
   };
+}
+
+function formatSendPageRefusalMessage(error: ManualApiError): string {
+  const detail = error.message.trim();
+
+  if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
+    return "Not sent: the server refused this page. Tap Refresh and send again.";
+  }
+
+  return `Not sent: ${detail}`;
 }
 
 export function getLatestSectionAnnotation(
@@ -610,10 +545,16 @@ export class ManualController {
   private activeSession: SessionView | null = null;
   private pendingProjectPick: PendingProjectPick | null = null;
   private blockedDocNotice: DocInkExtractionBlocked | null = null;
+  private reviewFile: ActiveReviewFile | null = null;
+  private reviews: Review[] = [];
   private banner: ControllerSnapshot["banner"] = null;
-  private busy = false;
+  private busyCount = 0;
+  private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
+  private retryFlushPromise: Promise<void> | null = null;
 
   private readonly outbox: OutboxManager;
+  private readonly reviewOutbox: ReviewOutboxManager;
+  private readonly reviewSender: ReviewSender;
   private readonly listeners = new Set<(snap: ControllerSnapshot) => void>();
 
   constructor(
@@ -623,6 +564,60 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
+    this.reviewOutbox = new ReviewOutboxManager(api, storage, now);
+    this.reviewSender = new ReviewSender({
+      host,
+      storage,
+      api,
+      outbox: this.reviewOutbox,
+      now,
+      getState: () => this.state,
+      getPrivateRoot: () => this.privateRoot,
+      persist: () => this.persist(),
+      emit: () => this.emit(),
+      setBusy: (busy) => {
+        if (busy) {
+          if (!this.releaseReviewBusy) {
+            this.releaseReviewBusy = this.beginBusy(false);
+          }
+        } else {
+          const release = this.releaseReviewBusy;
+          this.releaseReviewBusy = null;
+          release?.(false);
+        }
+      },
+      showBanner: (kind, text) => this.setBanner(kind, text),
+      hasReviewPermissions: () => this.ensureReviewPermissions(),
+      refreshOpenFile: () => this.refreshActivePageUnlocked(),
+      knownLatestRevision: (documentId) =>
+        this.documents.find((d) => d.id === documentId)?.latestRevision ?? 0,
+      setReviewFile: (file) => {
+        this.reviewFile = file;
+      },
+      onReviewSent: (review) => this.upsertReview(review),
+    });
+  }
+
+  private beginBusy(emit = true): (emitOnRelease?: boolean) => void {
+    this.busyCount += 1;
+    let released = false;
+
+    if (emit && this.busyCount === 1) {
+      this.emit();
+    }
+
+    return (emitOnRelease = true) => {
+      if (released) {
+        return;
+      }
+
+      released = true;
+      this.busyCount = Math.max(0, this.busyCount - 1);
+
+      if (emitOnRelease && this.busyCount === 0) {
+        this.emit();
+      }
+    };
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -649,11 +644,16 @@ export class ManualController {
       b.createdAt.localeCompare(a.createdAt),
     );
 
+    const { progress, prompt, notice } = this.reviewSender;
+
     return {
       initialized: this.initialized,
+      stateLoadFailed: this.stateLoadFailed,
       privateRoot: this.privateRoot,
       externalRoot: this.externalRoot,
       auth: this.state.auth ? { ...this.state.auth } : null,
+      pairingOrigin:
+        this.state.auth?.origin ?? this.state.lastAccount?.origin ?? MANUAL_CLOUD_ORIGIN,
       activePage: this.activePage ? { ...this.activePage } : null,
       projects: [...this.projects],
       documents: [...this.documents],
@@ -668,9 +668,64 @@ export class ManualController {
       cachedPromptImages: { ...this.state.cachedPromptImages },
       pendingProjectPick: this.pendingProjectPick,
       blockedDocNotice: this.blockedDocNotice,
+      reviewFile: this.reviewFile ? { ...this.reviewFile } : null,
+      reviewProgress: progress ? { ...progress } : null,
+      reviewPrompt: prompt
+        ? {
+            ...prompt,
+            reason: [...prompt.reason],
+            readyPages: [...prompt.readyPages],
+            skippedPages: [...prompt.skippedPages],
+            unreadablePages: prompt.unreadablePages.map((u) => ({ ...u })),
+          }
+        : null,
+      reviewNotice: notice
+        ? {
+            ...notice,
+            pages: [...notice.pages],
+            skippedPages: notice.skippedPages ? [...notice.skippedPages] : undefined,
+            unreadablePages: notice.unreadablePages ? [...notice.unreadablePages] : undefined,
+            refused: notice.refused
+              ? notice.refused.map((r) => ({ ...r, pages: [...r.pages] }))
+              : undefined,
+            held: notice.held ? notice.held.map((h) => ({ ...h, pages: [...h.pages] })) : undefined,
+          }
+        : null,
+      reviewRefusals: this.reviewSender.refusals.map((r) => ({ ...r, pages: [...r.pages] })),
+      reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
+        ...item,
+        pages: item.pages.map((p) => ({ ...p })),
+        unreadable: item.unreadable.map((u) => ({ ...u })),
+      })),
+      reviews: [...this.reviews],
+      localPlans: this.getLocalPlans(),
       banner: this.banner,
-      busy: this.busy,
+      busy: this.busyCount > 0,
     };
+  }
+
+  private getLocalPlans(): LocalPlanEntry[] {
+    const auth = this.state.auth;
+
+    if (!auth) {
+      return [];
+    }
+
+    const entries = Object.values(this.state.reviewFiles ?? {});
+    const out: LocalPlanEntry[] = [];
+
+    for (const entry of entries) {
+      if (isSameOriginAndDevice(entry, auth) && entry.localPath) {
+        out.push({
+          documentId: entry.documentId,
+          revision: entry.revision,
+          path: entry.localPath,
+          title: entry.title,
+        });
+      }
+    }
+
+    return out;
   }
 
   private emit(): void {
@@ -700,6 +755,25 @@ export class ManualController {
     this.emit();
   }
 
+  clearReviewNotice(): void {
+    this.reviewSender.clearNotice();
+    this.emit();
+  }
+
+  clearReviewRefusals(): void {
+    this.reviewSender.clearRefusals();
+    this.emit();
+  }
+
+  async cancelReview(): Promise<void> {
+    const dismissedQueuedId = this.reviewSender.cancel();
+    this.emit();
+
+    if (dismissedQueuedId && this.initialized && !this.stateLoadFailed) {
+      await this.runSerialized(() => this.persist()).catch(() => {});
+    }
+  }
+
   cancelProjectPick(): void {
     this.pendingProjectPick = null;
     this.emit();
@@ -712,6 +786,18 @@ export class ManualController {
       if (item.imageAbsPath) protectedPaths.add(normalizeDevicePath(item.imageAbsPath));
 
       if (item.pageAbsPath) protectedPaths.add(normalizeDevicePath(item.pageAbsPath));
+    }
+
+    for (const reviewItem of this.state.reviewOutbox ?? []) {
+      for (const p of reviewItem.pages) {
+        if (p.imageAbsPath) {
+          protectedPaths.add(normalizeDevicePath(p.imageAbsPath));
+        }
+
+        if (p.inkRelPath && this.privateRoot) {
+          protectedPaths.add(normalizeDevicePath(`${this.privateRoot}/${p.inkRelPath}`));
+        }
+      }
     }
 
     return protectedPaths;
@@ -827,8 +913,7 @@ export class ManualController {
       const evictable = sectionPngEntries.filter(([url]) => !activeUrls.has(url));
       const excess = sectionPngEntries.length - MAX_CACHED_SECTION_PNGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        const [url, info] = evictable[i]!;
+      for (const [url, info] of evictable.slice(0, Math.max(0, excess))) {
         delete this.state.cachedSectionPngs[url];
         await this.tryDeleteUnreferencedPrivateFile(info.path, protectedPaths);
       }
@@ -860,20 +945,204 @@ export class ManualController {
 
       const excess = bindingEntries.length - MAX_PERSISTED_BINDINGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        delete this.state.bindings[evictable[i]![0]];
+      for (const [slotKey] of evictable.slice(0, Math.max(0, excess))) {
+        delete this.state.bindings[slotKey];
       }
     }
 
     if (this.state.recentNotes.length > 25) {
       this.state.recentNotes.length = 25;
     }
+
+    // Cap reviewFiles while never evicting what a queued review or active file needs.
+    const reviewFilesMap = this.state.reviewFiles ?? {};
+    const reviewFileEntries = Object.entries(reviewFilesMap);
+
+    if (reviewFileEntries.length > MAX_PERSISTED_REVIEW_FILES) {
+      const protectedHashes = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+      }
+
+      const pendingHash = this.reviewSender.pendingFileSha256;
+
+      if (pendingHash) {
+        protectedHashes.add(pendingHash);
+      }
+
+      const evictable = reviewFileEntries
+        .filter(
+          ([sha, b]) =>
+            !protectedHashes.has(sha) &&
+            b.localPath !== this.reviewFile?.path &&
+            b.localPath !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = reviewFileEntries.length - MAX_PERSISTED_REVIEW_FILES;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (!entry) {
+          continue;
+        }
+
+        const [sha, binding] = entry;
+        delete reviewFilesMap[sha];
+
+        if (this.privateRoot) {
+          // Keep binding.fingerprintsRelPath so if this PDF comes back after eviction it still
+          // remembers which pages were already sent.
+          await this.tryDeleteUnreferencedPrivateFile(
+            `${this.privateRoot}/${binding.metaRelPath}`,
+            protectedPaths,
+          );
+        }
+      }
+    }
+
+    const createdPathsMap = this.state.reviewCreatedPaths ?? {};
+    const createdPathEntries = Object.entries(createdPathsMap);
+
+    if (createdPathEntries.length > MAX_PERSISTED_REVIEW_PATHS) {
+      const protectedHashes = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+      }
+
+      const evictable = createdPathEntries
+        .filter(
+          ([path, rec]) =>
+            !protectedHashes.has(rec.sha256) &&
+            path !== this.reviewFile?.path &&
+            path !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = createdPathEntries.length - MAX_PERSISTED_REVIEW_PATHS;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (entry) {
+          delete createdPathsMap[entry[0]];
+        }
+      }
+    }
+
+    const writtenPdfsMap = this.state.localWrittenPdfs ?? {};
+    const writtenPdfEntries = Object.entries(writtenPdfsMap);
+
+    if (writtenPdfEntries.length > MAX_PERSISTED_REVIEW_PATHS) {
+      const protectedHashes = new Set<string>();
+      const protectedFilePaths = new Set<string>();
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        protectedHashes.add(item.fileSha256);
+
+        if (item.sourcePath) {
+          protectedFilePaths.add(normalizeDevicePath(item.sourcePath));
+        }
+      }
+
+      const evictable = writtenPdfEntries
+        .filter(
+          ([path, rec]) =>
+            !protectedHashes.has(rec.sha256) &&
+            !protectedFilePaths.has(path) &&
+            path !== this.reviewFile?.path &&
+            path !== this.activePage?.filePath,
+        )
+        .sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+
+      const excess = writtenPdfEntries.length - MAX_PERSISTED_REVIEW_PATHS;
+
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        const entry = evictable[i];
+
+        if (entry) {
+          delete writtenPdfsMap[entry[0]];
+        }
+      }
+    }
+
+    // Keep recentReviews compact: no prompt records, and drop promptIds no longer in activePrompts.
+    if (Array.isArray(this.state.recentReviews) && this.state.recentReviews.length > 0) {
+      const activeIds = new Set(Object.keys(this.state.activePrompts));
+      const compacted: PersistedRecentReview[] = [];
+
+      for (const raw of this.state.recentReviews) {
+        const normalized = normalizePersistedRecentReview(raw);
+
+        if (!normalized) {
+          continue;
+        }
+
+        const { summary } = normalized;
+
+        if (summary.promptIds) {
+          const keptIds = summary.promptIds.filter((id) => activeIds.has(id));
+
+          if (keptIds.length > 0) {
+            summary.promptIds = keptIds;
+          } else {
+            delete summary.promptIds;
+          }
+        }
+
+        compacted.push(summary);
+
+        if (compacted.length >= MAX_PERSISTED_RECENT_REVIEWS) {
+          break;
+        }
+      }
+
+      this.state.recentReviews = compacted;
+    }
+  }
+
+  private async cleanupPendingPrivateDeletes(): Promise<void> {
+    const pending = this.state.pendingPrivateDeletes ?? [];
+
+    if (!this.privateRoot || pending.length === 0) {
+      return;
+    }
+
+    const protectedPaths = this.collectOutboxProtectedPaths();
+    const normRoot = normalizeDevicePath(this.privateRoot).replace(/\/+$/, "");
+    const stillPending: string[] = [];
+
+    for (const rel of pending) {
+      if (!rel) {
+        continue;
+      }
+
+      const normAbs = normalizeDevicePath(`${normRoot}/${rel}`);
+
+      if (protectedPaths.has(normAbs)) {
+        continue;
+      }
+
+      try {
+        await this.storage.deletePrivateFile(this.privateRoot, rel);
+      } catch {
+        stillPending.push(rel);
+      }
+    }
+
+    if (stillPending.length !== pending.length) {
+      this.state.pendingPrivateDeletes = stillPending;
+      await this.persist().catch(() => {});
+    }
   }
 
   private async persist(): Promise<void> {
     if (!this.privateRoot || !this.initialized || this.stateLoadFailed) {
       throw new Error(
-        "Stato locale non inizializzato o illeggibile: scrittura bloccata per proteggere i dati salvati.",
+        "Local state is uninitialized or unreadable: write blocked to protect saved data.",
       );
     }
 
@@ -881,9 +1150,7 @@ export class ManualController {
     const serialized = JSON.stringify(this.state);
 
     if (utf8ByteLength(serialized) > MAX_PRIVATE_TEXT_BYTES) {
-      throw new Error(
-        "Lo stato locale supera il limite massimo di 4 MB e non può essere salvato in modo sicuro.",
-      );
+      throw new Error("Local state exceeds the 4 MB limit and cannot be saved safely.");
     }
 
     await this.storage.writePrivateText(this.privateRoot, STATE_REL_PATH, serialized);
@@ -898,29 +1165,27 @@ export class ManualController {
       return this.initPromise;
     }
 
-    this.initPromise = this.doInit().finally(() => {
-      if (!this.initialized) {
-        this.initPromise = null;
-      }
+    this.initPromise = this.doInit().catch((err) => {
+      this.initPromise = null;
+      this.stateLoadFailed = true;
+      this.setBanner("error", getErrorMessage(err, "Could not load saved settings."));
+      throw err;
     });
 
     return this.initPromise;
   }
 
   private async doInit(): Promise<void> {
-    this.stateLoadFailed = false;
     const rawPluginDir = await this.host.getPluginDirPath();
 
     if (!rawPluginDir || !rawPluginDir.trim()) {
-      throw new Error(
-        "Directory privata del plugin (PluginManager.getPluginDirPath) non disponibile.",
-      );
+      throw new Error("Plugin private directory (PluginManager.getPluginDirPath) is unavailable.");
     }
 
     const normalizedPluginDir = normalizeDevicePath(rawPluginDir).replace(/\/+$/, "");
 
     if (!normalizedPluginDir || normalizedPluginDir === "/") {
-      throw new Error("Percorso della directory privata del plugin non valido.");
+      throw new Error("Invalid plugin private directory path.");
     }
 
     // Confine all private state inside Supernote's Default Accessible Scope: files/plugins/<pluginID>/data.
@@ -934,11 +1199,8 @@ export class ManualController {
     try {
       raw = await this.storage.readPrivateText(this.privateRoot, STATE_REL_PATH);
     } catch (err) {
-      this.stateLoadFailed = true;
-      const detail = err instanceof Error ? err.message : "errore di lettura";
-      const msg = `Impossibile leggere lo stato locale (${detail}). I dati salvati non sono stati azzerati.`;
-      this.setBanner("error", msg);
-      throw new Error(msg);
+      const detail = getErrorMessage(err, "read error");
+      throw new Error(`Could not read local state (${detail}). Saved data was not cleared.`);
     }
 
     if (raw !== null) {
@@ -947,23 +1209,13 @@ export class ManualController {
       try {
         parsed = JSON.parse(raw) as Partial<PersistedState>;
       } catch {
-        this.stateLoadFailed = true;
-
-        const msg =
-          "Stato locale corrotto: caricamento bloccato per evitare di sovrascrivere coda o associazioni.";
-
-        this.setBanner("error", msg);
-        throw new Error(msg);
+        throw new Error(
+          "Local state is corrupted: load blocked to avoid overwriting the outbox or bindings.",
+        );
       }
 
       if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
-        this.stateLoadFailed = true;
-
-        const msg =
-          "Versione dello stato locale non supportata: caricamento bloccato per proteggere i dati.";
-
-        this.setBanner("error", msg);
-        throw new Error(msg);
+        throw new Error("Unsupported local state version: load blocked to protect saved data.");
       }
 
       const auth = parsed.auth ?? null;
@@ -990,6 +1242,28 @@ export class ManualController {
         };
       }
 
+      const rawRecentReviews = Array.isArray(parsed.recentReviews) ? parsed.recentReviews : [];
+
+      const normalizedRecent: Array<{
+        summary: PersistedRecentReview;
+        legacyPrompts: PromptRecord[];
+      }> = [];
+
+      for (const entry of rawRecentReviews) {
+        const normalized = normalizePersistedRecentReview(entry);
+
+        if (normalized) {
+          normalizedRecent.push(normalized);
+        }
+
+        if (normalizedRecent.length >= MAX_PERSISTED_RECENT_REVIEWS) {
+          break;
+        }
+      }
+
+      const activePrompts =
+        parsed.activePrompts && !Array.isArray(parsed.activePrompts) ? parsed.activePrompts : {};
+
       this.state = {
         version: 1,
         auth,
@@ -997,10 +1271,7 @@ export class ManualController {
         bindings: normalizedBindings,
         recentNotes: Array.isArray(parsed.recentNotes) ? parsed.recentNotes : [],
         outbox: Array.isArray(parsed.outbox) ? parsed.outbox : [],
-        activePrompts:
-          parsed.activePrompts && typeof parsed.activePrompts === "object"
-            ? parsed.activePrompts
-            : {},
+        activePrompts,
         cachedSectionPngs:
           parsed.cachedSectionPngs && typeof parsed.cachedSectionPngs === "object"
             ? parsed.cachedSectionPngs
@@ -1009,10 +1280,39 @@ export class ManualController {
           parsed.cachedPromptImages && typeof parsed.cachedPromptImages === "object"
             ? parsed.cachedPromptImages
             : {},
+        reviewFiles: asRecordOrEmpty(parsed.reviewFiles),
+        reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
+        localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
+        reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
+        pendingPrivateDeletes: Array.isArray(parsed.pendingPrivateDeletes)
+          ? parsed.pendingPrivateDeletes.filter((p) => Boolean(p))
+          : [],
+        recentReviews: normalizedRecent.map((n) => n.summary),
       };
+
+      this.reviews = normalizedRecent.map((n) =>
+        hydratePersistedRecentReview(n.summary, activePrompts, n.legacyPrompts),
+      );
+
+      // Seed the account-free written-PDF safety record from older persisted state if absent.
+      const seededWritten = this.state.localWrittenPdfs ?? {};
+
+      for (const [path, rec] of Object.entries(this.state.reviewCreatedPaths ?? {})) {
+        if (!seededWritten[path] && rec?.sha256) {
+          seededWritten[path] = { sha256: rec.sha256, updatedAt: rec.updatedAt };
+        }
+      }
+
+      this.state.localWrittenPdfs = seededWritten;
+    }
+
+    if (this.stateLoadFailed) {
+      this.banner = null;
+      this.stateLoadFailed = false;
     }
 
     this.initialized = true;
+    await this.cleanupPendingPrivateDeletes();
     this.emit();
   }
 
@@ -1026,14 +1326,14 @@ export class ManualController {
     return { internet, fileRead, fileWrite };
   }
 
-  async ensurePermission(permission: string, rationaleIt: string): Promise<boolean> {
+  async ensurePermission(permission: string, rationale: string): Promise<boolean> {
     const current = await this.host.hasPermission(permission).catch(() => 0);
 
     if (current > 0) {
       return true;
     }
 
-    const granted = await this.host.requestPermission(permission, rationaleIt).catch(() => 0);
+    const granted = await this.host.requestPermission(permission, rationale).catch(() => 0);
 
     return granted === 1 || granted === 2;
   }
@@ -1049,11 +1349,27 @@ export class ManualController {
       await this.tryDeleteUnreferencedPrivateFile(imgPath, protectedPaths);
     }
 
+    for (const binding of Object.values(this.state.reviewFiles ?? {})) {
+      if (this.privateRoot) {
+        await this.tryDeleteUnreferencedPrivateFile(
+          `${this.privateRoot}/${binding.metaRelPath}`,
+          protectedPaths,
+        );
+        await this.tryDeleteUnreferencedPrivateFile(
+          `${this.privateRoot}/${binding.fingerprintsRelPath}`,
+          protectedPaths,
+        );
+      }
+    }
+
     this.state.bindings = {};
     this.state.activePrompts = {};
     this.state.cachedSectionPngs = {};
     this.state.cachedPromptImages = {};
     this.state.recentNotes = [];
+    this.state.reviewFiles = {};
+    this.state.reviewCreatedPaths = {};
+    this.state.recentReviews = [];
 
     this.projects = [];
     this.documents = [];
@@ -1063,6 +1379,9 @@ export class ManualController {
     this.activeSession = null;
     this.pendingProjectPick = null;
     this.blockedDocNotice = null;
+    this.reviewFile = null;
+    this.reviewSender.reset();
+    this.reviews = [];
 
     if (this.activePage) {
       this.activePage = { ...this.activePage, binding: null };
@@ -1075,14 +1394,14 @@ export class ManualController {
     return this.runSerialized(async () => {
       const hasNet = await this.ensurePermission(
         PERM_INTERNET,
-        "Manual richiede l’accesso alla rete HTTPS per associare il dispositivo al server.",
+        "Manual needs HTTPS network access to pair this device with the server.",
       );
 
       if (!hasNet) {
-        throw new Error("Permesso di rete negato. Abilita INTERNET nelle impostazioni del plugin.");
+        throw new Error("Network permission denied. Enable INTERNET in plugin settings.");
       }
 
-      this.busy = true;
+      const releaseBusy = this.beginBusy(false);
       this.emit();
 
       try {
@@ -1097,7 +1416,15 @@ export class ManualController {
           if (!isSameOriginAndDevice(item, auth)) {
             item.state = "blocked_origin_mismatch";
             item.lastError =
-              "Bloccato: creato prima della riassociazione o su un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.";
+              "Blocked: created before re-pairing or on another server/device. It will not be transferred to the new account: remove it from the outbox and re-send from the original sheet.";
+          }
+        }
+
+        for (const reviewItem of this.state.reviewOutbox ?? []) {
+          if (!isSameOriginAndDevice(reviewItem, auth)) {
+            reviewItem.state = "blocked_origin_mismatch";
+            reviewItem.lastError =
+              "Blocked: created before re-pairing or on another workspace. It will not be transferred to the new account: remove it from the outbox and send again from the PDF.";
           }
         }
 
@@ -1123,22 +1450,21 @@ export class ManualController {
             throw err;
           }
 
-          syncWarning =
-            err instanceof Error ? err.message : "impossibile sincronizzare progetti/piani";
+          syncWarning = getErrorMessage(err, "could not sync projects/plans");
         }
 
         if (syncWarning) {
           this.setBanner(
             "warn",
-            `Associato a ${auth.origin.replace(/^https?:\/\//i, "")}, ma sincronizzazione iniziale non riuscita (${syncWarning}).`,
+            `Paired with ${auth.origin.replace(/^https?:\/\//i, "")}, but initial sync failed (${syncWarning}).`,
           );
         } else {
-          this.setBanner("ok", `Associato a ${auth.origin.replace(/^https?:\/\//i, "")}`);
+          this.setBanner("ok", `Paired with ${auth.origin.replace(/^https?:\/\//i, "")}`);
         }
 
         return auth;
       } finally {
-        this.busy = false;
+        releaseBusy(false);
         this.emit();
       }
     });
@@ -1164,16 +1490,17 @@ export class ManualController {
       this.activeSession = null;
       this.pendingProjectPick = null;
       this.blockedDocNotice = null;
+      this.reviewFile = null;
+      this.reviewSender.reset();
+      this.reviews = [];
+      this.state.recentReviews = [];
 
       if (this.activePage) {
         this.activePage = { ...this.activePage, binding: null };
       }
 
       await this.persist();
-      this.setBanner(
-        "info",
-        "Dispositivo dissociato. Gli invii in coda non verranno ritrasmessi a un altro server.",
-      );
+      this.setBanner("info", "Device unpaired. Queued items will not be sent to another server.");
     });
   }
 
@@ -1182,11 +1509,11 @@ export class ManualController {
   ): Promise<{ ok: boolean; name: string; version: string }> {
     const hasNet = await this.ensurePermission(
       PERM_INTERNET,
-      "Manual richiede la rete HTTPS per verificare la connessione al server.",
+      "Manual needs HTTPS network access to check the server connection.",
     );
 
     if (!hasNet) {
-      throw new Error("Permesso INTERNET necessario per verificare il server.");
+      throw new Error("INTERNET permission is required to check the server.");
     }
 
     return this.api.checkHealth(rawOrigin);
@@ -1209,6 +1536,7 @@ export class ManualController {
       typeof pageResp.result !== "number"
     ) {
       this.activePage = null;
+      this.reviewFile = null;
       this.emit();
 
       return null;
@@ -1251,7 +1579,15 @@ export class ManualController {
       }
     }
 
-    const binding = this.state.bindings[slotKey] ?? null;
+    let binding: PageBinding | null = this.state.bindings[slotKey] ?? null;
+
+    if (fileKind === "DOC" && binding?.fileSha256) {
+      const hashed = await this.storage.sha256File(filePath).catch(() => null);
+
+      if (!hashed || hashed.sha256 !== binding.fileSha256) {
+        binding = null;
+      }
+    }
 
     const { bindingUncertain, structureChanged } = evaluateBindingCertainty(
       fileKind,
@@ -1292,11 +1628,60 @@ export class ManualController {
       binding,
     };
 
+    if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
+      const passiveId = await identifyOpenReviewPdf({
+        auth: this.state.auth,
+        filePath,
+        storage: this.storage,
+        api: this.api,
+        state: this.state,
+        privateRoot: this.privateRoot,
+        persist: () => this.persist(),
+        now: this.now,
+        allowServerLookup: false,
+      }).catch(() => null);
+
+      if (passiveId && passiveId.status === "identified") {
+        const docSummary = this.documents.find((d) => d.id === passiveId.binding.documentId);
+
+        const latestRev = Math.max(
+          passiveId.binding.latestRevision,
+          docSummary?.latestRevision ?? passiveId.binding.latestRevision,
+        );
+
+        if (
+          this.activeDocumentDetail &&
+          this.activeDocumentDetail.id !== passiveId.binding.documentId
+        ) {
+          this.activeDocumentDetail = null;
+          this.activeRevisionView = null;
+          this.previousRevisionView = null;
+        }
+
+        this.reviewFile = {
+          path: filePath,
+          title: passiveId.binding.title,
+          documentId: passiveId.binding.documentId,
+          revision: passiveId.binding.revision,
+          latestRevision: latestRev,
+          pageCount: passiveId.binding.pageCount,
+        };
+      } else {
+        this.reviewFile = null;
+
+        if (passiveId?.status === "file_changed" && this.activePage.binding?.mode === "section") {
+          this.activePage = { ...this.activePage, pageKey: null, binding: null };
+        }
+      }
+    } else {
+      this.reviewFile = null;
+    }
+
     this.recordRecentNote({
       notePath: filePath,
       fileKind,
       label: binding?.sectionTitle
-        ? `${binding.docTitle ?? "Piano"} · ${binding.sectionTitle} (v${binding.revision ?? 1})`
+        ? `${binding.docTitle ?? "Plan"} · ${binding.sectionTitle} (v${binding.revision ?? 1})`
         : `${basenameOf(filePath)} · p.${page + 1}`,
       documentId: binding?.documentId,
       revision: binding?.revision,
@@ -1355,7 +1740,7 @@ export class ManualController {
   }
 
   /**
-   * Handles explicit user send gesture ("Invia" sidebar button or Lasso "Invia" button).
+   * Handles explicit user send gesture ("Send" sidebar button or Lasso "Send" button).
    * Never invoked on individual pen strokes or approvals.
    */
   async sendGesture(kind: PromptKind, opts: SendGestureOptions = {}): Promise<SendGestureResult> {
@@ -1372,7 +1757,7 @@ export class ManualController {
     const pendingPick = this.pendingProjectPick;
 
     if (!this.state.auth) {
-      const msg = "Associa prima il Nomad a un server Manual HTTPS in Impostazioni.";
+      const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
       this.setBanner("warn", msg);
 
       return { outcome: "auth_required", message: msg };
@@ -1380,7 +1765,7 @@ export class ManualController {
 
     if (this.state.auth.revoked) {
       const msg =
-        "Token revocato: riassocia il dispositivo in Impostazioni e poi reinvia dal foglio originale.";
+        "Token revoked: pair this device again in Settings, then re-send from the original sheet.";
 
       this.setBanner("error", msg);
 
@@ -1389,16 +1774,16 @@ export class ManualController {
 
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
-      "Manual legge la pagina corrente per acquisire il tuo disegno.",
+      "Manual reads the current page to capture your drawing.",
     );
 
     const hasNet = await this.ensurePermission(
       PERM_INTERNET,
-      "Manual invia il tuo disegno al server Manual via HTTPS.",
+      "Manual sends your drawing to the Manual server over HTTPS.",
     );
 
     if (!hasRead || !hasNet) {
-      const msg = "Permessi FILE:READ e INTERNET necessari per inviare il disegno.";
+      const msg = "FILE:READ and INTERNET permissions are required to send your drawing.";
       this.setBanner("error", msg);
 
       return { outcome: "permission_denied", message: msg };
@@ -1407,7 +1792,7 @@ export class ManualController {
     const ctx = await this.refreshActivePageUnlocked();
 
     if (!ctx) {
-      const msg = "Apri una nota o un documento prima di premere Invia.";
+      const msg = "Open a note or document before sending.";
       this.setBanner("warn", msg);
 
       return { outcome: "error", message: msg };
@@ -1428,7 +1813,7 @@ export class ManualController {
       this.pendingProjectPick = null;
 
       const msg =
-        "La pagina attiva è cambiata durante la scelta della destinazione. Riprova Invia sulla pagina desiderata.";
+        "The active page changed while choosing a destination. Return to the page you want and try again.";
 
       this.setBanner("warn", msg);
 
@@ -1436,13 +1821,93 @@ export class ManualController {
     }
 
     if (opts.continueBinding && opts.projectKey) {
-      const msg = "Scelta destinazione non valida: scegli se continuare o avviare un nuovo thread.";
+      const msg =
+        "Invalid destination choice: either continue the existing session or start a new one.";
+
       this.setBanner("error", msg);
 
       return { outcome: "error", message: msg };
     }
 
-    const binding = ctx.binding;
+    let reviewPageBinding: {
+      documentId: string;
+      revision: number;
+      sectionId: string;
+      sessionId: string;
+      docTitle: string;
+      sectionTitle: string;
+      pageCount: number;
+      fileSha256: string;
+    } | null = null;
+
+    let currentDocSha256: string | null = null;
+
+    if (ctx.fileKind === "DOC") {
+      currentDocSha256 =
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ?? null;
+    }
+
+    if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
+      const idRes = await identifyOpenReviewPdf({
+        auth: this.state.auth,
+        filePath: ctx.filePath,
+        storage: this.storage,
+        api: this.api,
+        state: this.state,
+        privateRoot: this.privateRoot,
+        persist: () => this.persist(),
+        now: this.now,
+        allowServerLookup: true,
+      }).catch(() => null);
+
+      if (idRes && idRes.status === "auth_required") {
+        this.setBanner("error", idRes.message);
+
+        return { outcome: "auth_required", message: idRes.message };
+      }
+
+      if (idRes && idRes.status === "identified") {
+        currentDocSha256 = idRes.sha256;
+
+        this.reviewFile = {
+          path: ctx.filePath,
+          title: idRes.binding.title,
+          documentId: idRes.binding.documentId,
+          revision: idRes.binding.revision,
+          latestRevision: idRes.binding.latestRevision,
+          pageCount: idRes.binding.pageCount,
+        };
+
+        const pageEntry = idRes.pages.find((p) => p.page === ctx.page) ?? null;
+
+        if (pageEntry) {
+          reviewPageBinding = {
+            documentId: idRes.binding.documentId,
+            revision: idRes.binding.revision,
+            sectionId: pageEntry.sectionId,
+            sessionId: idRes.binding.sessionId,
+            docTitle: idRes.binding.title,
+            sectionTitle: pageEntry.sectionTitle,
+            pageCount: idRes.binding.pageCount,
+            fileSha256: idRes.sha256,
+          };
+        }
+      }
+    }
+
+    let binding = ctx.binding;
+
+    if (ctx.fileKind === "DOC" && binding) {
+      const hashMismatch =
+        Boolean(binding.fileSha256) &&
+        (!currentDocSha256 || currentDocSha256 !== binding.fileSha256);
+
+      const unverifiedSection = binding.mode === "section" && !reviewPageBinding;
+
+      if (hashMismatch || unverifiedSection) {
+        binding = null;
+      }
+    }
 
     if (opts.continueBinding) {
       const expectedBindingPageKey = opts.expectedPageKey ?? pendingPick?.existingBinding?.pageKey;
@@ -1451,7 +1916,7 @@ export class ManualController {
         this.pendingProjectPick = null;
 
         const msg =
-          "L’associazione precedente di questa pagina non è più disponibile. Scegli di nuovo il progetto.";
+          "The previous binding for this page is no longer available. Choose a project again.";
 
         this.setBanner("warn", msg);
 
@@ -1460,8 +1925,9 @@ export class ManualController {
     }
 
     const needsDecision =
-      (!binding && !opts.projectKey) ||
-      (Boolean(binding) && ctx.bindingUncertain && !opts.projectKey && !opts.continueBinding);
+      !reviewPageBinding &&
+      ((!binding && !opts.projectKey) ||
+        (Boolean(binding) && ctx.bindingUncertain && !opts.projectKey && !opts.continueBinding));
 
     if (needsDecision) {
       try {
@@ -1472,7 +1938,7 @@ export class ManualController {
           await this.persist();
 
           const msg =
-            "Sessione revocata: riassocia il Nomad in Impostazioni e poi reinvia dal foglio originale.";
+            "Session revoked: pair Nomad again in Settings, then re-send from the original sheet.";
 
           this.setBanner("error", msg);
 
@@ -1497,10 +1963,10 @@ export class ManualController {
 
       const pickMessage =
         reason === "unbound"
-          ? "Scegli il progetto per questa nuova pagina."
+          ? "Choose a project for this new page."
           : reason === "structure_changed"
-            ? "Struttura del quaderno modificata: conferma se continuare nel thread precedente o sceglierne uno nuovo."
-            : "Conferma la destinazione della pagina libera (continua nello stesso progetto o avvia un nuovo thread).";
+            ? "Notebook structure changed: confirm continuing the previous session or choose a new one."
+            : "Confirm destination for this free page (continue the same session or start a new one).";
 
       return {
         outcome: "needs_project",
@@ -1513,7 +1979,7 @@ export class ManualController {
       const allowed = this.projects.some((p) => p.key === opts.projectKey);
 
       if (this.projects.length > 0 && !allowed) {
-        const msg = "Progetto non presente nella allowlist del server.";
+        const msg = "Project is not in the server allowlist.";
         this.setBanner("error", msg);
 
         return { outcome: "error", message: msg };
@@ -1525,12 +1991,11 @@ export class ManualController {
     if (ctx.fileKind === "NOTE") {
       const hasWrite = await this.ensurePermission(
         PERM_FILE_WRITE,
-        "Manual salva la nota corrente prima di acquisire i tuoi tratti più recenti.",
+        "Manual saves the current note before capturing your latest strokes.",
       );
 
       if (!hasWrite) {
-        const msg =
-          "Permesso FILE:WRITE necessario per salvare la nota corrente prima di inviarla.";
+        const msg = "FILE:WRITE permission is required to save the current note before sending.";
 
         this.setBanner("error", msg);
 
@@ -1539,7 +2004,7 @@ export class ManualController {
     }
 
     this.pendingProjectPick = null;
-    this.busy = true;
+    const releaseBusy = this.beginBusy(false);
     this.emit();
 
     const clientId = generateClientId();
@@ -1577,7 +2042,7 @@ export class ManualController {
         const mkOk = await this.host.makeDir(`${this.privateRoot}/capture`);
 
         if (!mkOk) {
-          const msg = "Impossibile preparare la cartella temporanea di acquisizione.";
+          const msg = "Could not prepare temporary capture directory.";
           this.setBanner("error", msg);
 
           return { outcome: "error", message: msg };
@@ -1587,7 +2052,7 @@ export class ManualController {
           const previewResp = await this.host.generateLassoPreview(captureLassoPath);
 
           if (!previewResp?.success || !previewResp.result?.imagePath) {
-            const msg = previewResp?.error?.message || "Seleziona prima i tratti con il Lazo.";
+            const msg = previewResp?.error?.message || "Select strokes with Lasso first.";
             this.setBanner("error", msg);
 
             return { outcome: "error", message: msg };
@@ -1647,7 +2112,7 @@ export class ManualController {
             };
           }
 
-          const msg = pageCapture.errorMessage || "Acquisizione pagina non riuscita.";
+          const msg = pageCapture.errorMessage || "Could not capture page.";
           this.setBanner("error", msg);
 
           return { outcome: "error", message: msg };
@@ -1663,11 +2128,17 @@ export class ManualController {
       }
 
       // Guard against page/file switches during asynchronous capture so we never send a different file.
-      if (!(await this.isActivePageStill(ctx))) {
+      const docHashUnchanged =
+        ctx.fileKind !== "DOC" ||
+        !currentDocSha256 ||
+        (await this.storage.sha256File(ctx.filePath).catch(() => null))?.sha256 ===
+          currentDocSha256;
+
+      if (!(await this.isActivePageStill(ctx)) || !docHashUnchanged) {
         await cleanupUncommittedOutboxFiles();
 
         const msg =
-          "La pagina attiva è cambiata durante l’acquisizione. Invio annullato per evitare di inviare il file sbagliato.";
+          "The active page changed during capture. Send canceled to avoid sending the wrong file.";
 
         this.setBanner("error", msg);
 
@@ -1682,18 +2153,34 @@ export class ManualController {
 
       // Build target: never include local file paths or recognized text.
       // Any explicit projectKey choice starts a fresh opaque random pageKey (never reusing an old index key).
-      const startingNewThread = Boolean(opts.projectKey);
+      const startingNewSession = Boolean(opts.projectKey);
 
-      const effectivePageKey = startingNewThread
+      const reuseReviewSlotKey =
+        reviewPageBinding &&
+        binding &&
+        binding.mode === "section" &&
+        binding.documentId === reviewPageBinding.documentId &&
+        binding.revision === reviewPageBinding.revision &&
+        binding.sectionId === reviewPageBinding.sectionId
+          ? binding.pageKey
+          : null;
+
+      const effectivePageKey = startingNewSession
         ? generatePageKey()
-        : (binding?.pageKey ?? generatePageKey());
+        : reviewPageBinding
+          ? (reuseReviewSlotKey ?? generatePageKey())
+          : (binding?.pageKey ?? generatePageKey());
 
       const target: PromptMeta["target"] = {
         pageKey: effectivePageKey,
       };
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         target.projectKey = opts.projectKey;
+      } else if (reviewPageBinding) {
+        target.documentId = reviewPageBinding.documentId;
+        target.revision = reviewPageBinding.revision;
+        target.sectionId = reviewPageBinding.sectionId;
       } else if (
         binding?.mode === "section" &&
         binding.documentId &&
@@ -1707,29 +2194,24 @@ export class ManualController {
         target.projectKey = binding.projectKey;
       }
 
-      const pageMeta: PromptMeta["page"] = {
-        fileKind: ctx.fileKind,
-        page: ctx.page,
-        ...(capturedWidth && capturedHeight
-          ? { width: capturedWidth, height: capturedHeight }
-          : {}),
-      };
+      const pageAt = { fileKind: ctx.fileKind, page: ctx.page };
 
-      const meta: PromptMeta = {
-        clientId,
-        kind,
-        createdAt: new Date(this.now()).toISOString(),
-        target,
-        page: pageMeta,
-        ...(rect ? { rect } : {}),
-      };
+      const pageMeta: PromptMeta["page"] =
+        capturedWidth && capturedHeight
+          ? { ...pageAt, width: capturedWidth, height: capturedHeight }
+          : pageAt;
+
+      const createdAt = new Date(this.now()).toISOString();
+      const unmarked = { clientId, kind, createdAt, target, page: pageMeta };
+      const meta: PromptMeta = rect ? { ...unmarked, rect } : unmarked;
 
       // Update local slot binding (rolled back if persist fails).
       const previousSlotBinding = this.state.bindings[ctx.slotKey];
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
-        this.state.bindings[ctx.slotKey] = {
+
+        const nextBinding: PageBinding = {
           pageKey: effectivePageKey,
           slotKey: ctx.slotKey,
           mode: "page",
@@ -1741,13 +2223,44 @@ export class ManualController {
           noteTotalPages: ctx.totalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
-      } else if (opts.continueBinding && binding && binding.mode === "page") {
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
+      } else if (reviewPageBinding) {
         this.state.bindings[ctx.slotKey] = {
+          pageKey: effectivePageKey,
+          slotKey: ctx.slotKey,
+          mode: "section",
+          fileKind: "DOC",
+          page: ctx.page,
+          notePath: ctx.filePath,
+          sessionId: reviewPageBinding.sessionId,
+          documentId: reviewPageBinding.documentId,
+          revision: reviewPageBinding.revision,
+          sectionId: reviewPageBinding.sectionId,
+          docTitle: reviewPageBinding.docTitle,
+          sectionTitle: reviewPageBinding.sectionTitle,
+          pageIndex: ctx.page,
+          pageCount: reviewPageBinding.pageCount,
+          fileSha256: reviewPageBinding.fileSha256,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+      } else if (opts.continueBinding && binding && binding.mode === "page") {
+        const nextBinding: PageBinding = {
           ...binding,
           slotKey: ctx.slotKey,
           noteTotalPages: ctx.totalPages ?? binding.noteTotalPages,
           updatedAt: new Date(this.now()).toISOString(),
         };
+
+        if (ctx.fileKind === "DOC" && currentDocSha256) {
+          nextBinding.fileSha256 = currentDocSha256;
+        }
+
+        this.state.bindings[ctx.slotKey] = nextBinding;
       }
 
       const outboxItem: OutboxItem = {
@@ -1762,7 +2275,7 @@ export class ManualController {
         pageRelPath,
         pageAbsPath,
         inkRelPath,
-        createdAt: meta.createdAt!,
+        createdAt,
         attempts: 0,
         nextRetryAt: this.now(),
         state: "pending",
@@ -1802,8 +2315,8 @@ export class ManualController {
         await this.refreshActivePageUnlocked();
 
         const msg = delivered.replayed
-          ? "Già ricevuto dal server."
-          : "Disegno inviato. In attesa dell’agente…";
+          ? "Already received by the server."
+          : "Drawing sent. Ask your agent to review it.";
 
         this.setBanner("ok", msg);
 
@@ -1817,7 +2330,7 @@ export class ManualController {
 
       if (flush.authRevoked) {
         const msg =
-          "Token revocato: riassocia il Nomad in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata e non viene trasferita al nuovo account).";
+          "Token revoked: pair Nomad again in Settings and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
 
         this.setBanner("error", msg);
 
@@ -1827,13 +2340,13 @@ export class ManualController {
       const dropped = flush.dropped.find((d) => d.item.clientId === clientId);
 
       if (dropped) {
-        const msg = `Invio rifiutato (${dropped.error.code}): ${dropped.error.message}`;
+        const msg = formatSendPageRefusalMessage(dropped.error);
         this.setBanner("error", msg);
 
         return { outcome: "error", message: msg };
       }
 
-      const msg = "Server non raggiungibile: salvato nella coda privata, riproverà in automatico.";
+      const msg = "Server unreachable: saved to private outbox and will retry automatically.";
       this.setBanner("warn", msg);
 
       return { outcome: "queued_offline", outboxItem, message: msg };
@@ -1841,7 +2354,7 @@ export class ManualController {
       await cleanupUncommittedOutboxFiles();
       throw err;
     } finally {
-      this.busy = false;
+      releaseBusy(false);
       this.emit();
     }
   }
@@ -1865,7 +2378,7 @@ export class ManualController {
     const mkOk = await this.host.makeDir(captureDir);
 
     if (!mkOk) {
-      return { ok: false, errorMessage: "Impossibile creare la directory di acquisizione." };
+      return { ok: false, errorMessage: "Could not create capture directory." };
     }
 
     const suffix = role === "primary" ? "image" : "page";
@@ -1877,7 +2390,7 @@ export class ManualController {
       if (!saveResp?.success) {
         return {
           ok: false,
-          errorMessage: saveResp?.error?.message || "Impossibile salvare la nota corrente.",
+          errorMessage: saveResp?.error?.message || "Could not save the current note.",
         };
       }
 
@@ -1896,14 +2409,14 @@ export class ManualController {
         if (!pngResp?.success || !pngResp.result) {
           return {
             ok: false,
-            errorMessage: pngResp?.error?.message || "Impossibile esportare la pagina NOTE in PNG.",
+            errorMessage: pngResp?.error?.message || "Could not export NOTE page to PNG.",
           };
         }
 
         const info = await this.storage.fileInfo(rawPng);
 
         if (!info.exists || !info.isPng) {
-          return { ok: false, errorMessage: "PNG generato dalla nota non valido." };
+          return { ok: false, errorMessage: "Generated note PNG is invalid." };
         }
 
         const copied = await this.storage.copyFileToPrivate(rawPng, this.privateRoot, destRel);
@@ -1937,7 +2450,7 @@ export class ManualController {
             reason: "invalid_page_size",
             suggestLasso: true,
             userMessage:
-              "Impossibile leggere le dimensioni reali della pagina DOC. Seleziona i segni con il Lazo e premi Invia dal menu Lazo.",
+              "Could not read the actual DOC page dimensions. Select your marks with Lasso and tap Send from the Lasso toolbar.",
           },
         };
       }
@@ -1964,8 +2477,7 @@ export class ManualController {
       if (!docResp?.success || !docResp.result) {
         return {
           ok: false,
-          errorMessage:
-            docResp?.error?.message || "Impossibile generare immagine della pagina DOC.",
+          errorMessage: docResp?.error?.message || "Could not render DOC page image.",
         };
       }
 
@@ -2008,47 +2520,138 @@ export class ManualController {
     }
   }
 
-  async flushOutbox(forceAll = false): Promise<void> {
-    await this.init();
+  flushOutbox(forceAll = false): Promise<void> {
+    if (!forceAll) {
+      return this.init().then(() => this.runSerialized(() => this.flushOutboxUnlocked(false)));
+    }
 
-    return this.runSerialized(async () => {
-      if (forceAll && this.state.auth && !this.state.auth.revoked) {
-        const hasNet = await this.ensurePermission(
-          PERM_INTERNET,
-          "Manual richiede la rete HTTPS per ritentare gli invii in coda.",
-        );
+    if (this.retryFlushPromise) {
+      return this.retryFlushPromise;
+    }
 
-        if (!hasNet) {
-          this.setBanner("warn", "Permesso INTERNET necessario per inviare gli elementi in coda.");
+    const wasBusy = this.busyCount > 0;
+    const releaseBusy = this.beginBusy(false);
+    let run!: Promise<void>;
 
-          return;
-        }
-
-        this.pollNetPromptedThisSession = false;
+    const finishRetry = (emitOnRelease: boolean) => {
+      if (this.retryFlushPromise === run) {
+        this.retryFlushPromise = null;
       }
 
-      const res = await this.outbox.flush(this.state, this.privateRoot, () => this.persist(), {
-        forceAll,
-      });
+      releaseBusy(emitOnRelease);
+    };
 
-      if (res.sent.length > 0) {
-        this.setBanner("ok", `${res.sent.length} invio/i consegnato/i dalla coda.`);
-      } else if (res.authRevoked) {
-        this.setBanner(
-          "error",
-          "Token revocato: riassocia il dispositivo in Impostazioni e reinvia dal foglio originale (la vecchia coda resta bloccata).",
-        );
-      } else if (res.dropped.length > 0) {
-        this.setBanner("error", `Invio rifiutato: ${res.dropped[0]!.error.message}`);
-      } else if (res.blockedOrigin.length > 0) {
-        this.setBanner(
-          "warn",
-          "Alcuni invii in coda appartengono a una precedente associazione o altro server e restano bloccati: rimuovili e reinvia dal foglio originale.",
-        );
+    run = (async () => {
+      try {
+        await this.init();
+        await this.runSerialized(async () => {
+          try {
+            await this.flushOutboxUnlocked(true, () => finishRetry(false));
+          } finally {
+            finishRetry(true);
+          }
+        });
+      } finally {
+        finishRetry(true);
       }
+    })();
 
+    this.retryFlushPromise = run;
+
+    if (!wasBusy) {
       this.emit();
+    }
+
+    return run;
+  }
+
+  private async flushOutboxUnlocked(
+    forceAll: boolean,
+    onBeforeSurface?: () => void,
+  ): Promise<void> {
+    if (forceAll && this.state.auth && !this.state.auth.revoked) {
+      const hasNet = await this.ensurePermission(
+        PERM_INTERNET,
+        "Manual needs HTTPS network access to retry queued sends.",
+      );
+
+      if (!hasNet) {
+        onBeforeSurface?.();
+        this.setBanner("warn", "INTERNET permission is required to send queued items.");
+
+        return;
+      }
+
+      this.pollNetPromptedThisSession = false;
+    }
+
+    const res = await this.outbox.flush(this.state, this.privateRoot, () => this.persist(), {
+      forceAll,
     });
+
+    const reviewRes = await this.reviewOutbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      { forceAll },
+    );
+
+    for (const sentReview of reviewRes.sent) {
+      this.upsertReview(sentReview.review);
+    }
+
+    onBeforeSurface?.();
+
+    if (reviewRes.dropped.length > 0) {
+      this.reviewSender.recordDroppedReviews(reviewRes.dropped);
+    }
+
+    const allHeld = reviewRes.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    const promptedHeld = this.reviewSender.promptNextHeldReview(reviewRes.needsConfirmation, {
+      force: forceAll,
+      allHeld,
+    });
+
+    if (promptedHeld?.clearedPersistedDismissal) {
+      await this.persist();
+    }
+
+    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
+    const hasDroppedReviews = reviewRes.dropped.length > 0;
+    const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
+    const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
+
+    if (promptActive) {
+      this.reviewSender.attachFlushMetadata({
+        held: allHeld,
+        hasNewRefusals: hasDroppedReviews,
+      });
+    } else if (lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+    } else if (hasDroppedReviews) {
+      this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (res.sent.length > 0) {
+      this.setBanner(
+        "ok",
+        `${res.sent.length} ${res.sent.length === 1 ? "send" : "sends"} delivered from outbox.`,
+      );
+    } else if (anyAuthRevoked) {
+      this.setBanner(
+        "error",
+        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+      );
+    } else if (res.dropped[0]) {
+      this.setBanner("error", formatSendPageRefusalMessage(res.dropped[0].error));
+    } else if (anyBlockedOrigin) {
+      this.setBanner(
+        "warn",
+        "Some outbox items belong to a previous pairing or another server and remain blocked: remove them and re-send from the original sheet.",
+      );
+    }
+
+    this.emit();
   }
 
   async dismissOutboxItem(itemId: string): Promise<void> {
@@ -2119,7 +2722,7 @@ export class ManualController {
       const granted = await this.host
         .requestPermission(
           PERM_INTERNET,
-          "Manual richiede la rete HTTPS per sincronizzare aggiornamenti e coda con il server.",
+          "Manual needs HTTPS network access to sync updates and the outbox with the server.",
         )
         .catch(() => 0);
 
@@ -2129,15 +2732,68 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "Permesso INTERNET necessario per sincronizzare aggiornamenti e coda. Tocca Aggiorna o abilitalo in Impostazioni.",
+          "INTERNET permission is required to sync updates and the outbox. Tap Refresh or enable it in Settings.",
         );
 
         return;
       }
     }
 
-    // 1. Flush any ready outbox retries.
-    await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+    // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
+    const outboxFlush = await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+
+    const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
+      this.persist(),
+    );
+
+    for (const sentReview of reviewFlush.sent) {
+      this.upsertReview(sentReview.review);
+    }
+
+    if (reviewFlush.dropped.length > 0) {
+      this.reviewSender.recordDroppedReviews(reviewFlush.dropped);
+    }
+
+    const allHeld = reviewFlush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    const canPollPrompt =
+      this.busyCount === 0 &&
+      this.reviewSender.canPollPromptHeldReview(reviewFlush.newlyNeedsConfirmation);
+
+    const promptedHeld = canPollPrompt
+      ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation, { allHeld })
+      : null;
+
+    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const hasDroppedReviews = reviewFlush.dropped.length > 0;
+    const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
+
+    const hasUndismissedFinalNotice =
+      this.reviewSender.notice !== null && this.reviewSender.notice.outcome !== "queued_offline";
+
+    if (promptActive) {
+      this.reviewSender.attachFlushMetadata({
+        held: allHeld,
+        hasNewRefusals: hasDroppedReviews,
+      });
+    } else if (lastDeliveredReview) {
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+    } else if (hasDroppedReviews) {
+      if (hasUndismissedFinalNotice) {
+        this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: true });
+      } else {
+        this.reviewSender.reportDroppedQueuedReviews(reviewFlush.dropped, { held: allHeld });
+      }
+    } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
+      this.setBanner(
+        "error",
+        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+      );
+    } else if (outboxFlush.dropped[0]) {
+      this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
+    } else if (allHeld.length > 0) {
+      this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
+    }
 
     if (
       !this.state.auth ||
@@ -2171,6 +2827,18 @@ export class ManualController {
       const docs = await this.api.listDocuments(auth);
       this.documents = docs;
 
+      if (this.reviewFile) {
+        const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
+
+        if (matchedDoc) {
+          this.reviewFile = {
+            ...this.reviewFile,
+            title: matchedDoc.title,
+            latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
+          };
+        }
+      }
+
       // 4. Refresh session & active document scoped strictly to active page/session.
       const binding = this.activePage?.binding ?? null;
       const sessionId = binding?.sessionId;
@@ -2191,20 +2859,26 @@ export class ManualController {
         this.activeSession = null;
       }
 
+      const activeDetail = this.activeDocumentDetail;
+
       const existingActiveDoc =
-        this.activeDocumentDetail &&
-        docs.some((d) => d.id === this.activeDocumentDetail!.id) &&
-        (!sessionId || this.activeDocumentDetail.sessionId === sessionId)
-          ? this.activeDocumentDetail.id
+        activeDetail &&
+        docs.some((d) => d.id === activeDetail.id) &&
+        (!sessionId || activeDetail.sessionId === sessionId)
+          ? activeDetail.id
           : undefined;
 
       const targetDocId =
         binding?.documentId ??
+        this.reviewFile?.documentId ??
         (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
         existingActiveDoc;
 
       if (targetDocId) {
-        await this.loadDocumentUnlocked(targetDocId, binding?.revision);
+        await this.loadDocumentUnlocked(
+          targetDocId,
+          binding?.revision ?? this.reviewFile?.revision,
+        );
       } else {
         this.activeDocumentDetail = null;
         this.activeRevisionView = null;
@@ -2219,7 +2893,7 @@ export class ManualController {
           await this.persist();
           this.setBanner(
             "error",
-            "Dispositivo revocato sul server. Riassocia in Impostazioni; eventuali invii in coda andranno reinviati dal foglio originale.",
+            "Device revoked on the server. Pair again in Settings; any queued items must be re-sent from the original sheet.",
           );
         }
 
@@ -2243,11 +2917,11 @@ export class ManualController {
       if (this.state.auth && !this.state.auth.revoked) {
         const hasNet = await this.ensurePermission(
           PERM_INTERNET,
-          "Manual richiede la rete HTTPS per aprire il piano dal server.",
+          "Manual needs HTTPS network access to load the plan from the server.",
         );
 
         if (!hasNet) {
-          throw new Error("Permesso INTERNET necessario per caricare il piano.");
+          throw new Error("INTERNET permission is required to load the plan.");
         }
 
         this.pollNetPromptedThisSession = false;
@@ -2334,7 +3008,7 @@ export class ManualController {
       }
     }
 
-    // Also cache section PNGs for the previous revision so "Originale" preview works after reopen.
+    // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
       for (const prevSection of this.previousRevisionView.sections) {
         try {
@@ -2349,6 +3023,42 @@ export class ManualController {
           if (err instanceof ManualApiError && err.isAuthRevoked) throw err;
         }
       }
+    }
+
+    // Refresh reviews list for the active document and merge with other plans' recent reviews.
+    try {
+      const freshDocReviews = await this.api.listReviews(auth, documentId);
+      const otherDocReviews = this.reviews.filter((r) => r.documentId !== documentId);
+      this.reviews = [...freshDocReviews, ...otherDocReviews].slice(
+        0,
+        MAX_PERSISTED_RECENT_REVIEWS,
+      );
+
+      const existingTitles = new Map<string, string>();
+
+      for (const rec of this.state.recentReviews ?? []) {
+        if (rec.title) {
+          existingTitles.set(rec.id, rec.title);
+        }
+      }
+
+      const activeIds = new Set(Object.keys(this.state.activePrompts));
+
+      this.state.recentReviews = this.reviews
+        .filter((r) => r.state === "submitted")
+        .slice(0, MAX_PERSISTED_RECENT_REVIEWS)
+        .map((r) =>
+          toPersistedRecentReview(r, {
+            title: this.resolveReviewTitle(r.documentId) ?? existingTitles.get(r.id),
+            activePromptIds: activeIds,
+          }),
+        );
+    } catch (err) {
+      if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+        throw err;
+      }
+
+      // Unreachable or too old a server: keep what is known.
     }
 
     await this.persist();
@@ -2380,7 +3090,7 @@ export class ManualController {
     const auth = this.state.auth;
 
     if (!auth || auth.revoked) {
-      throw new Error("Non associato");
+      throw new Error("Not paired");
     }
 
     const existing = this.state.cachedSectionPngs[relativePngUrl];
@@ -2428,7 +3138,7 @@ export class ManualController {
   }): Promise<{ notePath: string; pageCount: number } | null> {
     const pageZeroCandidates = Object.values(this.state.bindings)
       .filter(
-        (b) =>
+        (b): b is PageBinding & { pageCount: number } =>
           b.mode === "section" &&
           b.page === 0 &&
           b.documentId === params.documentId &&
@@ -2442,7 +3152,7 @@ export class ManualController {
 
     for (const candidate of pageZeroCandidates) {
       const { notePath } = candidate;
-      const expectedPages = candidate.pageCount!;
+      const expectedPages = candidate.pageCount;
 
       const fileExists = await this.host.exists(notePath).catch(() => false);
 
@@ -2520,24 +3230,26 @@ export class ManualController {
     const auth = this.state.auth;
 
     if (!auth || auth.revoked) {
-      throw new Error("Associa il dispositivo prima di aprire un piano.");
+      throw new Error("Pair this device before opening a plan.");
     }
 
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
-      "Manual legge la cartella dedicata Note/Manual per aprire la revisione.",
+      "Manual reads the dedicated Note/Manual folder to open the version.",
     );
 
     const hasWrite = await this.ensurePermission(
       PERM_FILE_WRITE,
-      "Manual crea una nuova nota dedicata in Note/Manual senza mai sovrascrivere i tuoi file originali.",
+      "Manual creates a new dedicated note in Note/Manual without ever overwriting your original files.",
     );
 
     if (!hasRead || !hasWrite) {
-      throw new Error("Permessi FILE:READ e FILE:WRITE richiesti per creare il foglio annotabile.");
+      throw new Error(
+        "FILE:READ and FILE:WRITE permissions are required to create the annotatable sheet.",
+      );
     }
 
-    this.busy = true;
+    const releaseBusy = this.beginBusy(false);
     this.emit();
 
     try {
@@ -2551,7 +3263,7 @@ export class ManualController {
       const section = revView.sections.find((s) => s.id === params.sectionId);
 
       if (!section) {
-        throw new Error("Sezione non trovata nella revisione selezionata.");
+        throw new Error("Section not found in the selected version.");
       }
 
       // Reuse ONLY a verified, completely bound note created by this account for this exact section & revision.
@@ -2567,7 +3279,7 @@ export class ManualController {
           const opened = await this.host.openFile(verified.notePath, 0);
 
           if (!opened?.success) {
-            throw new Error(opened?.error?.message || "Impossibile aprire la nota esistente.");
+            throw new Error(opened?.error?.message || "Could not open the existing note.");
           }
 
           await this.host.closePluginView().catch(() => {});
@@ -2597,7 +3309,7 @@ export class ManualController {
       const mkDirOk = await this.host.makeDir(noteDir);
 
       if (!mkDirOk) {
-        throw new Error("Impossibile creare la cartella Note/Manual per il piano.");
+        throw new Error("Could not create the Note/Manual folder for the plan.");
       }
 
       // Never overwrite or reuse any unknown/partial file already on disk: pick a fresh non-existing path.
@@ -2627,13 +3339,16 @@ export class ManualController {
         tilePrefix,
       );
 
-      if (!tilesRes.tiles || tilesRes.tiles.length === 0) {
-        throw new Error("Preparazione template PNG non riuscita.");
+      // The native module may answer without tiles at all: that is no tiles too.
+      const [firstTile, ...moreTiles] = tilesRes.tiles ?? [];
+
+      if (firstTile === undefined) {
+        throw new Error("Could not prepare template PNGs.");
       }
 
       const created = await this.host.createNote({
         notePath,
-        template: tilesRes.tiles[0]!,
+        template: firstTile,
         mode: 0,
         isPortrait: true,
       });
@@ -2641,20 +3356,24 @@ export class ManualController {
       if (!created?.success || !created.result) {
         throw new Error(
           created?.error?.message ||
-            "Impossibile creare la nota annotabile con il template PNG della sezione.",
+            "Could not create annotatable note with the section PNG template.",
         );
       }
 
-      for (let i = 1; i < tilesRes.tiles.length; i++) {
+      let pageIndex = 0;
+
+      for (const template of moreTiles) {
+        pageIndex += 1;
+
         const inserted = await this.host.insertNotePage({
           notePath,
-          page: i,
-          template: tilesRes.tiles[i]!,
+          page: pageIndex,
+          template,
         });
 
         if (!inserted?.success || !inserted.result) {
           throw new Error(
-            inserted?.error?.message || `Impossibile inserire la pagina ${i + 1} della sezione.`,
+            inserted?.error?.message || `Could not insert page ${pageIndex + 1} of the section.`,
           );
         }
       }
@@ -2668,7 +3387,7 @@ export class ManualController {
         totalPagesResp.result !== tilesRes.tiles.length
       ) {
         throw new Error(
-          "Verifica multipagina fallita: la nota creata non ha il numero di pagine previsto e non verrà associata.",
+          "Multi-page verification failed: the created note does not have the expected page count and will not be bound.",
         );
       }
 
@@ -2716,14 +3435,14 @@ export class ManualController {
       const opened = await this.host.openFile(notePath, 0);
 
       if (!opened?.success) {
-        throw new Error(opened?.error?.message || "Nota creata, ma impossibile aprirla.");
+        throw new Error(opened?.error?.message || "Note created, but could not be opened.");
       }
 
       await this.host.closePluginView().catch(() => {});
 
       this.setBanner(
         "ok",
-        `Aperto ${section.title} v${params.revision} (${tilesRes.tiles.length} ${tilesRes.tiles.length === 1 ? "pagina" : "pagine"})`,
+        `Opened ${section.title} v${params.revision} (${tilesRes.tiles.length} ${tilesRes.tiles.length === 1 ? "page" : "pages"})`,
       );
 
       return {
@@ -2734,7 +3453,7 @@ export class ManualController {
         sectionId: params.sectionId,
       };
     } finally {
-      this.busy = false;
+      releaseBusy(false);
       this.emit();
     }
   }
@@ -2746,10 +3465,175 @@ export class ManualController {
       const res = await this.host.openFile(notePath, page);
 
       if (!res?.success) {
-        throw new Error(res?.error?.message || "Impossibile aprire la nota selezionata.");
+        throw new Error(res?.error?.message || "Could not open the selected note.");
       }
 
       await this.host.closePluginView().catch(() => {});
+    });
+  }
+
+  private resolveReviewTitle(documentId: string): string | undefined {
+    const doc = this.documents.find((d) => d.id === documentId);
+
+    if (doc?.title) {
+      return doc.title;
+    }
+
+    if (this.reviewFile?.documentId === documentId && this.reviewFile.title) {
+      return this.reviewFile.title;
+    }
+
+    for (const file of Object.values(this.state.reviewFiles ?? {})) {
+      if (file.documentId === documentId && file.title) {
+        return file.title;
+      }
+    }
+
+    return undefined;
+  }
+
+  private upsertReview(review: Review): void {
+    const others = this.reviews.filter((r) => r.id !== review.id);
+    this.reviews = [review, ...others].slice(0, MAX_PERSISTED_RECENT_REVIEWS);
+
+    if (review.state === "submitted") {
+      const existingEntry = (this.state.recentReviews ?? []).find((r) => r.id === review.id);
+      const persistedOthers = (this.state.recentReviews ?? []).filter((r) => r.id !== review.id);
+
+      const compact = toPersistedRecentReview(review, {
+        title: this.resolveReviewTitle(review.documentId) ?? existingEntry?.title,
+        activePromptIds: new Set(Object.keys(this.state.activePrompts)),
+      });
+
+      this.state.recentReviews = [compact, ...persistedOthers].slice(
+        0,
+        MAX_PERSISTED_RECENT_REVIEWS,
+      );
+    }
+  }
+
+  private async ensureReviewPermissions(): Promise<boolean> {
+    const hasRead = await this.ensurePermission(
+      PERM_FILE_READ,
+      "Manual reads the open plan PDF and its strokes to send your review.",
+    );
+
+    const hasNet = await this.ensurePermission(
+      PERM_INTERNET,
+      "Manual sends your review over HTTPS to the Manual server.",
+    );
+
+    return hasRead && hasNet;
+  }
+
+  async openPlanForReview(params: OpenPlanForReviewParams): Promise<OpenPlanForReviewResult> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      const auth = this.state.auth;
+
+      if (!auth || auth.revoked) {
+        throw new Error("Pair this device before opening a plan.");
+      }
+
+      const hasRead = await this.ensurePermission(
+        PERM_FILE_READ,
+        "Manual checks Document/Manual for an existing copy of this plan.",
+      );
+
+      const hasWrite = await this.ensurePermission(
+        PERM_FILE_WRITE,
+        "Manual saves the plan PDF in Document/Manual and never overwrites a file there.",
+      );
+
+      if (!hasRead || !hasWrite) {
+        throw new Error("FILE:READ and FILE:WRITE permissions are required to open the plan PDF.");
+      }
+
+      const hasNet = await this.ensurePermission(
+        PERM_INTERNET,
+        "Manual downloads the plan PDF over HTTPS.",
+      );
+
+      const releaseBusy = this.beginBusy(false);
+      this.setBanner("info", PREPARING_PLAN_PDF_MESSAGE);
+
+      try {
+        const source = {
+          auth,
+          host: this.host,
+          storage: this.storage,
+          state: this.state,
+          documentId: params.documentId,
+          revision: params.revision ?? "latest",
+        } as const;
+
+        const result = hasNet
+          ? await openPlanForReviewFile({
+              ...source,
+              api: this.api,
+              privateRoot: this.privateRoot,
+              externalRoot: this.externalRoot,
+              persist: () => this.persist(),
+              now: this.now,
+            })
+          : await openRecordedReviewPdf(source);
+
+        if (!result) {
+          throw new Error("INTERNET permission is required to download the plan PDF.");
+        }
+
+        this.reviewFile = {
+          path: result.path,
+          title: this.state.reviewFiles?.[result.sha256]?.title ?? "",
+          documentId: result.documentId,
+          revision: result.revision,
+          latestRevision: result.latestRevision,
+          pageCount: result.pageCount,
+        };
+
+        this.setBanner(
+          "ok",
+          result.offline
+            ? `Opened plan v${result.revision} from this device.`
+            : result.reusedExisting
+              ? `Reopened plan v${result.revision}.`
+              : `Downloaded and opened plan v${result.revision}.`,
+        );
+
+        return result;
+      } catch (err) {
+        if (this.banner?.text === PREPARING_PLAN_PDF_MESSAGE) {
+          this.banner = null;
+        }
+
+        throw err;
+      } finally {
+        releaseBusy(false);
+        this.emit();
+      }
+    });
+  }
+
+  /** Send review gesture. A second call while one runs starts nothing. */
+  async sendReview(): Promise<ReviewActionResult> {
+    return this.reviewSender.send((work) => this.init().then(() => this.runSerialized(work)));
+  }
+
+  /** Sends what the open confirmation shows, or nothing if any of it changed. */
+  async confirmReview(): Promise<ReviewActionResult> {
+    return this.reviewSender.confirm((work) => this.init().then(() => this.runSerialized(work)));
+  }
+
+  async dismissReviewOutboxItem(clientId: string): Promise<void> {
+    await this.init();
+
+    return this.runSerialized(async () => {
+      await this.reviewOutbox.dismissItem(this.state, this.privateRoot, clientId, () =>
+        this.persist(),
+      );
+      this.reviewSender.clearQueuedPrompt(clientId);
+      this.emit();
     });
   }
 }

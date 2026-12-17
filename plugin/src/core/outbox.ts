@@ -2,13 +2,32 @@ import type {
   AuthState,
   NativeStorageBridge,
   OutboxItem,
+  OutboxState,
   PersistedState,
   PromptRecord,
 } from "./types";
+import { getErrorMessage } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
 import { ManualApiClient, ManualApiError } from "./apiClient";
 
 const BACKOFF_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
+
+export function formatOutboxState(state: OutboxState): string {
+  switch (state) {
+    case "pending":
+      return "Waiting";
+    case "sending":
+      return "Sending";
+    case "error":
+      return "Failed";
+    case "blocked_origin_mismatch":
+      return "Blocked";
+    case "auth_required":
+      return "Pair again";
+    case "needs_confirmation":
+      return "Confirm";
+  }
+}
 
 export function computeBackoffMs(attempts: number): number {
   const idx = Math.max(0, Math.min(BACKOFF_MS.length - 1, attempts - 1));
@@ -92,7 +111,7 @@ export class OutboxManager {
         if (item.state !== "blocked_origin_mismatch") {
           item.state = "blocked_origin_mismatch";
           item.lastError =
-            "Bloccato: creato con una precedente associazione o un altro server/dispositivo. Non verrà trasferito al nuovo account: rimuovilo dalla coda e reinvia dal foglio originale.";
+            "Blocked: created under a previous pairing or another server/device. It will not be transferred to the new account: remove it from the outbox and re-send from the original sheet.";
           dirty = true;
         }
 
@@ -146,7 +165,7 @@ export class OutboxManager {
           state.cachedPromptImages[res.prompt.id] = item.imageAbsPath;
 
           // Attach sessionId ONLY to the exact opaque pageKey binding so an old offline retry
-          // can never re-bind a page slot that was reassigned to another project/thread.
+          // can never re-bind a page slot that was reassigned to another project/session.
           const pageKey = item.meta.target.pageKey;
           const existingBinding = Object.values(state.bindings).find((b) => b.pageKey === pageKey);
 
@@ -185,7 +204,7 @@ export class OutboxManager {
             : new ManualApiError({
                 status: 0,
                 code: "network_error",
-                message: err instanceof Error ? err.message : "Errore invio",
+                message: getErrorMessage(err, "Send failed"),
                 isNetworkError: true,
               });
 
@@ -199,7 +218,7 @@ export class OutboxManager {
 
           item.state = "auth_required";
           item.lastError =
-            "Token revocato: questo invio non verrà trasferito dopo la riassociazione. Riassocia il dispositivo e reinvia dal foglio originale.";
+            "Token revoked: this send will not be transferred after re-pairing. Pair the device again and re-send from the original sheet.";
           item.nextRetryAt = currentTime;
           result.authRevoked = true;
           await persist();

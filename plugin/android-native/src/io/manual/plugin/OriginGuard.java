@@ -11,6 +11,9 @@ public final class OriginGuard {
     private static final byte[] PNG_MAGIC = new byte[] {
         (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
     };
+    private static final byte[] PDF_MAGIC = new byte[] {
+        (byte) '%', (byte) 'P', (byte) 'D', (byte) 'F', (byte) '-'
+    };
 
     private OriginGuard() {}
 
@@ -91,5 +94,33 @@ public final class OriginGuard {
             return null;
         }
         return new int[] { width, height };
+    }
+
+    public static boolean isPdfHeader(byte[] bytes) {
+        if (bytes == null || bytes.length < PDF_MAGIC.length) {
+            return false;
+        }
+        for (int i = 0; i < PDF_MAGIC.length; i++) {
+            if (bytes[i] != PDF_MAGIC[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static boolean isValidSha256Hex(String hex) {
+        if (hex == null || hex.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < 64; i++) {
+            char c = hex.charAt(i);
+            boolean ok = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F');
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
 }

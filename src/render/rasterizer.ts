@@ -4,11 +4,12 @@
 import { Context, type Effect } from "effect";
 
 import type { AppError } from "../core/errors.ts";
-import type { SectionRenderInput } from "./render.ts";
+import type { SectionLayout, SectionRenderInput } from "./render.ts";
 
 export class Rasterizer extends Context.Service<
   Rasterizer,
   {
     readonly sectionPng: (input: SectionRenderInput) => Effect.Effect<Uint8Array, AppError>;
+    readonly sectionLayout: (input: SectionRenderInput) => SectionLayout;
   }
 >()("manual/render/rasterizer") {}

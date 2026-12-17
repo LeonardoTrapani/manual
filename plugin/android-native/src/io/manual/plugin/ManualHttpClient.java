@@ -4,12 +4,20 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.Charset;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Collections;
 import java.util.Locale;
@@ -30,11 +38,18 @@ public final class ManualHttpClient {
     public static final int MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
     public static final int MAX_UPLOAD_INK_BYTES = 512 * 1024;
     public static final long MAX_TOTAL_UPLOAD_BYTES = 24L * 1024L * 1024L;
+    public static final long MAX_PDF_DOWNLOAD_BYTES = 64L * 1024L * 1024L;
     public static final int MIN_TIMEOUT_MS = 1_000;
-    public static final int MAX_TIMEOUT_MS = 60_000;
+    public static final int MAX_TIMEOUT_MS = 120_000;
     public static final int DEFAULT_JSON_TIMEOUT_MS = 20_000;
     public static final int DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
+    public static final int DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+    public static final long STALE_DOWNLOAD_TEMP_AGE_MS = 60L * 60L * 1000L;
 
+    private static final String DOWNLOAD_TEMP_PREFIX = ".manual_dl_";
+    private static final String DOWNLOAD_TEMP_SUFFIX = ".tmp";
+    private static final int DOWNLOAD_TEMP_RANDOM_BYTES = 16;
+    private static final int DOWNLOAD_TEMP_HEX_LENGTH = DOWNLOAD_TEMP_RANDOM_BYTES * 2;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] CRLF = "\r\n".getBytes(UTF8);
@@ -81,6 +96,36 @@ public final class ManualHttpClient {
         public InvalidUploadFileException(String code, String message) {
             super(message);
             this.code = code;
+        }
+    }
+
+    public static final class PdfDownloadResult {
+        public final String path;
+        public final String sha256;
+        public final long byteLength;
+
+        public PdfDownloadResult(String path, String sha256, long byteLength) {
+            this.path = path;
+            this.sha256 = sha256;
+            this.byteLength = byteLength;
+        }
+    }
+
+    public static final class InvalidPdfException extends IOException {
+        public final String code;
+
+        public InvalidPdfException(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    public static final class PdfDownloadHttpException extends IOException {
+        public final int status;
+
+        public PdfDownloadHttpException(int status, String message) {
+            super(message);
+            this.status = status;
         }
     }
 
@@ -150,16 +195,22 @@ public final class ManualHttpClient {
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
             }
-            if (bodyBytes != null) {
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                conn.setDoOutput(true);
-                conn.setFixedLengthStreamingMode(bodyBytes.length);
-                OutputStream os = conn.getOutputStream();
-                try {
-                    os.write(bodyBytes);
-                    os.flush();
-                } finally {
-                    os.close();
+            if ("POST".equals(normalizedMethod)) {
+                if (bodyBytes != null) {
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(bodyBytes.length);
+                    OutputStream os = conn.getOutputStream();
+                    try {
+                        os.write(bodyBytes);
+                        os.flush();
+                    } finally {
+                        os.close();
+                    }
+                } else {
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(0);
+                    conn.getOutputStream().close();
                 }
             }
 
@@ -357,6 +408,268 @@ public final class ManualHttpClient {
         } finally {
             if (conn != null) {
                 conn.disconnect();
+            }
+        }
+    }
+
+    public static PdfDownloadResult downloadPdfToPublic(
+        String urlStr,
+        String expectedOrigin,
+        String bearerToken,
+        String expectedSha256,
+        long expectedByteLength,
+        File targetFile,
+        int timeoutMs
+    ) throws IOException {
+        return downloadPdfToPublic(
+            urlStr,
+            expectedOrigin,
+            bearerToken,
+            expectedSha256,
+            expectedByteLength,
+            targetFile,
+            timeoutMs,
+            DEFAULT_CONNECTION_FACTORY
+        );
+    }
+
+    public static PdfDownloadResult downloadPdfToPublic(
+        String urlStr,
+        String expectedOrigin,
+        String bearerToken,
+        String expectedSha256,
+        long expectedByteLength,
+        File targetFile,
+        int timeoutMs,
+        ConnectionFactory factory
+    ) throws IOException {
+        validateBearerToken(bearerToken);
+        URI uri = OriginGuard.validatePinnedHttpsUrl(urlStr, expectedOrigin);
+        if (!OriginGuard.isValidSha256Hex(expectedSha256)) {
+            throw new SecurityException("Expected SHA-256 hex digest is required");
+        }
+        String normalizedExpectedHash = expectedSha256.toLowerCase(Locale.ROOT);
+        if (expectedByteLength < 5L || expectedByteLength > MAX_PDF_DOWNLOAD_BYTES) {
+            throw new PayloadTooLargeException(
+                "Expected PDF byte length is out of allowed bounds (5.." + MAX_PDF_DOWNLOAD_BYTES + ")"
+            );
+        }
+        if (targetFile == null) {
+            throw new SecurityException("Destination PDF path is required");
+        }
+        File parent = targetFile.getParentFile();
+        if (parent == null) {
+            throw new IOException("Destination PDF has no parent directory");
+        }
+        if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw new IOException("Unable to create destination directory");
+        }
+        if (Files.exists(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new FileAlreadyExistsException(targetFile.getAbsolutePath());
+        }
+
+        cleanupStaleDownloadTemps(parent);
+
+        int clampedTimeout = clampTimeout(timeoutMs, DEFAULT_PDF_DOWNLOAD_TIMEOUT_MS);
+        ConnectionFactory effectiveFactory = factory != null ? factory : DEFAULT_CONNECTION_FACTORY;
+        HttpURLConnection conn = null;
+        File tmp = null;
+        InputStream in = null;
+        FileOutputStream fos = null;
+        try {
+            conn = effectiveFactory.open(uri);
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(Math.min(15_000, clampedTimeout));
+            conn.setReadTimeout(clampedTimeout);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/pdf");
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
+
+            int status = conn.getResponseCode();
+            if (status >= 300 && status < 400) {
+                throw new RedirectBlockedException(status);
+            }
+            if (status != 200) {
+                throw new PdfDownloadHttpException(status, "PDF download failed with HTTP " + status);
+            }
+
+            long advertisedLen = conn.getContentLengthLong();
+            if (advertisedLen > MAX_PDF_DOWNLOAD_BYTES) {
+                throw new PayloadTooLargeException("PDF exceeds 64 MiB download limit");
+            }
+
+            MessageDigest digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IOException("SHA-256 unavailable", e);
+            }
+
+            tmp = new File(parent, generateDownloadTempName());
+            if (!tmp.createNewFile()) {
+                throw new IOException("Unable to create temporary download file");
+            }
+
+            in = new BufferedInputStream(conn.getInputStream());
+            fos = new FileOutputStream(tmp);
+
+            byte[] buf = new byte[8192];
+            byte[] header = new byte[5];
+            int headerFilled = 0;
+            long totalBytes = 0L;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n == 0) {
+                    continue;
+                }
+                totalBytes += n;
+                if (totalBytes > MAX_PDF_DOWNLOAD_BYTES) {
+                    throw new PayloadTooLargeException("PDF exceeds 64 MiB download limit");
+                }
+                if (headerFilled < header.length) {
+                    int toCopy = Math.min(header.length - headerFilled, n);
+                    System.arraycopy(buf, 0, header, headerFilled, toCopy);
+                    headerFilled += toCopy;
+                }
+                digest.update(buf, 0, n);
+                fos.write(buf, 0, n);
+            }
+
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+                // Best-effort fsync
+            }
+            fos.close();
+            fos = null;
+            in.close();
+            in = null;
+
+            if (headerFilled < header.length || !OriginGuard.isPdfHeader(header)) {
+                throw new InvalidPdfException("INVALID_PDF", "Downloaded file does not start with %PDF-");
+            }
+            if (totalBytes != expectedByteLength) {
+                throw new InvalidPdfException(
+                    "PDF_LENGTH_MISMATCH",
+                    "Downloaded PDF length (" + totalBytes + ") does not match expected length (" + expectedByteLength + ")"
+                );
+            }
+            String actualHash = PathGuard.toLowerHex(digest.digest());
+            if (!actualHash.equals(normalizedExpectedHash)) {
+                throw new InvalidPdfException(
+                    "PDF_HASH_MISMATCH",
+                    "Downloaded PDF SHA-256 does not match expected digest"
+                );
+            }
+
+            PathGuard.moveIfAbsent(tmp, targetFile);
+            return new PdfDownloadResult(targetFile.getAbsolutePath(), actualHash, totalBytes);
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (conn != null) {
+                conn.disconnect();
+            }
+            if (tmp != null && tmp.exists()) {
+                tmp.delete();
+            }
+        }
+    }
+
+    public static String generateDownloadTempName() {
+        byte[] bytes = new byte[DOWNLOAD_TEMP_RANDOM_BYTES];
+        RANDOM.nextBytes(bytes);
+        return DOWNLOAD_TEMP_PREFIX + PathGuard.toLowerHex(bytes) + DOWNLOAD_TEMP_SUFFIX;
+    }
+
+    public static boolean isGeneratedDownloadTempName(String name) {
+        if (name == null) {
+            return false;
+        }
+        int prefixLen = DOWNLOAD_TEMP_PREFIX.length();
+        int suffixLen = DOWNLOAD_TEMP_SUFFIX.length();
+        if (name.length() != prefixLen + DOWNLOAD_TEMP_HEX_LENGTH + suffixLen) {
+            return false;
+        }
+        if (!name.startsWith(DOWNLOAD_TEMP_PREFIX) || !name.endsWith(DOWNLOAD_TEMP_SUFFIX)) {
+            return false;
+        }
+        for (int i = prefixLen; i < prefixLen + DOWNLOAD_TEMP_HEX_LENGTH; i++) {
+            char c = name.charAt(i);
+            boolean isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isLowerHex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Deletes orphaned .manual_dl_<32 lowercase hex>.tmp files older than 1 hour left behind by
+     * killed downloads. Guarded by PathGuard and never follows symlinks.
+     */
+    public static void cleanupStaleDownloadTemps(File parentDir) {
+        if (parentDir == null) {
+            return;
+        }
+        Path parentPath = parentDir.toPath();
+        if (Files.isSymbolicLink(parentPath)) {
+            return;
+        }
+        File canonicalParent;
+        try {
+            canonicalParent = parentDir.getCanonicalFile();
+        } catch (IOException ignored) {
+            return;
+        }
+        File[] entries = parentDir.listFiles();
+        if (entries == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        for (File entry : entries) {
+            if (entry == null) {
+                continue;
+            }
+            String name = entry.getName();
+            if (!isGeneratedDownloadTempName(name)) {
+                continue;
+            }
+            try {
+                PathGuard.validateRelativePath(name);
+                Path entryPath = entry.toPath();
+                BasicFileAttributes attrs = Files.readAttributes(
+                    entryPath,
+                    BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS
+                );
+                if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+                    continue;
+                }
+                File canonicalEntry = entry.getCanonicalFile();
+                if (!PathGuard.isInside(canonicalParent, canonicalEntry)) {
+                    continue;
+                }
+                long ageMs = nowMs - attrs.lastModifiedTime().toMillis();
+                if (ageMs > STALE_DOWNLOAD_TEMP_AGE_MS) {
+                    Files.deleteIfExists(entryPath);
+                }
+            } catch (IOException | SecurityException ignored) {
+                // Best-effort cleanup: never fail an active download or touch unsafe entries.
             }
         }
     }

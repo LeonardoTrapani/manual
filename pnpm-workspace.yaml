@@ -1,4 +1,4 @@
-# The root package (the Manual server) plus future apps/* and packages/* share this catalog.
+# The root package (Manual's portable core), apps/* (apps/cloud) and future packages/* share this catalog.
 # The Supernote plugin (plugin/) stays a separate pnpm project with its own lockfile: Metro needs
 # its hoisted node_modules (plugin/.npmrc).
 packages:
@@ -10,9 +10,13 @@ catalogMode: prefer
 # Exact versions only. Vite+ pins oxlint, @oxlint/plugins and tsrs; keep those three in step with it,
 # and @effect/tsgo on a release whose README lists them.
 catalog:
-  # The VPS stack (alchemy.run.ts). Alchemy 2 is in beta and asks for effect ~4.2.0: move these two
-  # together, and @effect/platform-node with effect.
-  "@alchemy.run/docker": 2.0.0-beta.88
+  # The Cloudflare stack (apps/cloud). Alchemy 2 is in beta and asks for effect ~4.2.0: move these two
+  # and alchemy together, and @effect/platform-node with effect.
+  "@alchemy.run/better-auth": 2.0.0-beta.88
+  "@alchemy.run/cloudflare": 2.0.0-beta.88
+  "@better-auth/mcp": 1.7.30
+  "@better-auth/oauth-provider": 1.7.30
+  "@cloudflare/workers-types": 5.20261210.1
   "@effect/platform-node": 4.2.1
   "@effect/tsgo": 0.73.7
   "@enfect/oxlint": 0.10.0
@@ -21,20 +25,42 @@ catalog:
   "@modelcontextprotocol/sdk": 1.32.2
   "@oxlint/plugins": 1.94.0
   "@resvg/resvg-js": 2.6.2
+  # The same resvg for Workers, which cannot load the native binding: keep both on one version.
+  "@resvg/resvg-wasm": 2.6.2
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
+  "@types/react": 19.3.3
+  "@types/react-test-renderer": 19.3.1
   "@typescript-eslint/parser": 8.74.0
   alchemy: 2.0.0-beta.88
+  better-auth: 1.7.30
+  # DejaVu Sans Mono for the cloud renderer (Bitstream Vera licence, apps/cloud/LICENSES.md).
+  dejavu-fonts-ttf: 2.37.3
   effect: 4.2.1
   eslint-plugin-ai-guard: 1.4.7
   knip: 6.48.0
   oxlint-plugin-effect: 0.32.4
+  # Independent PDF parser for tests (metadata, Unicode text extraction, lossless image decoding).
+  pdfjs-dist: 6.5.438
+  # Headless Chromium browser tests against real workerd pages (matches cached chromium-1248).
+  playwright-core: 1.64.0
+  # Matches plugin/package.json (React 19.0.0) for the headless simulator renderer.
+  react: 19.0.0
+  react-test-renderer: 19.0.0
+  standardwebhooks: 1.4.2
   tsrs: 7.1.0-beta.tsrs4
   # TypeScript 6 API for typescript-eslint in `pnpm integrity`; type checking runs on tsrs.
   typescript: 6.0.3
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
   vite-plus: 1.8.0
+  # The workerd that Alchemy runs, started directly by one test: keep it on Alchemy's version.
+  workerd: 1.20261117.1
   zod: 4.6.7
 
 overrides:
   vite@*: "catalog:"
+
+# workerd's install script only swaps its launcher for the platform binary, which its optional
+# dependency already provides: no dependency runs a script here.
+allowBuilds:
+  workerd: false

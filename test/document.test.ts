@@ -9,8 +9,9 @@ import {
 } from "../src/core/document.ts";
 import { Option } from "effect";
 import { pngInfo } from "../src/render/png.ts";
-import { figureSvg, layoutSection, RENDER_LIMITS, wrap } from "../src/render/render.ts";
-import { renderSectionPng } from "../src/render/resvg.ts";
+import { escapeXml, figureSvg } from "../src/render/figure.ts";
+import { layoutSection, RENDER_LIMITS, wrap } from "../src/render/render.ts";
+import { renderSectionPng } from "./fixtures/node/resvg.ts";
 import { assertGlyphsDrawn, GLYPH_SECTION } from "./fixtures/textInk.ts";
 
 const doc = (sections: [string, string][], title = "T"): DocSource => ({
@@ -279,7 +280,7 @@ describe("figures: validated vector primitives only", () => {
       "f",
     );
 
-    const svg = figureSvg(f, 72, 100, "fig");
+    const svg = figureSvg(f, { x: 72, y: 100, clipId: "fig" }, (label) => escapeXml(label.text));
     assert.ok(!svg.includes("<image"));
     assert.match(svg, /&lt;\/text&gt;&lt;image href=&quot;x&quot;\/&gt;&amp;/);
     assert.match(svg, /clip-path="url\(#fig\)"/);

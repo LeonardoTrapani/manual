@@ -9,6 +9,6 @@ dist/
 *.log
 # VPS stack: Alchemy's state and the machine's own config
 .alchemy/
-deploy/config.json
 .env
 .env.*
+output/

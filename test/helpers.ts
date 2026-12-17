@@ -1,83 +1,72 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentHost } from "../src/t3/host.ts";
-import { makeApp, type App } from "../src/app.ts";
-import { resolveConfig } from "../src/config.ts";
-import { loginT3 } from "../src/t3/auth.ts";
-import {
-  DEFAULT_PROJECTS,
-  startFakeT3,
-  type FakeT3,
-  type FakeT3Options,
-} from "./fixtures/fakeT3Mcp.ts";
-
-export type { FakeT3State } from "./fixtures/fakeT3Mcp.ts";
+import { Option } from "effect";
+import { appConfig, nodeApp, type App } from "./fixtures/node/app.ts";
 
 export const PROJECTS = [
-  { key: "locus", label: "Locus", t3Project: DEFAULT_PROJECTS[0]!.id },
-  { key: "atlas", label: "Atlas", t3Project: DEFAULT_PROJECTS[1]!.id },
+  { key: "locus", label: "Locus" },
+  { key: "atlas", label: "Atlas" },
 ];
 
 export interface Harness {
   app: App;
   url: string;
   dir: string;
-  /** The local T3 MCP test server (OAuth + tools), shared across restarts. */
-  t3: FakeT3;
   deviceToken: string;
   agentToken: string;
-  /** Runs `manual t3-login` against the test server, the test acting as the user's browser. */
-  login: () => Promise<Awaited<ReturnType<typeof loginT3>>>;
   restart: () => Promise<void>;
   close: () => Promise<void>;
 }
 
 export const startHarness = async (
   opts: {
-    host?: "t3" | "none";
-    timeoutMs?: number;
-    hostImpl?: AgentHost;
-    t3?: Partial<FakeT3Options>;
-    login?: boolean;
-    /** The allowlist; a project without `t3Project` is read by polling only. */
-    projects?: ReadonlyArray<{ key: string; label: string; t3Project?: string }>;
+    /** The allowlist. */
+    projects?: ReadonlyArray<{ key: string; label: string }>;
+    /** Optional rasterizer font override (e.g. DejaVu Sans Mono for deterministic proofs). */
+    render?: { fontFamily?: string; fontFile?: string };
+    /** Fills the data directory, which does not exist yet, before Manual first opens it. */
+    seed?: (dataDir: string) => Promise<void>;
+    /** Keep the sample document a new workspace starts with. Without it, the workspace has no documents. */
+    sample?: boolean;
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
-  const t3 = await startFakeT3(opts.t3);
 
-  const config = resolveConfig({
-    port: 0,
+  const config = appConfig({
     dataDir: join(dir, "data"),
     projects: opts.projects ?? PROJECTS,
-    agentHost:
-      (opts.host ?? "t3") === "t3"
-        ? { kind: "t3", url: t3.url, timeoutMs: opts.timeoutMs ?? 10_000 }
-        : { kind: "none" },
-    dispatch: { intervalMs: 0 },
+    render: {
+      fontFile: Option.fromUndefinedOr(opts.render?.fontFile),
+      fontFamily: opts.render?.fontFamily ?? "monospace",
+    },
   });
 
-  const h = { dir, t3 } as Harness;
-  h.login = () => {
-    if (config.agentHost.kind !== "t3") throw new Error("no T3 host configured");
-
-    return loginT3({
-      endpoint: config.agentHost.url,
-      file: config.agentHost.credentialsFile,
-      timeoutMs: 10_000,
-      onAuthorizationUrl: async (url) => void (await t3.browse(url)),
-    });
-  };
-
-  if (config.agentHost.kind === "t3" && opts.login !== false) await h.login();
+  // SAFETY: boot() sets app and url, and pairing the tokens, before the harness is returned.
+  const h = { dir } as Harness;
 
   const boot = async () => {
-    h.app = makeApp(config, opts.hostImpl ? { host: opts.hostImpl } : {});
+    h.app = await nodeApp(config);
     h.url = (await h.app.listen()).url;
   };
 
+  await opts.seed?.(config.dataDir);
   await boot();
+
+  if (opts.sample !== true) {
+    // As if someone removed it: the event log keeps it from coming back on restart.
+    h.app.db.tx(() => {
+      const sessions = "SELECT id FROM sessions WHERE created_by = 'sample'";
+      const documents = `SELECT id FROM documents WHERE session_id IN (${sessions})`;
+
+      h.app.db.run(`DELETE FROM renders WHERE document_id IN (${documents})`);
+      h.app.db.run(`DELETE FROM revisions WHERE document_id IN (${documents})`);
+      h.app.db.run(`DELETE FROM documents WHERE session_id IN (${sessions})`);
+      h.app.db.run(`DELETE FROM deliveries WHERE session_id IN (${sessions})`);
+      h.app.db.run(`DELETE FROM sessions WHERE created_by = 'sample'`);
+    });
+  }
+
   const { code } = h.app.store.createPairingCode();
 
   const paired = await fetch(`${h.url}/v1/pair`, {
@@ -95,7 +84,6 @@ export const startHarness = async (
 
   h.close = async () => {
     await h.app.close();
-    await t3.close();
     rmSync(dir, { recursive: true, force: true });
   };
 
