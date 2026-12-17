@@ -535,17 +535,17 @@ const queryPromptPage = (
   Arr.map(
     db.all<RawPromptExportRow>(
       `WITH page AS (
-         SELECT rowid, created_at, id,
+         SELECT rowid, created_at,
                 length(CAST(meta_json AS BLOB)) + 512 AS approx_bytes
            FROM prompts
-          ORDER BY created_at, id
+          ORDER BY created_at, rowid
           LIMIT ? OFFSET ?
        ),
        sized AS (
          SELECT rowid,
-                row_number() OVER (ORDER BY created_at, id) AS rn,
+                row_number() OVER (ORDER BY created_at, rowid) AS rn,
                 sum(approx_bytes) OVER (
-                  ORDER BY created_at, id
+                  ORDER BY created_at, rowid
                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                 ) AS running_bytes
            FROM page
