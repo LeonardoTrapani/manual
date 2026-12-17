@@ -215,11 +215,9 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   },
   nothing_to_send: {
     title: "No visible ink",
-    detail: "Nothing was sent. Write on the PDF, then tap Send review.",
   },
   already_sent: {
     title: "Review already sent",
-    detail: "Your ink hasn’t changed. Manual didn’t send it again.",
     pages: "Already sent",
   },
   already_queued: {

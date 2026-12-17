@@ -274,3 +274,87 @@ it("uses version language for section history and bindings", () => {
     /\b(?:revision|rev) (?:v\{|RETURNED)|SECTION REVISION|previous revision\./i,
   );
 });
+
+it("renders core messages for erased waiting reviews, outbox notices, refusals, and the 200-page limit", async (t) => {
+  const cases = [
+    {
+      outcome: "nothing_to_send",
+      banner: "info",
+      message:
+        "The waiting review was removed because its pages no longer have ink. Nothing was sent.",
+      pages: [],
+    },
+    {
+      outcome: "nothing_to_send",
+      banner: "info",
+      message:
+        "The waiting review was removed because its pages no longer have ink, and nothing was sent. A saved review of page 2 may already have been sent and stays in Outbox.",
+      pages: [],
+    },
+    {
+      outcome: "nothing_to_send",
+      banner: "info",
+      message:
+        "Nothing new to send. A saved review of pages 2, 4 may already have been sent and stays in Outbox.",
+      pages: [],
+    },
+    {
+      outcome: "already_sent",
+      banner: "info",
+      message:
+        "All annotated pages of this plan were already sent. A saved review of page 3 may already have been sent and stays in Outbox.",
+      pages: [0],
+    },
+    {
+      outcome: "error",
+      banner: "warn",
+      message:
+        "This review has 201 marked pages. Up to 200 can be sent at once. Use Send page for some pages, or send before marking more.",
+      pages: [],
+    },
+  ];
+
+  for (const item of cases) {
+    const ui = await mount(t, {
+      reviewRefusals: [],
+      banner: { kind: item.banner, text: item.message },
+      reviewNotice: {
+        outcome: item.outcome,
+        title: "Plan B",
+        revision: 4,
+        message: item.message,
+        pages: item.pages,
+      },
+    });
+
+    assert.ok(ui.text().includes(item.message), item.message);
+    assert.equal(ui.snapshot().banner, null);
+  }
+
+  const singleRefusal = {
+    title: "Plan A",
+    revision: 2,
+    pages: [0],
+    message: "Not sent: Plan archived.",
+  };
+
+  const refusedUi = await mount(t, {
+    reviewRefusals: [singleRefusal],
+    banner: {
+      kind: "error",
+      text: `${singleRefusal.title} v${singleRefusal.revision}: ${singleRefusal.message}`,
+    },
+    reviewNotice: {
+      outcome: "error",
+      title: singleRefusal.title,
+      revision: singleRefusal.revision,
+      message: singleRefusal.message,
+      pages: singleRefusal.pages,
+    },
+  });
+
+  assert.match(refusedUi.text(), /Not sent \(1\).*Not sent: Plan archived\./);
+  assert.equal(refusedUi.snapshot().banner, null);
+  await refusedUi.press("Dismiss refusals");
+  assert.doesNotMatch(refusedUi.text(), /Not sent: Plan archived\./);
+});
