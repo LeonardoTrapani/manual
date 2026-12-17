@@ -26,7 +26,7 @@ import {
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { AppError } from "manual/src/core/errors.ts";
-import { sha256 } from "manual/src/core/ids.ts";
+import { randomBase64Url, sha256 } from "manual/src/core/ids.ts";
 
 import { AuthDb } from "../authDb.ts";
 import {
@@ -43,6 +43,7 @@ import {
   NonNegativeIntEnv,
   optionalConfig,
   PositiveIntEnv,
+  SIGNUP_SLOT_GRACE_MS,
 } from "../config.ts";
 import type { ExternalOAuthGrantInput } from "../space/externalGrants.ts";
 import { SpaceId } from "../spaceId.ts";
@@ -246,7 +247,7 @@ const d1Try = <A>(message: string, run: () => Promise<A>): Effect.Effect<A, AppE
 // ------------------------------------------------------------------ D1 queries
 
 /**
- * The D1 binding, for the sign-up cap check in `databaseHooks.user.create.before`, which Better Auth
+ * The D1 binding, for the sign-up slot reservation in `databaseHooks.user.create.before`, which Better Auth
  * calls outside any Effect. Every request of an isolate sees the same binding, so each request
  * setting it again changes nothing.
  */
@@ -259,11 +260,55 @@ const clientAddressKey = (request: Request): string => {
   return sha256(address === "" ? "unknown" : address);
 };
 
-const countUserSpaces = (db: D1Database): Promise<number> =>
+/** `user_spaces.space_id` of a slot reserved at sign-up whose workspace is not allocated yet. */
+const PENDING_SPACE_PREFIX = "pending:";
+
+/**
+ * Takes a sign-up slot for a user about to be created, in one statement so concurrent sign-ups
+ * cannot overshoot the cap: true if taken, false if the cap is full.
+ */
+const reserveSignupSlot = (
+  db: D1Database,
+  userId: string,
+  nowMs: number,
+  maxSignups: number,
+): Promise<boolean> =>
   db
-    .prepare("SELECT COUNT(*) AS n FROM user_spaces")
-    .first<{ readonly n: number }>()
-    .then((row) => Number(row?.n ?? 0));
+    .prepare(
+      `INSERT OR IGNORE INTO user_spaces (user_id, space_id, created_at)
+       SELECT ?1, ?2 || ?1, ?3
+        WHERE (SELECT COUNT(*) FROM user_spaces) < ?4`,
+    )
+    .bind(userId, PENDING_SPACE_PREFIX, nowMs, maxSignups)
+    .run()
+    .then((res) => Number(res.meta.changes ?? 0) > 0);
+
+/**
+ * Frees sign-up slots whose user row never came (its insert failed after the reservation), once
+ * they are older than the grace period. Only pending slots: a mapping to a real workspace stays.
+ */
+const cleanupOrphanSignupSlots = (db: D1Database, nowMs: number): Effect.Effect<void, AppError> =>
+  Effect.asVoid(
+    d1Try("Orphan sign-up slot cleanup failed", () =>
+      db
+        .prepare(
+          `DELETE FROM user_spaces
+            WHERE user_id IN (
+              SELECT us.user_id FROM user_spaces us
+               WHERE us.created_at <= ?
+                 AND substr(us.space_id, 1, ?) = ?
+                 AND NOT EXISTS (SELECT 1 FROM user u WHERE u.id = us.user_id)
+               LIMIT ?)`,
+        )
+        .bind(
+          nowMs - SIGNUP_SLOT_GRACE_MS,
+          PENDING_SPACE_PREFIX.length,
+          PENDING_SPACE_PREFIX,
+          AUTH_CLEANUP_BATCH,
+        )
+        .run(),
+    ),
+  );
 
 /**
  * Deletes dynamically registered clients past their TTL that hold no consent and no tokens, signed-in
@@ -532,17 +577,31 @@ export class BetterAuthRuntime extends Context.Service<
       databaseHooks: {
         user: {
           create: {
-            // A first check, so a sign-up past the cap stores nothing. The atomic one is the
-            // conditional insert into `user_spaces` (`ensureUserSpace`).
-            before: () =>
+            // The cap is enforced here, before Better Auth stores the user: the user's id is
+            // chosen now and its slot taken atomically, so a sign-up past the cap stores nothing
+            // and gets no session. `ensureUserSpace` fills the slot with a workspace later.
+            before: (user) =>
               Option.match(signupDb, {
-                onNone: () => Promise.resolve(),
-                onSome: (db) =>
-                  countUserSpaces(db).then((count) => {
-                    if (count >= maxSignups) {
+                onNone: () =>
+                  Promise.reject(
+                    new APIError("SERVICE_UNAVAILABLE", { message: "Sign-up is unavailable" }),
+                  ),
+                onSome: (db) => {
+                  const id = randomBase64Url(24);
+
+                  return reserveSignupSlot(
+                    db,
+                    id,
+                    DateTime.toEpochMillis(DateTime.nowUnsafe()),
+                    maxSignups,
+                  ).then((reserved) => {
+                    if (!reserved) {
                       throw new APIError("FORBIDDEN", { message: MANUAL_FULL_MESSAGE });
                     }
-                  }),
+
+                    return { data: { ...user, id } };
+                  });
+                },
               }),
           },
         },
@@ -919,12 +978,52 @@ export class BetterAuthRuntime extends Context.Service<
         allocateSpace: Effect.Effect<SpaceId, AppError>,
         releaseSpace: (space: SpaceId) => Effect.Effect<void, AppError>,
       ): Effect.fn.Return<UserSpaceOutcome, AppError> {
-        const existing = yield* lookupUserSpace(userId);
+        const slot = yield* d1Try("User space lookup failed", () =>
+          d1
+            .prepare("SELECT space_id FROM user_spaces WHERE user_id = ?")
+            .bind(userId)
+            .first<{ readonly space_id: string }>(),
+        );
 
-        if (Option.isSome(existing)) {
-          return { kind: "ready", spaceId: existing.value, created: false };
+        if (slot !== null) {
+          const existing = Schema.decodeOption(SpaceId)(slot.space_id);
+
+          if (Option.isSome(existing)) {
+            return { kind: "ready", spaceId: existing.value, created: false };
+          }
+
+          // The slot reserved at sign-up: give it a workspace. Only one request fills it.
+          const allocated = yield* allocateSpace;
+
+          const filled = yield* Effect.map(
+            d1Try("Workspace allocation failed", () =>
+              d1
+                .prepare("UPDATE user_spaces SET space_id = ? WHERE user_id = ? AND space_id = ?")
+                .bind(allocated, userId, slot.space_id)
+                .run(),
+            ),
+            (res) => Number(res.meta.changes ?? 0) > 0,
+          ).pipe(Effect.tapError(() => releaseSpace(allocated).pipe(Effect.ignore)));
+
+          if (filled) return { kind: "ready", spaceId: allocated, created: true };
+
+          yield* releaseSpace(allocated).pipe(Effect.ignore);
+
+          const filledByOther = yield* lookupUserSpace(userId);
+
+          if (Option.isSome(filledByOther)) {
+            return { kind: "ready", spaceId: filledByOther.value, created: false };
+          }
+
+          return yield* new AppError({
+            status: 503,
+            code: "workspace_pending",
+            message: "Your workspace is still being set up; reload in a moment",
+          });
         }
 
+        // A user without a slot (signed up before slots were reserved at sign-up) takes one now,
+        // under the same cap.
         const candidate = yield* allocateSpace;
         const nowMs = yield* Clock.currentTimeMillis;
 
@@ -1107,13 +1206,15 @@ export class BetterAuthRuntime extends Context.Service<
       } satisfies AuthGateway;
     });
 
-    // The Gateway's Cron Trigger prunes abandoned dynamic clients; a failed run waits for the next.
+    // The Gateway's Cron Trigger prunes abandoned dynamic clients and orphaned sign-up slots; a
+    // failed run waits for the next.
     yield* Cloudflare.Workers.cron(AUTH_CLEANUP_CRON, () =>
       Effect.gen(function* () {
         const d1 = yield* d1Client.raw;
         const nowMs = yield* Clock.currentTimeMillis;
 
         yield* cleanupStaleDcrClients(d1, dcrCleanupTtlMs, nowMs);
+        yield* cleanupOrphanSignupSlots(d1, nowMs);
       }).pipe(
         Effect.catchCause((cause) => Effect.logWarning("Auth cleanup failed", cause)),
         Effect.withSpan("BetterAuthRuntime.cleanup"),

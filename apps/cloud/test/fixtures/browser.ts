@@ -201,18 +201,24 @@ export interface MockGoogleSignInResult {
   readonly callbackLocation: Option.Option<string>;
 }
 
+export interface MockGoogleStart {
+  readonly googleAuthorizeUrl: URL;
+  /** The Google callback the mock provider would send the browser to. */
+  readonly callbackUrl: URL;
+}
+
 /**
- * Completes the browser Google sign-in ceremony against the loopback mock Google interceptor:
+ * Starts the browser Google sign-in ceremony against the loopback mock Google interceptor:
  * `GET /signin[?oauthQuery]` -> `POST /signin/google` -> capture `accounts.google.com` authorize
- * URL (extracting `state`, `nonce`, `redirect_uri`) -> synthesize `GET /api/auth/callback/google`.
+ * URL (extracting `state`, `nonce`, `redirect_uri`) -> build `GET /api/auth/callback/google`.
  * Never contacts real Google.
  */
-export const signInWithMockGoogle = (
+export const startMockGoogleSignIn = (
   baseUrl: string,
   jar: BrowserJar,
   userKey: string,
   oauthQuery: Option.Option<string> = Option.none(),
-): Effect.Effect<MockGoogleSignInResult, AppError> =>
+): Effect.Effect<MockGoogleStart, AppError> =>
   Effect.gen(function* () {
     const signInPath = Option.match(oauthQuery, {
       onNone: () => "/signin",
@@ -255,12 +261,30 @@ export const signInWithMockGoogle = (
     const code =
       nonce.length > 0 ? `mock_code_${encodedUser}__nonce_${nonce}` : `mock_code_${encodedUser}`;
 
-    const cbUrl = new URL(redirectUri);
+    const callbackUrl = new URL(redirectUri);
 
-    cbUrl.searchParams.set("code", code);
-    cbUrl.searchParams.set("state", state);
+    callbackUrl.searchParams.set("code", code);
+    callbackUrl.searchParams.set("state", state);
 
-    const cbRes = yield* jar.send(cbUrl.toString());
+    return { googleAuthorizeUrl, callbackUrl };
+  });
+
+/** The whole mock Google sign-in: {@link startMockGoogleSignIn}, then its callback. */
+export const signInWithMockGoogle = (
+  baseUrl: string,
+  jar: BrowserJar,
+  userKey: string,
+  oauthQuery: Option.Option<string> = Option.none(),
+): Effect.Effect<MockGoogleSignInResult, AppError> =>
+  Effect.gen(function* () {
+    const { callbackUrl, googleAuthorizeUrl } = yield* startMockGoogleSignIn(
+      baseUrl,
+      jar,
+      userKey,
+      oauthQuery,
+    );
+
+    const cbRes = yield* jar.send(callbackUrl.toString());
 
     return {
       googleAuthorizeUrl,

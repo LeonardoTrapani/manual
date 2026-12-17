@@ -96,9 +96,13 @@ export const DEFAULT_DCR_CLEANUP_TTL_MS = 24 * 60 * 60 * 1000;
 /** Rows one auth cleanup run deletes at most, per table. */
 export const AUTH_CLEANUP_BATCH = 100;
 
+/** How long a sign-up's reserved slot may wait for its user row before the cleanup frees it. */
+export const SIGNUP_SLOT_GRACE_MS = 10 * 60 * 1000;
+
 /**
- * When the Gateway prunes dynamically registered clients that never got a consent (or lost it) and
- * are past their TTL. Every 30 minutes, at most `AUTH_CLEANUP_BATCH` rows per table.
+ * When the Gateway prunes what registration and sign-up leave behind: dynamically registered clients
+ * past their TTL with no consent, and sign-up slots whose user row never came. Every 30 minutes, at
+ * most `AUTH_CLEANUP_BATCH` rows per table.
  */
 export const AUTH_CLEANUP_CRON = "*/30 * * * *";
 
