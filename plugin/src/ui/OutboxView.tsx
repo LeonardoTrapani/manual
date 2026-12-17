@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
 import { formatOutboxState } from "../core/outbox";
 import type { ReviewOutboxItem } from "../core/types";
+import { pageRanges } from "./ReviewView";
 import { recentSends } from "./recentSends";
 import { EINK, sharedStyles } from "./theme";
 
@@ -43,6 +44,13 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
         </View>
       </View>
       <Text style={sharedStyles.sectionTitle}>{review.title}</Text>
+      {review.state === "needs_confirmation" ? (
+        <Text style={sharedStyles.bodyText}>
+          v{review.revision}
+          {review.latestRevision ? ` → v${review.latestRevision}` : ""} · Pages{" "}
+          {pageRanges(review.pages.map((item) => item.page)).join(", ")}
+        </Text>
+      ) : null}
       <Text style={sharedStyles.bodyText}>{reviewState[review.state]}</Text>
       {review.state === "sending" ? null : removing ? (
         <View style={styles.confirm}>
