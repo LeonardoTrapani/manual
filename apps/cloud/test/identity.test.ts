@@ -1205,10 +1205,13 @@ describe("Manual Cloud identity & OAuth 2.1 on workerd", () => {
 
         const newHome = yield* safeJar.send(`${url}/`);
 
-        assert.deepEqual([oldHome.status, oldHome.headers.get("location")], [302, "/signin"]);
+        assert.equal(oldHome.status, 200);
+        assert.match(oldHome.text, /href="\/signin">Sign in</u);
+        assert.doesNotMatch(oldHome.text, /id="workspace-id"/u);
         assert.equal(oldSignIn.status, 401);
         assert.equal(newSignIn.status, 302);
         assert.equal(newHome.status, 200);
+        assert.equal(extractWorkspaceId(newHome.text), created.spaceId);
         assert.match(newHome.text, /id="workspace-passkeys">1</u);
         assert.match(newHome.text, /id="connected-clients"/u);
 

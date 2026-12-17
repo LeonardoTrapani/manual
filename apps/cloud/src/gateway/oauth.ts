@@ -57,9 +57,12 @@ import {
   renderCreatePage,
   renderErrorPage,
   renderNewRecoveryKeyPage,
+  renderPrivacyPage,
+  renderPublicHomePage,
   renderRecoveryPage,
   renderShowRecoveryKeyPage,
   renderSignInPage,
+  renderTermsPage,
   renderWorkspacePage,
 } from "./pages.ts";
 import { Spaces } from "./spaces.ts";
@@ -933,11 +936,10 @@ export class OAuth extends Context.Service<
       info: PublicOriginInfo,
     ) {
       const session = yield* loadSession(request, info);
-      const csrf = ensureCsrf(request, info);
 
-      if (Option.isNone(session)) {
-        return redirectResponse("/signin", csrf.setCookies);
-      }
+      if (Option.isNone(session)) return renderPublicHomePage();
+
+      const csrf = ensureCsrf(request, info);
 
       return renderWorkspacePage({
         csrf: csrf.token,
@@ -1034,6 +1036,10 @@ export class OAuth extends Context.Service<
           return Option.some(revokeEndpoint(request));
         case "GET /":
           return Option.some(homePage(request, info));
+        case "GET /privacy":
+          return Option.some(Effect.sync(renderPrivacyPage));
+        case "GET /terms":
+          return Option.some(Effect.sync(renderTermsPage));
         case "GET /signin": {
           const csrf = ensureCsrf(request, info);
 
