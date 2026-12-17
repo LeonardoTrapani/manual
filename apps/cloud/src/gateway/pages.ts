@@ -294,7 +294,7 @@ export const renderPublicHomePage = (): Response => {
     </div>
     <p>Manual is in early access, with a limited number of workspaces. Each person gets one private
       workspace. You can also run Manual on your own computer or server:
-      <a href="${sourceUrl}#choosing-a-setup">Self-hosting</a>.</p>
+      <a href="${sourceUrl}/blob/main/docs/SETUP.md">Self-hosting</a>.</p>
     ${publicFooter}
   `;
 
