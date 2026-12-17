@@ -1113,3 +1113,55 @@ describe("review round 2: P10 recent sends group reviews across all plans", () =
     });
   });
 });
+
+describe("review round 2: P11 cap review at server limit of 200 pages", () => {
+  it("Opus N2: refuses a review with more than 200 inked pages without saving or sending anything", async () => {
+    await withPlan(async (plan) => {
+      const pageCount = 205;
+
+      const pages = Array.from({ length: pageCount }, (_, i) => ({
+        page: i,
+        sectionId: `sec_${i}`,
+        sectionTitle: `Section ${i}`,
+      }));
+
+      plan.server.registerRevision({
+        documentId: "doc_huge_n2",
+        sessionId: "ses_huge_n2",
+        title: "Huge Plan",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: makeFakePdfBytes("Huge Plan 205 pages"),
+        pages,
+      });
+
+      const opened = await plan.controller.openPlanForReview({
+        documentId: "doc_huge_n2",
+        revision: 1,
+      });
+
+      plan.host.currentFilePath = opened.path;
+      plan.host.currentPage = 0;
+      plan.host.docTotalPages = pageCount;
+
+      for (let i = 0; i < 201; i++) {
+        plan.draw(i, 120 + (i % 50));
+      }
+
+      const requestsBefore = plan.server.requests.length;
+      const res = await plan.controller.sendReview();
+      assert.equal(res.outcome, "error");
+      assert.match(res.message, /200/);
+      assert.match(res.message, /in parts/i);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+      assert.equal(plan.outboxFiles().length, 0);
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(
+        plan.server.requests
+          .slice(requestsBefore)
+          .filter((r) => r.method === "POST" && r.path === "/v1/device/reviews").length,
+        0,
+      );
+    });
+  });
+});

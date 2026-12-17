@@ -45,6 +45,9 @@ const NOT_PAIRED = "Pair Nomad with an HTTPS Manual server in Settings first.";
 
 const REVOKED = "Token revoked: pair Nomad again in Settings, then send again from the PDF.";
 
+/** Server limit on pages (and unreadable entries) per whole-plan review (src/protocol/device.ts:92). */
+export const MAX_REVIEW_PAGES = 200;
+
 /** What the review flow needs from the controller, which owns state, permissions and the queue. */
 export interface ReviewSenderDeps {
   host: SupernoteHostBridge;
@@ -769,6 +772,12 @@ export class ReviewSender {
       return this.finish("file_changed", scan.message, { banner: "warn" });
     }
 
+    const overLimit = this.checkPageLimit(target, scan);
+
+    if (overLimit) {
+      return overLimit;
+    }
+
     const reason: ReviewPromptReason[] = [];
 
     if (scan.readyPages.length > 0 && latestRevision > binding.revision) {
@@ -851,11 +860,53 @@ export class ReviewSender {
     if (scan.readyPages.length === 0) {
       return this.finish("nothing_to_send", "No page of this plan is ready to send.", {
         banner: "info",
+        title: pending.binding.title,
+        revision: pending.binding.revision,
         skippedPages: scan.skippedPages,
       });
     }
 
+    const overLimit = this.checkPageLimit(pending, scan);
+
+    if (overLimit) {
+      return overLimit;
+    }
+
     return this.captureAndSend(auth, pending, scan, pending.latestRevision);
+  }
+
+  private checkPageLimit(target: ReviewTarget, scan: ReviewScan): ReviewActionResult | null {
+    if (scan.readyPages.length > MAX_REVIEW_PAGES) {
+      return this.finish(
+        "error",
+        `This review has ${scan.readyPages.length} marked pages, over the ${MAX_REVIEW_PAGES}-page limit per review. Send it in parts.`,
+        {
+          banner: "warn",
+          title: target.binding.title,
+          revision: target.binding.revision,
+          pages: scan.readyPages.map((p) => p.page),
+          skippedPages: scan.skippedPages,
+          unreadablePages: scan.unreadablePages.map((u) => u.page),
+        },
+      );
+    }
+
+    if (scan.unreadablePages.length > MAX_REVIEW_PAGES) {
+      return this.finish(
+        "error",
+        `This review has ${scan.unreadablePages.length} unreadable pages, over the ${MAX_REVIEW_PAGES}-page limit per review. Send it in parts.`,
+        {
+          banner: "warn",
+          title: target.binding.title,
+          revision: target.binding.revision,
+          pages: scan.readyPages.map((p) => p.page),
+          skippedPages: scan.skippedPages,
+          unreadablePages: scan.unreadablePages.map((u) => u.page),
+        },
+      );
+    }
+
+    return null;
   }
 
   private async confirmQueuedStale(
