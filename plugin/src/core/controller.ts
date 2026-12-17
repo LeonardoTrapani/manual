@@ -625,6 +625,16 @@ export function evaluateBindingCertainty(
   };
 }
 
+function formatSendPageRefusalMessage(error: ManualApiError): string {
+  const detail = error.message.trim();
+
+  if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
+    return "Not sent: the server refused this page. Tap Refresh and send again.";
+  }
+
+  return `Not sent: ${detail}`;
+}
+
 export function getLatestSectionAnnotation(
   section: SectionView,
   activePrompts: PromptRecord[],
@@ -2474,7 +2484,7 @@ export class ManualController {
       const dropped = flush.dropped.find((d) => d.item.clientId === clientId);
 
       if (dropped) {
-        const msg = `Send rejected (${dropped.error.code}): ${dropped.error.message}`;
+        const msg = formatSendPageRefusalMessage(dropped.error);
         this.setBanner("error", msg);
 
         return { outcome: "error", message: msg };
@@ -2753,7 +2763,6 @@ export class ManualController {
 
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
-    const lastAlreadySentReview = reviewRes.alreadySent[reviewRes.alreadySent.length - 1];
     const hasDroppedReviews = reviewRes.dropped.length > 0;
     const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
     const anyBlockedOrigin = res.blockedOrigin.length + reviewRes.blockedOrigin.length > 0;
@@ -2767,8 +2776,6 @@ export class ManualController {
       this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
-    } else if (lastAlreadySentReview) {
-      this.reviewSender.reportAlreadySentQueuedReview(lastAlreadySentReview, { held: allHeld });
     } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
@@ -2780,7 +2787,7 @@ export class ManualController {
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (res.dropped[0]) {
-      this.setBanner("error", `Send rejected: ${res.dropped[0].error.message}`);
+      this.setBanner("error", formatSendPageRefusalMessage(res.dropped[0].error));
     } else if (anyBlockedOrigin) {
       this.setBanner(
         "warn",
@@ -2904,7 +2911,6 @@ export class ManualController {
     const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
     const hasDroppedReviews = reviewFlush.dropped.length > 0;
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
-    const lastAlreadySentReview = reviewFlush.alreadySent[reviewFlush.alreadySent.length - 1];
 
     const hasUndismissedFinalNotice =
       this.reviewSender.notice !== null && this.reviewSender.notice.outcome !== "queued_offline";
@@ -2922,15 +2928,13 @@ export class ManualController {
       } else {
         this.reviewSender.reportDroppedQueuedReviews(reviewFlush.dropped, { held: allHeld });
       }
-    } else if (lastAlreadySentReview && !hasUndismissedFinalNotice) {
-      this.reviewSender.reportAlreadySentQueuedReview(lastAlreadySentReview, { held: allHeld });
     } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
       this.setBanner(
         "error",
         "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (outboxFlush.dropped[0]) {
-      this.setBanner("error", `Send rejected: ${outboxFlush.dropped[0].error.message}`);
+      this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
     } else if (allHeld.length > 0) {
       this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }

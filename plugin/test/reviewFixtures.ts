@@ -221,6 +221,7 @@ export interface FakeContractServer {
   reviewSubmitFault:
     | (() => { status: number; code: string; message: string } | "drop_after_commit" | null)
     | null;
+  promptSubmitFault: (() => { status: number; code: string; message: string } | null) | null;
   /** A broken server: every lookup by hash answers with this plan, whatever was asked. */
   lookupAnswersWith: string | null;
   requests: Array<{ method: string; path: string; hasBody: boolean }>;
@@ -339,6 +340,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
     reviewBeginFault: null,
     reviewUploadFault: null,
     reviewSubmitFault: null,
+    promptSubmitFault: null,
     lookupAnswersWith: null,
     requests,
     submittedReviews,
@@ -940,6 +942,14 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
     }
 
     if (method === "POST" && pathname === "/v1/device/prompts") {
+      const fault = stateObj.promptSubmitFault?.() ?? null;
+
+      if (fault) {
+        sendError(res, fault.status, fault.code, fault.message);
+
+        return;
+      }
+
       const metaRaw = readMultipart(rawBody, req.headers["content-type"] ?? "")
         .get("meta")
         ?.toString("utf8");

@@ -24,13 +24,17 @@ import {
 
 export interface ReviewFlushResult {
   sent: Array<{ item: ReviewOutboxItem; review: Review; replayed: boolean }>;
-  alreadySent: ReviewOutboxItem[];
   dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   deferred: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   needsConfirmation: ReviewOutboxItem[];
   newlyNeedsConfirmation: ReviewOutboxItem[];
   blockedOrigin: ReviewOutboxItem[];
   authRevoked: boolean;
+}
+
+export interface NonReplaceableErasedPages {
+  submitAttemptedPages: number[];
+  legacyWaitingPages: number[];
 }
 
 export interface QueuedPageFingerprint {
@@ -50,6 +54,12 @@ export interface QueuedPageFingerprint {
  *                     accepted it.
  * - blocked:          `blocked_origin_mismatch` or `auth_required`. Never sent, never replaced.
  *
+ * Invariant for editing an unsubmitted draft:
+ * - Whenever the page set or content of a never-submitted draft changes (P1 replacement, Q1
+ *   removal of erased pages, or any other edit), persist a fresh `clientId` (and fresh page
+ *   `clientId`s), `reviewId: null`, `submitAttempted: false`, and reset `uploaded: false` BEFORE
+ *   anything is uploaded — also when `reviewId` is null because a previous `begin` reply was lost.
+ *
  * Events:
  * - conclusive scan, same path & hash (Send review or confirm):
  *     - unsubmitted item from the same path -> replaceable: current PDF ink is truth, even when no
@@ -59,17 +69,20 @@ export interface QueuedPageFingerprint {
  *     - order for every removal/shrink: persist the outbox update + `pendingPrivateDeletes` FIRST,
  *       then delete private copies. A kill between the two leaves only orphan files, which
  *       `controller.init()` removes on restart.
- *     - submit_attempted / legacy / other-path item -> never replaced or modified; when pages now
- *       have no ink, leave it alone and report plainly that a saved review may already have been
- *       sent and stays in Outbox.
+ *     - submit_attempted item from the same path (or legacy submit-attempted item) -> never
+ *       replaced or modified; when pages now have no ink, leave it alone and report plainly that a
+ *       saved review may already have been sent and stays in Outbox.
+ *     - legacy unattempted item of the same file (no `sourcePath`) -> never replaced or modified;
+ *       when pages now have no ink, report plainly that a review is still waiting in Outbox.
+ *     - other-path item (another copy of the PDF) -> never replaced, modified, or mentioned.
  * - new capture, another path (copy B of the same PDF):
  *     - "already queued" matching only counts drafts from the same `sourcePath` (or legacy drafts
  *       without `sourcePath`), so copy B captures its own draft and never depends on copy A's draft.
- *     - sent-ink matching (confirmed delivery per PDF hash) stays shared across copies.
- * - flush of a never-attempted draft before `begin`:
- *     - drop pages whose fingerprint is already in the per-hash sent record (e.g. delivered
- *       meanwhile by another copy); persist before deleting dropped copies. If no page is left,
- *       remove the draft and report it in `alreadySent`.
+ *     - sent-ink matching (confirmed delivery per PDF hash) stays shared across copies at capture time.
+ * - flush:
+ *     - every queued draft is sent exactly as captured (no cross-copy trimming at flush time).
+ *     - accepted consequence: when two copies of one PDF both wait in Outbox with identical ink on
+ *       a page, that page can reach the agent twice, in two reviews. Nothing is lost.
  * - lost answer / kill:
  *     - before submit -> stays unsubmitted; after `submitAttempted` is persisted -> stays
  *       submit_attempted and reconciles via GET before any resend.
@@ -298,7 +311,7 @@ export async function reconcileReplaceableDraftsWithNoInk(params: {
         clientId: generateClientId(),
         reviewId: null,
         submitAttempted: false,
-        pages: keptPages.map((p) => ({ ...p, uploaded: false })),
+        pages: keptPages.map((p) => ({ ...p, clientId: generateClientId(), uploaded: false })),
       };
 
       updatedDrafts.push(updated);
@@ -342,12 +355,14 @@ export function collectNonReplaceableDraftPagesWithNoInk(
   fileSha256: string,
   filePath: string,
   conclusivelyNoInkPages: Set<number>,
-): number[] {
+): NonReplaceableErasedPages {
   if (conclusivelyNoInkPages.size === 0) {
-    return [];
+    return { submitAttemptedPages: [], legacyWaitingPages: [] };
   }
 
-  const pages = new Set<number>();
+  const targetPath = normalizeDevicePath(filePath);
+  const submitAttempted = new Set<number>();
+  const legacyWaiting = new Set<number>();
 
   for (const item of state.reviewOutbox ?? []) {
     if (!isSameOriginAndDevice(item, auth) || item.fileSha256 !== fileSha256) {
@@ -362,14 +377,27 @@ export function collectNonReplaceableDraftPagesWithNoInk(
       continue;
     }
 
+    // Drafts belonging to another copy (different path) are untouched and not mentioned.
+    if (item.sourcePath && normalizeDevicePath(item.sourcePath) !== targetPath) {
+      continue;
+    }
+
+    const bucket = hasSubmitAttempted(item) ? submitAttempted : legacyWaiting;
+
     for (const p of item.pages) {
       if (conclusivelyNoInkPages.has(p.page)) {
-        pages.add(p.page);
+        bucket.add(p.page);
       }
     }
   }
 
-  return [...pages].sort((a, b) => a - b);
+  const submitAttemptedPages = [...submitAttempted].sort((a, b) => a - b);
+
+  const legacyWaitingPages = [...legacyWaiting]
+    .filter((p) => !submitAttempted.has(p))
+    .sort((a, b) => a - b);
+
+  return { submitAttemptedPages, legacyWaitingPages };
 }
 
 export function toPersistedRecentReview(
@@ -1159,95 +1187,6 @@ export class ReviewOutboxManager {
     }
   }
 
-  /**
-   * Q2: Before `begin` of a never-attempted draft, drops pages whose fingerprint is already in the
-   * per-hash sent record (delivered meanwhile by another copy). Removes the draft if no page is left.
-   */
-  private async pruneAlreadySentPagesBeforeBegin(params: {
-    state: PersistedState;
-    auth: AuthState;
-    item: ReviewOutboxItem;
-    privateRoot: string;
-    persist: () => Promise<void>;
-  }): Promise<"unchanged" | "pruned" | "removed_all"> {
-    const { state, auth, item, privateRoot, persist } = params;
-
-    if (hasSubmitAttempted(item) || !isSameOriginAndDevice(item, auth)) {
-      return "unchanged";
-    }
-
-    const fpRel =
-      state.reviewFiles?.[item.fileSha256]?.fingerprintsRelPath ??
-      reviewFingerprintsRelPath(item, item.fileSha256);
-
-    const sentPages = await readReviewFingerprints(this.storage, privateRoot, fpRel);
-
-    const isDeliveredMeanwhile = (p: ReviewOutboxPageItem): boolean => {
-      const sent = sentPages[String(p.page)];
-
-      if (!sent || sent.fingerprint !== p.fingerprint) {
-        return false;
-      }
-
-      return !p.sentReviewedAtAtCapture || sent.reviewedAt > p.sentReviewedAtAtCapture;
-    };
-
-    const alreadySentPages = item.pages.filter(isDeliveredMeanwhile);
-
-    if (alreadySentPages.length === 0) {
-      return "unchanged";
-    }
-
-    const remainingPages = item.pages.filter((p) => !isDeliveredMeanwhile(p));
-
-    if (remainingPages.length === 0) {
-      await this.removeItem(state, privateRoot, item, persist);
-
-      return "removed_all";
-    }
-
-    const beforePages = item.pages;
-    const beforeReviewId = item.reviewId;
-    const beforeClientId = item.clientId;
-    const beforeSubmitAttempted = item.submitAttempted;
-    const beforePendingDeletes = (state.pendingPrivateDeletes ?? []).slice();
-    const relPathsToDelete = collectReviewOutboxFileRelPaths(alreadySentPages);
-
-    if (item.reviewId !== null) {
-      forgetServerReview(item);
-      item.clientId = generateClientId();
-      item.pages = remainingPages.map((p) => ({ ...p, uploaded: false }));
-    } else {
-      item.pages = remainingPages;
-    }
-
-    queuePendingPrivateDeletes(state, relPathsToDelete);
-
-    try {
-      await persist();
-    } catch (err) {
-      item.pages = beforePages;
-      item.reviewId = beforeReviewId;
-      item.clientId = beforeClientId;
-      item.submitAttempted = beforeSubmitAttempted;
-      state.pendingPrivateDeletes = beforePendingDeletes;
-      throw err;
-    }
-
-    const clearedPending = await deletePendingPrivateFiles(
-      this.storage,
-      privateRoot,
-      state,
-      relPathsToDelete,
-    );
-
-    if (clearedPending) {
-      await persist().catch(() => {});
-    }
-
-    return "pruned";
-  }
-
   private async flushUnlocked(
     state: PersistedState,
     privateRoot: string,
@@ -1256,7 +1195,6 @@ export class ReviewOutboxManager {
   ): Promise<ReviewFlushResult> {
     const result: ReviewFlushResult = {
       sent: [],
-      alreadySent: [],
       dropped: [],
       deferred: [],
       needsConfirmation: [],
@@ -1310,20 +1248,6 @@ export class ReviewOutboxManager {
       }
 
       if (!opts.forceAll && item.nextRetryAt > currentTime) {
-        continue;
-      }
-
-      const pruned = await this.pruneAlreadySentPagesBeforeBegin({
-        state,
-        auth,
-        item,
-        privateRoot,
-        persist,
-      });
-
-      if (pruned === "removed_all") {
-        dirty = false;
-        result.alreadySent.push(item);
         continue;
       }
 

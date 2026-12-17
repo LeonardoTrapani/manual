@@ -340,12 +340,14 @@ describe("review round 3: Q1 erased ink must never leave the tablet", () => {
 
       const res = await restarted.sendReview();
       assert.equal(res.outcome, "nothing_to_send");
-      assert.match(res.message, /saved review/i);
-      assert.match(res.message, /stays in Outbox/i);
+      assert.equal(
+        res.message,
+        "Nothing new to send. A review of page 1 is still waiting in Outbox.",
+      );
       assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
     });
 
-    // 3. Other-path draft (Copy A queued [0], open empty Copy B)
+    // 3. Other-path draft (Copy A queued [0], open empty Copy B -> Copy A's draft stays in Outbox and is not mentioned)
     await withPlan(async (plan) => {
       plan.server.offline = true;
       plan.draw(0, 200);
@@ -360,8 +362,7 @@ describe("review round 3: Q1 erased ink must never leave the tablet", () => {
 
       const res = await plan.controller.sendReview();
       assert.equal(res.outcome, "nothing_to_send");
-      assert.match(res.message, /saved review/i);
-      assert.match(res.message, /stays in Outbox/i);
+      assert.equal(res.message, "No handwritten notes found on this plan.");
       assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 1);
     });
   });
@@ -462,8 +463,8 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
     });
   });
 
-  it("Q2: flush-time dedup drops pages already delivered by another copy and removes empty drafts as already_sent", async () => {
-    // Part 1: A has [0], B has [0, 1] -> server receives [0] then [1] (page 0 once).
+  it("Q2/V1: queued drafts across copies are sent as captured; capture-time sent-ink matching stays shared by PDF hash", async () => {
+    // Part 1: A has [0], B has [0, 1] both queued offline -> both drafts are sent as captured (no flush-time pruning).
     await withPlan(async (plan) => {
       const pathA = plan.path;
       const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
@@ -488,51 +489,30 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
       await restarted.flushOutbox(true);
 
       assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
-      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+      assert.deepEqual(submittedPageSets(plan), [[0], [0, 1]]);
     });
 
-    // Part 2: A has [0], B has identical [0] -> A delivers [0], then flushing B alone removes B as already_sent.
+    // Part 2: A delivers [0] first -> capture-time sent-ink matching by PDF hash recognizes identical [0] on B as already_sent.
     await withPlan(async (plan) => {
       const pathA = plan.path;
       const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
       copyFileSync(pathA, pathB);
 
-      plan.server.offline = true;
       plan.draw(0, 200);
       const sharedPage0 = plan.host.docElementsByPage[0];
       assert.ok(sharedPage0);
-      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      assert.equal((await plan.controller.sendReview()).outcome, "sent");
+      assert.deepEqual(submittedPageSets(plan), [[0]]);
 
       plan.advance(1000);
       plan.host.currentFilePath = pathB;
       plan.host.currentPage = 0;
       plan.host.docElementsByPage = { 0: sharedPage0 };
       await plan.controller.refreshActivePage();
+
       const resB = await plan.controller.sendReview();
-      assert.equal(resB.outcome, "queued_offline");
-      assert.deepEqual(resB.pages, [0]);
-      assert.ok(resB.outboxItem);
-      const draftBId = resB.outboxItem.clientId;
-
-      // Delay draft B's nextRetryAt so first flush delivers only A, then second flush hits B alone.
-      const disk = readState(plan);
-      const diskB = disk.reviewOutbox?.find((x) => x.clientId === draftBId);
-      assert.ok(diskB);
-      diskB.nextRetryAt = diskB.nextRetryAt + 600_000;
-      writeFileSync(statePath(plan), JSON.stringify(disk));
-
-      const restarted = await plan.restart();
-      plan.advance(60_000);
-      plan.server.offline = false;
-      await restarted.flushOutbox(false);
+      assert.equal(resB.outcome, "already_sent");
       assert.deepEqual(submittedPageSets(plan), [[0]]);
-      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
-
-      // Now force flush B alone: no page is left unsent -> removed and reported as already_sent.
-      await restarted.flushOutbox(true);
-      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
-      assert.deepEqual(submittedPageSets(plan), [[0]]);
-      assert.equal(restarted.getSnapshot().reviewNotice?.outcome, "already_sent");
     });
   });
 });
