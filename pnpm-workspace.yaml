@@ -14,7 +14,10 @@ catalog:
   # together, and @effect/platform-node with effect.
   "@alchemy.run/docker": 2.0.0-beta.88
   # The Cloudflare stack (apps/cloud): the same Alchemy release as the two others.
+  "@alchemy.run/better-auth": 2.0.0-beta.88
   "@alchemy.run/cloudflare": 2.0.0-beta.88
+  "@better-auth/mcp": 1.7.30
+  "@better-auth/oauth-provider": 1.7.30
   "@cloudflare/workers-types": 5.20261210.1
   "@effect/platform-node": 4.2.1
   "@effect/tsgo": 0.73.7
@@ -26,14 +29,13 @@ catalog:
   "@resvg/resvg-js": 2.6.2
   # The same resvg for Workers, which cannot load the native binding: keep both on one version.
   "@resvg/resvg-wasm": 2.6.2
-  # WebAuthn passkey verification in workerd (WebCrypto, no native bindings).
-  "@simplewebauthn/server": 14.2.0
   # Node 24 is the runtime (engines), so its types stay on 24.
   "@types/node": 24.19.5
   "@types/react": 19.3.3
   "@types/react-test-renderer": 19.3.1
   "@typescript-eslint/parser": 8.74.0
   alchemy: 2.0.0-beta.88
+  better-auth: 1.7.30
   # DejaVu Sans Mono for the cloud renderer (Bitstream Vera licence, apps/cloud/LICENSES.md).
   dejavu-fonts-ttf: 2.37.3
   effect: 4.2.1

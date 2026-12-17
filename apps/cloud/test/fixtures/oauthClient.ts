@@ -1,5 +1,6 @@
 // An MCP client connected the way a person connects one: the server's 401 sends the official SDK to
-// the sign-in pages, a passkey and the consent page answer, and the SDK exchanges the code.
+// discovery + DCR + `/api/auth/oauth2/authorize`, mock Google signs the person in, `/consent`
+// approves the client, and the SDK exchanges the PKCE code for an OAuth 2.1 access token.
 
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,29 +10,18 @@ import { randomBase64Url } from "manual/src/core/ids.ts";
 
 import {
   approveConsentInBrowser,
-  type BrowserJar,
-  createWorkspaceInBrowser,
-  issueInvite,
+  createWorkspaceWithMockGoogle,
   openBrowserJar,
   sdkProvider,
-  signInInBrowser,
 } from "./browser.ts";
-import {
-  createSoftwareAuthenticator,
-  type SoftwareAuthenticator,
-} from "./softwareAuthenticator.ts";
 
 const REDIRECT_URI = "http://127.0.0.1:43210/callback";
 
-/** Connects `name`; `signIn` gets the browser to a signed-in session, from the page it was sent to. */
-const connected = <A, E, R>(
-  url: string,
-  name: string,
-  signIn: (jar: BrowserJar, returnTo: string) => Effect.Effect<A, E, R>,
-) =>
+/** Connects `clientName` to the workspace belonging to synthetic Google user `userKey`. */
+const connected = (url: string, clientName: string, userKey: string) =>
   Effect.gen(function* () {
     const state = randomBase64Url(16);
-    const { box, provider } = sdkProvider(REDIRECT_URI, state, name);
+    const { box, provider } = sdkProvider(REDIRECT_URI, state, clientName);
 
     const transport = () =>
       new StreamableHTTPClientTransport(new URL(`${url}/mcp`), { authProvider: provider });
@@ -39,49 +29,58 @@ const connected = <A, E, R>(
     const refused = transport();
 
     yield* Effect.promise(() =>
-      assert.rejects(new Client({ name, version: "1.0.0" }).connect(refused)),
+      assert.rejects(new Client({ name: clientName, version: "1.0.0" }).connect(refused)),
     );
 
     const authorizeUrl = Option.getOrThrow(box.authUrl);
     const jar = yield* openBrowserJar;
-    const signedIn = yield* signIn(jar, `${authorizeUrl.pathname}${authorizeUrl.search}`);
-    const callback = yield* approveConsentInBrowser(url, jar, authorizeUrl);
+    const { spaceId } = yield* createWorkspaceWithMockGoogle(url, jar, userKey);
+    const callback = yield* approveConsentInBrowser(url, jar, authorizeUrl, clientName);
 
     assert.equal(callback.searchParams.get("state"), state);
     yield* Effect.promise(() => refused.finishAuth(callback.searchParams.get("code") ?? ""));
 
     const client = yield* Effect.acquireRelease(
       Effect.promise(() => {
-        const next = new Client({ name, version: "1.0.0" });
+        const next = new Client({ name: clientName, version: "1.0.0" });
 
         return next.connect(transport()).then(() => next);
       }),
       (open) => Effect.promise(() => open.close()),
     );
 
-    const accessToken = Option.getOrThrow(box.tokens).access_token;
+    const tokens = Option.getOrThrow(box.tokens);
 
-    return { client, signedIn, accessToken };
+    return {
+      client,
+      spaceId,
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token ?? "",
+      clientId: Option.getOrThrow(box.client).client_id,
+      jar,
+    };
   });
 
-/** A new workspace, created from an invite with a new passkey while its first client connects. */
+/** A new workspace, created via mock Google sign-in while its first MCP client connects. */
 export const connectNewWorkspace = (url: string, label: string) =>
   Effect.gen(function* () {
-    const invite = yield* issueInvite(url, label);
-    const authenticator = createSoftwareAuthenticator();
-
-    const { accessToken, client, signedIn } = yield* connected(url, label, (jar, returnTo) =>
-      createWorkspaceInBrowser(url, jar, authenticator, invite.code, label, Option.some(returnTo)),
+    const { accessToken, client, clientId, jar, refreshToken, spaceId } = yield* connected(
+      url,
+      label,
+      label,
     );
 
-    return { client, authenticator, space: signedIn.spaceId, accessToken };
+    return {
+      client,
+      userKey: label,
+      space: spaceId,
+      accessToken,
+      refreshToken,
+      clientId,
+      jar,
+    };
   });
 
-/** One more client of the workspace `authenticator` holds a passkey for. */
-export const connectClient = (url: string, name: string, authenticator: SoftwareAuthenticator) =>
-  Effect.map(
-    connected(url, name, (jar, returnTo) =>
-      signInInBrowser(url, jar, authenticator, Option.some(returnTo)),
-    ),
-    ({ client }) => client,
-  );
+/** One more MCP client connected to the workspace owned by synthetic Google user `userKey`. */
+export const connectClient = (url: string, name: string, userKey: string) =>
+  Effect.map(connected(url, name, userKey), ({ client }) => client);

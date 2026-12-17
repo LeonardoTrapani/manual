@@ -1,5 +1,5 @@
 // Deployment variables for Manual Cloud (docs/CLOUD.md): validated at deploy and startup so a bad
-// origin, Worker name or plugin link stops early instead of issuing broken OAuth metadata or passkeys.
+// origin, Worker name or plugin link stops early instead of issuing broken OAuth metadata or links.
 
 import { Config, Context, Effect, Layer, Option, Schema } from "effect";
 import * as Str from "effect/String";
@@ -70,8 +70,58 @@ export const PluginUrl = Schema.Trim.check(
   }),
 );
 
+/** Better Auth signing secret (at least 32 characters). */
+export const BetterAuthSecret = Schema.RedactedFromValue(
+  Schema.String.check(Schema.isMinLength(32)),
+);
+
+/** Non-empty redacted OAuth client credential. */
+export const NonEmptySecret = Schema.RedactedFromValue(Schema.NonEmptyString);
+
+/** Default maximum number of Better Auth sign-ups (synthetic/operator spaces excluded). */
+export const DEFAULT_MAX_SIGNUPS = 25;
+
+/** Default dynamic client registrations allowed per client address per minute. */
+export const DEFAULT_DCR_RATE_LIMIT = 5;
+
+/**
+ * The Cloudflare Rate Limit namespace counting dynamic client registrations. It must be unique
+ * among the rate limit bindings of the Cloudflare account.
+ */
+export const DCR_RATE_LIMIT_NAMESPACE = 7301;
+
+/** Default age before unconsented dynamically registered clients are pruned (24 hours). */
+export const DEFAULT_DCR_CLEANUP_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Positive integer read from an env string (e.g. `MANUAL_MAX_SIGNUPS`). */
+export const PositiveIntEnv = Schema.FiniteFromString.pipe(
+  Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+);
+
+/** Non-negative integer read from an env string (e.g. `MANUAL_DCR_CLEANUP_TTL_MS`). */
+export const NonNegativeIntEnv = Schema.FiniteFromString.pipe(
+  Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+);
+
+/** Extracts a loopback port from `MANUAL_PUBLIC_URL` when running under `alchemy dev`. */
+export const loopbackPortOf = (raw: string): Option.Option<number> => {
+  if (!URL.canParse(raw)) return Option.none();
+
+  const url = new URL(raw);
+
+  if (url.protocol !== "http:" || !LOOPBACK_HOSTS.has(url.hostname) || url.port === "") {
+    return Option.none();
+  }
+
+  const parsed = Number(url.port);
+
+  return Number.isInteger(parsed) && parsed > 0 && parsed < 65536
+    ? Option.some(parsed)
+    : Option.none();
+};
+
 /** Reads an optional environment variable, treating an empty string as absent. */
-export const optionalConfig = <S extends Schema.Top & Schema.Decoder<string, never>>(
+export const optionalConfig = <S extends Schema.Top & Schema.Decoder<unknown, never>>(
   schema: S,
   name: string,
 ) =>
@@ -94,7 +144,7 @@ export const optionalConfig = <S extends Schema.Top & Schema.Decoder<string, nev
 
 export interface PublicOriginInfo {
   readonly origin: string;
-  readonly rpId: string;
+  readonly hostname: string;
   readonly isLoopback: boolean;
   readonly resourceUrl: string;
   readonly resourceMetadataUrl: string;
@@ -116,7 +166,7 @@ const originInfoOf = (origin: string, pluginUrl: Option.Option<string>): PublicO
 
   return {
     origin: url.origin,
-    rpId: url.hostname,
+    hostname: url.hostname,
     isLoopback: url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname),
     resourceUrl: `${url.origin}/mcp`,
     resourceMetadataUrl: `${url.origin}/.well-known/oauth-protected-resource/mcp`,

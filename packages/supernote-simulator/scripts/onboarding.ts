@@ -175,7 +175,7 @@ const pairTablet = ({ agent, first, origin, recorder, space, tablet }: FirstUse)
       title: "Sign in with OAuth and ask manual_setup, twice",
       actor: "agent",
       summary:
-        "The agent signed in with a passkey and consent, then called manual_setup. A second call before pairing added another code.",
+        "The agent signed in with Google and consent, then called manual_setup. A second call before pairing added another code.",
       assertions: [
         "Both answers say needs_pairing and carry the configured plugin link",
         "Each answer has a code of its own",

@@ -1,8 +1,10 @@
 // The Durable Object around a space: bindings in, Effects out.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Config, Context, Effect, FiberSet, Layer, Result, Scope } from "effect";
+import { Config, Context, Effect, FiberSet, Layer, Option, Result, Scope } from "effect";
+import * as Arr from "effect/Array";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppError } from "manual/src/core/errors.ts";
 import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
@@ -10,6 +12,7 @@ import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
 import { DevPublicUrl, optionalConfig, PluginUrl } from "../config.ts";
 import { Images } from "../images.ts";
 import { Renderer, type RenderJob } from "../renderer/contract.ts";
+import type { SpaceId } from "../spaceId.ts";
 import { Space } from "./contract.ts";
 import { SpaceHost } from "./host.ts";
 
@@ -26,6 +29,62 @@ const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
   }),
   Effect.orDie,
 );
+
+const destroyFailure = (cause: unknown) =>
+  new AppError({ status: 503, code: "destroy_failed", message: "Could not delete space", cause });
+
+const deleteAllSpaceR2Objects = (bucket: R2Bucket, space: SpaceId): Effect.Effect<void, AppError> =>
+  Effect.gen(function* () {
+    const prefix = `spaces/${space}/`;
+    let cursor: Option.Option<string> = Option.none();
+
+    for (;;) {
+      const currentCursor = cursor;
+
+      const page = yield* Effect.tryPromise({
+        try: () =>
+          bucket.list(
+            Option.match(currentCursor, {
+              onNone: () => ({ prefix }),
+              onSome: (value) => ({ prefix, cursor: value }),
+            }),
+          ),
+        catch: destroyFailure,
+      });
+
+      if (page.objects.length > 0) {
+        const keys = Arr.map(page.objects, (object) => object.key);
+
+        yield* Effect.tryPromise({
+          try: () => bucket.delete(keys),
+          catch: destroyFailure,
+        });
+      }
+
+      if (!page.truncated) break;
+
+      cursor = Option.some(page.cursor);
+    }
+  });
+
+const destroyDurableStorage = (
+  storage: DurableObjectStorage,
+  bucket: R2Bucket,
+  space: SpaceId,
+): Effect.Effect<void, AppError> =>
+  Effect.gen(function* () {
+    yield* deleteAllSpaceR2Objects(bucket, space);
+
+    yield* Effect.tryPromise({
+      try: () => storage.deleteAlarm(),
+      catch: destroyFailure,
+    });
+
+    yield* Effect.tryPromise({
+      try: () => storage.deleteAll(),
+      catch: destroyFailure,
+    });
+  });
 
 const bindings = Effect.all(
   {
@@ -54,6 +113,7 @@ export default Space.make(
         alarm: storage,
         bucket,
         render: (job: RenderJob) => runPromise(renderer.render(job)),
+        destroyStorage: (space) => destroyDurableStorage(storage, bucket, space),
         eventOrigins: origins,
         pluginUrl,
         publicOrigin,
@@ -65,24 +125,13 @@ export default Space.make(
       return {
         configure: host.configure,
         isProvisioned: () => host.isProvisioned,
-        provisionWithPasskey: host.provisionWithPasskey,
-        verifyPasskeyLogin: host.verifyPasskeyLogin,
-        beginRecovery: host.beginRecovery,
-        completeRecovery: host.completeRecovery,
-        beginNewRecoveryKey: host.beginNewRecoveryKey,
-        completeNewRecoveryKey: host.completeNewRecoveryKey,
-        inspectSession: host.inspectSession,
-        revokeSession: host.revokeSession,
-        revokeGrantBySession: host.revokeGrantBySession,
-        issueAuthCode: host.issueAuthCode,
-        exchangeAuthCode: host.exchangeAuthCode,
-        exchangeRefreshToken: host.exchangeRefreshToken,
-        revokeOAuthToken: host.revokeOAuthToken,
+        ensureOAuthGrant: host.ensureOAuthGrant,
         createPairingCode: () => host.createPairingCode,
         createAgentToken: host.createAgentToken,
         createConnectorToken: host.createConnectorToken,
         listCredentials: () => host.listCredentials,
         revokeCredential: host.revokeCredential,
+        destroy: host.destroy,
         fetch: HttpServerRequest.HttpServerRequest.pipe(
           Effect.flatMap(HttpServerRequest.toWeb),
           Effect.flatMap(host.fetch),

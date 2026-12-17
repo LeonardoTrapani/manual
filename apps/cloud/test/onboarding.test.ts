@@ -31,7 +31,7 @@ const Annotations = Schema.Struct({
 });
 
 describe("Setting up a hosted workspace", () => {
-  it("goes from an invite to the answered sample with nothing but MCP and the tablet", () =>
+  it("goes from a Google sign-up to the answered sample with nothing but MCP and the tablet", () =>
     run(
       Effect.gen(function* () {
         const directory = yield* stateDirectory;

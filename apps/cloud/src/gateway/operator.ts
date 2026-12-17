@@ -1,6 +1,6 @@
-// The operator's routes: create spaces, issue invites, hand out and revoke credentials. They are
-// the root of trust: there is no public sign-up. The operator's token is not a credential of any
-// space, so it opens none of the device or MCP routes.
+// The operator's routes: create, update, list and delete spaces; hand out and revoke credentials.
+// The operator's token is not a credential of any space, so it opens none of the device or MCP
+// routes.
 
 import { Config, Context, Effect, Layer, Option, Redacted, Schema } from "effect";
 import * as Arr from "effect/Array";
@@ -18,23 +18,17 @@ import { sha256 } from "manual/src/core/ids.ts";
 
 import { CredentialName, SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, SpaceId } from "../spaceId.ts";
+import { AuthService } from "./betterAuth.ts";
 import { Spaces } from "./spaces.ts";
 
 export const OPERATOR_PATH = "/v1/admin/";
 
 const BODY_BYTES = 64 * 1024;
 
-const DEFAULT_INVITE_TTL_HOURS = 168;
-
 const SPACE_ROUTE = /^\/v1\/admin\/spaces(?:\/([^/]+)(?:\/([a-z-]+)(?:\/([\w-]+))?)?)?$/u;
 
-const INVITE_ROUTE = /^\/v1\/admin\/invites(?:\/([\w-]+))?$/u;
-
-const CreateInviteBody = Schema.Struct({
-  label: Schema.optionalKey(Schema.Trim.check(Schema.isMaxLength(80))),
-  ttlHours: Schema.optionalKey(
-    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(720)),
-  ),
+const DeleteSpaceBody = Schema.Struct({
+  confirm: SpaceId,
 });
 
 /**
@@ -64,7 +58,7 @@ const noRoute = failWith(404, "not_found", "No such route");
 
 export class Operator extends Context.Service<
   Operator,
-  { readonly handle: (request: Request) => Effect.Effect<Response, AppError> }
+  { readonly handle: (request: Request) => Effect.Effect<Response, AppError, AuthService> }
 >()("@manual/cloud/gateway/operator", {
   make: Effect.gen(function* () {
     const digest = yield* Effect.map(operatorDigest, (value) => value.pipe(Redacted.value, utf8));
@@ -82,6 +76,25 @@ export class Operator extends Context.Service<
         const found = yield* spaces.replaceSettings(space, settings);
 
         return found ? yield* jsonResponse({ space: { id: space, ...settings } }) : yield* noSpace;
+      }),
+      "DELETE ": Effect.gen(function* () {
+        const { confirm } = yield* decodeBody(request, DeleteSpaceBody);
+
+        if (confirm !== space) {
+          return yield* failWith(
+            422,
+            "confirmation_mismatch",
+            `Confirmation must match space id ${space}`,
+          );
+        }
+
+        // Access goes first: if deleting the data then fails, nobody can reach what is left, and
+        // the same command finishes it.
+        const auth = yield* AuthService;
+        const userDeleted = yield* auth.deleteUserForSpace(space);
+        const spaceDeleted = yield* spaces.destroy(space);
+
+        return spaceDeleted || userDeleted ? emptyResponse(204) : yield* noSpace;
       }),
       "POST pairing-codes": Effect.gen(function* () {
         const { code, expiresAt } = yield* spaces.createPairingCode(space);
@@ -104,9 +117,11 @@ export class Operator extends Context.Service<
         jsonResponse({ credentials }),
       ),
       "DELETE credentials/": Effect.gen(function* () {
-        const revoked = yield* spaces.revokeCredential(space, item);
+        const auth = yield* AuthService;
+        const revokedInSpace = yield* spaces.revokeCredential(space, item);
+        const revokedInAuth = yield* auth.revokeGrantBySpace(space, item);
 
-        return revoked
+        return revokedInSpace || revokedInAuth
           ? emptyResponse(204)
           : yield* failWith(404, "credential_not_found", "No such active credential");
       }),
@@ -144,50 +159,12 @@ export class Operator extends Context.Service<
       );
     };
 
-    const routeInvites = (request: Request, [, id]: RegExpExecArray) => {
-      if (id === undefined) {
-        if (request.method === "GET") {
-          return Effect.flatMap(spaces.listInvites, (invites) => jsonResponse({ invites }));
-        }
-
-        if (request.method === "POST") {
-          return Effect.gen(function* () {
-            const input = yield* decodeBody(request, CreateInviteBody);
-
-            const invite = yield* spaces.createInvite(
-              input.label ?? "",
-              input.ttlHours ?? DEFAULT_INVITE_TTL_HOURS,
-            );
-
-            return yield* jsonResponse({ invite }, 201);
-          });
-        }
-
-        return noRoute;
-      }
-
-      if (request.method === "DELETE") {
-        return Effect.gen(function* () {
-          const revoked = yield* spaces.revokeInvite(id);
-
-          return revoked
-            ? emptyResponse(204)
-            : yield* failWith(404, "invite_not_found", "No such active invite");
-        });
-      }
-
-      return noRoute;
-    };
-
     const handle = Effect.fn("Operator.handle")(function* (request: Request) {
       if (!isOperator(request)) {
         return yield* failWith(401, "unauthorized", "A valid operator token is required");
       }
 
       const { pathname } = new URL(request.url);
-      const inviteMatch = Option.fromNullOr(INVITE_ROUTE.exec(pathname));
-
-      if (Option.isSome(inviteMatch)) return yield* routeInvites(request, inviteMatch.value);
 
       return yield* Option.match(Option.fromNullOr(SPACE_ROUTE.exec(pathname)), {
         onNone: () => noRoute,

@@ -7,7 +7,8 @@ import * as Str from "effect/String";
 import { sha256 } from "manual/src/core/ids.ts";
 
 import { decoded, deviceGet, mcpClient, pair, Paired } from "./fixtures/clients.ts";
-import { OPERATOR_TOKEN, run, runningStack, stateDirectory } from "./fixtures/stack.ts";
+import { createWorkspaceWithMockGoogle, openBrowserJar } from "./fixtures/browser.ts";
+import { OPERATOR_TOKEN, run, runningStack, stateDirectory, withAuthD1 } from "./fixtures/stack.ts";
 
 /** The operator's command line, as docs/CLOUD.md uses it, against the Worker on workerd. */
 
@@ -62,7 +63,8 @@ describe("The operator's command line", () => {
   it("takes a space from nothing to a paired tablet and an agent, and back", () =>
     run(
       Effect.gen(function* () {
-        const url = yield* Effect.flatMap(stateDirectory, runningStack);
+        const dir = yield* stateDirectory;
+        const url = yield* runningStack(dir);
         const env = { MANUAL_CLOUD_URL: url, MANUAL_OPERATOR_TOKEN: OPERATOR_TOKEN };
 
         const ok = (...args: ReadonlyArray<string>) =>
@@ -107,6 +109,52 @@ describe("The operator's command line", () => {
         const again = yield* operator(["revoke", space, deviceId], env);
 
         assert.deepEqual([again.code, /credential_not_found/u.test(again.output)], [1, true]);
+
+        // delete-space requires an explicit matching --confirm flag.
+        const missingConfirm = yield* operator(["delete-space", space], env);
+
+        assert.equal(missingConfirm.code, 1);
+        assert.match(missingConfirm.output, /--confirm/u);
+
+        const wrongConfirm = yield* operator(["delete-space", space, "--confirm", "WRONG1"], env);
+
+        assert.equal(wrongConfirm.code, 1);
+
+        const deleted = yield* ok("delete-space", space, "--confirm", space);
+
+        assert.match(deleted, new RegExp(`Deleted ${space}`, "u"));
+
+        const afterDelete = yield* ok("spaces");
+
+        assert.equal(afterDelete, "");
+
+        // A Google sign-up's workspace: the command also deletes the person, with their sessions,
+        // account, consents and tokens, and frees the sign-up slot.
+        const jar = yield* openBrowserJar;
+        const google = yield* createWorkspaceWithMockGoogle(url, jar, "Leaving User");
+
+        const before = yield* ok("spaces");
+
+        assert.match(before, new RegExp(google.spaceId, "u"));
+
+        yield* ok("delete-space", google.spaceId, "--confirm", google.spaceId);
+
+        const after = yield* ok("spaces");
+
+        assert.equal(after, "");
+
+        const session = yield* jar.send(`${url}/api/auth/get-session`, { mode: "cors" });
+
+        assert.equal(Str.trim(session.body), "null");
+
+        const left = yield* withAuthD1(dir, (db) =>
+          Arr.map(
+            ["user", "session", "account", "oauthConsent", "oauthRefreshToken", "user_spaces"],
+            (table) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n ?? -1),
+          ),
+        );
+
+        assert.deepEqual(left, [0, 0, 0, 0, 0, 0]);
       }),
     ));
 });

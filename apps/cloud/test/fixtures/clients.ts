@@ -58,14 +58,20 @@ export const operator = (
   url: string,
   method: HttpMethod.HttpMethod,
   path: string,
-  body: Json = {},
+  body?: Json,
   token = OPERATOR_TOKEN,
 ) =>
   Effect.gen(function* () {
-    const text = yield* jsonText(body);
-    const sent = method === "POST" || method === "PUT" ? { body: text } : {};
+    const hasBody =
+      method === "POST" || method === "PUT" || (method === "DELETE" && body !== undefined);
 
-    return yield* request(`${url}/v1/admin${path}`, { method, token, ...sent });
+    if (!hasBody) {
+      return yield* request(`${url}/v1/admin${path}`, { method, token });
+    }
+
+    const text = yield* jsonText(body ?? {});
+
+    return yield* request(`${url}/v1/admin${path}`, { method, token, body: text });
   });
 
 const Created = Schema.Struct({ space: Schema.Struct({ id: Schema.String }) });

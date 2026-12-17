@@ -1,6 +1,6 @@
-// The one public door. It keeps no data and decides no access: it serves OAuth discovery/pages,
-// finds the space a credential names and hands the request over, with the credential as that space
-// issued it.
+// The one public door. Serves Better Auth + MCP OAuth discovery/pages, validates Better Auth JWTs
+// on `/mcp`, forwards routed static/device/connector/file credentials to their Space Durable
+// Object, and serves operator administration under `/v1/admin/`.
 
 import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as Str from "effect/String";
@@ -20,8 +20,10 @@ import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 import { LIMITS, PairRequest } from "manual/src/protocol/device.ts";
 
 import { GatewayConfig, LOOPBACK_HOSTS } from "../config.ts";
+import { INTERNAL_AGENT_HEADER } from "../space/contract.ts";
 import { parsePairingCode, parseToken, routedToken, type SpaceId } from "../spaceId.ts";
-import { OAuth } from "./oauth.ts";
+import { AuthPages } from "./authPages.ts";
+import { AuthService } from "./betterAuth.ts";
 import { Operator, OPERATOR_PATH } from "./operator.ts";
 import { Spaces } from "./spaces.ts";
 
@@ -34,6 +36,10 @@ const Paired = Schema.Struct({
 
 /** Device API routes served on any HTTPS host (including a legacy workers.dev alias). */
 const DEVICE_PATH = "/v1/device/";
+
+const AUTH_API_PREFIX = "/api/auth";
+
+const WELL_KNOWN_PREFIX = "/.well-known/";
 
 const isLoopbackWorker = (workerUrl: Option.Option<string>): boolean =>
   Option.exists(workerUrl, (raw) => {
@@ -75,7 +81,6 @@ const pairRequest = (request: Request) =>
 const routedAnswer = (response: Response, space: SpaceId) =>
   Effect.gen(function* () {
     const body = yield* Effect.tryPromise({ try: () => response.json(), catch: badAnswer });
-
     const paired = yield* Effect.mapError(Schema.decodeUnknownEffect(Paired)(body), badAnswer);
 
     return yield* jsonResponse({ ...paired, token: routedToken(paired.token, space) }, 201);
@@ -86,13 +91,21 @@ const withMcpChallenge = (response: Response, resourceMetadataUrl: string): Resp
 
   const headers = new Headers(response.headers);
 
-  headers.set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}"`);
+  if (!headers.has("WWW-Authenticate")) {
+    headers.set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}"`);
+  }
 
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
   });
+};
+
+const stripInternalHeaders = (headers: Headers): Headers => {
+  headers.delete(INTERNAL_AGENT_HEADER);
+
+  return headers;
 };
 
 export class Gateway extends Context.Service<
@@ -102,13 +115,13 @@ export class Gateway extends Context.Service<
     readonly handle: (
       request: Request,
       workerUrl?: Option.Option<string>,
-    ) => Effect.Effect<Response>;
+    ) => Effect.Effect<Response, never, AuthService>;
   }
 >()("@manual/cloud/gateway/gateway", {
   make: Effect.gen(function* () {
     const spaces = yield* Spaces;
     const operator = yield* Operator;
-    const oauth = yield* OAuth;
+    const pages = yield* AuthPages;
 
     const pair = (request: Request) =>
       Effect.gen(function* () {
@@ -129,7 +142,7 @@ export class Gateway extends Context.Service<
       Option.match(Option.flatMap(bearerToken(request), parseToken), {
         onNone: () => failWith(401, "unauthorized", "A valid token is required"),
         onSome: ({ secret, space }) => {
-          const headers = new Headers(request.headers);
+          const headers = stripInternalHeaders(new Headers(request.headers));
 
           headers.set("authorization", `Bearer ${secret}`);
 
@@ -151,31 +164,56 @@ export class Gateway extends Context.Service<
 
           target.pathname = `${FILES_PATH}${secret}`;
 
-          return spaces.fetch(space, new Request(target, request));
+          const headers = stripInternalHeaders(new Headers(request.headers));
+
+          return spaces.fetch(space, new Request(target, new Request(request, { headers })));
         },
       });
     };
 
     const mcp = (request: Request, workerUrl: Option.Option<string>) =>
       Effect.gen(function* () {
-        const info = yield* oauth.publicInfo(request, workerUrl);
-        const routed = Option.flatMap(bearerToken(request), parseToken);
+        const info = yield* pages.publicInfo(request, workerUrl);
+        const rawBearer = bearerToken(request);
+        const routed = Option.flatMap(rawBearer, parseToken);
 
-        if (Option.isNone(routed)) {
-          const response = yield* jsonResponse(
-            { error: { code: "unauthorized", message: "A valid token is required" } },
-            401,
-          );
+        // Routed static operator tokens (`mnl_agt_….<spaceId>`) bypass Better Auth and go directly
+        // to their Space Durable Object.
+        if (Option.isSome(routed)) {
+          const { secret, space } = routed.value;
+          const headers = stripInternalHeaders(new Headers(request.headers));
+
+          headers.set("authorization", `Bearer ${secret}`);
+
+          const response = yield* spaces.fetch(space, new Request(request, { headers }));
 
           return withMcpChallenge(response, info.resourceMetadataUrl);
         }
 
-        const { secret, space } = routed.value;
-        const headers = new Headers(request.headers);
+        const auth = yield* AuthService;
+        const verified = yield* auth.verifyMcpRequest(request);
 
-        headers.set("authorization", `Bearer ${secret}`);
+        if (verified.kind === "challenge") {
+          return withMcpChallenge(verified.response, info.resourceMetadataUrl);
+        }
 
-        const response = yield* spaces.fetch(space, new Request(request, { headers }));
+        const { grant, spaceId, userName } = verified;
+
+        yield* spaces.ensureProvisioned(spaceId, Str.trim(userName) || "Personal");
+        yield* spaces.ensureOAuthGrant(spaceId, {
+          id: grant.consentId,
+          clientId: grant.clientId,
+          clientName: grant.clientName,
+          scope: grant.scopes,
+          resource: info.resourceUrl,
+        });
+
+        const headers = stripInternalHeaders(new Headers(request.headers));
+
+        headers.delete("authorization");
+        headers.set(INTERNAL_AGENT_HEADER, grant.consentId);
+
+        const response = yield* spaces.fetch(spaceId, new Request(request, { headers }));
 
         return withMcpChallenge(response, info.resourceMetadataUrl);
       });
@@ -199,9 +237,9 @@ export class Gateway extends Context.Service<
       if (Str.startsWith(DEVICE_PATH)(pathname)) return yield* forward(request);
 
       if (!LOOPBACK_HOSTS.has(hostname) && !isLoopbackWorker(workerUrl)) {
-        const info = yield* oauth.publicInfo(request, workerUrl);
+        const info = yield* pages.publicInfo(request, workerUrl);
 
-        if (!info.isLoopback && hostname !== info.rpId) {
+        if (!info.isLoopback && hostname !== info.hostname) {
           return new Response(null, {
             status: 308,
             headers: { location: `${info.origin}${pathname}${search}` },
@@ -215,9 +253,19 @@ export class Gateway extends Context.Service<
 
       if (Str.startsWith(OPERATOR_PATH)(pathname)) return yield* operator.handle(request);
 
-      const authResponse = yield* oauth.handle(request, workerUrl);
+      if (
+        pathname === AUTH_API_PREFIX ||
+        Str.startsWith(`${AUTH_API_PREFIX}/`)(pathname) ||
+        Str.startsWith(WELL_KNOWN_PREFIX)(pathname)
+      ) {
+        const auth = yield* AuthService;
 
-      if (Option.isSome(authResponse)) return authResponse.value;
+        return yield* auth.handleAuth(request);
+      }
+
+      const pageResponse = yield* pages.handle(request, workerUrl);
+
+      if (Option.isSome(pageResponse)) return pageResponse.value;
 
       return yield* failWith(404, "not_found", "No such route");
     });
@@ -235,7 +283,7 @@ export class Gateway extends Context.Service<
 }) {
   static readonly layer = Layer.effect(this, this.make).pipe(
     Layer.provide(
-      Layer.merge(Operator.layer, OAuth.layer.pipe(Layer.provide(GatewayConfig.layer))),
+      Layer.merge(Operator.layer, AuthPages.layer.pipe(Layer.provide(GatewayConfig.layer))),
     ),
   );
 }

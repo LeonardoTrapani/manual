@@ -241,10 +241,18 @@ const lastEvent = (request: Request) =>
   );
 
 /** The MCP endpoint with a session, for a client that asked for events. */
-const eventfulMcp = (services: Services, request: Request) =>
+const eventfulMcp = (
+  services: Services,
+  request: Request,
+  preAuthenticatedAgent: Option.Option<string>,
+) =>
   Effect.gen(function* () {
     const { inbox } = services;
-    const agentId = yield* admittedAgent(services, request);
+
+    const agentId = Option.isSome(preAuthenticatedAgent)
+      ? preAuthenticatedAgent.value
+      : yield* admittedAgent(services, request);
+
     const named = Option.fromNullOr(request.headers.get(SESSION_HEADER));
 
     const session = Effect.gen(function* () {
@@ -306,9 +314,13 @@ const eventfulMcp = (services: Services, request: Request) =>
     }
   });
 
-const mcp = (services: Services, request: Request) =>
+const mcp = (
+  services: Services,
+  request: Request,
+  preAuthenticatedAgent: Option.Option<string> = Option.none(),
+) =>
   Effect.gen(function* () {
-    if (wantsEvents(request)) return yield* eventfulMcp(services, request);
+    if (wantsEvents(request)) return yield* eventfulMcp(services, request, preAuthenticatedAgent);
 
     if (request.method !== "POST") {
       const response = yield* jsonResponse(
@@ -321,7 +333,10 @@ const mcp = (services: Services, request: Request) =>
       return response;
     }
 
-    const agentId = yield* admittedAgent(services, request);
+    const agentId = Option.isSome(preAuthenticatedAgent)
+      ? preAuthenticatedAgent.value
+      : yield* admittedAgent(services, request);
+
     const body = yield* readJson(request, LIMITS.jsonBytes);
     const baseUrl = new URL(request.url).origin;
     const response = yield* services.mcp.handle({ agentId, body, baseUrl });
@@ -452,6 +467,8 @@ export class ManualApi extends Context.Service<
   {
     /** Serves one request. Never fails: every error is an HTTP response. */
     readonly handle: (request: Request) => Effect.Effect<Response>;
+    /** Serves an `/mcp` request whose agent principal was already verified by a trusted gateway. */
+    readonly handleMcpForAgent: (request: Request, agentId: string) => Effect.Effect<Response>;
   }
 >()("manual/api/handler/ManualApi", {
   make: Effect.gen(function* () {
@@ -507,7 +524,17 @@ export class ManualApi extends Context.Service<
       );
     });
 
-    return { handle };
+    const handleMcpForAgent = Effect.fn("ManualApi.handleMcpForAgent")(function* (
+      request: Request,
+      agentId: string,
+    ) {
+      return yield* mcp(services, request, Option.some(agentId)).pipe(
+        Effect.catchCause((cause) => errorResponse(cause, request)),
+        Effect.ensuring(releaseUnread(request)),
+      );
+    });
+
+    return { handle, handleMcpForAgent };
   }),
 }) {
   static readonly layer = Layer.effect(this, this.make);

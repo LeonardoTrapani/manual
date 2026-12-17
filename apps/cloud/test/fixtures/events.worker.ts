@@ -5,12 +5,14 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import { Context, Effect, Layer, Option } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
+import { AuthService } from "../../src/gateway/betterAuth.ts";
 import { GatewayWorker } from "../../src/gateway/contract.ts";
 import { Gateway } from "../../src/gateway/gateway.ts";
 import { Spaces } from "../../src/gateway/spaces.ts";
 import RegistryLive from "../../src/registry/object.ts";
 import { OBSERVABILITY } from "../../src/worker.ts";
 import TestSpaceLive from "./events.space.ts";
+import { noAuth } from "./noAuth.ts";
 
 const services = Gateway.layer.pipe(
   Layer.provide(Spaces.layer),
@@ -38,7 +40,10 @@ export default GatewayWorker.make(
         );
 
         const workerUrl = yield* selfUrl;
-        const response = yield* gateway.handle(request, Option.some(workerUrl));
+
+        const response = yield* gateway
+          .handle(request, Option.some(workerUrl))
+          .pipe(Effect.provideService(AuthService, noAuth));
 
         return HttpServerResponse.fromWeb(response);
       }),

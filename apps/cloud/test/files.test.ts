@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Exit, Layer, Option, pipe, Predicate, Ref, Schema, Scope } from "effect";
+import { Effect, Exit, Layer, Option, Predicate, Schema, Scope } from "effect";
 import * as Arr from "effect/Array";
 import {
   Cookies,
@@ -12,14 +12,13 @@ import {
 } from "effect/http";
 import * as Rec from "effect/Record";
 import * as Str from "effect/String";
-import { randomBase64Url, sha256Base64Url } from "manual/src/core/ids.ts";
-import { jsonText } from "manual/src/core/json.ts";
 import { HOSTED_RESTORE_UPLOAD_BYTES } from "manual/src/files/backup.ts";
 import { NOMAD_WIDTH_PT } from "manual/src/files/pdf.ts";
 import { maxPixelDiffAgainstPng, readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
 import { Canvas, locusWireframePng, moveTotalUpArrowPng } from "manual/test/fixtures/synth.ts";
 import { readZipIndependent } from "manual/test/fixtures/zipRead.ts";
 
+import { revokeGrantInBrowser } from "./fixtures/browser.ts";
 import {
   call,
   decoded,
@@ -33,10 +32,7 @@ import {
   provisioned,
   sendNote,
 } from "./fixtures/clients.ts";
-import {
-  createSoftwareAuthenticator,
-  type SoftwareAuthenticator,
-} from "./fixtures/softwareAuthenticator.ts";
+import { connectNewWorkspace } from "./fixtures/oauthClient.ts";
 import { runningStack, stateDirectory } from "./fixtures/stack.ts";
 
 const UNICODE_ENGLISH_SECTION = {
@@ -120,21 +116,6 @@ const ListResult = Schema.Struct({
   projects: Schema.Array(Schema.Struct({ key: Schema.String, label: Schema.String })),
 });
 
-const InviteCreated = Schema.Struct({
-  invite: Schema.Struct({ id: Schema.String, code: Schema.String }),
-});
-
-const RegisteredClient = Schema.Struct({ client_id: Schema.String });
-
-const RegisterOptionsPayload = Schema.Struct({
-  challengeId: Schema.String,
-  options: Schema.Struct({
-    challenge: Schema.String,
-    rp: Schema.Struct({ id: Schema.optionalKey(Schema.String) }),
-    user: Schema.Struct({ id: Schema.String }),
-  }),
-});
-
 const OAuthTokenPayload = Schema.Struct({
   access_token: Schema.String,
   refresh_token: Schema.String,
@@ -205,7 +186,11 @@ const manualHttp = (
 
     if (options.headers !== undefined) req = HttpClientRequest.setHeaders(req, options.headers);
 
-    if (options.body !== undefined) req = HttpClientRequest.bodyText(req, options.body);
+    if (options.body !== undefined) {
+      const contentType = options.headers?.["Content-Type"] ?? "text/plain";
+
+      req = HttpClientRequest.bodyText(req, options.body, contentType);
+    }
 
     const res = yield* client.execute(req);
     const text = yield* res.text;
@@ -225,227 +210,26 @@ const manualHttp = (
     return { status: res.status, headers, text };
   });
 
-const makeBrowserJar = Effect.gen(function* () {
-  const store = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
-
-  const capture = (headers: Headers) =>
-    Ref.update(store, (current) => {
-      const next = new Map(current);
-
-      for (const line of headers.getSetCookie()) {
-        const [pairPart = ""] = Str.split(";")(line);
-        const idx = Str.indexOf("=")(pairPart);
-
-        if (Option.isNone(idx) || idx.value <= 0) continue;
-
-        const name = Str.trim(Str.takeLeft(pairPart, idx.value));
-        const value = Str.trim(Str.slice(idx.value + 1)(pairPart));
-
-        if (value === "" || /Max-Age=0/iu.test(line)) next.delete(name);
-        else next.set(name, value);
-      }
-
-      return next;
-    });
-
-  const send = (
-    url: string,
-    options: {
-      readonly method?: HttpMethod.HttpMethod;
-      readonly headers?: Readonly<Record<string, string>>;
-      readonly body?: string;
-    } = {},
-  ) =>
-    Effect.gen(function* () {
-      const cookies = yield* Ref.get(store);
-
-      const cookieHeader = Arr.join(
-        Arr.map([...cookies.entries()], ([k, v]) => `${k}=${v}`),
-        "; ",
-      );
-
-      const baseHeaders = options.headers ?? {};
-
-      const headers: Readonly<Record<string, string>> =
-        cookieHeader === "" ? baseHeaders : { ...baseHeaders, Cookie: cookieHeader };
-
-      const answer = yield* manualHttp(url, { ...options, headers });
-
-      yield* capture(answer.headers);
-
-      return answer;
-    });
-
-  return { send };
-});
-
-const extractInput = (html: string, name: string): string => {
-  const re = new RegExp(
-    `name="${name}"[^>]*value="([^"]*)"|value="([^"]*)"[^>]*name="${name}"`,
-    "u",
-  );
-
-  const m = re.exec(html);
-  const raw = m?.[1] ?? m?.[2] ?? "";
-
-  return pipe(raw, Str.replaceAll("&amp;", "&"), Str.replaceAll("&quot;", '"'));
-};
-
-const extractRecoveryKey = (html: string): string =>
-  /data-recovery-key="([^"]+)"/u.exec(html)?.[1] ?? "";
-
-const extractWorkspaceId = (html: string): string =>
-  Str.trim(/id="workspace-id"[^>]*>([^<]+)</u.exec(html)?.[1] ?? "");
-
 /**
- * Provisions a real passkey workspace through `/create` + OAuth 2.1 DCR + `/authorize` + `/token`
- * on live `workerd`, returning its workspace id, recovery key, client_id, access token, refresh
- * token, and paired device token.
+ * Provisions a real Better Auth workspace through mock Google sign-in + official MCP SDK OAuth 2.1
+ * DCR + PKCE S256 + `/consent` on live `workerd`, returning its workspace id, client_id, access
+ * token, refresh token, signed-in browser jar, and paired device token.
  */
 const signInOAuthWorkspace = (baseUrl: string, label: string) =>
   Effect.gen(function* () {
-    const invAns = yield* operator(baseUrl, "POST", "/invites", { label });
-    const { invite } = yield* decoded(invAns, InviteCreated);
-    const jar = yield* makeBrowserJar;
-    const authenticator: SoftwareAuthenticator = createSoftwareAuthenticator();
-    const redirectUri = "http://127.0.0.1:44123/cb";
-
-    const regBody = yield* jsonText({
-      client_name: `OAuth Client (${label})`,
-      redirect_uris: [redirectUri],
-      token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-    });
-
-    const regRes = yield* manualHttp(`${baseUrl}/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: regBody,
-    });
-
-    assert.equal(regRes.status, 201);
-
-    const { client_id: clientId } = yield* Schema.decodeEffect(
-      Schema.fromJsonString(RegisteredClient),
-    )(regRes.text);
-
-    const createPage = yield* jar.send(`${baseUrl}/create`);
-
-    assert.equal(createPage.status, 200);
-    const csrf = extractInput(createPage.text, "csrf");
-    const optBody = yield* jsonText({ invite: invite.code, label });
-
-    const optRes = yield* jar.send(`${baseUrl}/auth/passkey/register/options`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Origin: baseUrl },
-      body: optBody,
-    });
-
-    assert.equal(optRes.status, 200);
-
-    const optJson = yield* Schema.decodeEffect(Schema.fromJsonString(RegisterOptionsPayload))(
-      optRes.text,
-    );
-
-    const credentialJson = yield* authenticator.create(optJson.options, { origin: baseUrl });
-
-    const completeForm = new URLSearchParams({
-      csrf,
-      invite: invite.code,
-      label,
-      challengeId: optJson.challengeId,
-      credential: credentialJson,
-      returnTo: "/",
-    });
-
-    const completeRes = yield* jar.send(`${baseUrl}/create/complete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: baseUrl },
-      body: completeForm.toString(),
-    });
-
-    assert.equal(completeRes.status, 200);
-    const spaceId = extractWorkspaceId(completeRes.text);
-    const recoveryKey = extractRecoveryKey(completeRes.text);
-
-    assert.ok(Str.startsWith("mnl_rec_")(recoveryKey));
-
-    const verifier = randomBase64Url(48);
-    const challenge = sha256Base64Url(verifier);
-    const state = randomBase64Url(16);
-
-    const authUrl = new URL(`${baseUrl}/authorize`);
-
-    authUrl.searchParams.set("response_type", "code");
-    authUrl.searchParams.set("client_id", clientId);
-    authUrl.searchParams.set("redirect_uri", redirectUri);
-    authUrl.searchParams.set("code_challenge", challenge);
-    authUrl.searchParams.set("code_challenge_method", "S256");
-    authUrl.searchParams.set("resource", `${baseUrl}/mcp`);
-    authUrl.searchParams.set("state", state);
-
-    const consentPage = yield* jar.send(authUrl.toString());
-
-    assert.equal(consentPage.status, 200);
-
-    const approveForm = new URLSearchParams({
-      csrf: extractInput(consentPage.text, "csrf"),
-      space_id: extractInput(consentPage.text, "space_id"),
-      response_type: "code",
-      client_id: extractInput(consentPage.text, "client_id"),
-      redirect_uri: extractInput(consentPage.text, "redirect_uri"),
-      code_challenge: extractInput(consentPage.text, "code_challenge"),
-      code_challenge_method: "S256",
-      scope: extractInput(consentPage.text, "scope"),
-      resource: extractInput(consentPage.text, "resource"),
-      state,
-      decision: "approve",
-    });
-
-    const approved = yield* jar.send(`${baseUrl}/authorize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: baseUrl },
-      body: approveForm.toString(),
-    });
-
-    assert.equal(approved.status, 302);
-    const callbackLocation = approved.headers.get("location");
-
-    assert.ok(callbackLocation !== null);
-    const code = new URL(callbackLocation).searchParams.get("code");
-
-    assert.ok(code !== null && code.length > 0);
-
-    const tokenRes = yield* manualHttp(`${baseUrl}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        client_id: clientId,
-        redirect_uri: redirectUri,
-        code_verifier: verifier,
-        resource: `${baseUrl}/mcp`,
-      }).toString(),
-    });
-
-    assert.equal(tokenRes.status, 200);
-
-    const tokens = yield* Schema.decodeEffect(Schema.fromJsonString(OAuthTokenPayload))(
-      tokenRes.text,
-    );
-
-    const pairCode = yield* pairingCode(baseUrl, spaceId);
+    const connected = yield* connectNewWorkspace(baseUrl, label);
+    const pairCode = yield* pairingCode(baseUrl, connected.space);
     const pairAns = yield* pair(baseUrl, pairCode);
     const paired = yield* decoded(pairAns, Paired);
 
+    assert.ok(connected.refreshToken.length > 0, "expected OAuth refresh token");
+
     return {
-      spaceId,
-      recoveryKey,
-      clientId,
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
+      spaceId: connected.space,
+      clientId: connected.clientId,
+      accessToken: connected.accessToken,
+      refreshToken: connected.refreshToken,
+      jar: connected.jar,
       deviceToken: paired.token,
     };
   });
@@ -941,7 +725,7 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
         const restoreLink = yield* call(dstClient, "manual_restore", {}, RestoreLinkResult);
 
         // Refresh access tokens on BOTH workspaces: previously issued links MUST keep working!
-        const srcRefreshRes = yield* manualHttp(`${url}/token`, {
+        const srcRefreshRes = yield* manualHttp(`${url}/api/auth/oauth2/token`, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
@@ -952,13 +736,13 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
           }).toString(),
         });
 
-        assert.equal(srcRefreshRes.status, 200);
+        assert.equal(srcRefreshRes.status, 200, srcRefreshRes.text);
 
         const srcRefreshed = yield* Schema.decodeEffect(Schema.fromJsonString(OAuthTokenPayload))(
           srcRefreshRes.text,
         );
 
-        const dstRefreshRes = yield* manualHttp(`${url}/token`, {
+        const dstRefreshRes = yield* manualHttp(`${url}/api/auth/oauth2/token`, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
@@ -969,7 +753,7 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
           }).toString(),
         });
 
-        assert.equal(dstRefreshRes.status, 200);
+        assert.equal(dstRefreshRes.status, 200, dstRefreshRes.text);
 
         const dstRefreshed = yield* Schema.decodeEffect(Schema.fromJsonString(OAuthTokenPayload))(
           dstRefreshRes.text,
@@ -1009,7 +793,6 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
           }
         }
 
-        assert.ok(!Str.includes(src.recoveryKey)(backupLatin1));
         assert.ok(!Str.includes(src.accessToken)(backupLatin1));
         assert.ok(!Str.includes(src.refreshToken)(backupLatin1));
         assert.ok(!Str.includes(srcRefreshed.access_token)(backupLatin1));
@@ -1045,21 +828,8 @@ describe("Manual Cloud files, export, backup and restore on workerd", () => {
         // Revoking the OAuth grant MUST immediately kill export, backup, AND restore links!
         const revRestoreLink = yield* call(revDstClient, "manual_restore", {}, RestoreLinkResult);
 
-        const revokeSrc = yield* manualHttp(`${url}/revoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ token: srcRefreshed.refresh_token }).toString(),
-        });
-
-        assert.equal(revokeSrc.status, 200);
-
-        const revokeDst = yield* manualHttp(`${url}/revoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ token: revDst.refreshToken }).toString(),
-        });
-
-        assert.equal(revokeDst.status, 200);
+        yield* revokeGrantInBrowser(url, src.jar);
+        yield* revokeGrantInBrowser(url, revDst.jar);
 
         assert.equal(
           (yield* httpGet(pdfLinks.data.files.clean.url)).status,

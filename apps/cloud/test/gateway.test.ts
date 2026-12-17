@@ -8,6 +8,7 @@ import { jsonResponse } from "manual/src/api/web.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { sha256 } from "manual/src/core/ids.ts";
 
+import { type AuthGateway, AuthService } from "../src/gateway/betterAuth.ts";
 import { Gateway } from "../src/gateway/gateway.ts";
 import { Spaces } from "../src/gateway/spaces.ts";
 import { gatewayWorkerProps } from "../src/gateway/worker.ts";
@@ -23,37 +24,42 @@ const noSpaces = {
   fetch: () => unreachable,
   list: unreachable,
   create: () => unreachable,
+  reserve: () => unreachable,
+  removeFromRegistry: () => unreachable,
+  ensureProvisioned: () => unreachable,
   replaceSettings: () => unreachable,
-  createInvite: () => unreachable,
-  listInvites: unreachable,
-  revokeInvite: () => unreachable,
-  beginInviteRegistration: () => unreachable,
-  consumeRegistrationChallenge: () => unreachable,
-  completeInvite: () => unreachable,
-  beginPasskeyLogin: unreachable,
-  consumePasskeyLoginChallenge: () => unreachable,
   isProvisioned: () => unreachable,
-  provisionWithPasskey: () => unreachable,
-  verifyPasskeyLogin: () => unreachable,
-  beginRecovery: () => unreachable,
-  completeRecovery: () => unreachable,
-  beginNewRecoveryKey: () => unreachable,
-  completeNewRecoveryKey: () => unreachable,
-  inspectSession: () => unreachable,
-  revokeSession: () => unreachable,
-  revokeGrantBySession: () => unreachable,
-  issueAuthCode: () => unreachable,
-  exchangeAuthCode: () => unreachable,
-  exchangeRefreshToken: () => unreachable,
-  revokeOAuthToken: () => unreachable,
+  ensureOAuthGrant: () => unreachable,
   createPairingCode: () => unreachable,
   createAgentToken: () => unreachable,
   createConnectorToken: () => unreachable,
   listCredentials: () => unreachable,
   revokeCredential: () => unreachable,
+  destroy: () => unreachable,
+};
+
+const noAuth: AuthGateway = {
+  handleAuth: (request) => jsonResponse({ issuer: `${new URL(request.url).origin}/api/auth` }),
+  getSession: () => Effect.succeedNone,
+  startGoogleSignIn: () => unreachable,
+  signOut: () => unreachable,
+  verifyOAuthQuery: () => Effect.succeed(false),
+  lookupOAuthClient: () => Effect.succeedNone,
+  submitConsent: () => unreachable,
+  verifyMcpRequest: () =>
+    Effect.succeed({ kind: "challenge", response: new Response(null, { status: 401 }) }),
+  lookupUserSpace: () => Effect.succeedNone,
+  ensureUserSpace: () => unreachable,
+  listUserGrants: () => Effect.succeed([]),
+  revokeUserGrant: () => Effect.succeedNone,
+  revokeGrantBySpace: () => Effect.succeed(false),
+  deleteUserForSpace: () => Effect.succeed(false),
+  deleteUserById: () => Effect.void,
 };
 
 const NoSpaces = Layer.succeed(Spaces, noSpaces);
+
+const NoAuth = Layer.succeed(AuthService, noAuth);
 
 const settings = ConfigProvider.layer(
   ConfigProvider.fromUnknown({
@@ -62,7 +68,10 @@ const settings = ConfigProvider.layer(
   }),
 );
 
-const platform = Gateway.layer.pipe(Layer.provide(NoSpaces), Layer.provide(settings));
+const platform = Layer.merge(
+  Gateway.layer.pipe(Layer.provide(NoSpaces), Layer.provide(settings)),
+  NoAuth,
+);
 
 /** Checks the statuses of these requests, one after the other. */
 const check = (requests: ReadonlyArray<Request>, expected: ReadonlyArray<number>) =>
@@ -101,18 +110,20 @@ describe("The gateway", () => {
 
     const headers = { authorization: `Bearer ${OPERATOR_TOKEN}` };
     const body = '{"name":"x","label":"x","projects":[{"key":"locus","label":"Locus"}]}';
+    const confirmBody = '{"confirm":"7K2M9Q"}';
 
     const bare = (method: string, path: string) =>
       new Request(`https://manual.example.com${path}`, { method, headers });
 
-    const sent = (method: string, path: string) =>
-      new Request(`https://manual.example.com${path}`, { method, headers, body });
+    const sent = (method: string, path: string, payload = body) =>
+      new Request(`https://manual.example.com${path}`, { method, headers, body: payload });
 
     // 503: the route exists, and there is no space behind it here.
     return check(
       [
         sent("POST", `${space}/pairing-codes`),
         bare("DELETE", `${space}/credentials/dev_x`),
+        sent("DELETE", space, confirmBody),
         sent("POST", `${space}/pairing-codes/x`),
         sent("POST", `${space}/agent-tokens/x`),
         sent("POST", `${space}/connector-tokens/x`),
@@ -121,8 +132,10 @@ describe("The gateway", () => {
         bare("DELETE", `${space}/credentials/dev_x/x`),
         sent("PUT", `${space}/`),
         sent("POST", "/v1/admin/spaces/"),
+        bare("GET", "/v1/admin/invites"),
+        sent("POST", "/v1/admin/invites"),
       ],
-      [503, 503, ...Arr.replicate(404, 8)],
+      [503, 503, 503, ...Arr.replicate(404, 10)],
     );
   });
 
@@ -186,20 +199,23 @@ describe("The gateway", () => {
       },
     });
 
-    const aliasPlatform = Gateway.layer.pipe(Layer.provide(deviceSpace), Layer.provide(settings));
+    const aliasPlatform = Layer.merge(
+      Gateway.layer.pipe(Layer.provide(deviceSpace), Layer.provide(settings)),
+      NoAuth,
+    );
 
     return Effect.gen(function* () {
       const gateway = yield* Gateway;
 
       const redirects = [
-        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server`),
+        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server/api/auth`),
         new Request(`${aliasOrigin}/?next=plans`),
         new Request(`${aliasOrigin}/mcp`, { method: "POST" }),
         get(`${aliasOrigin}/v1/admin/spaces`, OPERATOR_TOKEN),
       ];
 
       const expectedLocations = [
-        `${canonicalOrigin}/.well-known/oauth-authorization-server`,
+        `${canonicalOrigin}/.well-known/oauth-authorization-server/api/auth`,
         `${canonicalOrigin}/?next=plans`,
         `${canonicalOrigin}/mcp`,
         `${canonicalOrigin}/v1/admin/spaces`,
@@ -241,7 +257,7 @@ describe("The gateway", () => {
 
       // Under alchemy dev (loopback workerUrl), non-canonical host redirect stays disabled.
       const devMetadata = yield* gateway.handle(
-        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server`),
+        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server/api/auth`),
         Option.some("http://localhost:1337"),
       );
 
@@ -267,14 +283,14 @@ describe("Gateway worker props", () => {
       : withConfig;
   };
 
-  it("attaches domain for a custom hostname and omits it for workers.dev or alchemy dev", () =>
+  it("attaches domain for a custom hostname and pins dev.port for loopback MANUAL_PUBLIC_URL", () =>
     Effect.gen(function* () {
       const custom = yield* resolveProps({
         MANUAL_WORKER_NAME: "manual",
         MANUAL_PUBLIC_URL: "https://manual.leotrapani.com",
       });
 
-      assert.equal(custom.name, "manual");
+      assert.equal("name" in custom ? custom.name : undefined, "manual");
       assert.deepEqual(custom.workersDev, { enabled: true, previewsEnabled: false });
       assert.equal("domain" in custom ? custom.domain : undefined, "manual.leotrapani.com");
 
@@ -295,6 +311,17 @@ describe("Gateway worker props", () => {
       );
 
       assert.equal("domain" in devMode, false);
+      assert.deepEqual(devMode.dev, { host: "localhost" });
+
+      const devLoopback = yield* resolveProps(
+        {
+          MANUAL_PUBLIC_URL: "http://localhost:19888",
+        },
+        true,
+      );
+
+      assert.equal("domain" in devLoopback, false);
+      assert.deepEqual(devLoopback.dev, { host: "localhost", port: 19888 });
 
       // Inside workerd at runtime AlchemyContext is absent, so a loopback MANUAL_PUBLIC_URL must
       // still decode cleanly and omit domain.

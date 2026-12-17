@@ -174,8 +174,8 @@ export interface ConnectedWorkspace {
 }
 
 /**
- * Single connection seam for provisioning a workspace, pairing codes, and MCP agents: an invite,
- * OAuth sign-in with a passkey, and `manual_setup`, as a person's own agent does it.
+ * Single connection seam for provisioning a workspace, pairing codes, and MCP agents: mock Google
+ * sign-in through Better Auth OAuth 2.1, and `manual_setup`, as a person's own agent does it.
  */
 export const connect = (params: {
   readonly stackUrl: string;
@@ -189,9 +189,9 @@ export const connect = (params: {
 
     const {
       accessToken,
-      authenticator,
       client: agent,
       space: spaceId,
+      userKey,
     } = yield* connectNewWorkspace(params.stackUrl, params.label);
 
     const setup = yield* manualSetup(agent);
@@ -209,7 +209,7 @@ export const connect = (params: {
         Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
       ),
       createAgent: (name: string) =>
-        connectClient(params.stackUrl, name, authenticator).pipe(
+        connectClient(params.stackUrl, name, userKey).pipe(
           Effect.mapError((cause) => StoryError.make({ message: String(cause) })),
         ),
       revokeCredential: (credentialId: string) =>
