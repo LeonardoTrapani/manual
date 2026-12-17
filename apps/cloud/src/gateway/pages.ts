@@ -215,7 +215,7 @@ export const renderPublicHomePage = (): Response => {
     </div>
     <p>Manual is in early access, with a limited number of workspaces. Each person gets one private
       workspace. You can also
-      <a href="${sourceUrl}/blob/42a6b4430f740a0c3a40c33e71f98bd7e5324092/docs/CLOUD.md#first-deploy">self-host Manual</a>
+      <a href="${sourceUrl}/blob/v0.1.0-alpha.2/docs/CLOUD.md#first-deploy">self-host Manual</a>
       on your own Cloudflare account.</p>
     ${publicFooter}
   `;

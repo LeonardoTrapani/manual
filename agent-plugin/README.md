@@ -6,7 +6,7 @@ Add this folder to an agent that supports [Agent Plugins 1.0.0](https://agent-pl
 Help me set up Manual.
 ```
 
-**Private alpha.** [`mcp.json`](mcp.json) connects to `https://manual.leotrapani.com/mcp`. You sign in with Google, and sign-ups are limited.
+**Early access.** [`mcp.json`](mcp.json) connects to `https://manual.leotrapani.com/mcp`. Anyone can sign up with Google while places last; each workspace is private.
 
 To use Manual [on your own Cloudflare account](../docs/SETUP.md#self-host-on-your-own-cloudflare-account), change `mcpServers.manual.url` in that file to `https://<your-domain>/mcp` and sign in as usual.
 

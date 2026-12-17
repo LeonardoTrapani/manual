@@ -12,10 +12,10 @@ step, or whenever you need a new code.
 
 Manual runs on Cloudflare. Use the hosted one, or run your own copy on your own Cloudflare account.
 
-| You want                                    | Follow                                                                    |
-| ------------------------------------------- | ------------------------------------------------------------------------- |
-| The hosted Manual, with a Google account    | [Hosted Manual](#hosted-manual-private-alpha) ([short version](NOMAD.md)) |
-| To self-host on your own Cloudflare account | [Self-host](#self-host-on-your-own-cloudflare-account)                    |
+| You want                                    | Follow                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------ |
+| The hosted Manual, with a Google account    | [Hosted Manual](#hosted-manual-early-access) ([short version](NOMAD.md)) |
+| To self-host on your own Cloudflare account | [Self-host](#self-host-on-your-own-cloudflare-account)                   |
 
 Already set up? [Everyday use](#everyday-use), [troubleshooting](#troubleshooting), [stopping](#stop-or-remove).
 Used Manual on a Mac, in Docker or with T3? See [Moving from an older version](#moving-from-an-older-version).
@@ -24,9 +24,9 @@ Used Manual on a Mac, in Docker or with T3? See [Moving from an older version](#
 > automated tests and run on a simulated Supernote, but installation and pen capture still
 > need a [check on a physical Nomad](../plugin/README.md#on-device-hardware-verification-checklist).
 
-## Hosted Manual (private alpha)
+## Hosted Manual (early access)
 
-The alpha address is `https://manual.leotrapani.com/mcp`. You sign in with Google, and sign-ups are limited. On
+The alpha address is `https://manual.leotrapani.com/mcp`. Early access: anyone can sign up with Google while places last; each workspace is private. On
 [your own Cloudflare account](#self-host-on-your-own-cloudflare-account), use your own address,
 `https://<your-domain>/mcp`, everywhere instead.
 
@@ -37,7 +37,7 @@ The alpha address is `https://manual.leotrapani.com/mcp`. You sign in with Googl
    the code the agent gives you is a short **Device code** for the tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 10 minutes. On the hosted alpha the link is the
-   [v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
+   [v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
 4. **[Install the plugin](#install-the-supernote-plugin).** You copy the file once; reviews after that need no Drive or
    cloud sync.
 5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted
@@ -68,7 +68,7 @@ Then:
 1. Get the code: `git clone https://github.com/LeonardoTrapani/manual.git && cd manual && pnpm install --frozen-lockfile`.
 2. Deploy with Alchemy: follow [First deploy](CLOUD.md#first-deploy). Set `MANUAL_PUBLIC_URL` to your own address.
 3. Sign in with Google at your own address: your first sign-in creates your workspace ([CLOUD.md](CLOUD.md#sign-in-and-oauth-21)).
-4. Follow [Hosted Manual](#hosted-manual-private-alpha) with your own address in place of the alpha's.
+4. Follow [Hosted Manual](#hosted-manual-early-access) with your own address in place of the alpha's.
 
 To try it on your computer first, without an account, run the tests: they start the whole stack in `workerd` on
 loopback ([CLOUD.md](CLOUD.md#develop)).
@@ -79,7 +79,7 @@ On the Supernote, check that **Settings > Apps > Plugins** is available. If it i
 ([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
 
 You need the file `Manual.snplg`: download it from the
-[v0.1.0-alpha.1 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg).
+[v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
 The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
 runs your Manual, or [build it](#build-the-plugin). Plugins from outside Supernote's InkHub are not
 reviewed by Supernote, so do not install one from an unknown source.

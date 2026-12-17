@@ -1,11 +1,11 @@
 # Manual Cloud
 
-Manual runs on Cloudflare: the hosted private alpha, and any copy you deploy to your own Cloudflare
+Manual runs on Cloudflare: the hosted early-access service, and any copy you deploy to your own Cloudflare
 account. Each deployment is a stack of its own (`apps/cloud/alchemy.run.ts`) with its own data,
 state and credentials; yours shares nothing with the hosted one. The device protocol
 ([PROTOCOL.md](PROTOCOL.md)), the MCP tools and the plugin are the same everywhere.
 
-The hosted private alpha runs at `https://manual.leotrapani.com/mcp`. When deploying your own stack, do
+The hosted early-access service runs at `https://manual.leotrapani.com/mcp`. When deploying your own stack, do
 the [first deploy](#first-deploy) with synthetic notes.
 
 ```
@@ -172,7 +172,7 @@ a chat or a command line that lands in your shell history:
 export MANUAL_OPERATOR_TOKEN_SHA256=…        # 64 hex digits; without it the stack refuses to start
 export MANUAL_WORKER_NAME=manual             # optional: choose before first deploy
 export MANUAL_PUBLIC_URL=https://manual.<account>.workers.dev
-export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg
+export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg
 export BETTER_AUTH_SECRET="$(cat /path/to/better-auth-secret)"      # e.g. openssl rand -base64 32, once
 export GOOGLE_CLIENT_ID="$(cat /path/to/google-client-id)"
 export GOOGLE_CLIENT_SECRET="$(cat /path/to/google-client-secret)"
@@ -207,7 +207,7 @@ plugin's **Settings**.
 People create their own workspace by signing in with Google, up to the sign-up cap: they add
 `https://<origin>/mcp` to their MCP client, sign in when the browser opens, and approve the client.
 Their workspace starts with one default project `"Notes"` and a sample document, and `manual_setup`
-guides them from there ([SETUP.md](SETUP.md#hosted-manual-private-alpha)).
+guides them from there ([SETUP.md](SETUP.md#hosted-manual-early-access)).
 
 The operator can still create spaces that belong to no Google account (fixtures, or a person who uses
 static tokens only); they do not count toward the cap:

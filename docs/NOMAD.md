@@ -3,7 +3,7 @@
 You need a Supernote Nomad with **Settings → Apps → Plugins**, a Google account, and an AI agent that can add a remote
 MCP server and read images. No build or server of your own is needed.
 
-> **Private alpha, limited sign-ups.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
+> **Early access: anyone can sign up with Google while places last; each workspace is private.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
 > Start with a test notebook.
 
 ## 1. Connect your agent
@@ -38,8 +38,8 @@ The agent then tells you the next step, and gives you a different, short **Devic
 
 ## 3. Install the plugin
 
-1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.1/Manual.snplg)
-   from the v0.1.0-alpha.1 prerelease.
+1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg)
+   from the v0.1.0-alpha.2 prerelease.
 2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
 3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg`, tap
    **Install**, and make sure **Manual** is enabled.

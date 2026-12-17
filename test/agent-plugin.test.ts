@@ -70,7 +70,7 @@ describe("The agent plugin folder", () => {
       }),
     ));
 
-  it("names the alpha address only with its private-alpha note and the way to self-host", () =>
+  it("names the alpha address only with its early-access note and the way to self-host", () =>
     run(
       Effect.gen(function* () {
         const pages = yield* Effect.forEach(["agent-plugin/README.md", "docs/SETUP.md"], text, {
@@ -79,7 +79,7 @@ describe("The agent plugin folder", () => {
 
         Arr.forEach(pages, (page) => {
           assert.ok(Str.includes(ALPHA_URL)(page));
-          assert.match(page, /private alpha/iu);
+          assert.match(page, /early access/iu);
           assert.match(page, /self-host/iu);
         });
       }),
