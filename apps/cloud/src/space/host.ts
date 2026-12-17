@@ -2,9 +2,7 @@
 // SQLite and R2, plus the workspace's passkey, recovery key and OAuth 2.1 authority. It starts
 // only once an operator or an invite has provisioned it.
 //
-// Notes queue in the `deliveries` table, and nothing here wakes an agent: the space's connector, if it
-// has one, works that queue from next to the agent's host (docs/CONNECTOR.md). MCP clients read the
-// notes with or without it.
+// Nothing here wakes an agent: MCP clients read the notes, or ask for events (docs/EVENTS.md).
 
 import {
   Clock,
@@ -19,8 +17,6 @@ import {
   Semaphore,
 } from "effect";
 import * as Arr from "effect/Array";
-import * as Str from "effect/String";
-import { ConnectorApi } from "manual/src/api/connector.ts";
 import { ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse } from "manual/src/api/web.ts";
@@ -37,7 +33,6 @@ import {
   type R2BlobsCoordination,
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
-import { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
 import { Database, type Db } from "manual/src/core/db.ts";
 import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
@@ -54,7 +49,6 @@ import {
   tabletReachableOrigin,
   tabletReachableUrl,
 } from "manual/src/onboarding/mcp.ts";
-import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
 import type { RenderJob } from "../renderer/contract.ts";
@@ -202,11 +196,7 @@ const serviceLayer = (
     Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
   );
 
-  return ConnectorApi.layer(id).pipe(
-    Layer.provideMerge(ConnectorFeed.layer),
-    Layer.provideMerge(ServiceLayer),
-    Layer.provideMerge(platform),
-  );
+  return ServiceLayer.pipe(Layer.provideMerge(platform));
 };
 
 const timedOut = () =>
@@ -218,14 +208,7 @@ type Handle = (typeof ManualApi)["Service"]["handle"];
 type RunningSpace = {
   readonly stored: StoredSpace;
   readonly services: Context.Context<
-    | ConnectorApi
-    | ConnectorFeed
-    | ManualApi
-    | Repository
-    | Inbox
-    | WebhookEvents
-    | R2Blobs
-    | Database
+    ManualApi | Repository | Inbox | WebhookEvents | R2Blobs | Database
   >;
 };
 
@@ -252,7 +235,6 @@ export class SpaceHost extends Context.Service<
     | "exchangeRefreshToken"
     | "revokeOAuthToken"
     | "createAgentToken"
-    | "createConnectorToken"
     | "revokeCredential"
   > & {
     readonly isProvisioned: ReturnType<SpaceOperations["isProvisioned"]>;
@@ -313,10 +295,7 @@ export class SpaceHost extends Context.Service<
         ScopedRef.get(running),
         Option.match({
           onNone: () => refuse(request),
-          onSome: ({ services }) =>
-            Str.startsWith(CONNECTOR_PATH)(new URL(request.url).pathname)
-              ? Context.get(services, ConnectorApi).handle(request)
-              : serve(Context.get(services, ManualApi).handle, request),
+          onSome: ({ services }) => serve(Context.get(services, ManualApi).handle, request),
         }),
       ),
     );
@@ -349,19 +328,14 @@ export class SpaceHost extends Context.Service<
       ({ services }) => Context.get(services, Inbox).changed,
     );
 
-    const feed = Effect.map(active, ({ services }) => Context.get(services, ConnectorFeed));
-
-    const listCredentials = Effect.gen(function* () {
-      const own = yield* withStore((store) => store.listCredentials());
-      const connectors = yield* Effect.flatMap(feed, ({ list }) => list);
-
-      return Arr.filter([...own, ...connectors], ({ revokedAt }) => revokedAt === null);
-    });
+    const listCredentials = withStore((store) =>
+      Arr.filter(store.listCredentials(), ({ revokedAt }) => revokedAt === null),
+    );
 
     const revokeCredential = Effect.fn("Space.revokeCredential")(function* (id: string) {
-      const own = yield* withStore((store) => store.revokeCredential(id));
+      const revoked = yield* withStore((store) => store.revokeCredential(id));
 
-      if (!own) return yield* Effect.flatMap(feed, ({ revoke }) => revoke(id));
+      if (!revoked) return false;
 
       // An event stream it has open ends now, not at its next sign of life.
       yield* notifyInbox;
@@ -692,7 +666,6 @@ export class SpaceHost extends Context.Service<
       revokeOAuthToken: revokeOAuthTokenOp,
       createPairingCode: withStore((store) => store.createPairingCode()),
       createAgentToken: (name: string) => withStore((store) => store.createAgentToken(name)),
-      createConnectorToken: (name: string) => Effect.flatMap(feed, ({ issue }) => issue(name)),
       listCredentials,
       revokeCredential,
     };

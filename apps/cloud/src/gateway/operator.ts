@@ -18,6 +18,7 @@ import { sha256 } from "manual/src/core/ids.ts";
 
 import { CredentialName, SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, SpaceId } from "../spaceId.ts";
+import { refuseConnector } from "./removed.ts";
 import { Spaces } from "./spaces.ts";
 
 export const OPERATOR_PATH = "/v1/admin/";
@@ -94,12 +95,7 @@ export class Operator extends Context.Service<
 
         return yield* jsonResponse({ id, token: routedToken(token, space) }, 201);
       }),
-      "POST connector-tokens": Effect.gen(function* () {
-        const { name } = yield* decodeBody(request, CredentialName);
-        const { id, token } = yield* spaces.createConnectorToken(space, name);
-
-        return yield* jsonResponse({ id, token: routedToken(token, space) }, 201);
-      }),
+      "POST connector-tokens": refuseConnector(new URL(request.url).origin),
       "GET credentials": Effect.flatMap(spaces.listCredentials(space), (credentials) =>
         jsonResponse({ credentials }),
       ),

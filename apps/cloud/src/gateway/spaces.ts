@@ -178,10 +178,6 @@ export class Spaces extends Context.Service<
       space: SpaceId,
       name: string,
     ) => Effect.Effect<Answer<"createAgentToken">, AppError>;
-    readonly createConnectorToken: (
-      space: SpaceId,
-      name: string,
-    ) => Effect.Effect<Answer<"createConnectorToken">, AppError>;
     readonly listCredentials: (
       space: SpaceId,
     ) => Effect.Effect<Answer<"listCredentials">, AppError>;
@@ -268,7 +264,6 @@ export class Spaces extends Context.Service<
       revokeOAuthToken: (space, input) => reached(object(space).revokeOAuthToken(input)),
       createPairingCode: (space) => reached(object(space).createPairingCode()),
       createAgentToken: (space, name) => reached(object(space).createAgentToken(name)),
-      createConnectorToken: (space, name) => reached(object(space).createConnectorToken(name)),
       listCredentials: (space) => reached(object(space).listCredentials()),
       revokeCredential: (space, id) => reached(object(space).revokeCredential(id)),
     };

@@ -10,6 +10,7 @@ import * as Rec from "effect/Record";
 import * as Str from "effect/String";
 import { newToken, sha256 } from "manual/src/core/ids.ts";
 
+import { connectorRemoved } from "../src/gateway/removed.ts";
 import { CredentialName, DEFAULT_PROJECTS, SpaceSettings } from "../src/settings.ts";
 import { SpaceId } from "../src/spaceId.ts";
 
@@ -150,16 +151,6 @@ class Admin extends Context.Service<Admin>()("@manual/cloud/scripts/operator/Adm
           answer(
             HttpClientRequest.bodyJsonUnsafe(
               HttpClientRequest.post(`/spaces/${space}/agent-tokens`),
-              body,
-            ),
-            IssuedToken,
-          ),
-      ),
-      connectorToken: Effect.fn("Admin.connectorToken")(
-        (space: SpaceId, body: typeof CredentialName.Type) =>
-          answer(
-            HttpClientRequest.bodyJsonUnsafe(
-              HttpClientRequest.post(`/spaces/${space}/connector-tokens`),
               body,
             ),
             IssuedToken,
@@ -337,27 +328,18 @@ const agentToken = Command.make(
   Command.provide(Admin.layer),
 );
 
+/** Kept so that an old runbook gets told what to do instead, not an unknown command. */
 const connectorToken = Command.make(
   "connector-token",
   {
     space,
-    name: Argument.String("name").pipe(
-      Argument.withDescription("The machine it will run on"),
-      Argument.withDefault("connector"),
-    ),
+    name: Argument.String("name").pipe(Argument.withDefault("connector")),
   },
-  (input) =>
-    Effect.gen(function* () {
-      const { token } = yield* (yield* Admin).connectorToken(input.space, { name: input.name });
-
-      yield* Console.log(token);
-    }),
-).pipe(
-  Command.withDescription(
-    "Create the token of the space's one connector (docs/CONNECTOR.md); it is shown only now",
-  ),
-  Command.provide(Admin.layer),
-);
+  () =>
+    Effect.flatMap(Config.schema(WorkerUrl, "MANUAL_CLOUD_URL"), (url) =>
+      Effect.fail(OperatorError.make({ message: connectorRemoved(url.origin) })),
+    ),
+).pipe(Command.withDescription("Removed in 0.1.0-alpha.2, with T3 connector support"));
 
 const credentials = Command.make("credentials", { space }, (input) =>
   Effect.gen(function* () {
@@ -366,7 +348,7 @@ const credentials = Command.make("credentials", { space }, (input) =>
     yield* lines(Arr.map(found.credentials, ({ id, kind, name }) => [id, kind, name]));
   }),
 ).pipe(
-  Command.withDescription("List a space's tablets, agents, OAuth clients and connector"),
+  Command.withDescription("List a space's tablets, agents and OAuth clients"),
   Command.provide(Admin.layer),
 );
 
@@ -382,7 +364,7 @@ const revoke = Command.make(
       yield* Console.log(`Revoked ${input.id}`);
     }),
 ).pipe(
-  Command.withDescription("Revoke a tablet, an agent, an OAuth client or the connector, at once"),
+  Command.withDescription("Revoke a tablet, an agent or an OAuth client, at once"),
   Command.provide(Admin.layer),
 );
 

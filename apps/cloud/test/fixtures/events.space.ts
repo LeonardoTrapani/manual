@@ -111,7 +111,6 @@ export default Space.make(
         revokeOAuthToken: host.revokeOAuthToken,
         createPairingCode: () => host.createPairingCode,
         createAgentToken: host.createAgentToken,
-        createConnectorToken: host.createConnectorToken,
         listCredentials: () => host.listCredentials,
         revokeCredential: host.revokeCredential,
         fetch: HttpServerRequest.HttpServerRequest.pipe(

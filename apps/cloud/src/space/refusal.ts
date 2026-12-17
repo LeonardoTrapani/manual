@@ -5,7 +5,6 @@ import { Effect, Option } from "effect";
 import * as Str from "effect/String";
 import { errorResponse, failWith, jsonResponse, releaseUnread } from "manual/src/api/web.ts";
 import { FILES_PATH } from "manual/src/files/links.ts";
-import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u;
 
@@ -41,8 +40,6 @@ const refusal = (request: Request) => {
   }
 
   if (pathname === "/mcp") return refuseMcp(request);
-
-  if (Str.startsWith(CONNECTOR_PATH)(pathname)) return unauthorized("connector token");
 
   if (Str.startsWith(FILES_PATH)(pathname)) return unauthorized("file link");
 

@@ -16,13 +16,13 @@ import { AppError } from "manual/src/core/errors.ts";
 import { jsonText } from "manual/src/core/json.ts";
 import { FILES_PATH } from "manual/src/files/links.ts";
 import { SERVER_VERSION } from "manual/src/mcp/server.ts";
-import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 import { LIMITS, PairRequest } from "manual/src/protocol/device.ts";
 
 import { GatewayConfig, LOOPBACK_HOSTS } from "../config.ts";
 import { parsePairingCode, parseToken, routedToken, type SpaceId } from "../spaceId.ts";
 import { OAuth } from "./oauth.ts";
 import { Operator, OPERATOR_PATH } from "./operator.ts";
+import { CONNECTOR_PATH, refuseConnector } from "./removed.ts";
 import { Spaces } from "./spaces.ts";
 
 /** What a space answers to `POST /v1/pair`. */
@@ -184,7 +184,7 @@ export class Gateway extends Context.Service<
       request: Request,
       workerUrl: Option.Option<string>,
     ) {
-      const { hostname, pathname, protocol, search } = new URL(request.url);
+      const { hostname, origin, pathname, protocol, search } = new URL(request.url);
 
       if (protocol !== "https:" && !LOOPBACK_HOSTS.has(hostname)) return yield* plainHttp;
 
@@ -211,7 +211,9 @@ export class Gateway extends Context.Service<
 
       if (pathname === "/mcp") return yield* mcp(request, workerUrl);
 
-      if (Str.startsWith(CONNECTOR_PATH)(pathname)) return yield* forward(request);
+      if (Str.startsWith(CONNECTOR_PATH)(pathname)) {
+        return yield* refuseConnector(origin);
+      }
 
       if (Str.startsWith(OPERATOR_PATH)(pathname)) return yield* operator.handle(request);
 

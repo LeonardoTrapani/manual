@@ -59,6 +59,20 @@ describe("The operator's command line", () => {
       }),
     ));
 
+  it("says the connector token was removed, and where T3 Code connects instead", () =>
+    run(
+      Effect.gen(function* () {
+        const env = { MANUAL_CLOUD_URL: "https://manual.example.com", MANUAL_OPERATOR_TOKEN: "x" };
+        const { code, output } = yield* operator(["connector-token", "7K2M9Q"], env);
+
+        assert.equal(code, 1);
+        assert.match(
+          output,
+          /T3 connector support was removed in 0\.1\.0-alpha\.2\. Connect T3 Code as a normal MCP client at https:\/\/manual\.example\.com\/mcp\./u,
+        );
+      }),
+    ));
+
   it("takes a space from nothing to a paired tablet and an agent, and back", () =>
     run(
       Effect.gen(function* () {
