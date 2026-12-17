@@ -399,8 +399,6 @@ export interface ReviewOutboxPageItem {
   width: number;
   height: number;
   fingerprint: string;
-  /** Set only when this exact fingerprint was already in the sent record at capture time (intentional resend over a newer queued draft). */
-  sentReviewedAtAtCapture?: string;
   uploaded: boolean;
 }
 

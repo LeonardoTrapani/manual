@@ -15,7 +15,6 @@ export interface ScannedReviewPage {
   page: number;
   strokes: DrawableStrokePayload[];
   fingerprint: string;
-  sentReviewedAtAtCapture?: string;
   pageWidth: number;
   pageHeight: number;
 }
@@ -254,8 +253,6 @@ export async function scanReviewPages(params: {
       page,
       strokes: inspection.strokes,
       fingerprint: inspection.fingerprint,
-      sentReviewedAtAtCapture:
-        sent?.fingerprint === inspection.fingerprint ? sent.reviewedAt : undefined,
       pageWidth: pageSize.width,
       pageHeight: pageSize.height,
     });
@@ -459,10 +456,6 @@ export async function captureReviewPagesToOutbox(params: {
         fingerprint: entry.fingerprint,
         uploaded: false,
       };
-
-      if (entry.sentReviewedAtAtCapture !== undefined) {
-        capturedPage.sentReviewedAtAtCapture = entry.sentReviewedAtAtCapture;
-      }
 
       capturedPages.push(capturedPage);
     }

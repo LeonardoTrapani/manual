@@ -39,6 +39,7 @@ import {
   isReplaceableQueuedReview,
   queuePendingPrivateDeletes,
   reconcileReplaceableDraftsWithNoInk,
+  type NonReplaceableErasedPages,
   type ReviewFlushResult,
   type ReviewOutboxManager,
 } from "./reviewOutbox";
@@ -48,6 +49,9 @@ type BannerKind = "info" | "warn" | "error" | "ok";
 const NOT_PAIRED = "Pair Nomad with an HTTPS Manual server in Settings first.";
 
 const REVOKED = "Token revoked: pair Nomad again in Settings, then send again from the PDF.";
+
+const QUEUED_OFFLINE_MESSAGE =
+  "Server unreachable: the review is saved on this device and will retry automatically. To take something back, erase it and tap Send review again, or remove it from Outbox.";
 
 /** Server limit on pages (and unreadable entries) per whole-plan review (src/protocol/device.ts:92). */
 export const MAX_REVIEW_PAGES = 200;
@@ -552,42 +556,6 @@ export class ReviewSender {
     }
   }
 
-  /** Updates the review notice and banner when a queued review was dropped at flush because its ink was already sent. */
-  reportAlreadySentQueuedReview(
-    item: ReviewOutboxItem,
-    opts: { held?: HeldReviewDetail[] } = {},
-  ): void {
-    const pages = item.pages.map((p) => p.page);
-    const message = "All annotated pages of this plan were already sent.";
-
-    this.progress = null;
-    this.queuedNoticeClientId = null;
-
-    const notice: ReviewNotice = {
-      outcome: "already_sent",
-      title: item.title,
-      revision: item.revision,
-      message,
-      pages,
-    };
-
-    if (this.refusals.length > 0) {
-      notice.refused = cloneRefusals(this.refusals);
-    }
-
-    if (opts.held && opts.held.length > 0) {
-      notice.held = cloneHeld(opts.held);
-    }
-
-    this.notice = notice;
-
-    if (this.refusals.length > 0) {
-      this.deps.showBanner("error", formatRefusalsBanner(this.refusals));
-    } else {
-      this.deps.showBanner("info", message);
-    }
-  }
-
   /** Surfaces one or more permanently rejected queued reviews truthfully while keeping the user's ink. */
   reportDroppedQueuedReviews(
     dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>,
@@ -872,7 +840,7 @@ export class ReviewSender {
     if (scan.readyPages.length === 0) {
       const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, target, noInkSet);
 
-      const nonReplaceableErasedPages = collectNonReplaceableDraftPagesWithNoInk(
+      const nonReplaceableErased = collectNonReplaceableDraftPagesWithNoInk(
         this.deps.getState(),
         auth,
         target.fileSha256,
@@ -883,7 +851,7 @@ export class ReviewSender {
       return this.reportNothingNew(target, scan, {
         reconciledReviews: reconciled.reconciled,
         removedDraftCount: reconciledDrafts.removedDrafts.length,
-        nonReplaceableErasedPages,
+        nonReplaceableErased,
       });
     }
 
@@ -968,7 +936,26 @@ export class ReviewSender {
       !sameReadyPages(pending.readyPages, scan.readyPages) ||
       !sameUnreadablePages(pending.unreadablePages, scan.unreadablePages)
     ) {
-      await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
+      const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
+
+      if (reconciledDrafts.removedDrafts.length > 0 || reconciledDrafts.updatedDrafts.length > 0) {
+        const message =
+          reconciledDrafts.removedDrafts.length > 0 && reconciledDrafts.updatedDrafts.length === 0
+            ? "The waiting review was removed because its pages no longer have ink. Nothing was sent."
+            : "The waiting review was updated because erased pages no longer have ink. Nothing was sent.";
+
+        const outcome: ReviewOutcome =
+          scan.readyPages.length === 0 && reconciledDrafts.updatedDrafts.length === 0
+            ? "nothing_to_send"
+            : "file_changed";
+
+        return this.finish(outcome, message, {
+          banner: outcome === "nothing_to_send" ? "info" : "warn",
+          title: pending.binding.title,
+          revision: pending.binding.revision,
+          skippedPages: scan.skippedPages,
+        });
+      }
 
       return this.finish("file_changed", `The annotated pages changed. ${startOver}`, {
         banner: "warn",
@@ -1057,45 +1044,27 @@ export class ReviewSender {
     this.dismissedQueuedPrompts.delete(item.clientId);
     await this.deps.persist();
 
-    const initialPages = item.pages.map((p) => p.page);
-    this.showProgress("sending", 0, initialPages.length);
+    const pages = item.pages.map((p) => p.page);
+    this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
     const delivered = flush.sent.find((s) => s.item === item || s.item.clientId === item.clientId);
 
     if (delivered) {
-      const sentPages = delivered.item.pages.map((p) => p.page);
-
       return this.finish(
         "sent",
-        `Review of v${item.revision} sent (${sentPages.length} ${sentPages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         {
           banner: "ok",
           title: item.title,
           revision: item.revision,
-          pages: sentPages,
+          pages,
           unreadablePages: item.unreadable.map((u) => u.page),
           held: allHeld,
           review: delivered.review,
         },
       );
     }
-
-    const alreadySentItem = flush.alreadySent.find(
-      (a) => a === item || a.clientId === item.clientId,
-    );
-
-    if (alreadySentItem) {
-      return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
-        banner: "info",
-        title: item.title,
-        revision: item.revision,
-        pages: initialPages,
-        held: allHeld,
-      });
-    }
-
-    const pages = item.pages.map((p) => p.page);
 
     const heldAgain = flush.needsConfirmation.find(
       (h) => h === item || h.clientId === item.clientId,
@@ -1137,18 +1106,14 @@ export class ReviewSender {
       });
     }
 
-    return this.finish(
-      "queued_offline",
-      "Server unreachable: the review is saved on this device and will retry automatically.",
-      {
-        banner: "warn",
-        title: item.title,
-        revision: item.revision,
-        pages,
-        held: allHeld,
-        outboxItem: item,
-      },
-    );
+    return this.finish("queued_offline", QUEUED_OFFLINE_MESSAGE, {
+      banner: "warn",
+      title: item.title,
+      revision: item.revision,
+      pages,
+      held: allHeld,
+      outboxItem: item,
+    });
   }
 
   private async scan(
@@ -1263,7 +1228,7 @@ export class ReviewSender {
     opts: {
       reconciledReviews?: Review[];
       removedDraftCount?: number;
-      nonReplaceableErasedPages?: number[];
+      nonReplaceableErased?: NonReplaceableErasedPages;
     } = {},
   ): Promise<ReviewActionResult> {
     const { binding, fileSha256 } = target;
@@ -1271,7 +1236,11 @@ export class ReviewSender {
     const { skippedPages } = scan;
     const reconciledReviews = opts.reconciledReviews ?? [];
     const removedDraftCount = opts.removedDraftCount ?? 0;
-    const nonReplaceableErasedPages = opts.nonReplaceableErasedPages ?? [];
+
+    const nonReplaceableErased = opts.nonReplaceableErased ?? {
+      submitAttemptedPages: [],
+      legacyWaitingPages: [],
+    };
 
     const matchSamePathOrHash = <T extends ReviewOutboxItem>(items: T[]): T | undefined =>
       items.find(
@@ -1358,17 +1327,6 @@ export class ReviewSender {
           )
           .pop() ?? flush.sent.filter((s) => s.item.fileSha256 === fileSha256).pop();
 
-      if (!sentEntry && matchSamePathOrHash(flush.alreadySent)) {
-        return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
-          banner: "info",
-          title: binding.title,
-          revision: binding.revision,
-          pages,
-          skippedPages,
-          held: allHeld,
-        });
-      }
-
       return this.finish(
         "sent",
         "Your queued review was delivered. Ask your agent, “Read my notes and revise the plan.”",
@@ -1403,10 +1361,21 @@ export class ReviewSender {
       );
     }
 
-    const nonReplaceableNote =
-      nonReplaceableErasedPages.length > 0
-        ? `A saved review of ${formatPagesPhrase(nonReplaceableErasedPages)} may already have been sent and stays in Outbox.`
-        : "";
+    const nonReplaceableNotes: string[] = [];
+
+    if (nonReplaceableErased.submitAttemptedPages.length > 0) {
+      nonReplaceableNotes.push(
+        `A saved review of ${formatPagesPhrase(nonReplaceableErased.submitAttemptedPages)} may already have been sent and stays in Outbox.`,
+      );
+    }
+
+    if (nonReplaceableErased.legacyWaitingPages.length > 0) {
+      nonReplaceableNotes.push(
+        `A review of ${formatPagesPhrase(nonReplaceableErased.legacyWaitingPages)} is still waiting in Outbox.`,
+      );
+    }
+
+    const nonReplaceableNote = nonReplaceableNotes.join(" ");
 
     if (removedDraftCount > 0) {
       const msg = nonReplaceableNote
@@ -1559,23 +1528,21 @@ export class ReviewSender {
       await this.deps.persist().catch(() => {});
     }
 
-    const initialPages = capture.pages.map((p) => p.page);
-    this.showProgress("sending", 0, initialPages.length);
+    const pages = capture.pages.map((p) => p.page);
+    this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
     const delivered = flush.sent.find((s) => s.item === outboxItem || s.item.clientId === clientId);
 
     if (delivered) {
-      const sentPages = delivered.item.pages.map((p) => p.page);
-
       return this.finish(
         "sent",
-        `Review of v${binding.revision} sent (${sentPages.length} ${sentPages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         {
           banner: "ok",
           title: binding.title,
           revision: binding.revision,
-          pages: sentPages,
+          pages,
           skippedPages,
           unreadablePages: scan.unreadablePages.map(({ page }) => page),
           held: allHeld,
@@ -1583,19 +1550,6 @@ export class ReviewSender {
         },
       );
     }
-
-    if (flush.alreadySent.some((a) => a === outboxItem || a.clientId === clientId)) {
-      return this.finish("already_sent", "All annotated pages of this plan were already sent.", {
-        banner: "info",
-        title: binding.title,
-        revision: binding.revision,
-        pages: initialPages,
-        skippedPages,
-        held: allHeld,
-      });
-    }
-
-    const pages = outboxItem.pages.map((p) => p.page);
 
     if (flush.authRevoked) {
       return this.finish("auth_required", REVOKED, {
@@ -1632,18 +1586,14 @@ export class ReviewSender {
       }
     }
 
-    return this.finish(
-      "queued_offline",
-      "Server unreachable: the review is saved on this device and will retry automatically.",
-      {
-        banner: "warn",
-        title: binding.title,
-        revision: binding.revision,
-        pages,
-        skippedPages,
-        held: allHeld,
-        outboxItem,
-      },
-    );
+    return this.finish("queued_offline", QUEUED_OFFLINE_MESSAGE, {
+      banner: "warn",
+      title: binding.title,
+      revision: binding.revision,
+      pages,
+      skippedPages,
+      held: allHeld,
+      outboxItem,
+    });
   }
 }
