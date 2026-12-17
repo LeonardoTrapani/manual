@@ -199,6 +199,26 @@ describe("The gateway", () => {
       [503, 503, 401],
     ));
 
+  it("routes only static agent tokens to a space on /mcp; any other routed bearer meets Better Auth", () => {
+    const mcpWith = (token: string) =>
+      new Request("https://manual.example.com/mcp", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: "{}",
+      });
+
+    return check(
+      [
+        mcpWith(`mnl_agt_${Str.repeat(43)("a")}.7K2M9Q`),
+        // A token of the retired OAuth server, and anything else with a space after its last dot.
+        mcpWith(`mnl_oat_${Str.repeat(43)("b")}.7K2M9Q`),
+        mcpWith("anything.7K2M9Q"),
+      ],
+      // The space is unreachable here, so the static token's 503 shows it was routed there.
+      [503, 401, 401],
+    );
+  });
+
   it("redirects non-canonical hosts except for the device and file API", () => {
     const aliasOrigin = "https://manual.ciao-d0a.workers.dev";
     const canonicalOrigin = "https://manual.example.com";

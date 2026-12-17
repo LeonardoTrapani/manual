@@ -288,30 +288,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       hash,
     );
 
-    if (row !== undefined) {
-      if (row.kind !== kind) return null;
+    // Only static credentials: tokens of the retired OAuth server stay in `oauth_access_tokens`
+    // and open nothing.
+    if (row?.kind !== kind) return null;
 
-      db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", t, row.id);
+    db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", t, row.id);
 
-      return row.id;
-    }
-
-    if (kind !== "agent") return null;
-
-    const grant = db.get<{ grant_id: string }>(
-      `SELECT t.grant_id
-         FROM oauth_access_tokens t
-         JOIN oauth_grants g ON g.id = t.grant_id
-        WHERE t.token_hash = ? AND t.expires_at > ? AND g.revoked_at IS NULL`,
-      hash,
-      t,
-    );
-
-    if (grant === undefined) return null;
-
-    db.run("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?", t, grant.grant_id);
-
-    return grant.grant_id;
+    return row.id;
   };
 
   const listCredentials = () => {

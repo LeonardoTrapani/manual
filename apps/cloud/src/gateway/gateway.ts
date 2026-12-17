@@ -39,6 +39,9 @@ const DEVICE_PATH = "/v1/device/";
 
 const AUTH_API_PREFIX = "/api/auth";
 
+/** The only credentials `/mcp` routes to a space without Better Auth: static agent tokens. */
+const STATIC_AGENT_TOKEN_PREFIX = "mnl_agt_";
+
 const WELL_KNOWN_PREFIX = "/.well-known/";
 
 const isLoopbackWorker = (workerUrl: Option.Option<string>): boolean =>
@@ -174,11 +177,15 @@ export class Gateway extends Context.Service<
     const mcp = (request: Request, workerUrl: Option.Option<string>) =>
       Effect.gen(function* () {
         const info = yield* pages.publicInfo(request, workerUrl);
-        const rawBearer = bearerToken(request);
-        const routed = Option.flatMap(rawBearer, parseToken);
 
-        // Routed static operator tokens (`mnl_agt_….<spaceId>`) bypass Better Auth and go directly
-        // to their Space Durable Object.
+        // Routed static agent tokens (`mnl_agt_….<spaceId>`) bypass Better Auth and go directly
+        // to their Space Durable Object. Every other bearer, a token of the retired OAuth server
+        // included, is Better Auth's to verify.
+        const routed = Option.filter(
+          Option.flatMap(bearerToken(request), parseToken),
+          ({ secret }) => Str.startsWith(STATIC_AGENT_TOKEN_PREFIX)(secret),
+        );
+
         if (Option.isSome(routed)) {
           const { secret, space } = routed.value;
           const headers = stripInternalHeaders(new Headers(request.headers));
