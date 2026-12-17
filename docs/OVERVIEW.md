@@ -236,8 +236,9 @@ touched, and nothing is deployed. The root tests run the core in the test proces
 On `workerd` (`apps/cloud/test/`):
 
 - `cloud.test.ts`: a tablet and the official MCP client end to end, publish → ink → v2, across a restart.
-- `isolation.test.ts`, `identity.test.ts`: spaces, roles and devices kept apart; pairing, revocation and
-  the pairing lock; OAuth and passkeys.
+- `isolation.test.ts`: spaces, roles and devices kept apart; pairing, revocation and the pairing lock.
+- `oauth.test.ts`, `browser.test.ts`, `hardening/*.test.ts`: Google sign-in (mock Google), MCP OAuth 2.1,
+  consent, revocation and the sign-up cap.
 - `events.test.ts`, `webhook-events.test.ts`: event subscriptions, from a note to the subscriber.
 - `reviews.test.ts`: the native review PDF, a whole-plan review and its replay.
 - `files.test.ts`, `space-restore.test.ts`: export, backup and restore.
