@@ -214,8 +214,9 @@ export const renderPublicHomePage = (): Response => {
       <a class="manual-btn manual-btn-primary" href="/signin/google">Sign in with Google</a>
     </div>
     <p>Manual is in early access, with a limited number of workspaces. Each person gets one private
-      workspace. You can also run Manual on your own computer or server:
-      <a href="${sourceUrl}/blob/main/docs/SETUP.md">Self-hosting</a>.</p>
+      workspace. You can also
+      <a href="${sourceUrl}/blob/42a6b4430f740a0c3a40c33e71f98bd7e5324092/docs/CLOUD.md#first-deploy">self-host Manual</a>
+      on your own Cloudflare account.</p>
     ${publicFooter}
   `;
 
@@ -241,8 +242,8 @@ export const renderPrivacyPage = (): Response =>
     "Privacy policy",
     `
     <p>Manual at manual.leotrapani.com is run by Leonardo Trapani ("we"). This policy covers the hosted
-      service only. If you run Manual yourself, your data stays on your own machine or server, except what you
-      or your agents share with the AI providers you authorize.</p>
+      service only. If you run Manual yourself on your own Cloudflare account, your data stays in that
+      account, except what you or your agents share with the AI providers you authorize.</p>
     <h2>What we collect</h2>
     <ul class="manual-list">
       <li><strong>From Google sign-in:</strong> your Google account ID, name, email address and profile picture URL. We use

@@ -10,6 +10,8 @@
 </p>
 
 ```text
-Connect to https://manual.leotrapani.com/mcp
-and guide me through my first Supernote review.
+Connect to
+https://manual.leotrapani.com/mcp
+and guide me through my first
+Supernote review.
 ```
