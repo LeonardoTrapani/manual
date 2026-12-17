@@ -14,7 +14,7 @@ import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
 import { nodeDatabaseLayer } from "../src/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
-import { ReviewPdf } from "../src/files/reviewPdf.ts";
+import { ReviewPdf, ReviewPdfOptions } from "../src/files/reviewPdf.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
 import { SetupEnvironment } from "../src/onboarding/mcp.ts";
 import { Rasterizer } from "../src/render/rasterizer.ts";
@@ -42,7 +42,7 @@ interface Probe {
   readonly atSection: (n: number) => Effect.Effect<void>;
 }
 
-const makeHarness = (delayMs: number) => {
+const makeHarness = (delayMs: number, maxConcurrentMeasurements?: number) => {
   let started = 0;
   let completed = 0;
   let interrupted = 0;
@@ -85,6 +85,9 @@ const makeHarness = (delayMs: number) => {
     SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
     WebhookEvents.disabledLayer,
     Blobs.inlineLayer,
+    maxConcurrentMeasurements === undefined
+      ? Layer.empty
+      : Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements }),
     Layer.succeed(Rasterizer, {
       sectionPng: (input) =>
         Effect.gen(function* () {
@@ -559,6 +562,45 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
       for (const plan of plans) {
         assert.equal(probe.startedFor(plan.documentId), PLAN_SECTIONS);
       }
+    }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
+  });
+
+  it("honors ReviewPdfOptions.maxConcurrentMeasurements = 1 while keeping per-revision single-flight", () => {
+    const { probe, services } = makeHarness(40, 1);
+    const PLAN_SECTIONS = 6;
+
+    return Effect.gen(function* () {
+      const store = yield* Repository;
+      const api = yield* ManualApi;
+      const { code } = store.createPairingCode();
+      const paired = store.redeemPairingCode(code, "Nomad");
+      const headers = { authorization: `Bearer ${paired.token}` };
+
+      const planA = publishPlan(store, PLAN_SECTIONS, "Serialized Plan A");
+      const planB = publishPlan(store, PLAN_SECTIONS, "Serialized Plan B");
+      const urlA = `https://manual.example/v1/device/documents/${planA.documentId}/revisions/1/review`;
+      const urlB = `https://manual.example/v1/device/documents/${planB.documentId}/revisions/1/review`;
+
+      const responses = yield* Effect.all(
+        [
+          api.handle(new Request(urlA, { headers })),
+          api.handle(new Request(urlA, { headers })),
+          api.handle(new Request(urlB, { headers })),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      assert.deepEqual(
+        Arr.map(responses, (res) => res.status),
+        [200, 200, 200],
+      );
+      assert.equal(
+        probe.maxActive(),
+        1,
+        `expected limit 1 to serialize distinct plans, got ${probe.maxActive()}`,
+      );
+      assert.equal(probe.startedFor(planA.documentId), PLAN_SECTIONS);
+      assert.equal(probe.startedFor(planB.documentId), PLAN_SECTIONS);
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 });

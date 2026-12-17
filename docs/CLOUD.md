@@ -242,8 +242,9 @@ these reads them:
   are accepted.
 - One request with images runs at a time per space (60 s at most); the others wait. Cold review-PDF
   preparation (`/revisions/.../review`, up to 120 s) runs outside that lock, single-flight per
-  `(document, revision)` with up to 2 distinct plans measuring concurrently per space. Spaces do not
-  wait for each other.
+  `(document, revision)` and one plan at a time per space because of the Cloudflare isolate's 128 MB
+  memory limit, which has not been measured on a real deploy (local Node runs up to 2 distinct plans
+  at once). Spaces do not wait for each other.
 - A section embeds at most 12 MiB of images and 8 million source pixels, against 40 MiB and 16 million
   on a local Manual: one image at the protocol's limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`

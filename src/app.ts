@@ -10,6 +10,7 @@ import { Database } from "./core/db.ts";
 import { DispatchSettings, Dispatcher } from "./core/dispatcher.ts";
 import { Repository } from "./core/store.ts";
 import { FileLinkRouter } from "./files/links.ts";
+import { ReviewPdfOptions } from "./files/reviewPdf.ts";
 import { nodeDatabaseLayer } from "./db.ts";
 import { nodeServer, NodeRequests } from "./http.ts";
 import { WebhookEvents } from "./mcp/events.ts";
@@ -44,6 +45,7 @@ export const makeApp = (config: AppConfig, options: AppOptions = {}) => {
     nodeDatabaseLayer(config.dataDir),
     Blobs.inlineLayer,
     FileLinkRouter.localLayer,
+    Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 2 }),
     SetupEnvironment.localLayer(config),
     WebhookEvents.disabledLayer,
   );

@@ -393,7 +393,8 @@ describe("Manual Cloud whole-plan review on workerd", () => {
           Published,
         );
 
-        // Concurrent cold requests for Plan A (single-flight) alongside distinct Plan B.
+        // Concurrent cold requests for Plan A (single-flight) alongside distinct Plan B (serialized
+        // to one measurement at a time per space on Cloudflare).
         const [a1, a2, b1] = yield* Effect.all(
           [
             Effect.flatMap(tablet.file(planA.documentId, 1), (answer) =>

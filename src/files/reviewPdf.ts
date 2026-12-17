@@ -33,8 +33,8 @@ import { scanRows, slicePages, type PageSlice } from "./pngRows.ts";
 /** Share of a run's size from its baseline up to the middle of its glyphs. */
 const MIDDLE_OF_GLYPHS = 0.3;
 
-/** Global cap on concurrent cold review-PDF measurements across distinct plans. */
-const MAX_CONCURRENT_MEASUREMENTS = 2;
+/** Default global cap on concurrent cold review-PDF measurements (local Node server). */
+const DEFAULT_MAX_CONCURRENT_MEASUREMENTS = 2;
 
 /** The runs whose glyphs are on the slice, moved to its page. Rows on two pages take theirs along. */
 const textOnPage = (runs: ReadonlyArray<TextRun>, slice: PageSlice): ReadonlyArray<TextRun> => {
@@ -136,6 +136,12 @@ export class ReviewPdfKeepAlive extends Context.Service<
   { readonly waitUntil: (promise: Promise<unknown>) => void }
 >()("manual/files/reviewPdf/ReviewPdfKeepAlive") {}
 
+/** Optional platform concurrency option for cold review-PDF measurements (defaults to 2 on Node). */
+export class ReviewPdfOptions extends Context.Service<
+  ReviewPdfOptions,
+  { readonly maxConcurrentMeasurements: number }
+>()("manual/files/reviewPdf/ReviewPdfOptions") {}
+
 export class ReviewPdf extends Context.Service<
   ReviewPdf,
   {
@@ -169,7 +175,18 @@ export class ReviewPdf extends Context.Service<
 
     const fibers = yield* FiberSet.make<void>();
     const runPromise = yield* FiberSet.makeRuntimePromise();
-    const measurePermits = yield* Semaphore.make(MAX_CONCURRENT_MEASUREMENTS);
+    const options = yield* Effect.serviceOption(ReviewPdfOptions);
+
+    const configuredLimit = Option.match(options, {
+      onNone: () => DEFAULT_MAX_CONCURRENT_MEASUREMENTS,
+      onSome: ({ maxConcurrentMeasurements }) => maxConcurrentMeasurements,
+    });
+
+    const maxConcurrent = Number.isFinite(configuredLimit)
+      ? Math.max(1, Math.floor(configuredLimit))
+      : DEFAULT_MAX_CONCURRENT_MEASUREMENTS;
+
+    const measurePermits = yield* Semaphore.make(maxConcurrent);
     const keepAlive = yield* Effect.serviceOption(ReviewPdfKeepAlive);
     const inFlight = new Map<string, Deferred.Deferred<ReviewFileView, AppError>>();
     const keyLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
