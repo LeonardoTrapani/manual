@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
 import type {
   OpenPlanForReviewParams,
+  RefusedReviewDetail,
   ReviewNotice,
   ReviewOutcome,
   ReviewProgress,
@@ -43,7 +44,7 @@ function Progress({ step, done, total }: ReviewProgress): React.JSX.Element {
 }
 
 // Convert zero-based device pages to the numbers readers see in the PDF.
-function pageRanges(pages: number[]): string[] {
+export function pageRanges(pages: number[]): string[] {
   const ordered = [...new Set(pages)].sort((a, b) => a - b);
   const ranges: string[] = [];
 
@@ -58,6 +59,40 @@ function pageRanges(pages: number[]): string[] {
   }
 
   return ranges;
+}
+
+export function ReviewRefusals({
+  items,
+  onDismiss,
+}: {
+  items: RefusedReviewDetail[];
+  onDismiss: () => void;
+}): React.JSX.Element | null {
+  if (!items.length) return null;
+
+  return (
+    <View style={styles.refusals}>
+      <View style={sharedStyles.rowBetween}>
+        <Text style={styles.label}>Not sent ({items.length})</Text>
+        <Pressable style={sharedStyles.secondaryBtn} onPress={onDismiss}>
+          <Text style={sharedStyles.secondaryBtnText}>Dismiss refusals</Text>
+        </Pressable>
+      </View>
+      <ScrollView style={styles.refusalList} persistentScrollbar>
+        {items.map((item, index) => (
+          <View key={index} style={styles.refusal}>
+            <Text style={styles.label}>
+              {item.title} · v{item.revision}
+            </Text>
+            {item.pages.length ? (
+              <Text style={sharedStyles.bodyText}>Pages · {pageRanges(item.pages).join(", ")}</Text>
+            ) : null}
+            <Text style={sharedStyles.bodyText}>{item.message}</Text>
+          </View>
+        ))}
+      </ScrollView>
+    </View>
+  );
 }
 
 interface PagesProps {
@@ -339,17 +374,38 @@ export function ReviewView({
     <ScrollView contentContainerStyle={styles.scroll}>
       <View style={[sharedStyles.card, styles.review]}>
         <Text style={sharedStyles.eyebrow}>
-          {reviewFile && !reviewPrompt
-            ? `${reviewFile.title} · v${reviewFile.revision}`
-            : "Plan review"}
+          {!reviewPrompt && reviewNotice?.title
+            ? reviewNotice.title +
+              (reviewNotice.revision == null ? "" : ` · v${reviewNotice.revision}`)
+            : reviewFile && !reviewPrompt && !reviewNotice
+              ? `${reviewFile.title} · v${reviewFile.revision}`
+              : "Plan review"}
         </Text>
         {content}
+        {reviewNotice?.held?.map((item) => (
+          <View key={item.clientId} style={styles.pages}>
+            <Text style={styles.label}>
+              {item.title} · v{item.revision} → v{item.latestRevision}
+            </Text>
+            <Text style={sharedStyles.bodyText}>
+              Awaiting confirmation · Pages {pageRanges(item.pages).join(", ")}
+            </Text>
+          </View>
+        ))}
       </View>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
+  refusals: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: 1.5,
+    borderBottomColor: EINK.border,
+  },
+  refusalList: { maxHeight: 180, flexGrow: 0 },
+  refusal: { paddingVertical: 6 },
   scroll: { padding: 16, paddingBottom: 32 },
   review: { gap: 14, padding: 20 },
   heading: { color: EINK.fg, fontSize: 22, fontWeight: "700", marginBottom: 6 },

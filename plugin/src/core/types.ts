@@ -351,12 +351,36 @@ export interface ReviewPrompt {
   unreadablePages: ReviewUnreadableDetail[];
 }
 
+export interface RefusedReviewDetail {
+  title: string;
+  revision: number;
+  pages: number[];
+  message: string;
+}
+
+export interface HeldReviewDetail {
+  clientId: string;
+  title: string;
+  revision: number;
+  latestRevision: number;
+  pages: number[];
+  message: string;
+}
+
 export interface ReviewNotice {
   outcome: ReviewOutcome;
   message: string;
   pages: number[];
+  /** Plan title this notice is about (never the open file unless they are the same). */
+  title?: string;
+  /** Plan revision this notice is about (never the open file unless they are the same). */
+  revision?: number;
   skippedPages?: number[];
   unreadablePages?: number[];
+  /** Every refused queued review from this flush or still undismissed, kept even alongside a success or confirmation. */
+  refused?: RefusedReviewDetail[];
+  /** Every queued review held for stale-revision confirmation in this flush. */
+  held?: HeldReviewDetail[];
 }
 
 export interface LocalPlanEntry {
@@ -387,6 +411,10 @@ export interface ReviewOutboxItem {
   title: string;
   revision: number;
   fileSha256: string;
+  /** Normalized device path of the PDF this review was captured from (absent in older state). */
+  sourcePath?: string;
+  /** Persisted true before the first POST /submit leaves; absent with reviewId !== null counts as true. */
+  submitAttempted?: boolean;
   pageCount: number;
   pages: ReviewOutboxPageItem[];
   unreadable: ReviewUnreadablePage[];
@@ -396,6 +424,8 @@ export interface ReviewOutboxItem {
   state: OutboxState;
   latestRevision?: number;
   confirmedLatestRevision?: number;
+  /** Persisted when the user cancels a held review's confirmation; keeps polls quiet across restarts until Retry now. */
+  stalePromptDismissed?: boolean;
   lastError?: string;
   lastHttpStatus?: number;
 }
@@ -426,6 +456,11 @@ export interface CreatedReviewPathRecord {
   deviceId: string;
   documentId: string;
   revision: number;
+  updatedAt: string;
+}
+
+export interface LocalWrittenPdfRecord {
+  sha256: string;
   updatedAt: string;
 }
 
@@ -471,7 +506,11 @@ export interface PersistedState {
   cachedPromptImages: Record<string, string>;
   reviewFiles?: Record<string, ReviewFileBinding>;
   reviewCreatedPaths?: Record<string, CreatedReviewPathRecord>;
+  /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
+  localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;
   reviewOutbox?: ReviewOutboxItem[];
+  /** Recent submitted reviews across all plans, persisted so recent sends stay grouped across restarts. */
+  recentReviews?: Review[];
 }
 
 export interface StorageRoots {

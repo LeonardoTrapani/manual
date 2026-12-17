@@ -1201,22 +1201,46 @@ public class ReviewNativeCheck {
         if (f.getName().contains(".tmp")) throw new AssertionError("Leftover temp file: " + f.getName());
       }
 
-      // 8d. Stale .manual_dl_*.tmp files (>1h) are cleaned when a new download starts,
-      // while fresh temp files, unrelated files, and symlinks are never touched
+      // 8d. Stale generated .manual_dl_<32 lowercase hex>.tmp files (>1h) are cleaned when a new download starts,
+      // while fresh temp files, user/non-matching .manual_dl_*.tmp files, unrelated files, and symlinks are never touched
+      String genName1 = ManualHttpClient.generateDownloadTempName();
+      String genName2 = ManualHttpClient.generateDownloadTempName();
+      if (!ManualHttpClient.isGeneratedDownloadTempName(genName1)) {
+        throw new AssertionError("Generated temp name must match strict 32-lowercase-hex pattern: " + genName1);
+      }
+      if (genName1.equals(genName2)) {
+        throw new AssertionError("Generated temp names must be random");
+      }
       long twoHoursAgo = System.currentTimeMillis() - (2L * 60L * 60L * 1000L);
-      File staleTmp = new File(docDir, ".manual_dl_111_1.tmp");
+      File staleTmp = new File(docDir, ".manual_dl_0123456789abcdef0123456789abcdef.tmp");
       Files.write(staleTmp.toPath(), "stale".getBytes(StandardCharsets.UTF_8));
       Files.setLastModifiedTime(staleTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
 
-      File freshTmp = new File(docDir, ".manual_dl_222_2.tmp");
+      File freshTmp = new File(docDir, ".manual_dl_fedcba9876543210fedcba9876543210.tmp");
       Files.write(freshTmp.toPath(), "in-progress".getBytes(StandardCharsets.UTF_8));
+
+      File userLikeTmp = new File(docDir, ".manual_dl_my_private_draft.tmp");
+      Files.write(userLikeTmp.toPath(), "keep-user-file".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(userLikeTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+
+      File legacyFormatTmp = new File(docDir, ".manual_dl_111_1.tmp");
+      Files.write(legacyFormatTmp.toPath(), "keep-legacy-shape".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(legacyFormatTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+
+      File upperHexTmp = new File(docDir, ".manual_dl_1111222233334444ABCDEFABCDEFABCD.tmp");
+      Files.write(upperHexTmp.toPath(), "keep-upper-hex".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(upperHexTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
+
+      File shortHexTmp = new File(docDir, ".manual_dl_0123456789abcdef.tmp");
+      Files.write(shortHexTmp.toPath(), "keep-short-hex".getBytes(StandardCharsets.UTF_8));
+      Files.setLastModifiedTime(shortHexTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
 
       File unrelatedTmp = new File(docDir, ".other_app.tmp");
       Files.write(unrelatedTmp.toPath(), "keep-me".getBytes(StandardCharsets.UTF_8));
       Files.setLastModifiedTime(unrelatedTmp.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
 
       Files.setLastModifiedTime(outsideFile.toPath(), java.nio.file.attribute.FileTime.fromMillis(twoHoursAgo));
-      File symlinkTmp = new File(docDir, ".manual_dl_333_3.tmp");
+      File symlinkTmp = new File(docDir, ".manual_dl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
       Files.createSymbolicLink(symlinkTmp.toPath(), outsideFile.toPath());
 
       File afterCleanup = new File(docDir, "after-cleanup.pdf");
@@ -1224,18 +1248,29 @@ public class ReviewNativeCheck {
         pinnedOrigin + "/pdf/ok", pinnedOrigin, "tok_123", hr.sha256, validPdf.length, afterCleanup, 5000, loopbackFactory
       );
 
-      if (staleTmp.exists()) throw new AssertionError("Stale .manual_dl_*.tmp must be deleted on new download");
-      if (!freshTmp.exists()) throw new AssertionError("Fresh .manual_dl_*.tmp must not be deleted");
+      if (staleTmp.exists()) throw new AssertionError("Stale generated .manual_dl_<32hex>.tmp must be deleted on new download");
+      if (!freshTmp.exists()) throw new AssertionError("Fresh generated .manual_dl_<32hex>.tmp must not be deleted");
+      if (!userLikeTmp.exists()) throw new AssertionError("User .manual_dl_my_private_draft.tmp must never be deleted");
+      if (!legacyFormatTmp.exists()) throw new AssertionError("Non-32-hex .manual_dl_111_1.tmp must never be deleted");
+      if (!upperHexTmp.exists()) throw new AssertionError("Uppercase hex .manual_dl_*.tmp must never be deleted");
+      if (!shortHexTmp.exists()) throw new AssertionError("Short hex .manual_dl_*.tmp must never be deleted");
       if (!unrelatedTmp.exists()) throw new AssertionError("Unrelated .tmp file must not be deleted");
       if (!Files.exists(symlinkTmp.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
         throw new AssertionError("Symlink temp file must not be deleted or followed");
       }
       if (!outsideFile.exists()) throw new AssertionError("Symlink target outside Document/Manual must stay intact");
       freshTmp.delete();
+      userLikeTmp.delete();
+      legacyFormatTmp.delete();
+      upperHexTmp.delete();
+      shortHexTmp.delete();
       unrelatedTmp.delete();
       symlinkTmp.delete();
 
-      // 9. Bodyless POST /submit sends 0 bytes and says so
+      // 9. Bodyless POST /submit sends 0 bytes and says so, and MAX_TIMEOUT_MS allows 120s metadata requests
+      if (ManualHttpClient.MAX_TIMEOUT_MS < 120_000) {
+        throw new AssertionError("MAX_TIMEOUT_MS must allow 120s review metadata requests: " + ManualHttpClient.MAX_TIMEOUT_MS);
+      }
       ManualHttpClient.HttpResult submitRes = ManualHttpClient.requestJson(
         "POST", pinnedOrigin + "/v1/device/reviews/rvw_1/submit", pinnedOrigin, "tok_123", null, 5000, loopbackFactory
       );

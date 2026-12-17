@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { it } from "node:test";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
+import * as core from "../build/test-dist/core/controller.js";
+
+const simulator = createRequire(
+  new URL("../../packages/supernote-simulator/package.json", import.meta.url),
+);
+
+const React = simulator("react");
+
+const renderer = simulator("react-test-renderer");
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// Run App's real tab and dismissal handlers with the simulator's React instance.
+function loadView(name, controller) {
+  const file = new URL(
+    name === "App" ? "../App.tsx" : "../src/ui/" + name + (name === "theme" ? ".ts" : ".tsx"),
+    import.meta.url,
+  );
+
+  const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
+    fileName: file.pathname,
+    compilerOptions: {
+      jsx: ts.JsxEmit.React,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  });
+
+  const exports = {};
+
+  const require = (id) => {
+    const key = id.split("/").at(-1);
+
+    if (id === "react") return React;
+
+    if (id === "react-native")
+      return new Proxy(
+        { StyleSheet: { create: (styles) => styles } },
+        { get: (obj, prop) => obj[prop] ?? prop },
+      );
+
+    if (id === "sn-plugin-lib") return {};
+
+    if (key === "controller")
+      return {
+        ...core,
+        ManualController: class {
+          constructor() {
+            return controller;
+          }
+        },
+      };
+
+    if (key === "eventBus") return { hostActionQueue: { attach: () => () => {} } };
+
+    if (key === "supernoteBridge") return new Proxy({}, { get: () => () => ({}) });
+
+    if (key === "recentSends" || id.includes("/core/"))
+      return createRequire(import.meta.url)(
+        "../build/test-dist/" + (key === "recentSends" ? "ui/" : "core/") + key + ".js",
+      );
+
+    return loadView(key, controller);
+  };
+
+  compileFunction(outputText, ["exports", "require"])(exports, require);
+
+  return exports;
+}
+
+const refused = [
+  { title: "Plan A", revision: 2, pages: [0, 2], message: "Review rejected." },
+  { title: "Plan D", revision: 6, pages: [8], message: "Plan archived." },
+];
+
+const held = ["Plan C", "Plan E"].map((title, i) => ({
+  title,
+  clientId: title,
+  revision: 3,
+  latestRevision: 5,
+  pages: [4 + i],
+  state: "needs_confirmation",
+}));
+
+async function mount(t, extra) {
+  const controller = new core.ManualController({}, {}, {});
+
+  let snap = {
+    ...controller.getSnapshot(),
+    reviewRefusals: refused,
+    reviewOutbox: held.map((item) => ({ ...item, pages: item.pages.map((page) => ({ page })) })),
+    reviewFile: { title: "Open PDF", revision: 9 },
+    ...extra,
+  };
+
+  let emit;
+
+  const update = (patch) => {
+    snap = { ...snap, ...patch };
+    emit?.(snap);
+  };
+
+  Object.assign(controller, {
+    getSnapshot: () => snap,
+    subscribe: (fn) => {
+      emit = fn;
+      fn(snap);
+
+      return () => {};
+    },
+    init: async () => {},
+    checkPermissions: async () => ({}),
+    refreshActivePage: async () => {},
+    pollOnce: async () => {},
+    clearBanner: () => update({ banner: null }),
+    clearReviewRefusals: () => update({ reviewRefusals: [] }),
+    clearReviewNotice: () =>
+      update({
+        reviewNotice: null,
+        reviewRefusals: snap.reviewNotice?.outcome === "error" ? [] : snap.reviewRefusals,
+      }),
+    flushOutbox: async () => update({ reviewOutbox: [] }),
+  });
+  const App = loadView("App", controller).default;
+  let tree;
+  await React.act(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+  t.after(() => React.act(() => tree.unmount()));
+  const text = (node) => (node.children ? node.children.map(text).join("") : node);
+
+  return {
+    text: () => text(tree.root),
+    press: async (label) =>
+      React.act(async () => {
+        const button = tree.root.findAllByType("Pressable").find((node) => text(node) === label);
+        assert.ok(button, label);
+        await button.props.onPress();
+      }),
+    snapshot: () => snap,
+  };
+}
+
+it("keeps every refusal and hold alongside the reviewed plan's receipt", async (t) => {
+  const ui = await mount(t, {
+    reviewNotice: { outcome: "sent", title: "Plan B", revision: 4, pages: [1], held, refused },
+  });
+
+  assert.match(ui.text(), /Plan B · v4/);
+  assert.doesNotMatch(ui.text(), /Open PDF/);
+  assert.match(ui.text(), /Plan A · v2.*1, 3.*Review rejected/);
+  assert.match(ui.text(), /Plan D · v6.*9.*Plan archived/);
+  assert.match(ui.text(), /Plan C · v3 → v5.*5.*Plan E · v3 → v5.*6/);
+  await ui.press("Dismiss refusals");
+  assert.equal(ui.snapshot().reviewRefusals.length, 0);
+  assert.doesNotMatch(ui.text(), /Plan A/);
+  assert.match(ui.text(), /Review sent/);
+});
+
+it("shows refusals during confirmation for another plan", async (t) => {
+  const ui = await mount(t, {
+    reviewPrompt: {
+      title: "Plan B",
+      revision: 4,
+      latestRevision: 5,
+      reason: ["stale_revision"],
+      readyPages: [0],
+      unreadablePages: [],
+      skippedPages: [],
+    },
+    reviewNotice: { outcome: "needs_confirmation", held, refused },
+  });
+
+  assert.match(ui.text(), /Plan A · v2/);
+  assert.match(ui.text(), /Plan B/);
+  assert.match(ui.text(), /Plan E · v3 → v5/);
+  assert.doesNotMatch(ui.text(), /Open PDF/);
+});
+
+it("preserves standalone refusals through Sheet and Retry without a prompt", async (t) => {
+  const ui = await mount(t, {
+    reviewNotice: { outcome: "error", message: "Review rejected.", refused, pages: [0] },
+  });
+
+  await ui.press("Outbox (2)");
+  assert.match(ui.text(), /Plan archived/);
+  await ui.press("Sheet");
+  await ui.press("Outbox (2)");
+  await ui.press("Retry now");
+  assert.match(ui.text(), /No pending sends/);
+  assert.match(ui.text(), /Plan archived/);
+});
+
+it("does not consume an error banner behind a confirmation", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    banner: { kind: "error", text: "Rejected" },
+    reviewNotice: { outcome: "error", message: "Rejected", pages: [] },
+    reviewPrompt: {
+      title: "Plan B",
+      revision: 4,
+      reason: [],
+      readyPages: [1],
+      unreadablePages: [],
+      skippedPages: [],
+    },
+  });
+
+  assert.match(ui.text(), /Rejected/);
+});
+
+it("labels recent sends with each review's own plan", async (t) => {
+  const documents = ["Plan A", "Plan B"].map((title) => ({ title, id: title, latestRevision: 2 }));
+  const activePrompts = documents.map((doc) => ({ id: doc.id, status: "queued" }));
+
+  const reviews = documents.map((doc, i) => ({
+    id: doc.id,
+    state: "submitted",
+    documentId: doc.id,
+    revision: i + 1,
+    received: [0],
+    prompts: [activePrompts[i]],
+    resolvedRevision: null,
+  }));
+
+  const ui = await mount(t, { documents, activePrompts, reviews, reviewRefusals: [] });
+  await ui.press("Outbox (2)");
+  assert.match(ui.text(), /Review · Plan A v1 · 1 page.*Review · Plan B v2 · 1 page/);
+});
+
+it("dismisses a multi-review rejection summary together with its refusals", async (t) => {
+  const message = "2 reviews rejected: Plan A v2, Plan D v6.";
+
+  const ui = await mount(t, {
+    banner: { kind: "error", text: message },
+    reviewNotice: { outcome: "error", message, refused, pages: [0] },
+  });
+
+  await ui.press("Dismiss refusals");
+  assert.doesNotMatch(ui.text(), /Plan archived|reviews rejected|Review rejected/);
+});

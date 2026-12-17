@@ -1209,28 +1209,21 @@ describe("review: audit regression guards", () => {
 
       assert.deepEqual(uploadedYs, [200]);
 
-      // Even if persisted state holds both an older queued item A and a newer item B, delivering B removes A.
+      // Even when two separate copies queue older ink A and newer ink B and A arrives after B,
+      // the newer delivered ink stays remembered so resending unchanged latest ink is already_sent.
+      const copyB = join(plan.storage.externalStorageDir, "Document", "Separate Copy B.pdf");
+      writeFileSync(copyB, plan.pdf);
+
       plan.server.offline = true;
       plan.draw(3, 200);
-      const legacyOld = await restarted.sendReview();
-      assert.equal(legacyOld.outcome, "queued_offline");
-      const oldState = readState(plan);
-      const oldItem = oldState.reviewOutbox?.[0];
-      assert.ok(oldItem);
+      assert.equal((await restarted.sendReview()).outcome, "queued_offline");
 
       plan.advance(1000);
+      plan.host.currentFilePath = copyB;
       plan.draw(3, 600);
-      const legacyNew = await restarted.sendReview();
-      assert.equal(legacyNew.outcome, "queued_offline");
-      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
+      assert.equal((await restarted.sendReview()).outcome, "queued_offline");
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 2);
 
-      // Re-inject the older queued item before the newer one to verify delivery prunes superseded items too.
-      const combinedState = readState(plan);
-      const currentOutbox = combinedState.reviewOutbox ?? [];
-      combinedState.reviewOutbox = [oldItem, ...currentOutbox];
-      writeFileSync(statePath(plan), JSON.stringify(combinedState));
-
-      const afterInject = await plan.restart();
       plan.server.offline = false;
       let legacyBegins = 0;
 
@@ -1239,11 +1232,16 @@ describe("review: audit regression guards", () => {
           ? { status: 503, code: "unavailable", message: "older item deferred" }
           : null;
 
-      await afterInject.flushOutbox(true);
+      await restarted.flushOutbox(true);
       assert.equal(plan.server.submittedReviews.length, 2);
-      assert.equal(afterInject.getSnapshot().reviewOutbox.length, 0);
-      assert.equal((await afterInject.sendReview()).outcome, "already_sent");
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
+      assert.equal((await restarted.sendReview()).outcome, "already_sent");
       assert.equal(plan.server.submittedReviews.length, 2);
+
+      // Deliver the deferred older item last: newer ink (600) is still already_sent.
+      await restarted.flushOutbox(true);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+      assert.equal((await restarted.sendReview()).outcome, "already_sent");
     });
   });
 

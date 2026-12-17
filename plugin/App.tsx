@@ -2,7 +2,11 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
-import { ManualController, type ControllerSnapshot } from "./src/core/controller";
+import {
+  ManualController,
+  PREPARING_PLAN_PDF_MESSAGE,
+  type ControllerSnapshot,
+} from "./src/core/controller";
 import type { OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
 import { formatOriginHost } from "./src/core/origin";
@@ -15,6 +19,7 @@ import {
 } from "./src/runtime/supernoteBridge";
 import { OutboxView } from "./src/ui/OutboxView";
 import { availablePlans, PlansView } from "./src/ui/PlansView";
+import { ReviewRefusals } from "./src/ui/ReviewView";
 import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
@@ -149,19 +154,75 @@ function App(): React.JSX.Element {
     return () => clearInterval(timer);
   }, [controller, isForeground, authToken, authRevoked]);
 
-  // The controller also emits the result as a banner. Consume it when Sheet shows the receipt.
+  // clearReviewNotice also clears refusals for standalone errors. Closing the
+  // result card must leave those refusals available on every tab.
+  const [closedError, setClosedError] = useState<string | null>(null);
+
+  const error =
+    snap.reviewNotice?.outcome === "error" && snap.reviewRefusals.length
+      ? snap.reviewNotice.message
+      : null;
+
+  const hideError = error !== null && closedError === error;
   const bannerText = snap.banner?.text;
 
+  const summaryPrefix = `${snap.reviewRefusals.length} reviews rejected:`;
+
+  const refusalSummary =
+    snap.reviewRefusals.length > 0 &&
+    (snap.reviewRefusals.some(
+      (item) => bannerText === `${item.title} v${item.revision}: ${item.message}`,
+    ) ||
+      bannerText?.startsWith(summaryPrefix));
+
   useLayoutEffect(() => {
-    if (tab === "sheet" && bannerText && bannerText === snap.reviewNotice?.message) {
+    if (closedError !== error) setClosedError(null);
+
+    const showingResult =
+      tab === "sheet" && !snap.reviewPrompt && !snap.reviewProgress && !hideError;
+
+    if (
+      refusalSummary ||
+      (showingResult &&
+        bannerText &&
+        bannerText === snap.reviewNotice?.message &&
+        (snap.banner?.kind !== "error" || snap.reviewNotice.outcome === "error"))
+    ) {
       controller.clearBanner();
     }
-  }, [controller, tab, bannerText, snap.reviewNotice?.message]);
+  }, [
+    controller,
+    tab,
+    bannerText,
+    snap.reviewNotice?.message,
+    snap.reviewNotice?.outcome,
+    snap.reviewPrompt,
+    snap.reviewProgress,
+    snap.banner?.kind,
+    refusalSummary,
+    closedError,
+    error,
+    hideError,
+  ]);
+
+  const dismissRefusals = () => {
+    controller.clearReviewRefusals();
+
+    if (
+      hideError ||
+      (error &&
+        (snap.reviewRefusals.some((item) => item.message === error) ||
+          error.startsWith(summaryPrefix)))
+    ) {
+      controller.clearReviewNotice();
+    }
+  };
 
   const dismissReview = () => {
     if (snap.reviewPrompt) controller.cancelReview();
 
-    if (snap.reviewNotice) controller.clearReviewNotice();
+    if (error) setClosedError(error);
+    else if (snap.reviewNotice) controller.clearReviewNotice();
   };
 
   const handleClose = () => {
@@ -244,22 +305,29 @@ function App(): React.JSX.Element {
       {openingPlan ? (
         <View style={styles.banner}>
           <Text style={styles.bannerText} accessibilityLiveRegion="polite">
-            Opening plan PDF…
+            {PREPARING_PLAN_PDF_MESSAGE}
           </Text>
         </View>
       ) : snap.banner ? (
         <View style={styles.banner}>
-          <Text style={styles.bannerText}>{snap.banner.text}</Text>
+          <Text style={styles.bannerText}>
+            {snap.reviewNotice?.title &&
+            bannerText === snap.reviewNotice.message &&
+            snap.banner.kind !== "error"
+              ? `${snap.reviewNotice.title} · ${snap.banner.text}`
+              : snap.banner.text}
+          </Text>
           <Pressable onPress={() => controller.clearBanner()}>
             <Text style={styles.bannerDismiss}>Dismiss</Text>
           </Pressable>
         </View>
       ) : null}
 
+      <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
         {tab === "sheet" ? (
           <SheetView
-            snap={snap}
+            snap={hideError ? { ...snap, reviewNotice: null } : snap}
             onOpenPlan={handleOpenPlan}
             onConfirmReview={() => {
               controller
@@ -268,7 +336,7 @@ function App(): React.JSX.Element {
             }}
             onCancelReview={dismissReview}
             onFinishReview={(destination) => {
-              controller.clearReviewNotice();
+              dismissReview();
               setTab(destination);
             }}
             onSendReview={() => {

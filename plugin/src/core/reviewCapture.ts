@@ -126,6 +126,7 @@ export async function scanReviewPages(params: {
   pageCount: number;
   sentFingerprints: SentPages;
   queuedFingerprints: Map<number, QueuedPageFingerprint>;
+  replaceableQueuedPages?: Set<number>;
   onProgress?: (done: number, total: number) => void;
 }): Promise<ReviewScanResult> {
   const expectedFilePath = normalizeDevicePath(params.filePath);
@@ -149,7 +150,8 @@ export async function scanReviewPages(params: {
   );
 
   const readyPages: ScannedReviewPage[] = [];
-  const queuedUnsentPages: ScannedReviewPage[] = [];
+  const replaceableUnsentPages: ScannedReviewPage[] = [];
+  const visiblePages = new Set<number>();
   const skippedPages: number[] = [];
   const unreadablePages: ReviewUnreadableDetail[] = [];
   const alreadySentPages: number[] = [];
@@ -203,6 +205,8 @@ export async function scanReviewPages(params: {
       continue;
     }
 
+    visiblePages.add(page);
+
     // A queued review newer than what was sent takes precedence; an older queued entry never hides
     // a newer delivered review.
     const sent = params.sentFingerprints[String(page)];
@@ -214,8 +218,9 @@ export async function scanReviewPages(params: {
     if (queued && queued.fingerprint === inspection.fingerprint) {
       alreadyQueuedPages.push(page);
 
-      if (sent?.fingerprint !== inspection.fingerprint && pageSize) {
-        queuedUnsentPages.push({
+      // Carry over only pages from an unsubmitted, same-path queued review that will be replaced.
+      if (queued.replaceable && sent?.fingerprint !== inspection.fingerprint && pageSize) {
+        replaceableUnsentPages.push({
           page,
           strokes: inspection.strokes,
           fingerprint: inspection.fingerprint,
@@ -255,12 +260,20 @@ export async function scanReviewPages(params: {
     };
   }
 
-  // A newer capture supersedes any still-queued review for this file, so carry over unsent pages
-  // from the queued review into the new capture rather than losing them.
-  if (readyPages.length > 0 && queuedUnsentPages.length > 0) {
-    readyPages.push(...queuedUnsentPages);
+  // A newer capture on the same path replaces an unsubmitted queued review: carry over its
+  // unchanged unsent pages whenever another page changed or a previously queued page was erased.
+  const hasErasedReplaceablePage = Array.from(params.replaceableQueuedPages ?? []).some(
+    (p) => !visiblePages.has(p),
+  );
+
+  if ((readyPages.length > 0 || hasErasedReplaceablePage) && replaceableUnsentPages.length > 0) {
+    const carriedSet = new Set(replaceableUnsentPages.map((p) => p.page));
+    readyPages.push(...replaceableUnsentPages);
     readyPages.sort((a, b) => a.page - b.page);
+
+    const remainingQueued = alreadyQueuedPages.filter((p) => !carriedSet.has(p));
     alreadyQueuedPages.length = 0;
+    alreadyQueuedPages.push(...remainingQueued);
   }
 
   return {
