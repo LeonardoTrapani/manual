@@ -51,7 +51,7 @@ pnpm --filter @manual/supernote-simulator test
 const device = yield * SupernoteDevice.make({ name: "Nomad", network });
 yield * device.start();
 yield * device.tap("Settings");
-yield * device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+yield * device.type("https://manual.example.com", "https://manual.sim.local");
 yield * device.type("HA6S-JSAY", pairingCode);
 yield * device.tap("Pair");
 yield * device.writeOn(0, rolloutInk);

@@ -54,7 +54,7 @@ describe("MCP events (official SDK client)", () => {
   let h: Harness;
 
   beforeEach(() =>
-    startHarness({ host: "none" }).then((started) => {
+    startHarness().then((started) => {
       h = started;
     }),
   );

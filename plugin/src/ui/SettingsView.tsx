@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
-  MANUAL_CLOUD_ORIGIN,
+  isManualCloudOrigin,
   PERM_FILE_READ,
   PERM_FILE_WRITE,
   PERM_INTERNET,
@@ -54,7 +54,7 @@ export function SettingsView({
 }: SettingsViewProps): React.JSX.Element {
   const [customOrigin, setOrigin] = useState<string>();
   const origin = customOrigin ?? snap.pairingOrigin;
-  const hosted = origin.trim() === MANUAL_CLOUD_ORIGIN;
+  const hosted = isManualCloudOrigin(origin);
   const [pairing, setPairing] = useState(false);
   const [code, setCode] = useState("");
   const [customName, setDeviceName] = useState<string>();
@@ -162,7 +162,7 @@ export function SettingsView({
             setLocalError(null);
             setHealthStatus(null);
           }}
-          placeholder="https://machine.example.ts.net:8443"
+          placeholder="https://manual.example.com"
           placeholderTextColor={EINK.muted}
           autoCapitalize="none"
           autoCorrect={false}

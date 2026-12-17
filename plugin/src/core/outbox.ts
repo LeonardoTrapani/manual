@@ -165,7 +165,7 @@ export class OutboxManager {
           state.cachedPromptImages[res.prompt.id] = item.imageAbsPath;
 
           // Attach sessionId ONLY to the exact opaque pageKey binding so an old offline retry
-          // can never re-bind a page slot that was reassigned to another project/thread.
+          // can never re-bind a page slot that was reassigned to another project/session.
           const pageKey = item.meta.target.pageKey;
           const existingBinding = Object.values(state.bindings).find((b) => b.pageKey === pageKey);
 

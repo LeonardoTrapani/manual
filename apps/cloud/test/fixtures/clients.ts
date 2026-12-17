@@ -1,5 +1,5 @@
 // The three kinds of caller, each with what it really uses: the operator (admin routes), the tablet
-// (docs/PROTOCOL.md, plain HTTP) and an agent (the official MCP SDK, which knows nothing of T3).
+// (docs/PROTOCOL.md, plain HTTP) and an agent (the official MCP SDK).
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";

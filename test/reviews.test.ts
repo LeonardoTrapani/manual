@@ -5,7 +5,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Effect, FileSystem, Option, Order, Queue, Result, Schema, type Scope } from "effect";
-import * as Rec from "effect/Record";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Str from "effect/String";
@@ -108,7 +107,7 @@ describe("a whole-plan review", () => {
       h = started;
     });
 
-  beforeEach(() => start({ host: "none" }));
+  beforeEach(() => start({}));
 
   afterEach(() => h.close());
 
@@ -387,63 +386,6 @@ describe("a whole-plan review", () => {
           ],
         );
         assert.equal(document.body.document.revisions.length, 2, "one review, one revision");
-      }),
-    ));
-
-  it("wakes the agent's thread once, however often it is sent", () =>
-    run(
-      Effect.gen(function* () {
-        yield* Effect.promise(() => h.close().then(() => start({})));
-
-        const blank = yield* Effect.promise(() =>
-          sendPrompt(
-            h,
-            {
-              clientId: "wake-note-0001",
-              kind: "page",
-              target: { pageKey: "pk_wake", projectKey: "locus" },
-              page: { fileKind: "NOTE", page: 0 },
-            },
-            marked(0),
-          ),
-        );
-
-        const { prompt } = yield* Schema.decodeUnknownEffect(Sent)(blank.body);
-
-        yield* Effect.promise(() => h.app.dispatcher.runOnce());
-        yield* notes({ sessionId: prompt.sessionId });
-
-        const file = yield* launchPlan({ sessionId: prompt.sessionId, resolves: [prompt.id] });
-
-        const sends = () =>
-          Arr.filter(h.t3.read().calls, ({ tool: name }) => name === "t3_thread_send").length;
-
-        h.t3.write((state) => {
-          for (const thread of Rec.values(state.threads)) thread.status = "completed";
-        });
-
-        const review = yield* begun(file, "review-wake-1");
-
-        yield* uploadAll(review.id, "review-wake-1");
-        yield* Effect.promise(() => h.app.dispatcher.runOnce());
-        assert.equal(sends(), 0, "an unfinished review wakes nobody");
-
-        const answers = yield* Effect.forEach([1, 2, 3], () => tablet().submit(review.id), {
-          concurrency: "unbounded",
-        });
-
-        const submitted = yield* Effect.forEach(
-          answers,
-          (answer) => parsed(answer, SubmitAnswer),
-          ONE,
-        );
-
-        assert.deepEqual(Arr.filter(submitted, ({ replayed }) => !replayed).length, 1);
-        yield* Effect.promise(() => h.app.dispatcher.runOnce());
-        yield* Effect.promise(() => h.app.dispatcher.runOnce());
-        yield* tablet().submit(review.id);
-        yield* Effect.promise(() => h.app.dispatcher.runOnce());
-        assert.equal(sends(), 1);
       }),
     ));
 

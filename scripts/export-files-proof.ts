@@ -81,7 +81,6 @@ const program = Effect.gen(function* () {
   const h = yield* Effect.acquireRelease(
     tryAsync(() =>
       startHarness({
-        host: "none",
         projects: [{ key: "launch", label: "Launch Plan" }],
         render: { fontFamily: "DejaVu Sans Mono", fontFile: dejavuFont },
       }),

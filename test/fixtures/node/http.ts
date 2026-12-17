@@ -2,8 +2,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { Context, Effect, FiberSet, Layer, Stream } from "effect";
 import * as Arr from "effect/Array";
 
-import { ManualApi } from "./api/handler.ts";
-import { toAppError } from "./core/errors.ts";
+import { ManualApi } from "../../../src/api/handler.ts";
+import { toAppError } from "../../../src/core/errors.ts";
 
 // The Node adapter of the portable handler (src/api/handler.ts): node:http in, a Web Request to
 // the handler, its Response back out. Every request runs as a fiber of the service's scope, so
@@ -166,7 +166,7 @@ const reply = (api: (typeof ManualApi)["Service"], req: IncomingMessage, res: Se
 export class NodeRequests extends Context.Service<
   NodeRequests,
   { readonly listener: (req: IncomingMessage, res: ServerResponse) => void }
->()("manual/http/NodeRequests", {
+>()("manual/test/fixtures/node/http/NodeRequests", {
   make: Effect.gen(function* () {
     const api = yield* ManualApi;
     const run = yield* FiberSet.makeRuntime<never, void, never>();

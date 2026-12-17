@@ -149,6 +149,7 @@ export function computePageSlotKey(filePath: string, page: number): string {
 let pageKeyCounter = 0;
 
 function randomEntropyHex(): string {
+  // SAFETY: the type only says Web Crypto may be there; every member is checked before it is used.
   const gCrypto = (globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } })
     .crypto;
 
@@ -157,9 +158,9 @@ function randomEntropyHex(): string {
     gCrypto.getRandomValues(buf);
     let hex = "";
 
-    for (let i = 0; i < buf.length; i++) {
-      hex += buf[i]!.toString(16).padStart(2, "0");
-    }
+    buf.forEach((byte) => {
+      hex += byte.toString(16).padStart(2, "0");
+    });
 
     return hex;
   }

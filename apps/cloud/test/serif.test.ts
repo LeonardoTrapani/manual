@@ -5,7 +5,7 @@ import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { layoutSection } from "manual/src/render/render.ts";
-import { renderSectionPng } from "manual/src/render/resvg.ts";
+import { renderSectionPng } from "manual/test/fixtures/node/resvg.ts";
 import { readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
 import { decodePng } from "manual/test/fixtures/pngDecode.ts";
 import { SERIF_SECTION } from "manual/test/fixtures/serifSection.ts";

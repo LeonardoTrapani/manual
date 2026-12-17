@@ -11,7 +11,7 @@ import { Option } from "effect";
 import { pngInfo } from "../src/render/png.ts";
 import { escapeXml, figureSvg } from "../src/render/figure.ts";
 import { layoutSection, RENDER_LIMITS, wrap } from "../src/render/render.ts";
-import { renderSectionPng } from "../src/render/resvg.ts";
+import { renderSectionPng } from "./fixtures/node/resvg.ts";
 import { assertGlyphsDrawn, GLYPH_SECTION } from "./fixtures/textInk.ts";
 
 const doc = (sections: [string, string][], title = "T"): DocSource => ({

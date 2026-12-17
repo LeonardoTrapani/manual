@@ -6,7 +6,6 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import type { Blobs } from "../core/blobs.ts";
-import type { Dispatcher } from "../core/dispatcher.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import type { Store } from "../core/store.ts";
 import type { ReviewPdf } from "../files/reviewPdf.ts";
@@ -19,7 +18,6 @@ import { jsonResponse, NOSNIFF, readJson } from "./web.ts";
 interface Services {
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
-  readonly dispatcher: (typeof Dispatcher)["Service"];
   readonly inbox: (typeof Inbox)["Service"];
   readonly events: (typeof WebhookEvents)["Service"];
   readonly reviewPdf: (typeof ReviewPdf)["Service"];
@@ -134,7 +132,7 @@ const uploadPage = (
 
 const submit = (services: Services, deviceId: string, reviewId: string) =>
   Effect.gen(function* () {
-    const { replayed, review, wakeScheduled } = yield* attempt(() =>
+    const { replayed, review } = yield* attempt(() =>
       services.store.reviews.submit(deviceId, reviewId),
     );
 
@@ -142,8 +140,6 @@ const submit = (services: Services, deviceId: string, reviewId: string) =>
       yield* services.inbox.changed;
       yield* services.events.wake;
     }
-
-    if (wakeScheduled) yield* services.dispatcher.kick;
 
     return yield* jsonResponse({ review, replayed });
   });

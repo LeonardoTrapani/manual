@@ -271,8 +271,8 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.tap("Dismiss");
         yield* device.tap("Settings");
         yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
-        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.ciao-d0a.workers.dev");
-        yield* device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+        assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
+        yield* device.type("https://manual.example.com", "https://manual.sim.local");
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
 
         const saved = yield* Effect.promise(() =>
@@ -312,7 +312,7 @@ describe("SupernoteDevice simulator core", () => {
         assert.equal(requests(), 0);
 
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "7K2M9Q-ABCD-EFGH");
-        yield* device.type("https://machine.example.ts.net:8443", "https://manual.sim.local");
+        yield* device.type("https://manual.example.com", "https://manual.sim.local");
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
         yield* device.tap("Check HTTPS");
         yield* device.waitForText("Manual server reachable over HTTPS.");

@@ -1,7 +1,7 @@
 # Set up Manual
 
 You need a Supernote Nomad with **Settings → Apps → Plugins**, a Google account, and an AI agent that can add a remote
-MCP server and read images. No Mac, Tailscale or build is needed.
+MCP server and read images. No build or server of your own is needed.
 
 > **Private alpha, limited sign-ups.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
 > Start with a test notebook.
@@ -50,7 +50,7 @@ outside its InkHub: install only this file.
 ## 4. Pair
 
 1. Open a notebook and tap **Plugins → Manual → Settings**.
-2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings** to `https://manual.leotrapani.com`).
+2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (`https://manual.leotrapani.com` from `v0.1.0-alpha.2`; the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings**).
 3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
 
 Allow network access when Manual asks.
@@ -82,8 +82,7 @@ have **Send**, PDFs have **Send page**, and both have **Lasso › Send** for a s
 
 ## Optional: run Manual yourself
 
-To run Manual on your own Mac over Tailscale, or to build the plugin from source, follow
-[Self-hosted on a Mac](SETUP.md#self-hosted-on-a-mac). To run it on your own Cloudflare account, deploy
-[Manual Cloud](CLOUD.md), then follow this guide with your own address.
+To run Manual on your own Cloudflare account, follow [Self-host](SETUP.md#self-host-on-your-own-cloudflare-account),
+then this guide with your own address. To build the plugin from source, see [Build the plugin](SETUP.md#build-the-plugin).
 
 [Troubleshooting](SETUP.md#troubleshooting) · [Everyday use](SETUP.md#everyday-use) · [Examples](OVERVIEW.md)

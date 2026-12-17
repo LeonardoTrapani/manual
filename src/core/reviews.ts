@@ -1,6 +1,6 @@
 // Whole-plan PDF reviews in the database. The device announces a review, uploads its pages one by one
 // and submits it. Until then nothing but these tables knows of it; the submit turns every page into an
-// ordinary annotation in one transaction, with one wake-up and one event for all of them.
+// ordinary annotation in one transaction, with one event for all of them.
 
 import { DateTime, Option, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
@@ -102,7 +102,6 @@ interface ReviewStorePorts<PromptView> {
   };
   readonly putBlob: (blob: StagedBlob) => string;
   readonly promptView: (row: PromptSummaryRow) => PromptView;
-  readonly scheduleWake: (sessionId: string, explicit: boolean) => boolean;
   readonly unreadCount: (sessionId: string) => number;
 }
 
@@ -593,7 +592,7 @@ export const reviewTables = <PromptView>(
       const review = ownReview(deviceId, reviewId);
 
       if (review.state === "submitted") {
-        return { review: view(review), replayed: true, wakeScheduled: false };
+        return { review: view(review), replayed: true };
       }
 
       const { missing } = view(review);
@@ -617,8 +616,6 @@ export const reviewTables = <PromptView>(
       );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", t, review.session_id);
 
-      const wakeScheduled = ports.scheduleWake(review.session_id, true);
-
       // One event for the review: it names the first page, and its reader gets all of them. No field
       // says so, because the published schema allows none that subscribers do not know yet.
       for (const first of Arr.take(prompts, 1)) {
@@ -639,7 +636,7 @@ export const reviewTables = <PromptView>(
         });
       }
 
-      return { review: get(deviceId, reviewId), replayed: false, wakeScheduled };
+      return { review: get(deviceId, reviewId), replayed: false };
     });
 
   // ---------------------------------------------------------------- agent side

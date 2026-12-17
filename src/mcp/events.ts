@@ -1,6 +1,6 @@
 // Official MCP Events protocol (webhook delivery) on Manual Cloud (docs/EVENTS.md).
 //
-// Advertised only when MANUAL_EVENT_ORIGINS is non-empty (Cloud only; disabled on local Manual).
+// Advertised only when MANUAL_EVENT_ORIGINS is non-empty.
 // Subscriptions are owned by the authenticated principal (agentId), stored in the workspace's
 // private SQLite with their signing secrets, verified via a signed challenge before activation,
 // and delivered asynchronously from the workspace's Durable Object alarm.

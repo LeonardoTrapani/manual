@@ -1,12 +1,11 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { Duration, Effect, Predicate, Schedule, Schema } from "effect";
+import { NodeServices } from "@effect/platform-node";
+import { Duration, Effect, FileSystem, Layer, Path, Predicate, Schedule, Schema } from "effect";
 
-import { Database, type SqlPort, type SqlValue } from "./core/db.ts";
+import { Database, type SqlPort, type SqlValue } from "../../../src/core/db.ts";
 
 // The Node SQLite adapter of the SQL port: one WAL database file in the data directory. Writers
-// serialize with BEGIN IMMEDIATE, so a second process (the CLI) never interleaves with the service.
+// serialize with BEGIN IMMEDIATE, so a second connection never interleaves with the service.
 
 const bind = (params: ReadonlyArray<SqlValue>): Array<SQLInputValue> => [...params];
 
@@ -83,16 +82,27 @@ const configureConnection = (raw: DatabaseSync) =>
   }).pipe(Effect.onError(() => Effect.sync(() => raw.close())));
 
 /**
- * The SQL port over the database file in `dataDir` (created 0700 if needed), not yet migrated. A
- * file that SQLite refuses to set up (damaged, or not a database) is closed before failing.
+ * The SQL port over a database file, not yet migrated. A file that SQLite refuses to set up
+ * (damaged, or not a database) is closed before failing.
  */
-const nodeSqlPort = (dataDir: string, file: string) =>
-  Effect.sync(() => {
-    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+const nodeSqlPort = (file: string) =>
+  Effect.sync(() => new DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS })).pipe(
+    Effect.tap(configureConnection),
+    Effect.map(nodeSql),
+  );
 
-    return new DatabaseSync(join(dataDir, file), { timeout: BUSY_TIMEOUT_MS });
-  }).pipe(Effect.tap(configureConnection), Effect.map(nodeSql));
-
-/** The service's database: opened and migrated when the layer builds, closed when it is released. */
+/**
+ * The service's database in `dataDir` (created 0700 if needed): opened and migrated when the layer
+ * builds, closed when it is released.
+ */
 export const nodeDatabaseLayer = (dataDir: string, file = "manual.sqlite") =>
-  Database.layer(nodeSqlPort(dataDir, file));
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      yield* fs.makeDirectory(dataDir, { recursive: true, mode: 0o700 });
+
+      return Database.layer(nodeSqlPort(path.join(dataDir, file)));
+    }),
+  ).pipe(Layer.provide(NodeServices.layer));

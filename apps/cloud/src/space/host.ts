@@ -1,9 +1,7 @@
-// One space: the same service as a local Manual (devices, MCP, documents), on a Durable Object's
-// SQLite and R2. It starts once an operator or a Google sign-up has provisioned it.
+// One space: Manual's service (devices, MCP, documents), on a Durable Object's SQLite and R2. It
+// starts once an operator or a Google sign-up has provisioned it.
 //
-// Notes queue in the `deliveries` table, and nothing here wakes an agent: the space's connector, if it
-// has one, works that queue from next to the agent's host (docs/CONNECTOR.md). MCP clients read the
-// notes with or without it.
+// Nothing here wakes an agent: MCP clients read the notes, or ask for events (docs/EVENTS.md).
 
 import {
   Clock,
@@ -17,8 +15,6 @@ import {
   Semaphore,
 } from "effect";
 import * as Arr from "effect/Array";
-import * as Str from "effect/String";
-import { ConnectorApi } from "manual/src/api/connector.ts";
 import { AgentMcpApi, ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse, jsonResponse } from "manual/src/api/web.ts";
@@ -35,11 +31,8 @@ import {
   type R2BlobsCoordination,
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
-import { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
 import { Database, type Db } from "manual/src/core/db.ts";
-import { DispatchSettings } from "manual/src/core/dispatcher.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "manual/src/core/host.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { makeRestoreLease, RestoreLease, type RestoreLeaseState } from "manual/src/files/backup.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
@@ -52,7 +45,6 @@ import {
   tabletReachableOrigin,
   tabletReachableUrl,
 } from "manual/src/onboarding/mcp.ts";
-import { CONNECTOR_PATH } from "manual/src/protocol/connector.ts";
 
 import { imagePrefix } from "../images.ts";
 import type { RenderJob } from "../renderer/contract.ts";
@@ -80,9 +72,6 @@ export interface SpacePorts {
   readonly publicOrigin?: Option.Option<string>;
   readonly waitUntil?: (promise: Promise<unknown>) => void;
 }
-
-/** No dispatcher runs: an interval of 0 leaves every delivery in the table. */
-const PULL_ONLY = { intervalMs: 0, staleDispatchMs: 0 };
 
 /**
  * Routes that hold an image, or several, in memory. One runs at a time: each may take tens of
@@ -122,10 +111,7 @@ const serviceLayer = (
   const config = {
     // No browser calls a space directly, so no page's origin is allowed.
     publicBaseUrl: Option.none(),
-    projects: Arr.map(settings.projects, (project) => ({
-      ...project,
-      hostProject: Option.none(),
-    })),
+    projects: settings.projects,
   };
 
   const events = WebhookEvents.layer({
@@ -141,9 +127,6 @@ const serviceLayer = (
 
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
-    Layer.succeed(DispatchSettings, PULL_ONLY),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
     Layer.succeed(RestoreLease, shared.restoreLease),
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
     SetupEnvironment.layer({
@@ -164,11 +147,7 @@ const serviceLayer = (
     Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
   );
 
-  return Layer.mergeAll(ConnectorApi.layer(id), AgentMcpApi.layer).pipe(
-    Layer.provideMerge(ConnectorFeed.layer),
-    Layer.provideMerge(ServiceLayer),
-    Layer.provideMerge(platform),
-  );
+  return AgentMcpApi.layer.pipe(Layer.provideMerge(ServiceLayer), Layer.provideMerge(platform));
 };
 
 const timedOut = () =>
@@ -180,15 +159,7 @@ type Handle = (request: Request) => Effect.Effect<Response>;
 type RunningSpace = {
   readonly stored: StoredSpace;
   readonly services: Context.Context<
-    | AgentMcpApi
-    | ConnectorApi
-    | ConnectorFeed
-    | ManualApi
-    | Repository
-    | Inbox
-    | WebhookEvents
-    | R2Blobs
-    | Database
+    AgentMcpApi | ManualApi | Repository | Inbox | WebhookEvents | R2Blobs | Database
   >;
 };
 
@@ -200,12 +171,7 @@ export class SpaceHost extends Context.Service<
   SpaceHost,
   Pick<
     SpaceOperations,
-    | "configure"
-    | "ensureOAuthGrant"
-    | "createAgentToken"
-    | "createConnectorToken"
-    | "revokeCredential"
-    | "destroy"
+    "configure" | "ensureOAuthGrant" | "createAgentToken" | "revokeCredential" | "destroy"
   > & {
     readonly isProvisioned: ReturnType<SpaceOperations["isProvisioned"]>;
     readonly createPairingCode: ReturnType<SpaceOperations["createPairingCode"]>;
@@ -287,18 +253,12 @@ export class SpaceHost extends Context.Service<
         Option.match({
           onNone: () => refuse(request),
           onSome: ({ services }) => {
-            const { pathname } = new URL(request.url);
-
-            if (Str.startsWith(CONNECTOR_PATH)(pathname)) {
-              return Context.get(services, ConnectorApi).handle(request);
-            }
-
             const externalAgent = Option.filter(
               Option.fromNullOr(request.headers.get(INTERNAL_AGENT_HEADER)),
               (value) => value.length > 0 && request.headers.get("authorization") === null,
             );
 
-            if (pathname === "/mcp" && Option.isSome(externalAgent)) {
+            if (new URL(request.url).pathname === "/mcp" && Option.isSome(externalAgent)) {
               return handleAuthenticatedMcp(services, request, externalAgent.value);
             }
 
@@ -336,19 +296,14 @@ export class SpaceHost extends Context.Service<
       ({ services }) => Context.get(services, Inbox).changed,
     );
 
-    const feed = Effect.map(active, ({ services }) => Context.get(services, ConnectorFeed));
-
-    const listCredentials = Effect.gen(function* () {
-      const own = yield* withStore((store) => store.listCredentials());
-      const connectors = yield* Effect.flatMap(feed, ({ list }) => list);
-
-      return Arr.filter([...own, ...connectors], ({ revokedAt }) => revokedAt === null);
-    });
+    const listCredentials = withStore((store) =>
+      Arr.filter(store.listCredentials(), ({ revokedAt }) => revokedAt === null),
+    );
 
     const revokeCredential = Effect.fn("Space.revokeCredential")(function* (id: string) {
-      const own = yield* withStore((store) => store.revokeCredential(id));
+      const revoked = yield* withStore((store) => store.revokeCredential(id));
 
-      if (!own) return yield* Effect.flatMap(feed, ({ revoke }) => revoke(id));
+      if (!revoked) return false;
 
       // An event stream it has open ends now, not at its next sign of life.
       yield* notifyInbox;
@@ -423,7 +378,6 @@ export class SpaceHost extends Context.Service<
       ensureOAuthGrant,
       createPairingCode: withStore((store) => store.createPairingCode()),
       createAgentToken: (name: string) => withStore((store) => store.createAgentToken(name)),
-      createConnectorToken: (name: string) => Effect.flatMap(feed, ({ issue }) => issue(name)),
       listCredentials,
       revokeCredential,
       destroy,

@@ -11,15 +11,13 @@ import { ManualApi } from "../src/api/handler.ts";
 import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs, stagedBlob, stagedBlobWithId } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
-import { DispatchSettings } from "../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
-import { NodeRequests, nodeServer } from "../src/http.ts";
+import { NodeRequests, nodeServer } from "./fixtures/node/http.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
 import { SetupEnvironment } from "../src/onboarding/mcp.ts";
-import { resvgRasterizerLayer } from "../src/render/resvg.ts";
+import { resvgRasterizerLayer } from "./fixtures/node/resvg.ts";
 import {
   announcement,
   FileAnswer,
@@ -130,7 +128,7 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
   it("recovers every page of a 52-page review after losing a pending response, and validates filter ids", () =>
     Effect.gen(function* () {
       const h = yield* Effect.acquireRelease(
-        Effect.promise(() => startHarness({ host: "none" })),
+        Effect.promise(() => startHarness()),
         (started) => Effect.promise(() => started.close()),
       );
 
@@ -400,11 +398,8 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
       database,
       Layer.succeed(ManualConfig, {
         publicBaseUrl: Option.none(),
-        projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+        projects: [{ key: "locus", label: "Locus" }],
       }),
-      Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
-      Layer.succeed(ThreadWaker, NoHost),
-      Layer.succeed(ThreadBinder, NoHost),
       FileLinkRouter.localLayer,
       SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
       WebhookEvents.disabledLayer,

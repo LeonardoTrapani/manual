@@ -156,7 +156,7 @@ describe("MCP Webhook Events (in-worker & local)", () => {
       const fetch = yield* FetchHttpClient.Fetch;
 
       const harness = yield* Effect.acquireRelease(
-        Effect.promise(() => startHarness({ host: "none" })),
+        Effect.promise(() => startHarness()),
         (started) => Effect.promise(() => started.close()),
       );
 

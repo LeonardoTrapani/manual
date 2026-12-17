@@ -5,12 +5,12 @@ import { NodeServices } from "@effect/platform-node";
 import { Effect, Exit, FileSystem, Layer } from "effect";
 import * as Str from "effect/String";
 import { Database, type SqlPort } from "../src/core/db.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 
 /** A database that opens but cannot be used is closed, not left to the garbage collector. */
 
 /** Builds the layer, releases it, and says how both went. */
-const opened = (layer: Layer.Layer<Database>) =>
+const opened = <E>(layer: Layer.Layer<Database, E>) =>
   layer.pipe(Layer.build, Effect.asVoid, Effect.scoped, Effect.exit);
 
 /** Runs `program` in a throwaway data directory, counting the SQLite handles it closes. */

@@ -99,7 +99,6 @@ export default Space.make(
         ensureOAuthGrant: host.ensureOAuthGrant,
         createPairingCode: () => host.createPairingCode,
         createAgentToken: host.createAgentToken,
-        createConnectorToken: host.createConnectorToken,
         listCredentials: () => host.listCredentials,
         revokeCredential: host.revokeCredential,
         destroy: host.destroy,

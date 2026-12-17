@@ -9,12 +9,12 @@ import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
 
-import { makeApp } from "../src/app.ts";
-import { resolveConfig } from "../src/config.ts";
+import { appConfig, nodeApp } from "./fixtures/node/app.ts";
 import { Database } from "../src/core/db.ts";
 import { normalizeSource } from "../src/core/document.ts";
 import { jsonText } from "../src/core/json.ts";
 import { Repository } from "../src/core/store.ts";
+import { tabletReachableUrl } from "../src/onboarding/mcp.ts";
 import { SAMPLE_DOCUMENT } from "../src/onboarding/sample.ts";
 import { layoutSection } from "../src/render/render.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
@@ -351,15 +351,15 @@ describe("manual_setup", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-setup-" });
-      const settings = { port: 0, dataDir, projects: [{ key: "demo", label: "Demo" }] };
 
-      assert.throws(
-        () => resolveConfig({ ...settings, pluginUrl: "http://downloads.example/Manual.snplg" }),
-        /pluginUrl must be an https:\/\/ URL/u,
-      );
+      const settings = appConfig({
+        dataDir,
+        projects: [{ key: "demo", label: "Demo" }],
+        pluginUrl: Option.some(PLUGIN_URL),
+      });
 
       const app = yield* Effect.acquireRelease(
-        Effect.sync(() => makeApp(resolveConfig({ ...settings, pluginUrl: PLUGIN_URL }))),
+        Effect.promise(() => nodeApp(settings)),
         (running) => Effect.promise(() => running.close()),
       );
 
@@ -471,11 +471,8 @@ describe("manual_setup", () => {
       assert.equal(reachable.workspace.serverUrl, "https://mac.tailnet.ts.net:8443");
       assert.ok(Str.includes("https://mac.tailnet.ts.net:8443")(reachable.nextStep));
 
-      const fs = yield* FileSystem.FileSystem;
-      const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-plugin-url-" });
-      const base = { port: 0, dataDir, projects: [{ key: "demo", label: "Demo" }] };
-
       for (const badPluginUrl of [
+        "http://downloads.example/Manual.snplg",
         "https://localhost:8443/Manual.snplg",
         "https://127.0.0.1/Manual.snplg",
         "https://169.254.1.1/Manual.snplg",
@@ -485,9 +482,8 @@ describe("manual_setup", () => {
         "https://192.168.1.1/Manual.snplg",
         "https://my-mac.local/Manual.snplg",
       ]) {
-        assert.throws(
-          () => resolveConfig({ ...base, pluginUrl: badPluginUrl }),
-          /pluginUrl must be an https:\/\/ URL/u,
+        assert.ok(
+          Option.isNone(tabletReachableUrl(badPluginUrl)),
           `expected ${badPluginUrl} to be rejected`,
         );
       }
@@ -537,7 +533,7 @@ describe("The sample document", () => {
 
         yield* removeEverything;
         store.publish({
-          binding: { projectKey: "locus", threadId: null, agentId: "agt_old" },
+          binding: { projectKey: "locus", agentId: "agt_old" },
           title: "Rollout plan",
           sections: [{ title: "Plan", body: "Start small" }],
           resolves: [],
@@ -645,7 +641,7 @@ describe("The sample document", () => {
           );
 
           const after = yield* Effect.acquireRelease(
-            Effect.sync(() => makeApp(resolveConfig({ port: 0, dataDir, projects: [] }))),
+            Effect.promise(() => nodeApp(appConfig({ dataDir }))),
             (app) => Effect.promise(() => app.close()),
           );
 
@@ -659,7 +655,7 @@ describe("The sample document", () => {
 
       // 2) An existing database that has the schema, but no sample yet (no project earlier).
       const existingDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-first-start-" });
-      const empty = makeApp(resolveConfig({ port: 0, dataDir: existingDir, projects: [] }));
+      const empty = yield* Effect.promise(() => nodeApp(appConfig({ dataDir: existingDir })));
 
       yield* Effect.promise(() => empty.close());
       yield* startTogether(existingDir);

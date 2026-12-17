@@ -399,7 +399,7 @@ export function SheetView({
                 ],
                 ["ink", "Ink"],
                 ["history", "History"],
-              ] as Array<[PreviewTab, string]>
+              ] satisfies Array<[PreviewTab, string]>
             ).map(([key, label]) => (
               <Pressable
                 key={key}

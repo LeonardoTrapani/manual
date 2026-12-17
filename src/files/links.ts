@@ -1,6 +1,6 @@
 // Short-lived, credential-bound download and one-time upload links under `/v1/files/<token>`.
 // Tokens are 256-bit random secrets stored only as SHA-256 digests, routed by workspace via
-// FileLinkRouter (Cloud appends `.<spaceId>`; local keeps the bare token), expire after 10 minutes,
+// FileLinkRouter (Cloud appends `.<spaceId>`; the tests keep the bare token), expire after 10 minutes,
 // and stop working immediately when the issuing credential is revoked.
 
 import { Clock, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect";
@@ -67,7 +67,7 @@ const contentDisposition = (filename: string): string => {
 
 const invalidLink = failWith(401, "unauthorized", "A valid file link is required");
 
-/** Formats a raw file token for public URLs (Cloud appends `.<spaceId>`; local leaves it as-is). */
+/** Formats a raw file token for public URLs (Cloud appends `.<spaceId>`; the tests leave it as-is). */
 export class FileLinkRouter extends Context.Service<
   FileLinkRouter,
   { readonly formatToken: (secret: string) => string }

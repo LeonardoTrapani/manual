@@ -3,7 +3,6 @@
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { type Effect, Schema } from "effect";
-import type { ConnectorFeed } from "manual/src/core/connectorFeed.ts";
 import type { AppError } from "manual/src/core/errors.ts";
 import type { Store } from "manual/src/core/store.ts";
 
@@ -22,11 +21,7 @@ export class SpaceMissing extends Schema.TaggedError<
 
 type Failure = SpaceMissing | AppError;
 
-type Feed = (typeof ConnectorFeed)["Service"];
-
-type Credential =
-  | ReturnType<Store["listCredentials"]>[number]
-  | Effect.Success<Feed["list"]>[number];
+type Credential = ReturnType<Store["listCredentials"]>[number];
 
 export type SpaceOperations = {
   /** Creates the space, or replaces its settings: repeating it is harmless. */
@@ -39,10 +34,6 @@ export type SpaceOperations = {
   readonly createAgentToken: (
     name: string,
   ) => Effect.Effect<ReturnType<Store["createAgentToken"]>, Failure>;
-  /** The space's one connector; refused while it has another. */
-  readonly createConnectorToken: (
-    name: string,
-  ) => Effect.Effect<Effect.Success<ReturnType<Feed["issue"]>>, Failure>;
   /** The active ones: a revoked credential is not listed. */
   readonly listCredentials: () => Effect.Effect<ReadonlyArray<Credential>, Failure>;
   /** False when there is no such active credential. */

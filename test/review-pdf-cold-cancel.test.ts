@@ -6,16 +6,13 @@ import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Schema } from "effe
 import * as Arr from "effect/Array";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
-import { makeApp } from "../src/app.ts";
-import { resolveConfig } from "../src/config.ts";
+import { appConfig, nodeApp } from "./fixtures/node/app.ts";
 import { ManualApi } from "../src/api/handler.ts";
 import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
-import { DispatchSettings } from "../src/core/dispatcher.ts";
-import { NoHost, ThreadBinder, ThreadWaker } from "../src/core/host.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "../src/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
 import { ReviewPdf, ReviewPdfOptions } from "../src/files/reviewPdf.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
@@ -80,11 +77,8 @@ const makeHarness = (delayMs: number, maxConcurrentMeasurements?: number) => {
     database,
     Layer.succeed(ManualConfig, {
       publicBaseUrl: Option.none(),
-      projects: [{ key: "locus", label: "Locus", hostProject: Option.none() }],
+      projects: [{ key: "locus", label: "Locus" }],
     }),
-    Layer.succeed(DispatchSettings, { intervalMs: 0, staleDispatchMs: 0 }),
-    Layer.succeed(ThreadWaker, NoHost),
-    Layer.succeed(ThreadBinder, NoHost),
     FileLinkRouter.localLayer,
     SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
     WebhookEvents.disabledLayer,
@@ -147,7 +141,7 @@ const publishPlan = (
   title = "Single Flight Plan",
 ) =>
   store.publish({
-    binding: { projectKey: "locus", threadId: null, agentId: "agent" },
+    binding: { projectKey: "locus", agentId: "agent" },
     title,
     sections: Arr.makeBy(sections, (index) => ({
       id: `sec-${index + 1}`,
@@ -520,7 +514,7 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 
-  it("wires the Node app (makeApp) to prepare one plan at a time while keeping per-(document, revision) single-flight", () => {
+  it("wires the Node app (nodeApp) to prepare one plan at a time while keeping per-(document, revision) single-flight", () => {
     const ReviewFileBody = Schema.Struct({
       reviewFile: Schema.Struct({
         documentId: Schema.String,
@@ -538,17 +532,8 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
       const dataDir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-node-app-w1-" });
 
       const app = yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          makeApp(
-            resolveConfig({
-              port: 0,
-              host: "127.0.0.1",
-              dataDir,
-              projects: [{ key: "locus", label: "Locus" }],
-              agentHost: { kind: "none" },
-              dispatch: { intervalMs: 0 },
-            }),
-          ),
+        Effect.promise(() =>
+          nodeApp(appConfig({ dataDir, projects: [{ key: "locus", label: "Locus" }] })),
         ),
         (running) => Effect.promise(() => running.close()),
       );

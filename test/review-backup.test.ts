@@ -92,7 +92,7 @@ const versionSevenDatabase = (dataDir: string) =>
 /** A Manual that is closed again when the test ends. */
 const started = (options: Parameters<typeof startHarness>[0] = {}) =>
   Effect.acquireRelease(
-    Effect.promise(() => startHarness({ host: "none", ...options })),
+    Effect.promise(() => startHarness({ ...options })),
     (h) => Effect.promise(() => h.close()),
   );
 
@@ -249,6 +249,24 @@ const rewriteBackup = (
     return yield* Effect.promise(() => new Response(stream).bytes());
   });
 
+const JsonRow = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
+
+/** The rows of one `data/*.ndjson` entry of a backup. */
+const ndjsonRows = (entries: ReturnType<typeof readZipIndependent>, path: string) =>
+  Effect.forEach(
+    Arr.filter(Str.split("\n")(new TextDecoder().decode(entries.get(path)?.bytes)), Str.isNonEmpty),
+    (line) => Schema.decodeEffect(JsonRow)(line),
+    ONE,
+  );
+
+const toNdjson = (rows: ReadonlyArray<Readonly<Record<string, Schema.Json>>>) =>
+  new TextEncoder().encode(
+    `${Arr.join(
+      Arr.map(rows, (row) => canonicalJson(row)),
+      "\n",
+    )}\n`,
+  );
+
 describe("reviews across versions of Manual", () => {
   it("opens a version 7 database, keeps its notes, and reviews its plan", () =>
     run(
@@ -377,6 +395,60 @@ describe("reviews across versions of Manual", () => {
       }),
     ));
 
+  it("restores a backup with fields of the removed T3 integration, and ignores them", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started();
+
+        yield* reviewedPlan(source);
+
+        const zip = yield* backupOf(source);
+        const entries = readZipIndependent(zip);
+        const sessions = yield* ndjsonRows(entries, "data/sessions.ndjson");
+        const prompts = yield* ndjsonRows(entries, "data/prompts.ndjson");
+
+        // What a session and a note looked like while Manual woke T3 threads.
+        const legacy = yield* rewriteBackup(zip, {
+          "data/sessions.ndjson": toNdjson(
+            Arr.map(sessions, (row) => ({
+              ...row,
+              thread_id: "thread-1",
+              wake_pending: 1,
+              wake_owner: "connector",
+              agent_state: "busy",
+            })),
+          ),
+          "data/prompts.ndjson": toNdjson(
+            Arr.map(prompts, (row) => ({ ...row, status: "delivered", delivery_id: "dlv_1" })),
+          ),
+        });
+
+        const target = yield* started();
+
+        const status = yield* restore(target, legacy);
+
+        assert.equal(status, 200);
+        assert.deepEqual(
+          Arr.map(
+            target.app.db.all(
+              "SELECT thread_id, wake_pending, wake_owner, agent_state FROM sessions",
+            ),
+            (row) => ({ ...row }),
+          ),
+          Arr.map(sessions, () => ({
+            thread_id: null,
+            wake_pending: 0,
+            wake_owner: null,
+            agent_state: null,
+          })),
+        );
+
+        const notes = yield* called(target, "manual_annotations", {}, Noted);
+
+        assert.equal(notes.reviews.length, 1);
+      }),
+    ));
+
   it("rejects tampered review backups with duplicate expected pages, mismatched page maps, or foreign prompt ownership", () =>
     run(
       Effect.gen(function* () {
@@ -431,29 +503,8 @@ describe("reviews across versions of Manual", () => {
 
         const zip = yield* backupOf(source);
         const entries = readZipIndependent(zip);
-
-        const JsonRow = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
-
-        const parseNdjson = (path: string) =>
-          Effect.forEach(
-            Arr.filter(
-              Str.split("\n")(new TextDecoder().decode(entries.get(path)?.bytes)),
-              Str.isNonEmpty,
-            ),
-            (line) => Schema.decodeEffect(JsonRow)(line),
-            ONE,
-          );
-
-        const toNdjson = (rows: ReadonlyArray<Readonly<Record<string, Schema.Json>>>) =>
-          new TextEncoder().encode(
-            `${Arr.join(
-              Arr.map(rows, (row) => canonicalJson(row)),
-              "\n",
-            )}\n`,
-          );
-
-        const reviewRows = yield* parseNdjson("data/reviews.ndjson");
-        const promptRows = yield* parseNdjson("data/prompts.ndjson");
+        const reviewRows = yield* ndjsonRows(entries, "data/reviews.ndjson");
+        const promptRows = yield* ndjsonRows(entries, "data/prompts.ndjson");
         const [reviewRow] = reviewRows;
 
         assert.ok(reviewRow !== undefined);

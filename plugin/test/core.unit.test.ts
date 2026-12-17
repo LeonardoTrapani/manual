@@ -28,6 +28,7 @@ import {
   describePromptStatus,
   evaluateBindingCertainty,
   getLatestSectionAnnotation,
+  isManualCloudOrigin,
   ManualController,
   PERM_FILE_WRITE,
   PERM_INTERNET,
@@ -600,7 +601,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
       };
 
       const fresh = await start();
-      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
       await assert.rejects(() => api.pair("http://manual.example.org", "TEST", "Nomad"), /HTTPS/);
 
       assert.deepEqual(requests, []);
@@ -613,6 +614,55 @@ describe("state resilience, section ink isolation & service status mapping", () 
       const restarted = await start();
       assert.equal(restarted.getSnapshot().auth, null);
       assert.equal(restarted.getSnapshot().pairingOrigin, origin);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a saved Manual Cloud address of 0.1.0-alpha.1 as it is, across restart and unpair", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "manual-legacy-origin-"));
+
+    try {
+      const storage = new NodeNativeStorage(join(tmp, "files"), join(tmp, "external"));
+      const host = new FakeSupernoteHost(storage.pluginDir);
+      const legacy = "https://manual.ciao-d0a.workers.dev";
+      const requests: string[] = [];
+
+      const api = new ManualApiClient({
+        fetchImpl: async (url) => {
+          requests.push(url);
+
+          return Response.json({
+            deviceId: "dev_test",
+            token: "synthetic",
+            projects: [],
+            documents: [],
+          });
+        },
+      });
+
+      const start = async () => {
+        const controller = new ManualController(host, storage, api);
+        await controller.init();
+
+        return controller;
+      };
+
+      const fresh = await start();
+      assert.equal(fresh.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
+      await fresh.pairDevice(legacy, "TEST", "Nomad");
+      assert.equal(requests[0], `${legacy}/v1/pair`);
+
+      const paired = await start();
+      assert.equal(paired.getSnapshot().auth?.origin, legacy);
+      assert.equal(paired.getSnapshot().pairingOrigin, legacy);
+      await paired.unpairDevice();
+
+      const restarted = await start();
+      assert.equal(restarted.getSnapshot().pairingOrigin, legacy);
+      assert.ok(isManualCloudOrigin(legacy));
+      assert.ok(isManualCloudOrigin(" https://manual.leotrapani.com "));
+      assert.ok(!isManualCloudOrigin("https://manual.example.org"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -636,7 +686,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
       ctrl.clearBanner();
       assert.equal(ctrl.getSnapshot().stateLoadFailed, true);
       assert.equal(ctrl.getSnapshot().initialized, false);
-      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.ciao-d0a.workers.dev");
+      assert.equal(ctrl.getSnapshot().pairingOrigin, "https://manual.leotrapani.com");
       // Original file must remain intact (never overwritten with emptyState!)
       assert.equal(readFileSync(stateFile, "utf8"), "{corrupted_json");
 
@@ -1048,7 +1098,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
     );
   });
 
-  it("describes all service statuses and fixed delivery reasons from latest server contract", () => {
+  it("describes every prompt status, including those older servers still report", () => {
     const base = {
       id: "ann_1",
       clientId: "cid_12345678",
@@ -1061,99 +1111,22 @@ describe("state resilience, section ink isolation & service status mapping", () 
       createdAt: "2026-12-15T10:00:00Z",
     };
 
-    assert.equal(
-      describePromptStatus({ ...base, status: "queued", reason: "agent_busy" }).label,
-      "Agent busy",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "reconcile_pending" }).label,
-      "Verifying delivery",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "needs_input" }).label,
-      "Waiting for reply",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "status_unknown" }).label,
-      "Thread status uncertain",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "held", reason: "host_timeout" }).label,
-      "Host timeout",
-    );
+    // Servers before 0.1.0-alpha.2 woke T3 threads and could still report these states.
+    for (const status of ["queued", "delivering", "held"] as const) {
+      const waiting = describePromptStatus({ ...base, status, reason: "needs_input" });
+      assert.equal(waiting.label, "Queued");
+      assert.doesNotMatch(waiting.detail, /T3|thread|t3-login|recover/);
+    }
 
-    // Operator-wait T3 MCP OAuth / contract reasons (both held and delivering reconciliation):
-    // must point to t3-login / t3-check on the computer and explicitly exclude T3 OAuth on the tablet.
-    const authHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_auth_required",
-    });
-
-    assert.equal(authHeld.label, "T3 sign-in required");
-    assert.equal(authHeld.tone, "warn");
-    assert.match(authHeld.detail, /t3-login/);
-    assert.match(authHeld.detail, /t3-check/);
-    assert.match(authHeld.detail, /computer/i);
-    assert.match(authHeld.detail, /no T3 OAuth on the tablet/i);
-
-    const permHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_permission_denied",
-    });
-
-    assert.equal(permHeld.label, "T3 permissions insufficient");
-    assert.equal(permHeld.tone, "warn");
-    assert.match(permHeld.detail, /t3-login/);
-    assert.match(permHeld.detail, /t3-check/);
-    assert.match(permHeld.detail, /computer/i);
-    assert.match(permHeld.detail, /no T3 OAuth on the tablet/i);
-
-    const unsupHeld = describePromptStatus({
-      ...base,
-      status: "held",
-      reason: "host_unsupported",
-    });
-
-    assert.equal(unsupHeld.label, "T3 incompatible");
-    assert.equal(unsupHeld.tone, "warn");
-    assert.match(unsupHeld.detail, /t3-check/);
-    assert.match(unsupHeld.detail, /computer/i);
-    assert.match(unsupHeld.detail, /no T3 OAuth on the tablet/i);
-
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_auth_required" }).label,
-      "T3 sign-in required",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_permission_denied" })
-        .label,
-      "T3 permissions insufficient",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "delivering", reason: "host_unsupported" }).label,
-      "T3 incompatible",
-    );
-
-    const notSendable = describePromptStatus({
+    const failed = describePromptStatus({
       ...base,
       status: "failed",
       reason: "thread_not_sendable",
     });
 
-    assert.equal(notSendable.label, "Thread not writable");
-    assert.equal(notSendable.tone, "error");
-    assert.match(notSendable.detail, /read-only|archived/i);
-
-    const unconfirmed = describePromptStatus({
-      ...base,
-      status: "failed",
-      reason: "delivery_unconfirmed",
-    });
-
-    assert.equal(unconfirmed.label, "Delivery unconfirmed");
-    assert.match(unconfirmed.detail, /manual recover/);
+    assert.equal(failed.label, "Not delivered");
+    assert.equal(failed.tone, "error");
+    assert.match(failed.detail, /remains unread/);
 
     const delivered = describePromptStatus({ ...base, status: "delivered", reason: null });
     assert.equal(delivered.label, "Delivered");
@@ -1164,15 +1137,6 @@ describe("state resilience, section ink isolation & service status mapping", () 
     assert.equal(seen.label, "Seen by agent");
     assert.match(seen.detail, /read your drawing/i);
     assert.ok(!/revision/i.test(seen.detail));
-
-    assert.equal(
-      describePromptStatus({ ...base, status: "failed", reason: "project_not_configured" }).label,
-      "Project removed",
-    );
-    assert.equal(
-      describePromptStatus({ ...base, status: "failed", reason: "thread_already_bound" }).label,
-      "Thread already bound",
-    );
   });
 });
 

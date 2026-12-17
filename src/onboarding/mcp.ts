@@ -170,7 +170,7 @@ interface SetupPlatform {
   readonly formatPairingCode: (code: string) => string;
 }
 
-/** What only the platform knows about setup: Manual Cloud and a local Manual each provide theirs. */
+/** What only the platform knows about setup: Manual Cloud provides it, and so do the tests. */
 export class SetupEnvironment extends Context.Service<SetupEnvironment, SetupPlatform>()(
   "manual/onboarding/mcp/SetupEnvironment",
 ) {
@@ -179,7 +179,7 @@ export class SetupEnvironment extends Context.Service<SetupEnvironment, SetupPla
   static readonly layer = (environment: SetupPlatform) =>
     Layer.effect(this, this.make(environment));
 
-  /** A local Manual listens on loopback, where no tablet reaches it: only `publicBaseUrl` counts. */
+  /** A Manual on loopback, as in the tests, is reached by no tablet: only `publicBaseUrl` counts. */
   static readonly localLayer = (config: {
     readonly publicBaseUrl: Option.Option<string>;
     readonly pluginUrl: Option.Option<string>;

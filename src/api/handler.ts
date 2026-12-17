@@ -1,5 +1,5 @@
-// The service's HTTP surface as a portable Web handler: a `Request` in, a `Response` out. The Node
-// adapter (src/http.ts) and a Worker serve the same routes, limits, status codes and headers. The
+// The service's HTTP surface as a portable Web handler: a `Request` in, a `Response` out. The space
+// Worker and the tests' Node adapter serve the same routes, limits, status codes and headers. The
 // device routes (docs/PROTOCOL.md) and the MCP endpoint share one authentication model: a device
 // token for the tablet, an agent token for MCP clients. Agent-host credentials never reach here.
 
@@ -9,7 +9,6 @@ import * as Str from "effect/String";
 
 import { Blobs, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
-import { Dispatcher } from "../core/dispatcher.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { FileLinks, FILES_PATH } from "../files/links.ts";
@@ -70,7 +69,6 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
 interface Services {
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
-  readonly dispatcher: (typeof Dispatcher)["Service"];
   readonly mcp: (typeof McpEndpoint)["Service"];
   readonly inbox: (typeof Inbox)["Service"];
   readonly events: (typeof WebhookEvents)["Service"];
@@ -122,8 +120,6 @@ const createPrompt = (services: Services, request: Request, deviceId: string) =>
       yield* services.inbox.changed;
       yield* services.events.wake;
     }
-
-    if (result.wakeScheduled) yield* services.dispatcher.kick;
 
     return yield* jsonResponse(
       { prompt: result.prompt, replayed: result.replayed },
@@ -477,7 +473,6 @@ const makeServices = Effect.gen(function* () {
   const services: Services = {
     store: yield* Repository,
     blobs: yield* Blobs,
-    dispatcher: yield* Dispatcher,
     mcp: yield* McpEndpoint,
     inbox: yield* Inbox,
     events: yield* WebhookEvents,

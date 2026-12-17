@@ -52,7 +52,27 @@ import {
 } from "./reviewOutbox";
 import { ReviewSender, toHeldReviewDetail } from "./reviewSend";
 
-export const MANUAL_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+/** Whether a page's binding still holds, and whether the note's structure changed under it. */
+export interface BindingCertainty {
+  readonly bindingUncertain: boolean;
+  readonly structureChanged: boolean;
+}
+
+/** Manual Cloud, pre-filled on a tablet that has never saved a server. */
+export const MANUAL_CLOUD_ORIGIN = "https://manual.leotrapani.com";
+
+/**
+ * Manual Cloud's first address, pre-filled by 0.1.0-alpha.1. It still serves tablets, so a tablet
+ * that saved it keeps it: nothing rewrites a saved server.
+ */
+export const LEGACY_CLOUD_ORIGIN = "https://manual.ciao-d0a.workers.dev";
+
+/** Whether `origin` is Manual Cloud, at its current address or its first one. */
+export const isManualCloudOrigin = (origin: string): boolean => {
+  const trimmed = origin.trim();
+
+  return trimmed === MANUAL_CLOUD_ORIGIN || trimmed === LEGACY_CLOUD_ORIGIN;
+};
 
 export const PREPARING_PLAN_PDF_MESSAGE = "Preparing plan PDF…";
 
@@ -108,7 +128,7 @@ export interface PendingProjectPick {
 }
 
 export interface SendGestureOptions {
-  /** Explicitly choose a project for a new page or new thread (always generates a fresh opaque pageKey). */
+  /** Explicitly choose a project for a new page or new session (always generates a fresh opaque pageKey). */
   projectKey?: string;
   /** Explicitly confirm continuing the existing binding on an uncertain page/section. */
   continueBinding?: boolean;
@@ -230,7 +250,13 @@ export function basenameOf(filePath: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
-export function targetScreenPixels(deviceType: number): { width: number; height: number } {
+/** A device's screen, in pixels. */
+export interface ScreenPixels {
+  readonly width: number;
+  readonly height: number;
+}
+
+export function targetScreenPixels(deviceType: number): ScreenPixels {
   // 5 = A5X2 (Manta): 1920x2560; 4 = A6X2 (Nomad) & others: 1404x1872
   if (deviceType === 5) {
     return { width: 1920, height: 2560 };
@@ -245,181 +271,23 @@ export interface PromptStatusDescription {
   tone: "info" | "warn" | "error" | "ok";
 }
 
-function describeOperatorHostReason(reason: string | null): PromptStatusDescription | null {
-  if (reason === "host_auth_required") {
-    return {
-      label: "T3 sign-in required",
-      detail:
-        "T3 sign-in is missing, expired, or revoked on the server. Run `manual t3-login` (and verify with `manual t3-check`) on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_permission_denied") {
-    return {
-      label: "T3 permissions insufficient",
-      detail:
-        "T3 access was approved read-only or without send permissions. Run `manual t3-login` and verify with `manual t3-check` on your computer: there is no T3 OAuth on the tablet. Delivery will resume automatically.",
-      tone: "warn",
-    };
-  }
-
-  if (reason === "host_unsupported") {
-    return {
-      label: "T3 incompatible",
-      detail:
-        "T3 on your computer does not support the tools or queue mode required by Manual. Check with `manual t3-check` on your computer and update T3 (no T3 OAuth on the tablet).",
-      tone: "warn",
-    };
-  }
-
-  return null;
-}
-
 export function describePromptStatus(prompt: PromptRecord): PromptStatusDescription {
   switch (prompt.status) {
+    // `delivering` and `held` come only from servers older than 0.1.0-alpha.2, which woke T3 threads.
     case "queued":
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agent busy",
-          detail:
-            "The agent is busy and will receive this note with any others waiting as soon as the thread is free.",
-          tone: "info",
-        };
-      }
-
+    case "delivering":
+    case "held":
       return {
         label: "Queued",
-        detail: "Saved on the server, waiting for delivery.",
+        detail: "Saved on the server. Your agent reads it when you ask, or when an event tells it.",
         tone: "info",
       };
-    case "delivering": {
-      const operatorWait = describeOperatorHostReason(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "reconcile_pending") {
-        return {
-          label: "Verifying delivery",
-          detail: "Checking wake-up status after an interruption.",
-          tone: "info",
-        };
-      }
-
-      return {
-        label: "Sending to agent",
-        detail: "Waking the thread.",
-        tone: "info",
-      };
-    }
-
-    case "held": {
-      const operatorWait = describeOperatorHostReason(prompt.reason);
-
-      if (operatorWait) {
-        return operatorWait;
-      }
-
-      if (prompt.reason === "needs_input") {
-        return {
-          label: "Waiting for reply",
-          detail:
-            "The thread is waiting for a reply or approval in T3. Manual does not answer on your behalf: reply in T3 and delivery will resume automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "agent_busy") {
-        return {
-          label: "Agent busy",
-          detail: "The thread is busy; Manual will deliver this note as soon as it is free.",
-          tone: "info",
-        };
-      }
-
-      if (prompt.reason === "status_unknown") {
-        return {
-          label: "Thread status uncertain",
-          detail: "Thread status could not be determined: no blind resend, retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_timeout") {
-        return {
-          label: "Host timeout",
-          detail: "The agent host timed out. Retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_unavailable") {
-        return {
-          label: "Host unreachable",
-          detail: "Agent host is unreachable. Retrying automatically.",
-          tone: "warn",
-        };
-      }
-
-      if (prompt.reason === "host_failed" || prompt.reason === "host_invalid_output") {
-        return {
-          label: "Host error",
-          detail: `Temporary agent host error (${prompt.reason}). Retrying automatically.`,
-          tone: "warn",
-        };
-      }
-
-      return {
-        label: "Paused",
-        detail: prompt.reason
-          ? `Delivery paused (${prompt.reason}). Retrying automatically.`
-          : "Delivery paused; retrying automatically.",
-        tone: "warn",
-      };
-    }
-
     case "failed":
-      if (prompt.reason === "thread_not_sendable") {
-        return {
-          label: "Thread not writable",
-          detail:
-            "The T3 thread is read-only, archived, deleted, or outside the configured project: no message was sent.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "delivery_unconfirmed") {
-        return {
-          label: "Delivery unconfirmed",
-          detail:
-            "Wake-up was interrupted without confirmation and was not resent blindly. The note stays unread; run `manual recover` on your computer if the session remains blocked.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "project_not_configured") {
-        return {
-          label: "Project removed",
-          detail: "This project is no longer configured on the Manual server.",
-          tone: "error",
-        };
-      }
-
-      if (prompt.reason === "thread_already_bound") {
-        return {
-          label: "Thread already bound",
-          detail: "This T3 thread is already linked to another Manual session.",
-          tone: "error",
-        };
-      }
-
       return {
         label: "Not delivered",
         detail: prompt.reason
           ? `Delivery failed (${prompt.reason}). The note remains unread and is still available on the server.`
-          : "Delivery failed after multiple attempts. The note remains unread and is still available on the server.",
+          : "Delivery failed. The note remains unread and is still available on the server.",
         tone: "error",
       };
     case "delivered":
@@ -587,7 +455,7 @@ export function evaluateBindingCertainty(
   page: number,
   totalPages: number | undefined,
   binding: PageBinding | null,
-): { bindingUncertain: boolean; structureChanged: boolean } {
+): BindingCertainty {
   if (!binding) {
     return { bindingUncertain: false, structureChanged: false };
   }
@@ -1045,8 +913,7 @@ export class ManualController {
       const evictable = sectionPngEntries.filter(([url]) => !activeUrls.has(url));
       const excess = sectionPngEntries.length - MAX_CACHED_SECTION_PNGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        const [url, info] = evictable[i]!;
+      for (const [url, info] of evictable.slice(0, Math.max(0, excess))) {
         delete this.state.cachedSectionPngs[url];
         await this.tryDeleteUnreferencedPrivateFile(info.path, protectedPaths);
       }
@@ -1078,8 +945,8 @@ export class ManualController {
 
       const excess = bindingEntries.length - MAX_PERSISTED_BINDINGS;
 
-      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
-        delete this.state.bindings[evictable[i]![0]];
+      for (const [slotKey] of evictable.slice(0, Math.max(0, excess))) {
+        delete this.state.bindings[slotKey];
       }
     }
 
@@ -2286,7 +2153,7 @@ export class ManualController {
 
       // Build target: never include local file paths or recognized text.
       // Any explicit projectKey choice starts a fresh opaque random pageKey (never reusing an old index key).
-      const startingNewThread = Boolean(opts.projectKey);
+      const startingNewSession = Boolean(opts.projectKey);
 
       const reuseReviewSlotKey =
         reviewPageBinding &&
@@ -2298,7 +2165,7 @@ export class ManualController {
           ? binding.pageKey
           : null;
 
-      const effectivePageKey = startingNewThread
+      const effectivePageKey = startingNewSession
         ? generatePageKey()
         : reviewPageBinding
           ? (reuseReviewSlotKey ?? generatePageKey())
@@ -2308,7 +2175,7 @@ export class ManualController {
         pageKey: effectivePageKey,
       };
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         target.projectKey = opts.projectKey;
       } else if (reviewPageBinding) {
         target.documentId = reviewPageBinding.documentId;
@@ -2327,27 +2194,21 @@ export class ManualController {
         target.projectKey = binding.projectKey;
       }
 
-      const pageMeta: PromptMeta["page"] = {
-        fileKind: ctx.fileKind,
-        page: ctx.page,
-        ...(capturedWidth && capturedHeight
-          ? { width: capturedWidth, height: capturedHeight }
-          : {}),
-      };
+      const pageAt = { fileKind: ctx.fileKind, page: ctx.page };
 
-      const meta: PromptMeta = {
-        clientId,
-        kind,
-        createdAt: new Date(this.now()).toISOString(),
-        target,
-        page: pageMeta,
-        ...(rect ? { rect } : {}),
-      };
+      const pageMeta: PromptMeta["page"] =
+        capturedWidth && capturedHeight
+          ? { ...pageAt, width: capturedWidth, height: capturedHeight }
+          : pageAt;
+
+      const createdAt = new Date(this.now()).toISOString();
+      const unmarked = { clientId, kind, createdAt, target, page: pageMeta };
+      const meta: PromptMeta = rect ? { ...unmarked, rect } : unmarked;
 
       // Update local slot binding (rolled back if persist fails).
       const previousSlotBinding = this.state.bindings[ctx.slotKey];
 
-      if (startingNewThread && opts.projectKey) {
+      if (startingNewSession && opts.projectKey) {
         const matchedProj = this.projects.find((p) => p.key === opts.projectKey);
 
         const nextBinding: PageBinding = {
@@ -2414,7 +2275,7 @@ export class ManualController {
         pageRelPath,
         pageAbsPath,
         inkRelPath,
-        createdAt: meta.createdAt!,
+        createdAt,
         attempts: 0,
         nextRetryAt: this.now(),
         state: "pending",
@@ -2998,11 +2859,13 @@ export class ManualController {
         this.activeSession = null;
       }
 
+      const activeDetail = this.activeDocumentDetail;
+
       const existingActiveDoc =
-        this.activeDocumentDetail &&
-        docs.some((d) => d.id === this.activeDocumentDetail!.id) &&
-        (!sessionId || this.activeDocumentDetail.sessionId === sessionId)
-          ? this.activeDocumentDetail.id
+        activeDetail &&
+        docs.some((d) => d.id === activeDetail.id) &&
+        (!sessionId || activeDetail.sessionId === sessionId)
+          ? activeDetail.id
           : undefined;
 
       const targetDocId =
@@ -3275,7 +3138,7 @@ export class ManualController {
   }): Promise<{ notePath: string; pageCount: number } | null> {
     const pageZeroCandidates = Object.values(this.state.bindings)
       .filter(
-        (b) =>
+        (b): b is PageBinding & { pageCount: number } =>
           b.mode === "section" &&
           b.page === 0 &&
           b.documentId === params.documentId &&
@@ -3289,7 +3152,7 @@ export class ManualController {
 
     for (const candidate of pageZeroCandidates) {
       const { notePath } = candidate;
-      const expectedPages = candidate.pageCount!;
+      const expectedPages = candidate.pageCount;
 
       const fileExists = await this.host.exists(notePath).catch(() => false);
 
@@ -3476,13 +3339,16 @@ export class ManualController {
         tilePrefix,
       );
 
-      if (!tilesRes.tiles || tilesRes.tiles.length === 0) {
+      // The native module may answer without tiles at all: that is no tiles too.
+      const [firstTile, ...moreTiles] = tilesRes.tiles ?? [];
+
+      if (firstTile === undefined) {
         throw new Error("Could not prepare template PNGs.");
       }
 
       const created = await this.host.createNote({
         notePath,
-        template: tilesRes.tiles[0]!,
+        template: firstTile,
         mode: 0,
         isPortrait: true,
       });
@@ -3494,16 +3360,20 @@ export class ManualController {
         );
       }
 
-      for (let i = 1; i < tilesRes.tiles.length; i++) {
+      let pageIndex = 0;
+
+      for (const template of moreTiles) {
+        pageIndex += 1;
+
         const inserted = await this.host.insertNotePage({
           notePath,
-          page: i,
-          template: tilesRes.tiles[i]!,
+          page: pageIndex,
+          template,
         });
 
         if (!inserted?.success || !inserted.result) {
           throw new Error(
-            inserted?.error?.message || `Could not insert page ${i + 1} of the section.`,
+            inserted?.error?.message || `Could not insert page ${pageIndex + 1} of the section.`,
           );
         }
       }

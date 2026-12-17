@@ -4,7 +4,7 @@ import { Effect, Layer, Option } from "effect";
 
 import { ManualConfig } from "../../src/core/config.ts";
 import { Repository } from "../../src/core/store.ts";
-import { nodeDatabaseLayer } from "../../src/db.ts";
+import { nodeDatabaseLayer } from "./node/db.ts";
 import { SetupEnvironment, SetupTools } from "../../src/onboarding/mcp.ts";
 
 const [dataDir = "", startAt = "0"] = process.argv.slice(2);
@@ -18,7 +18,7 @@ const starting = SetupTools.layer.pipe(
   Layer.provide(
     Layer.succeed(ManualConfig, {
       publicBaseUrl: Option.none(),
-      projects: [{ key: "notes", label: "Notes", hostProject: Option.none() }],
+      projects: [{ key: "notes", label: "Notes" }],
     }),
   ),
 );

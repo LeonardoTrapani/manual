@@ -3,11 +3,10 @@
 Manual supports three ways for an MCP client to learn that a handwritten note arrived or a workspace
 changed:
 
-1. **[Official MCP Events](#official-mcp-events-manual-cloud)** (webhook push) on
-   [Manual Cloud](CLOUD.md) when configured with an explicit allowlist of trusted callback origins.
+1. **[Official MCP Events](#official-mcp-events-manual-cloud)** (webhook push), when the deployment is
+   configured with an explicit allowlist of trusted callback origins.
 2. **[Asking for the inbox](#asking-for-the-inbox-universal)** (`manual_list` and
-   `manual_annotations`), which works with every MCP client on both a local Manual and Manual Cloud
-   without extra setup.
+   `manual_annotations`), which works with every MCP client without extra setup.
 3. **[Opt-in inbox SSE stream](#opt-in-inbox-stream-manual-events-inbox)** (`Manual-Events: inbox`),
    for clients that keep an HTTP stream open to `/mcp`.
 
@@ -15,8 +14,8 @@ changed:
 
 Manual Cloud implements the webhook-delivery subset of the
 [OpenAI MCP Events protocol](https://developers.openai.com/plugins/build/mcp-events.md) on the same
-authenticated `/mcp` endpoint as its tools. A local Manual does not advertise it and answers
-`-32601` to `events/*`.
+authenticated `/mcp` endpoint as its tools. Without `MANUAL_EVENT_ORIGINS` it does not advertise it and
+answers `-32601` to `events/*`.
 
 ### Enable it: `MANUAL_EVENT_ORIGINS`
 
@@ -159,7 +158,7 @@ why this trade-off is acceptable: arbitrary untrusted hostnames are never contac
 
 ## Asking for the inbox (universal)
 
-Every MCP client — local or cloud, with or without events configured — can read notes and documents
+Every MCP client, with or without events configured, can read notes and documents
 by calling the standard tools directly:
 
 1. Call `manual_list` (with no arguments) to see sessions and their `pendingAnnotations` counts.
@@ -168,14 +167,14 @@ by calling the standard tools directly:
 3. Call `manual_publish` or `manual_update` to send a structured response back to the tablet.
 
 Pulling with tools requires no outbound webhooks, no allowlisted origins and no open HTTP streams.
-To wake a T3 thread automatically, use T3's adapter or the [connector](CONNECTOR.md).
+This is how T3 Code, like any other MCP client, reads Manual.
 
 ---
 
 ## Opt-in inbox stream (`Manual-Events: inbox`)
 
 An MCP client that stays connected can also opt in to a lightweight SSE notification stream on `/mcp`,
-available on both a local Manual and Manual Cloud. Send `Manual-Events: inbox` on every request next
+Send `Manual-Events: inbox` on every request next
 to the agent token:
 
 ```ts
@@ -210,8 +209,8 @@ present, is the URI of the next page. Reading it marks nothing as seen.
   last event it received (`Last-Event-ID`), it gets an event at once. The subscription survives a
   restart of Manual.
 - A session belongs to the agent token that started it. Another token gets 404 `session_not_found`,
-  and a revoked one hears nothing more, also on an open stream: it ends at once on Manual Cloud, and
-  within 20 s on a local Manual. A browser page of another origin gets 403.
+  and a revoked one hears nothing more, also on an open stream: it ends at once. A browser page of
+  another origin gets 403.
 - An agent keeps its 8 most recent sessions, for 7 days without use. On a 404, initialize again.
 - A session has one stream: a new one ends the one before. A quiet stream sends a comment every
   20 s.
@@ -220,7 +219,7 @@ present, is the URI of the next page. Reading it marks nothing as seen.
 
 ### Limits of the inbox stream
 
-- Tested with the official TypeScript SDK only (1.32.2), in Node and against `workerd`. No MCP
+- Tested with the official TypeScript SDK only (1.32.2), against `workerd` and the tests' in-process core. No MCP
   client application was tested, and this is not a claim that any of them supports it.
 - It is not MCP Tasks, and Manual does not implement those.
 - On Manual Cloud an open stream keeps the space's Durable Object running, which Cloudflare bills.

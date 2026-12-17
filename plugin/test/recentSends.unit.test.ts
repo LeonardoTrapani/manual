@@ -36,10 +36,10 @@ it("counts a review once before limiting history and keeps standalone sends sepa
     assert.match(rows[1].title, /^Page/);
     assert.match(rows[2].title, /^Lasso/);
 
-    const blocked = { ...page, status: "delivering", reason: "host_auth_required" };
-    const [action] = recentSends({ ...history, activePrompts: [blocked] });
-    assert.equal(action.label, "T3 sign-in required");
-    assert.match(action.detail, /manual t3-login/);
+    const failed = { ...page, status: "failed", reason: "thread_not_sendable" };
+    const [action] = recentSends({ ...history, activePrompts: [failed] });
+    assert.equal(action.label, "Not delivered");
+    assert.match(action.detail, /remains unread/);
 
     const seen = prompts.map((p) => ({ ...p, status: "seen" }));
     const partial = [...seen.slice(1), prompts[0]];

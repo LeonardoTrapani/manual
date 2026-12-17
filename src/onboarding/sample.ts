@@ -99,7 +99,7 @@ export const publishSampleOnce = (db: Db, store: Store): void =>
     if (Option.isNone(project) || !neverPublished(db)) return;
 
     store.publish({
-      binding: { projectKey: project.value.key, threadId: null, agentId: SAMPLE_AUTHOR },
+      binding: { projectKey: project.value.key, agentId: SAMPLE_AUTHOR },
       ...SAMPLE_DOCUMENT,
       resolves: [],
       note: null,

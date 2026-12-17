@@ -32,7 +32,6 @@ const noSpaces = {
   ensureOAuthGrant: () => unreachable,
   createPairingCode: () => unreachable,
   createAgentToken: () => unreachable,
-  createConnectorToken: () => unreachable,
   listCredentials: () => unreachable,
   revokeCredential: () => unreachable,
   destroy: () => unreachable,
@@ -139,6 +138,49 @@ describe("The gateway", () => {
       [403, 403, 200, 200],
     );
   });
+
+  it("tells an old T3 connector, and an operator who asks for its token, that it was removed", () =>
+    Effect.gen(function* () {
+      const gateway = yield* Gateway;
+
+      const requests = [
+        get("https://manual.example.com/v1/connector/deliveries", "mnl_con_x.7K2M9Q"),
+        new Request("https://manual.example.com/v1/admin/spaces/7K2M9Q/connector-tokens", {
+          method: "POST",
+          headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+          body: '{"name":"x"}',
+        }),
+      ];
+
+      const answers = yield* Effect.forEach(
+        requests,
+        (request) =>
+          Effect.flatMap(gateway.handle(request), (response) =>
+            Effect.map(
+              Effect.promise(() => response.json()),
+              (body) => ({ status: response.status, body }),
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(
+        answers,
+        Arr.replicate(
+          {
+            status: 410,
+            body: {
+              error: {
+                code: "connector_removed",
+                message:
+                  "T3 connector support was removed in 0.1.0-alpha.2. Connect T3 Code as a normal MCP client at https://manual.example.com/mcp.",
+              },
+            },
+          },
+          2,
+        ),
+      );
+    }).pipe(Effect.provide(platform), Effect.runPromise));
 
   it("knows no operator route with something after it", () => {
     const space = "/v1/admin/spaces/7K2M9Q";

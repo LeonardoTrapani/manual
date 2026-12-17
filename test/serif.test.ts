@@ -16,7 +16,7 @@ import { streamPdf } from "../src/files/pdf.ts";
 import { MONO_FAMILY, SERIF_FAMILY } from "../src/render/fontFamilies.ts";
 import { FONT_FILES } from "../src/render/fontFiles.ts";
 import { layoutSection, RENDER_LIMITS, type TextRun } from "../src/render/render.ts";
-import { renderSectionPng } from "../src/render/resvg.ts";
+import { renderSectionPng } from "./fixtures/node/resvg.ts";
 import { SERIF } from "../src/render/serif.ts";
 import metrics from "../src/render/serifMetrics.json" with { type: "json" };
 import { typeset, wrapCode, wrapProse, type TextStyle } from "../src/render/serifMetrics.ts";

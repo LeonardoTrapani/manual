@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { resolveConfig } from "../src/config.ts";
 import { toAppError } from "../src/core/errors.ts";
 import { locusWireframePng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
@@ -29,20 +28,6 @@ describe("security and validation", () => {
   });
   after(async () => {
     await h.close();
-  });
-
-  it("config refuses non-loopback binds", () => {
-    assert.throws(() => resolveConfig({ host: "0.0.0.0" }), /loopback/);
-    assert.throws(() => resolveConfig({ host: "100.64.0.1" }), /loopback/);
-    assert.equal(resolveConfig({ host: "::1" }).host, "::1");
-  });
-
-  it("reserves zero for manual dispatch and rejects invalid intervals", () => {
-    const config = (intervalMs: number) => resolveConfig({ dispatch: { intervalMs } });
-
-    assert.equal(config(0).dispatchIntervalMs, 0);
-    assert.throws(() => config(-1), /intervalMs/u);
-    assert.throws(() => config(Infinity), /intervalMs/u);
   });
 
   it("keeps the original cause for logs without making it public error data", () => {
@@ -295,32 +280,5 @@ describe("security and validation", () => {
       0,
       "rolled back",
     );
-  });
-
-  it("T3 receives no device-controlled arguments: fixed tools, the allowlisted project id, Manual's own text", async () => {
-    await h.app.dispatcher.runOnce();
-    const calls = h.t3.read().calls;
-    assert.ok(calls.some((c) => c.tool === "t3_thread_launch"));
-
-    for (const c of calls) {
-      assert.ok(
-        ["t3_thread_launch", "t3_thread_send", "t3_thread_read", "t3_thread_list"].includes(c.tool),
-        c.tool,
-      );
-
-      if (c.tool === "t3_thread_launch") {
-        assert.deepEqual(Object.keys(c.args).sort(), [
-          "clientRequestId",
-          "message",
-          "projectId",
-          "title",
-        ]);
-        assert.ok(["proj-locus", "proj-atlas"].includes(String(c.args.projectId)));
-        assert.match(String(c.args.title), /^Nomad: (Locus|Atlas) \[ses_[A-Za-z0-9_-]+\]$/);
-      }
-
-      if (c.tool === "t3_thread_send") assert.equal(c.args.mode, "queue");
-      assert.ok(!JSON.stringify(c.args).includes("pk_"), "page keys never reach T3");
-    }
   });
 });
