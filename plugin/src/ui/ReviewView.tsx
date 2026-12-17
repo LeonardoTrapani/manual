@@ -205,7 +205,6 @@ const results: Record<ReviewOutcome, ResultCopy> = {
   },
   queued_offline: {
     title: "Review saved on this device",
-    detail: "Manual will try again when you’re online.",
     pages: "Waiting to send",
     next: "outbox",
   },

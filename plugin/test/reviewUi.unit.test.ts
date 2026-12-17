@@ -282,6 +282,20 @@ it("uses version language for section history and bindings", () => {
 it("renders core messages for erased waiting reviews, outbox notices, refusals, and the 200-page limit", async (t) => {
   const cases = [
     {
+      outcome: "queued_offline",
+      banner: "warn",
+      message:
+        "Server unreachable: the review is saved on this device and will retry automatically. To take something back, erase it and tap Send review again, or remove it from Outbox.",
+      pages: [0, 1],
+    },
+    {
+      outcome: "file_changed",
+      banner: "warn",
+      message:
+        "The waiting review was updated because erased pages no longer have ink. Nothing was sent.",
+      pages: [],
+    },
+    {
       outcome: "nothing_to_send",
       banner: "info",
       message:
@@ -303,10 +317,23 @@ it("renders core messages for erased waiting reviews, outbox notices, refusals, 
       pages: [],
     },
     {
+      outcome: "nothing_to_send",
+      banner: "info",
+      message: "Nothing new to send. A review of pages 1, 3 is still waiting in Outbox.",
+      pages: [],
+    },
+    {
       outcome: "already_sent",
       banner: "info",
       message:
         "All annotated pages of this plan were already sent. A saved review of page 3 may already have been sent and stays in Outbox.",
+      pages: [0],
+    },
+    {
+      outcome: "already_sent",
+      banner: "info",
+      message:
+        "All annotated pages of this plan were already sent. A review of page 2 is still waiting in Outbox.",
       pages: [0],
     },
     {
