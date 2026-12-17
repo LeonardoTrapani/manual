@@ -13,7 +13,10 @@ import {
   renderConsentPage,
   renderErrorPage,
   renderFullPage,
+  renderPrivacyPage,
+  renderPublicHomePage,
   renderSignInPage,
+  renderTermsPage,
   renderWorkspacePage,
 } from "./pages.ts";
 import { Spaces } from "./spaces.ts";
@@ -99,11 +102,10 @@ export class AuthPages extends Context.Service<
     ) {
       const auth = yield* AuthService;
       const session = yield* auth.getSession(request);
-      const csrf = ensureCsrf(request, info);
 
-      if (Option.isNone(session)) {
-        return redirectResponse("/signin", csrf.setCookies);
-      }
+      if (Option.isNone(session)) return renderPublicHomePage();
+
+      const csrf = ensureCsrf(request, info);
 
       const label = workspaceLabelOf(session.value.name, session.value.email);
       const space = yield* ensureWorkspace(session.value.userId, label);
@@ -324,6 +326,10 @@ export class AuthPages extends Context.Service<
       switch (`${method} ${pathname}`) {
         case "GET /":
           return Option.some(homePage(request, info));
+        case "GET /privacy":
+          return Option.some(Effect.sync(renderPrivacyPage));
+        case "GET /terms":
+          return Option.some(Effect.sync(renderTermsPage));
         case "GET /signin":
           return Option.some(signInPage(request, info));
         case "POST /signin/google":

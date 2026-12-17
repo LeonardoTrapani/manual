@@ -403,11 +403,21 @@ describe("Real Chromium walkthrough against workerd", () => {
 
       yield* interceptMockGoogle(page, () => currentUser);
 
-      // 1. Visiting `/` signed-out redirects to `/signin`, which omits CSP `form-action` so the
-      //    Google redirect succeeds in Chromium.
-      const signInRes = yield* Effect.promise(() => page.goto(`${url}/`));
+      // 1. Signed out, `/` is the public homepage; its sign-in link leads to `/signin`, which omits
+      //    CSP `form-action` so the Google redirect succeeds in Chromium.
+      const homeRes = yield* Effect.promise(() => page.goto(`${url}/`));
 
-      assert.ok(signInRes !== null);
+      assert.ok(homeRes !== null);
+      assert.equal(homeRes.status(), 200);
+      assert.equal(new URL(page.url()).pathname, "/");
+
+      const [signInRes] = yield* Effect.promise(() =>
+        Promise.all([
+          page.waitForResponse((response) => new URL(response.url()).pathname === "/signin"),
+          page.getByRole("link", { name: "Sign in" }).click(),
+        ]),
+      );
+
       assert.equal(new URL(page.url()).pathname, "/signin");
       assertPageSecurityHeaders(signInRes.headers(), { formAction: Option.none() });
 

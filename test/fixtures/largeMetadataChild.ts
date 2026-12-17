@@ -26,9 +26,24 @@ const source = (revision: number) =>
   });
 
 const arrayBuffers = () => {
-  globalThis.gc?.();
+  const gc = globalThis.gc;
 
-  return process.memoryUsage().arrayBuffers;
+  assert.ok(gc !== undefined, "largeMetadataChild must run with --expose-gc");
+
+  let previous = Number.POSITIVE_INFINITY;
+
+  for (let pass = 0; pass < 5; pass += 1) {
+    gc();
+    const current = process.memoryUsage().arrayBuffers;
+
+    // A single synchronous gc() leaves dead ArrayBuffer backing stores queued for V8's background
+    // ArrayBufferSweeper; a subsequent GC synchronously joins that sweeper before reading.
+    if (pass > 0 && current === previous) return current;
+
+    previous = current;
+  }
+
+  return previous;
 };
 
 const host = workerHost();

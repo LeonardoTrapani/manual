@@ -91,6 +91,41 @@ const get = (url: string, token: string) =>
   new Request(url, { headers: { authorization: `Bearer ${token}` } });
 
 describe("The gateway", () => {
+  it("serves the public homepage and legal pages without cookies or scripts", () =>
+    Effect.gen(function* () {
+      const gateway = yield* Gateway;
+
+      const publicPage = Effect.fn(function* (path: string) {
+        const response = yield* gateway.handle(new Request(`https://manual.example.com${path}`));
+
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+        assert.equal(response.headers.has("set-cookie"), false);
+
+        const html = yield* Effect.promise(() => response.text());
+
+        assert.doesNotMatch(html, /<script/u);
+        assert.match(html, /href="\/privacy">Privacy</u);
+        assert.match(html, /href="\/terms">Terms</u);
+        assert.match(html, /href="https:\/\/github\.com\/LeonardoTrapani\/manual">Source</u);
+
+        return html;
+      });
+
+      const home = yield* publicPage("/");
+
+      assert.match(home, /href="\/signin">Sign in</u);
+      assert.doesNotMatch(home, /id="workspace-title"/u);
+
+      const privacy = yield* publicPage("/privacy");
+      const terms = yield* publicPage("/terms");
+
+      assert.match(privacy, /<h1[^>]*>Privacy policy<\/h1>/u);
+      assert.match(terms, /<h1[^>]*>Terms of use<\/h1>/u);
+      assert.match(privacy, /Last updated: 17 December 2026/u);
+      assert.match(terms, /Last updated: 17 December 2026/u);
+    }).pipe(Effect.provide(platform), Effect.runPromise));
+
   it("answers over HTTPS only, except on this machine", () => {
     const urls = [
       "http://manual.example.com/v1/health",
@@ -210,6 +245,8 @@ describe("The gateway", () => {
       const redirects = [
         new Request(`${aliasOrigin}/.well-known/oauth-authorization-server/api/auth`),
         new Request(`${aliasOrigin}/?next=plans`),
+        new Request(`${aliasOrigin}/privacy`),
+        new Request(`${aliasOrigin}/terms`),
         new Request(`${aliasOrigin}/mcp`, { method: "POST" }),
         get(`${aliasOrigin}/v1/admin/spaces`, OPERATOR_TOKEN),
       ];
@@ -217,6 +254,8 @@ describe("The gateway", () => {
       const expectedLocations = [
         `${canonicalOrigin}/.well-known/oauth-authorization-server/api/auth`,
         `${canonicalOrigin}/?next=plans`,
+        `${canonicalOrigin}/privacy`,
+        `${canonicalOrigin}/terms`,
         `${canonicalOrigin}/mcp`,
         `${canonicalOrigin}/v1/admin/spaces`,
       ];

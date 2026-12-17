@@ -192,6 +192,109 @@ const renderDocument = (title: string, body: string, options: PageResponseOption
   return new Response(html, { status: options.status, headers });
 };
 
+const sourceUrl = "https://github.com/LeonardoTrapani/manual";
+
+const publicFooter = `
+    <footer class="manual-nav">
+      <span><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="${sourceUrl}">Source</a></span>
+    </footer>
+  `;
+
+export const renderPublicHomePage = (): Response => {
+  const title = "Review your AI agent's work in ink on a Supernote.";
+
+  const body = `
+    <header class="manual-header">
+      <h1 class="manual-title">${escapeHtml(title)}</h1>
+      <p class="manual-lead">Your agent publishes a plan or a long document to your Supernote tablet.
+        You write on it by hand and send it back. Your agent reads your handwriting and publishes
+        a revised version. Your ink stays on the earlier one.</p>
+    </header>
+    <div class="manual-actions">
+      <a class="manual-btn manual-btn-primary" href="/signin">Sign in</a>
+    </div>
+    <p>Manual is in early access, with a limited number of workspaces. Each person gets one private
+      workspace. You can also run Manual on your own computer or server:
+      <a href="${sourceUrl}/blob/main/docs/SETUP.md">Self-hosting</a>.</p>
+    ${publicFooter}
+  `;
+
+  return renderDocument(title, body, { status: 200, cookies: [] });
+};
+
+const renderLegalPage = (title: string, content: string): Response => {
+  const body = `
+    <header class="manual-header">
+      <h1 class="manual-title">${escapeHtml(title)}</h1>
+      <p class="manual-lead">Last updated: 17 December 2026</p>
+    </header>
+    ${content}
+    <p><strong>Contact:</strong> <a href="mailto:ciao@leotrapani.com">ciao@leotrapani.com</a></p>
+    ${publicFooter}
+  `;
+
+  return renderDocument(title, body, { status: 200, cookies: [] });
+};
+
+export const renderPrivacyPage = (): Response =>
+  renderLegalPage(
+    "Privacy policy",
+    `
+    <p>Manual at manual.leotrapani.com is run by Leonardo Trapani ("we"). This policy covers the hosted
+      service only. If you run Manual yourself, your data stays on your own machine or server, except what you
+      or your agents share with the AI providers you authorize.</p>
+    <h2>What we collect</h2>
+    <ul class="manual-list">
+      <li><strong>From Google sign-in:</strong> your Google account ID, name, email address and profile picture URL. We use
+        them only to sign you in and to show who is signed in. We do not request offline access and do not
+        keep your Google access or refresh tokens.</li>
+      <li><strong>What you and your agents put in Manual:</strong> documents and their versions, the pages and images drawn
+        from them, the handwriting you send from your tablet (images and ink), notes, and their status.</li>
+      <li><strong>To run the service:</strong> a session cookie for signed-in browsers. We also keep records of the agents
+        you authorized, your paired tablets, and their last use. We use no analytics or advertising cookies.</li>
+    </ul>
+    <h2>How we use it</h2>
+    <p>Only to provide Manual: to show your documents on your tablet, to pass your notes to the agents you
+      authorized, and to keep the service secure and within its limits. We do not sell your data, use it for
+      advertising, or use it to train AI models.</p>
+    <h2>Who can access it</h2>
+    <ul class="manual-list">
+      <li>The agents you connect can read and change the documents and notes in your workspace until you
+        revoke them. What an agent does with that data is covered by its provider's terms.</li>
+      <li>Your data is stored with Cloudflare, our hosting provider. Google handles sign-in.</li>
+      <li>Your data is not end-to-end encrypted. The operator can technically access it, and does so only to
+        run or secure the service, or when the law requires it.</li>
+    </ul>
+    <h2>Keeping and deleting data</h2>
+    <p>We keep your data while your workspace exists. You can export your documents and a full backup at any
+      time. To delete your workspace and account, write to <a href="mailto:ciao@leotrapani.com">ciao@leotrapani.com</a>.
+      We delete the active data within 30 days of your request. We make no promise about backups kept by our hosting providers.</p>
+  `,
+  );
+
+export const renderTermsPage = (): Response =>
+  renderLegalPage(
+    "Terms of use",
+    `
+    <p>Manual at manual.leotrapani.com is an early-access service run by Leonardo Trapani. By signing in you
+      agree to these terms.</p>
+    <ul class="manual-list">
+      <li><strong>Early access.</strong> The service may change, have interruptions, lose data, or end. Keep your own copies
+        of anything important: you can export documents and a full backup at any time. It is provided "as is",
+        without warranties, to the extent the law allows.</li>
+      <li><strong>Your content.</strong> You keep all rights to what you and your agents put in Manual. You let us store and
+        process it only to provide the service to you.</li>
+      <li><strong>Fair use.</strong> Don't use Manual for anything illegal, to harm others, or to get around its limits or
+        security. Workspaces and usage are limited, and we may suspend accounts that break these terms.</li>
+      <li><strong>Your agents.</strong> You are responsible for the AI agents you connect and what they do in your
+        workspace. You can revoke them at any time.</li>
+      <li><strong>Liability.</strong> To the extent the law allows, we are not liable for indirect damages or data loss.</li>
+      <li><strong>Changes.</strong> We may update these terms and will change the date above when we do.</li>
+      <li><strong>Law.</strong> These terms are governed by the laws of Italy.</li>
+    </ul>
+  `,
+  );
+
 const errorBanner = (id: string, error: Option.Option<string>) =>
   Option.match(error, {
     onNone: () => "",
