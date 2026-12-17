@@ -573,3 +573,66 @@ describe("review round 2: P4 strict submitted response verification", () => {
     });
   });
 });
+
+describe("review round 2: P6 check latest revision directly before submit", () => {
+  it("R2-09: holds live and queued sends when v2 is published during page upload before submit", async () => {
+    await withPlan(async (plan) => {
+      // Case 1: Live send — v2 appears during page 0 upload.
+      let publishOnUpload = true;
+
+      plan.server.reviewUploadFault = () => {
+        if (publishOnUpload) {
+          publishOnUpload = false;
+          plan.server.setLatestRevision(PLAN_ID, 2);
+        }
+
+        return null;
+      };
+
+      plan.draw(0, 200);
+      const live = await plan.controller.sendReview();
+      assert.equal(live.outcome, "needs_confirmation");
+      assert.equal(plan.server.submittedReviews.length, 0);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.revision, 1);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.latestRevision, 2);
+      assert.equal(readState(plan).reviewOutbox?.[0]?.submitAttempted, false);
+
+      // Confirming submits the already-uploaded review of v1 once.
+      const confirmedLive = await plan.controller.confirmReview();
+      assert.equal(confirmedLive.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
+
+      // Case 2: Queued send — confirm v1 against known v2 while offline so it queues,
+      // then v3 appears during page 1 upload on reconnect Retry now.
+      plan.server.offline = true;
+      plan.draw(1, 300);
+      const stalePrompt = await plan.controller.sendReview();
+      assert.equal(stalePrompt.outcome, "needs_confirmation");
+      const queued = await plan.controller.confirmReview();
+      assert.equal(queued.outcome, "queued_offline");
+
+      plan.server.offline = false;
+      let publishV3OnUpload = true;
+
+      plan.server.reviewUploadFault = () => {
+        if (publishV3OnUpload) {
+          publishV3OnUpload = false;
+          plan.server.setLatestRevision(PLAN_ID, 3);
+        }
+
+        return null;
+      };
+
+      await plan.controller.flushOutbox(true);
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.latestRevision, 3);
+      assert.equal(readState(plan).reviewOutbox?.[0]?.submitAttempted, false);
+
+      const confirmedV3 = await plan.controller.confirmReview();
+      assert.equal(confirmedV3.outcome, "sent");
+      assert.equal(plan.server.submittedReviews.length, 2);
+      assert.deepEqual(submittedPageSets(plan), [[0], [1]]);
+    });
+  });
+});

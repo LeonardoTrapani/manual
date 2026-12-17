@@ -501,6 +501,30 @@ export class ReviewOutboxManager {
     }
   }
 
+  private async checkRevisionFreshness(
+    state: PersistedState,
+    auth: AuthState,
+    item: ReviewOutboxItem,
+  ): Promise<number | null> {
+    const fresh = await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+
+    if (fresh && fresh.sha256 === item.fileSha256) {
+      const localBinding = state.reviewFiles?.[item.fileSha256];
+
+      if (localBinding && fresh.latestRevision > localBinding.latestRevision) {
+        localBinding.latestRevision = fresh.latestRevision;
+      }
+
+      const confirmedUpTo = item.confirmedLatestRevision ?? item.revision;
+
+      if (fresh.latestRevision > confirmedUpTo) {
+        return fresh.latestRevision;
+      }
+    }
+
+    return null;
+  }
+
   private async deliverOnce(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
     const { state, auth, item, privateRoot, persist, onProgress } = params;
 
@@ -530,21 +554,11 @@ export class ReviewOutboxManager {
       }
     }
 
-    // Before beginning or submitting a queued review, check whether a newer revision now exists.
-    const fresh = await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+    // Before beginning a review, check whether a newer revision now exists.
+    const staleBeforeBegin = await this.checkRevisionFreshness(state, auth, item);
 
-    if (fresh && fresh.sha256 === item.fileSha256) {
-      const localBinding = state.reviewFiles?.[item.fileSha256];
-
-      if (localBinding && fresh.latestRevision > localBinding.latestRevision) {
-        localBinding.latestRevision = fresh.latestRevision;
-      }
-
-      const confirmedUpTo = item.confirmedLatestRevision ?? item.revision;
-
-      if (fresh.latestRevision > confirmedUpTo) {
-        return { status: "stale", latestRevision: fresh.latestRevision };
-      }
+    if (staleBeforeBegin !== null) {
+      return { status: "stale", latestRevision: staleBeforeBegin };
     }
 
     if (!item.reviewId) {
@@ -596,6 +610,13 @@ export class ReviewOutboxManager {
 
     if (uploadOutcome.alreadySubmittedReview) {
       return { status: "submitted", review: uploadOutcome.alreadySubmittedReview, replayed: true };
+    }
+
+    // Check latest revision again directly before submit (for both live and queued sends).
+    const staleBeforeSubmit = await this.checkRevisionFreshness(state, auth, item);
+
+    if (staleBeforeSubmit !== null) {
+      return { status: "stale", latestRevision: staleBeforeSubmit };
     }
 
     try {
@@ -659,6 +680,12 @@ export class ReviewOutboxManager {
             review: retryUpload.alreadySubmittedReview,
             replayed: true,
           };
+        }
+
+        const staleBeforeRetrySubmit = await this.checkRevisionFreshness(state, auth, item);
+
+        if (staleBeforeRetrySubmit !== null) {
+          return { status: "stale", latestRevision: staleBeforeRetrySubmit };
         }
 
         if (!item.submitAttempted) {
