@@ -60,7 +60,8 @@ operator     ──HTTPS──▶    /v1/admin
   A token issued in the same second the consent was re-created cannot be told apart, because Better
   Auth stores consent times to the second.
   Only `mnl_agt_` tokens are routed straight to a workspace; tokens of the retired OAuth server open
-  nothing (their rows stay, unused). Gateway-authenticated MCP requests pass the same browser `Origin`
+  nothing. Their grant rows stay, marked revoked, so nothing they set up (event subscriptions, inbox
+  waits, file links) stays live. Gateway-authenticated MCP requests pass the same browser `Origin`
   check as static tokens. An unknown
   workspace answers the same status, code and message as a wrong credential. One exception: after ten
   wrong pairing codes an existing workspace answers `429 pairing_locked`.
