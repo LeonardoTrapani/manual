@@ -347,6 +347,7 @@ const parseRedirectUris = (raw: string): ReadonlyArray<string> =>
     Arr.filter(Str.split(",")(raw), (value) => value.length > 0),
   );
 
+/** Keeps none of Google's tokens, nor the scope string Google granted with them. */
 const stripAccountTokens = <T extends Record<string, unknown>>(account: T) =>
   Promise.resolve({
     data: {
@@ -356,6 +357,7 @@ const stripAccountTokens = <T extends Record<string, unknown>>(account: T) =>
       idToken: null,
       accessTokenExpiresAt: null,
       refreshTokenExpiresAt: null,
+      scope: null,
     },
   });
 

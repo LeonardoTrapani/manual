@@ -267,7 +267,7 @@ describe("Better Auth Google sign-in + MCP OAuth 2.1 on workerd", () => {
           const rows = yield* withAuthD1(dir, (db) =>
             db
               .prepare(
-                `SELECT providerId, accessToken, refreshToken, idToken, accessTokenExpiresAt, refreshTokenExpiresAt
+                `SELECT providerId, accessToken, refreshToken, idToken, accessTokenExpiresAt, refreshTokenExpiresAt, scope
                    FROM account
                   WHERE providerId = 'google'`,
               )
@@ -280,6 +280,7 @@ describe("Better Auth Google sign-in + MCP OAuth 2.1 on workerd", () => {
           assert.equal(rows[0]?.idToken, null, "Google idToken must not be stored");
           assert.equal(rows[0]?.accessTokenExpiresAt, null);
           assert.equal(rows[0]?.refreshTokenExpiresAt, null);
+          assert.equal(rows[0]?.scope, null, "Google's granted scope string must not be stored");
         });
 
         yield* assertNoGoogleTokensStored;
