@@ -390,6 +390,86 @@ describe("review round 2: P2 several held reviews", () => {
       assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 2);
     });
   });
+
+  it("Opus R2-1: poll never covers a receipt or live confirmation, and a cancelled held review stays quiet across restart until Retry now", async () => {
+    await withPlan(async (plan) => {
+      const pdfB = makeFakePdfBytes("Plan B R2-1");
+
+      plan.server.registerRevision({
+        documentId: "doc_r2_1_b",
+        sessionId: "ses_r2_1_b",
+        title: "Plan B",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: pdfB,
+      });
+
+      const openedB = await plan.controller.openPlanForReview({
+        documentId: "doc_r2_1_b",
+        revision: 1,
+      });
+
+      // 1. Queue Plan A offline, then publish v2 of Plan A and reconnect so Plan A becomes held.
+      plan.host.currentFilePath = plan.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 200);
+      plan.server.offline = true;
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+      plan.server.setLatestRevision(PLAN_ID, 2);
+      plan.server.offline = false;
+      plan.advance(60_000);
+      await plan.controller.pollOnce();
+      assert.equal(plan.controller.getSnapshot().reviewPrompt?.title, "Open plan");
+
+      // 2. Cancel Plan A, restart the plugin, and poll: Plan A must stay quiet across restart!
+      await plan.controller.cancelReview();
+      assert.equal(plan.controller.getSnapshot().reviewPrompt, null);
+
+      const restarted = await plan.restart();
+      plan.advance(60_000);
+      await restarted.pollOnce();
+      assert.equal(
+        restarted.getSnapshot().reviewPrompt,
+        null,
+        "cancelled held review must stay quiet across restart on poll",
+      );
+
+      // 3. Tapping Retry now resurfaces the cancelled held review.
+      await restarted.flushOutbox(true);
+      assert.equal(restarted.getSnapshot().reviewPrompt?.title, "Open plan");
+
+      // 4. Now leave Plan A uncancelled (dismissed=false), send Plan B so a "Review sent" receipt is on screen,
+      // then poll: the poll must NOT overwrite the undismissed "Review sent" receipt!
+      plan.host.currentFilePath = openedB.path;
+      plan.host.currentPage = 0;
+      plan.draw(0, 260);
+      const sentB = await restarted.sendReview();
+      assert.equal(sentB.outcome, "sent");
+      assert.equal(restarted.getSnapshot().reviewNotice?.outcome, "sent");
+      assert.equal(restarted.getSnapshot().reviewPrompt, null);
+
+      plan.advance(60_000);
+      await restarted.pollOnce();
+      assert.equal(
+        restarted.getSnapshot().reviewPrompt,
+        null,
+        "poll must not replace an undismissed Review sent receipt",
+      );
+      assert.equal(restarted.getSnapshot().reviewNotice?.outcome, "sent");
+
+      // 5. While a live confirmation for Plan B (v2 published) is open, poll must not replace it.
+      plan.server.setLatestRevision("doc_r2_1_b", 2);
+      plan.draw(1, 320);
+      const livePromptB = await restarted.sendReview();
+      assert.equal(livePromptB.outcome, "needs_confirmation");
+      assert.equal(restarted.getSnapshot().reviewPrompt?.title, "Plan B");
+
+      plan.advance(60_000);
+      await restarted.pollOnce();
+      assert.equal(restarted.getSnapshot().reviewPrompt?.title, "Plan B");
+    });
+  });
 });
 
 describe("review round 2: P3 replaced-file safety across re-pairing", () => {

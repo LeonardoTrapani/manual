@@ -400,6 +400,8 @@ export interface ReviewOutboxItem {
   state: OutboxState;
   latestRevision?: number;
   confirmedLatestRevision?: number;
+  /** Persisted when the user cancels a held review's confirmation; keeps polls quiet across restarts until Retry now. */
+  stalePromptDismissed?: boolean;
   lastError?: string;
   lastHttpStatus?: number;
 }

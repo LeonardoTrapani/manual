@@ -860,9 +860,13 @@ export class ManualController {
     this.emit();
   }
 
-  cancelReview(): void {
-    this.reviewSender.cancel();
+  async cancelReview(): Promise<void> {
+    const dismissedQueuedId = this.reviewSender.cancel();
     this.emit();
+
+    if (dismissedQueuedId && this.initialized && !this.stateLoadFailed) {
+      await this.runSerialized(() => this.persist()).catch(() => {});
+    }
   }
 
   cancelProjectPick(): void {
@@ -2609,11 +2613,15 @@ export class ManualController {
 
     onBeforeSurface?.();
 
-    const promptActive =
-      this.reviewSender.hasOpenPrompt() ||
-      Boolean(
-        this.reviewSender.promptNextHeldReview(reviewRes.needsConfirmation, { force: forceAll }),
-      );
+    const promptedHeld = this.reviewSender.promptNextHeldReview(reviewRes.needsConfirmation, {
+      force: forceAll,
+    });
+
+    if (promptedHeld?.clearedPersistedDismissal) {
+      await this.persist();
+    }
+
+    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
 
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
     const firstDroppedReview = reviewRes.dropped[0];
@@ -2745,9 +2753,15 @@ export class ManualController {
       this.upsertActiveDocumentReview(sentReview.review);
     }
 
-    const promptActive =
-      this.reviewSender.hasOpenPrompt() ||
-      Boolean(this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation));
+    const canPollPrompt =
+      this.busyCount === 0 &&
+      this.reviewSender.canPollPromptHeldReview(reviewFlush.newlyNeedsConfirmation);
+
+    const promptedHeld = canPollPrompt
+      ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation)
+      : null;
+
+    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
 
     const firstDroppedReview = reviewFlush.dropped[0];
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
