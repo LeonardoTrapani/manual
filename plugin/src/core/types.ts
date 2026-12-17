@@ -399,6 +399,8 @@ export interface ReviewOutboxPageItem {
   width: number;
   height: number;
   fingerprint: string;
+  /** Set only when this exact fingerprint was already in the sent record at capture time (intentional resend over a newer queued draft). */
+  sentReviewedAtAtCapture?: string;
   uploaded: boolean;
 }
 
@@ -494,6 +496,20 @@ export interface ReviewActionResult {
   prompt?: ReviewPrompt;
 }
 
+export interface PersistedRecentReview {
+  id: string;
+  documentId: string;
+  revision: number;
+  title?: string;
+  pages: number[];
+  state: ReviewState;
+  createdAt: string;
+  submittedAt: string | null;
+  resolvedRevision?: number | null;
+  /** Prompt IDs still present in activePrompts (never PromptRecord objects), so recentSends stays grouped offline. */
+  promptIds?: string[];
+}
+
 export interface PersistedState {
   version: 1;
   auth: AuthState | null;
@@ -509,8 +525,10 @@ export interface PersistedState {
   /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
   localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;
   reviewOutbox?: ReviewOutboxItem[];
-  /** Recent submitted reviews across all plans, persisted so recent sends stay grouped across restarts. */
-  recentReviews?: Review[];
+  /** Private relative paths scheduled for deletion after an outbox mutation persisted; cleaned on startup if a kill interrupted deletion. */
+  pendingPrivateDeletes?: string[];
+  /** Compact summaries of recent submitted reviews across all plans (no prompt records). */
+  recentReviews?: PersistedRecentReview[];
 }
 
 export interface StorageRoots {

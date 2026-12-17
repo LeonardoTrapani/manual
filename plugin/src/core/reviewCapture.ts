@@ -15,6 +15,7 @@ export interface ScannedReviewPage {
   page: number;
   strokes: DrawableStrokePayload[];
   fingerprint: string;
+  sentReviewedAtAtCapture?: string;
   pageWidth: number;
   pageHeight: number;
 }
@@ -24,6 +25,7 @@ export type ReviewScanResult =
       status: "ok";
       readyPages: ScannedReviewPage[];
       skippedPages: number[];
+      conclusivelyNoInkPages: number[];
       unreadablePages: ReviewUnreadableDetail[];
       alreadySentPages: number[];
       alreadyQueuedPages: number[];
@@ -127,6 +129,7 @@ export async function scanReviewPages(params: {
   sentFingerprints: SentPages;
   queuedFingerprints: Map<number, QueuedPageFingerprint>;
   replaceableQueuedPages?: Set<number>;
+  carryOverReplaceablePages?: Set<number>;
   onProgress?: (done: number, total: number) => void;
 }): Promise<ReviewScanResult> {
   const expectedFilePath = normalizeDevicePath(params.filePath);
@@ -153,6 +156,7 @@ export async function scanReviewPages(params: {
   const replaceableUnsentPages: ScannedReviewPage[] = [];
   const visiblePages = new Set<number>();
   const skippedPages: number[] = [];
+  const conclusivelyNoInkPages: number[] = [];
   const unreadablePages: ReviewUnreadableDetail[] = [];
   const alreadySentPages: number[] = [];
   const alreadyQueuedPages: number[] = [];
@@ -170,6 +174,7 @@ export async function scanReviewPages(params: {
     const elemCount = await queryElementCountOrNull(params.host, expectedFilePath, page);
 
     if (elemCount === 0 && !markedPages.has(page)) {
+      conclusivelyNoInkPages.push(page);
       continue;
     }
 
@@ -184,6 +189,8 @@ export async function scanReviewPages(params: {
     );
 
     if (inspection.status === "empty") {
+      conclusivelyNoInkPages.push(page);
+
       if (markedPages.has(page)) {
         skippedPages.push(page);
       }
@@ -192,6 +199,7 @@ export async function scanReviewPages(params: {
     }
 
     if (inspection.status === "erased") {
+      conclusivelyNoInkPages.push(page);
       skippedPages.push(page);
       continue;
     }
@@ -246,6 +254,8 @@ export async function scanReviewPages(params: {
       page,
       strokes: inspection.strokes,
       fingerprint: inspection.fingerprint,
+      sentReviewedAtAtCapture:
+        sent?.fingerprint === inspection.fingerprint ? sent.reviewedAt : undefined,
       pageWidth: pageSize.width,
       pageHeight: pageSize.height,
     });
@@ -266,9 +276,18 @@ export async function scanReviewPages(params: {
     (p) => !visiblePages.has(p),
   );
 
-  if ((readyPages.length > 0 || hasErasedReplaceablePage) && replaceableUnsentPages.length > 0) {
-    const carriedSet = new Set(replaceableUnsentPages.map((p) => p.page));
-    readyPages.push(...replaceableUnsentPages);
+  const carryOverSet = params.carryOverReplaceablePages;
+
+  const carriedPages =
+    readyPages.length > 0 || hasErasedReplaceablePage
+      ? replaceableUnsentPages
+      : carryOverSet
+        ? replaceableUnsentPages.filter((p) => carryOverSet.has(p.page))
+        : [];
+
+  if (carriedPages.length > 0) {
+    const carriedSet = new Set(carriedPages.map((p) => p.page));
+    readyPages.push(...carriedPages);
     readyPages.sort((a, b) => a.page - b.page);
 
     const remainingQueued = alreadyQueuedPages.filter((p) => !carriedSet.has(p));
@@ -280,6 +299,7 @@ export async function scanReviewPages(params: {
     status: "ok",
     readyPages,
     skippedPages,
+    conclusivelyNoInkPages,
     unreadablePages,
     alreadySentPages,
     alreadyQueuedPages,
@@ -428,7 +448,7 @@ export async function captureReviewPagesToOutbox(params: {
         };
       }
 
-      capturedPages.push({
+      const capturedPage: ReviewOutboxPageItem = {
         page: entry.page,
         clientId: pageClientId,
         imageRelPath,
@@ -438,7 +458,13 @@ export async function captureReviewPagesToOutbox(params: {
         height: compositedHeight,
         fingerprint: entry.fingerprint,
         uploaded: false,
-      });
+      };
+
+      if (entry.sentReviewedAtAtCapture !== undefined) {
+        capturedPage.sentReviewedAtAtCapture = entry.sentReviewedAtAtCapture;
+      }
+
+      capturedPages.push(capturedPage);
     }
 
     params.onProgress?.(params.readyPages.length, params.readyPages.length);
