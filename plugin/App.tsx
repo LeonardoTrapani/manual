@@ -319,10 +319,10 @@ function App(): React.JSX.Element {
           </Text>
           <Pressable
             accessibilityRole="button"
-            style={sharedStyles.primaryBtn}
+            style={styles.dismissBtn}
             onPress={() => controller.clearBanner()}
           >
-            <Text style={sharedStyles.primaryBtnText}>Dismiss</Text>
+            <Text style={sharedStyles.secondaryBtnText}>Dismiss</Text>
           </Pressable>
         </View>
       ) : null}
@@ -549,6 +549,12 @@ const styles = StyleSheet.create({
   },
   navTabTextActive: {
     color: EINK.inverseFg,
+  },
+  dismissBtn: {
+    ...sharedStyles.secondaryBtn,
+    minHeight: sharedStyles.primaryBtn.minHeight,
+    paddingHorizontal: sharedStyles.primaryBtn.paddingHorizontal,
+    paddingVertical: sharedStyles.primaryBtn.paddingVertical,
   },
   banner: {
     flexDirection: "row",
