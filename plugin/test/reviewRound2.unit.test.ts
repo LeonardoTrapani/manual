@@ -1165,3 +1165,126 @@ describe("review round 2: P11 cap review at server limit of 200 pages", () => {
     });
   });
 });
+
+describe("review round 2: P12 mutant-killing guards (A2b, A6c)", () => {
+  it("Opus N5 (A2b): cancels Send page when DOC PDF bytes change mid-capture while path and page stay the same", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(0, 220);
+
+      // Overwrite plan.path bytes during capture while keeping currentFilePath and currentPage identical.
+      let mutatedDuringCapture = false;
+
+      plan.host.onGenerateDocImage = () => {
+        if (!mutatedDuringCapture) {
+          mutatedDuringCapture = true;
+          writeFileSync(plan.path, makeFakePdfBytes("Replaced mid-capture PDF"));
+        }
+      };
+
+      const res = await plan.controller.sendGesture("page");
+      assert.equal(mutatedDuringCapture, true);
+      assert.equal(res.outcome, "error");
+      assert.match(res.message, /changed during capture/i);
+      assert.equal(plan.server.recordedPrompts.length, 0);
+      assert.equal(plan.controller.getSnapshot().outbox.length, 0);
+    });
+  });
+
+  it("Opus N5 (A6c): blocks Send page in extractDocPageInk on missing eraser trail target or invalid stroke numInPage", async () => {
+    await withPlan(async (plan) => {
+      plan.host.currentPage = 1;
+
+      // Case 1: eraser references trail 99, which does not match any non-eraser stroke.
+      plan.host.docElementsByPage[1] = [
+        {
+          uuid: "stroke-valid-1",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 100, y: 120 },
+              { x: 300, y: 120 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+        {
+          uuid: "eraser-missing-target",
+          type: 0,
+          numInPage: 2,
+          thickness: 10,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([]),
+            flagDraw: makeSdkAccessor([]),
+            eraseLineTrailNums: makeSdkAccessor([99]),
+          },
+        },
+      ];
+
+      const missingTarget = await plan.controller.sendGesture("page");
+      assert.equal(missingTarget.outcome, "blocked_doc_ink");
+      assert.equal(missingTarget.blockedDoc?.reason, "incomplete_erase_trails");
+      assert.equal(plan.server.recordedPrompts.length, 0);
+
+      // Case 2: non-eraser stroke with invalid numInPage (NaN) alongside an eraser referencing [1].
+      plan.host.docElementsByPage[1] = [
+        {
+          uuid: "stroke-valid-target",
+          type: 0,
+          numInPage: 1,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 100, y: 120 },
+              { x: 300, y: 120 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+        {
+          uuid: "stroke-invalid-num",
+          type: 0,
+          numInPage: Number.NaN,
+          thickness: 5,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([
+              { x: 120, y: 200 },
+              { x: 320, y: 200 },
+            ]),
+            flagDraw: makeSdkAccessor([true, true]),
+            eraseLineTrailNums: makeSdkAccessor([]),
+          },
+        },
+        {
+          uuid: "eraser-ref-1",
+          type: 0,
+          numInPage: 3,
+          thickness: 10,
+          stroke: {
+            penColor: 0x00,
+            penType: 10,
+            points: makeSdkAccessor([]),
+            flagDraw: makeSdkAccessor([]),
+            eraseLineTrailNums: makeSdkAccessor([1]),
+          },
+        },
+      ];
+
+      const invalidNum = await plan.controller.sendGesture("page");
+      assert.equal(invalidNum.outcome, "blocked_doc_ink");
+      assert.equal(invalidNum.blockedDoc?.reason, "incomplete_erase_trails");
+      assert.equal(plan.server.recordedPrompts.length, 0);
+    });
+  });
+});
