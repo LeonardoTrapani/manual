@@ -1345,48 +1345,80 @@ export class WorkspaceBackup extends Context.Service<
           }
         };
 
-        /** Runs `f` on every staged row of `table`, a page at a time. */
+        /** Runs `f` on every staged row of `table`, bounded by both row count and `QUERY_BYTES`. */
         const eachStaged = <S extends Schema.Top & Schema.Decoder<unknown>>(
           table: TableName,
           schema: S,
           f: (row: S["Type"]) => Effect.Effect<void, AppError>,
-        ) =>
-          Effect.forEach(
-            Arr.makeBy(Math.ceil((stagedRows.get(table) ?? 0) / STAGED_PAGE), (page) => page),
-            (page) =>
-              Effect.gen(function* () {
-                const rows = yield* attempt(() =>
-                  db.all<{ json: string }>(
-                    `SELECT json FROM restore_staged_rows
-                      WHERE restore_id = ? AND tbl = ? AND ord > ? AND ord <= ? ORDER BY ord`,
-                    restoreId,
-                    table,
-                    page * STAGED_PAGE,
-                    (page + 1) * STAGED_PAGE,
-                  ),
-                );
+        ): Effect.Effect<void, AppError> => {
+          const total = stagedRows.get(table) ?? 0;
 
-                yield* Effect.forEach(
-                  rows,
-                  ({ json }) =>
-                    Effect.flatMap(
-                      Effect.mapError(
-                        Schema.decodeEffect(Schema.fromJsonString(schema))(json),
-                        (cause) =>
-                          restoreError(
-                            "invalid_backup",
-                            `Staged ${table} row: ${cause.message}`,
-                            422,
-                            cause,
-                          ),
-                      ),
-                      f,
+          const step = (afterOrd: number): Effect.Effect<void, AppError> =>
+            afterOrd >= total
+              ? Effect.void
+              : Effect.gen(function* () {
+                  const rows = yield* attempt(() =>
+                    db.all<{ readonly ord: number; readonly json: string }>(
+                      `WITH page AS (
+                         SELECT ord, length(CAST(json AS BLOB)) + 64 AS approx_bytes
+                           FROM restore_staged_rows
+                          WHERE restore_id = ? AND tbl = ? AND ord > ?
+                          ORDER BY ord
+                          LIMIT ?
+                       ),
+                       sized AS (
+                         SELECT ord,
+                                row_number() OVER (ORDER BY ord) AS rn,
+                                sum(approx_bytes) OVER (
+                                  ORDER BY ord
+                                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                ) AS running_bytes
+                           FROM page
+                       )
+                       SELECT r.ord, r.json
+                         FROM restore_staged_rows r
+                         JOIN sized s ON s.ord = r.ord
+                        WHERE r.restore_id = ? AND r.tbl = ?
+                          AND (s.rn = 1 OR s.running_bytes <= ?)
+                        ORDER BY s.rn`,
+                      restoreId,
+                      table,
+                      afterOrd,
+                      STAGED_PAGE,
+                      restoreId,
+                      table,
+                      QUERY_BYTES,
                     ),
-                  { concurrency: 1, discard: true },
-                );
-              }),
-            { concurrency: 1, discard: true },
-          );
+                  );
+
+                  const last = Arr.last(rows);
+
+                  if (Option.isNone(last)) return;
+
+                  yield* Effect.forEach(
+                    rows,
+                    ({ json }) =>
+                      Effect.flatMap(
+                        Effect.mapError(
+                          Schema.decodeEffect(Schema.fromJsonString(schema))(json),
+                          (cause) =>
+                            restoreError(
+                              "invalid_backup",
+                              `Staged ${table} row: ${cause.message}`,
+                              422,
+                              cause,
+                            ),
+                        ),
+                        f,
+                      ),
+                    { concurrency: 1, discard: true },
+                  );
+
+                  return yield* Effect.suspend(() => step(last.value.ord));
+                });
+
+          return step(0);
+        };
 
         const handleManifest = (entry: ZipReadEntry) =>
           Effect.gen(function* () {

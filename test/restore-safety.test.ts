@@ -691,4 +691,130 @@ describe("restore while other work runs", () => {
       host,
     );
   });
+
+  it("pages staged revision reads by byte budget and still restores an oversized row", () => {
+    const sections = (count: number, size: number, tag: string) =>
+      Arr.makeBy(count, (index) => ({
+        id: `sec-${index + 1}`,
+        title: `Section ${index + 1}`,
+        body: `${tag}-${index + 1} ${Str.repeat(size)("x")}`,
+      }));
+
+    const makeLargeRevisionBackup = () =>
+      inWorker(
+        Effect.gen(function* () {
+          const { agent } = yield* credentials;
+
+          const published = yield* rpc(agent, "manual_publish", {
+            projectKey: "locus",
+            title: "Large revisions",
+            sections: sections(6, 40_000, "r1"),
+          });
+
+          const docId = (yield* bodyOf(
+            published,
+            Schema.Struct({
+              result: Schema.Struct({
+                structuredContent: Schema.Struct({ documentId: Schema.String }),
+              }),
+            }),
+          )).result.structuredContent.documentId;
+
+          yield* rpc(agent, "manual_update", {
+            documentId: docId,
+            baseRevision: 1,
+            sections: sections(6, 40_000, "r2"),
+          });
+          // Single revision larger than QUERY_BYTES (512 KiB).
+          yield* rpc(agent, "manual_update", {
+            documentId: docId,
+            baseRevision: 2,
+            sections: sections(15, 45_000, "r3"),
+          });
+          yield* rpc(agent, "manual_update", {
+            documentId: docId,
+            baseRevision: 3,
+            sections: sections(6, 40_000, "r4"),
+          });
+
+          const stream = yield* Effect.flatMap(WorkspaceBackup, (service) => service.backupStream);
+          const zip = yield* Effect.promise(() => new Response(stream).bytes());
+
+          return { docId, zip };
+        }),
+      );
+
+    return makeLargeRevisionBackup().then(({ docId, zip }) => {
+      const baseHost = workerHost();
+      const revisionBatches: Array<number> = [];
+
+      const host = {
+        ...baseHost,
+        storage: {
+          transactionSync: baseHost.storage.transactionSync,
+          sql: {
+            exec: (
+              query: string,
+              ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
+                ? R
+                : never
+            ) => {
+              const cursor = baseHost.storage.sql.exec(query, ...bindings);
+
+              if (
+                Str.includes("FROM restore_staged_rows")(query) &&
+                Str.includes("SELECT r.ord, r.json")(query) &&
+                bindings[1] === "revisions"
+              ) {
+                const rows = cursor.toArray();
+
+                revisionBatches.push(rows.length);
+
+                return { ...cursor, toArray: () => rows };
+              }
+
+              return cursor;
+            },
+          },
+        },
+      };
+
+      return inWorker(
+        Effect.gen(function* () {
+          const service = yield* WorkspaceBackup;
+          const db = yield* Database;
+          const body = yield* whole(zip);
+          const result = yield* service.restore(body);
+
+          const batchList = Arr.join(Arr.map(revisionBatches, String), ",");
+
+          assert.equal(result.restored, true);
+          assert.equal(result.counts.revisions, 5);
+          assert.ok(
+            revisionBatches.length >= 3,
+            `expected byte-bounded paging across staged revisions, got batches [${batchList}]`,
+          );
+          assert.ok(
+            Arr.every(revisionBatches, (size) => size < 5),
+            `expected no single staged query to load all 5 revisions, got [${batchList}]`,
+          );
+          assert.equal(
+            Arr.reduce(revisionBatches, 0, (sum, size) => sum + size),
+            5,
+          );
+
+          const restoredRevs = Arr.map(
+            db.all<{ readonly revision: number }>(
+              "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
+              docId,
+            ),
+            (row) => row.revision,
+          );
+
+          assert.deepEqual(restoredRevs, [1, 2, 3, 4]);
+        }),
+        host,
+      );
+    });
+  });
 });
