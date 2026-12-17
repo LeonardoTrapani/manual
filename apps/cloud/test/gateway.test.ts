@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ConfigProvider, Effect, Layer } from "effect";
+import { AlchemyContext } from "alchemy/AlchemyContext";
+import { ConfigProvider, Effect, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
+import { jsonResponse } from "manual/src/api/web.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { sha256 } from "manual/src/core/ids.ts";
 
 import { Gateway } from "../src/gateway/gateway.ts";
 import { Spaces } from "../src/gateway/spaces.ts";
+import { gatewayWorkerProps } from "../src/gateway/worker.ts";
 import { OPERATOR_TOKEN } from "./fixtures/stack.ts";
 
 /** The public door with nothing behind it: what it refuses before, and when, a space is asked. */
@@ -15,7 +19,7 @@ const unreachable = Effect.fail(
   new AppError({ status: 503, code: "space_unavailable", message: "Synthetic outage" }),
 );
 
-const NoSpaces = Layer.succeed(Spaces, {
+const noSpaces = {
   fetch: () => unreachable,
   list: unreachable,
   create: () => unreachable,
@@ -47,7 +51,9 @@ const NoSpaces = Layer.succeed(Spaces, {
   createConnectorToken: () => unreachable,
   listCredentials: () => unreachable,
   revokeCredential: () => unreachable,
-});
+};
+
+const NoSpaces = Layer.succeed(Spaces, noSpaces);
 
 const settings = ConfigProvider.layer(
   ConfigProvider.fromUnknown({
@@ -144,4 +150,150 @@ describe("The gateway", () => {
       ],
       [503, 503, 401],
     ));
+
+  it("redirects non-canonical hosts except for the device and file API", () => {
+    const aliasOrigin = "https://manual.ciao-d0a.workers.dev";
+    const canonicalOrigin = "https://manual.example.com";
+
+    const deviceSpace = Layer.succeed(Spaces, {
+      ...noSpaces,
+      fetch: (_space, request) => {
+        const { pathname } = new URL(request.url);
+
+        if (pathname === "/v1/device/documents/doc_1/revisions/1") {
+          return jsonResponse({
+            revision: {
+              documentId: "doc_1",
+              revision: 1,
+              sections: [
+                { id: "intro", png: "/v1/device/documents/doc_1/revisions/1/sections/intro.png" },
+              ],
+              pdf: "/v1/device/documents/doc_1/revisions/1/review.pdf",
+            },
+          });
+        }
+
+        if (Str.startsWith("/v1/files/")(pathname)) {
+          return Effect.succeed(
+            new Response("%PDF-1.7\n%%EOF\n", {
+              status: 200,
+              headers: { "content-type": "application/pdf" },
+            }),
+          );
+        }
+
+        return unreachable;
+      },
+    });
+
+    const aliasPlatform = Gateway.layer.pipe(Layer.provide(deviceSpace), Layer.provide(settings));
+
+    return Effect.gen(function* () {
+      const gateway = yield* Gateway;
+
+      const redirects = [
+        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server`),
+        new Request(`${aliasOrigin}/?next=plans`),
+        new Request(`${aliasOrigin}/mcp`, { method: "POST" }),
+        get(`${aliasOrigin}/v1/admin/spaces`, OPERATOR_TOKEN),
+      ];
+
+      const expectedLocations = [
+        `${canonicalOrigin}/.well-known/oauth-authorization-server`,
+        `${canonicalOrigin}/?next=plans`,
+        `${canonicalOrigin}/mcp`,
+        `${canonicalOrigin}/v1/admin/spaces`,
+      ];
+
+      const redirectResponses = yield* Effect.forEach(
+        redirects,
+        (request) => gateway.handle(request),
+        { concurrency: 1 },
+      );
+
+      Arr.forEach(redirectResponses, (response, idx) => {
+        assert.equal(response.status, 308);
+        assert.equal(response.headers.get("location"), expectedLocations[idx]);
+      });
+
+      const health = yield* gateway.handle(new Request(`${aliasOrigin}/v1/health`));
+      const healthBody = yield* Effect.promise(() => health.text());
+
+      assert.equal(health.status, 200);
+      assert.equal(Str.includes(canonicalOrigin)(healthBody), false);
+
+      const deviceRes = yield* gateway.handle(
+        get(`${aliasOrigin}/v1/device/documents/doc_1/revisions/1`, "mnl_dev_x.7K2M9Q"),
+      );
+
+      const deviceBody = yield* Effect.promise(() => deviceRes.text());
+
+      assert.equal(deviceRes.status, 200);
+      assert.equal(
+        Str.includes("/v1/device/documents/doc_1/revisions/1/sections/intro.png")(deviceBody),
+        true,
+      );
+      assert.equal(Str.includes(canonicalOrigin)(deviceBody), false);
+
+      const fileRes = yield* gateway.handle(new Request(`${aliasOrigin}/v1/files/mnl_dl_x.7K2M9Q`));
+
+      assert.equal(fileRes.status, 200);
+
+      // Under alchemy dev (loopback workerUrl), non-canonical host redirect stays disabled.
+      const devMetadata = yield* gateway.handle(
+        new Request(`${aliasOrigin}/.well-known/oauth-authorization-server`),
+        Option.some("http://localhost:1337"),
+      );
+
+      assert.equal(devMetadata.status, 200);
+    }).pipe(Effect.provide(aliasPlatform), Effect.runPromise);
+  });
+});
+
+describe("Gateway worker props", () => {
+  const resolveProps = (env: Readonly<Record<string, string>>, dev = false) => {
+    const withConfig = Effect.provideService(
+      gatewayWorkerProps,
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromUnknown(env),
+    );
+
+    return dev
+      ? Effect.provideService(withConfig, AlchemyContext, {
+          dotAlchemy: ".alchemy",
+          dev: true,
+          adopt: false,
+        })
+      : withConfig;
+  };
+
+  it("attaches domain for a custom hostname and omits it for workers.dev or alchemy dev", () =>
+    Effect.gen(function* () {
+      const custom = yield* resolveProps({
+        MANUAL_WORKER_NAME: "manual",
+        MANUAL_PUBLIC_URL: "https://manual.leotrapani.com",
+      });
+
+      assert.equal(custom.name, "manual");
+      assert.deepEqual(custom.workersDev, { enabled: true, previewsEnabled: false });
+      assert.equal("domain" in custom ? custom.domain : undefined, "manual.leotrapani.com");
+
+      const workersDev = yield* resolveProps({
+        MANUAL_WORKER_NAME: "manual",
+        MANUAL_PUBLIC_URL: "https://manual.ciao-d0a.workers.dev",
+      });
+
+      assert.equal("domain" in workersDev, false);
+      assert.deepEqual(workersDev.workersDev, { enabled: true, previewsEnabled: false });
+
+      const devMode = yield* resolveProps(
+        {
+          MANUAL_WORKER_NAME: "manual",
+          MANUAL_PUBLIC_URL: "https://manual.leotrapani.com",
+        },
+        true,
+      );
+
+      assert.equal("domain" in devMode, false);
+    }).pipe(Effect.runPromise));
 });

@@ -1,8 +1,10 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { AlchemyContext } from "alchemy/AlchemyContext";
 import { Context, Effect, Layer, Option } from "effect";
+import * as Str from "effect/String";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
-import { optionalConfig, WorkerName } from "../config.ts";
+import { optionalConfig, PublicUrl, WorkerName } from "../config.ts";
 import RegistryLive from "../registry/object.ts";
 import SpaceLive from "../space/object.ts";
 import { COMPATIBILITY, OBSERVABILITY } from "../worker.ts";
@@ -15,26 +17,45 @@ const services = Gateway.layer.pipe(
   Layer.provide([SpaceLive, RegistryLive]),
 );
 
-const props = Effect.gen(function* () {
+const customDomainOf = (publicUrl: string): Option.Option<string> => {
+  const { hostname } = new URL(publicUrl);
+
+  return hostname === "workers.dev" || Str.endsWith(".workers.dev")(hostname)
+    ? Option.none()
+    : Option.some(hostname);
+};
+
+export const gatewayWorkerProps = Effect.gen(function* () {
+  const alchemy = yield* Effect.serviceOption(AlchemyContext);
+  const isDev = Option.exists(alchemy, (ctx) => ctx.dev);
   const workerName = yield* optionalConfig(WorkerName, "MANUAL_WORKER_NAME");
 
-  const base = {
+  const publicUrl = isDev
+    ? Option.none<string>()
+    : yield* optionalConfig(PublicUrl, "MANUAL_PUBLIC_URL");
+
+  const domain = Option.flatMap(publicUrl, customDomainOf);
+
+  return {
     main: import.meta.url,
     compatibility: COMPATIBILITY,
     observability: OBSERVABILITY,
     // HTTPS only, at one address. Version previews would be more doors to the same data.
     workersDev: { enabled: true, previewsEnabled: false },
     dev: { host: "localhost" },
+    ...Option.match(workerName, {
+      onNone: () => ({}),
+      onSome: (name) => ({ name }),
+    }),
+    ...Option.match(domain, {
+      onNone: () => ({}),
+      onSome: (customDomain) => ({ domain: customDomain }),
+    }),
   };
-
-  return Option.match(workerName, {
-    onNone: () => base,
-    onSome: (name) => ({ ...base, name }),
-  });
 });
 
 export default GatewayWorker.make(
-  props,
+  gatewayWorkerProps,
   Effect.gen(function* () {
     const selfUrl = yield* Cloudflare.Worker.URL;
     const context = yield* Layer.build(services);

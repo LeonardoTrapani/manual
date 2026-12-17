@@ -3,7 +3,6 @@
 // issued it.
 
 import { Context, Effect, Layer, Option, Schema } from "effect";
-import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import {
   bearerToken,
@@ -33,8 +32,17 @@ const Paired = Schema.Struct({
   tokenType: Schema.Literal("Bearer"),
 });
 
-/** Routes of a space, besides its MCP endpoint. */
-const FORWARDED = ["/v1/device/", CONNECTOR_PATH];
+/** Device API routes served on any HTTPS host (including a legacy workers.dev alias). */
+const DEVICE_PATH = "/v1/device/";
+
+const isLoopbackWorker = (workerUrl: Option.Option<string>): boolean =>
+  Option.exists(workerUrl, (raw) => {
+    if (!URL.canParse(raw)) return false;
+
+    const url = new URL(raw);
+
+    return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
+  });
 
 /** Refused, not redirected: a client that keeps sending its token in clear text must be noticed. */
 const plainHttp = failWith(403, "https_required", "Use https://");
@@ -176,7 +184,7 @@ export class Gateway extends Context.Service<
       request: Request,
       workerUrl: Option.Option<string>,
     ) {
-      const { hostname, pathname, protocol } = new URL(request.url);
+      const { hostname, pathname, protocol, search } = new URL(request.url);
 
       if (protocol !== "https:" && !LOOPBACK_HOSTS.has(hostname)) return yield* plainHttp;
 
@@ -188,11 +196,22 @@ export class Gateway extends Context.Service<
 
       if (Str.startsWith(FILES_PATH)(pathname)) return yield* forwardFile(request, pathname);
 
+      if (Str.startsWith(DEVICE_PATH)(pathname)) return yield* forward(request);
+
+      if (!LOOPBACK_HOSTS.has(hostname) && !isLoopbackWorker(workerUrl)) {
+        const info = yield* oauth.publicInfo(request, workerUrl);
+
+        if (!info.isLoopback && hostname !== info.rpId) {
+          return new Response(null, {
+            status: 308,
+            headers: { location: `${info.origin}${pathname}${search}` },
+          });
+        }
+      }
+
       if (pathname === "/mcp") return yield* mcp(request, workerUrl);
 
-      if (Arr.some(FORWARDED, (prefix) => Str.startsWith(prefix)(pathname))) {
-        return yield* forward(request);
-      }
+      if (Str.startsWith(CONNECTOR_PATH)(pathname)) return yield* forward(request);
 
       if (Str.startsWith(OPERATOR_PATH)(pathname)) return yield* operator.handle(request);
 
