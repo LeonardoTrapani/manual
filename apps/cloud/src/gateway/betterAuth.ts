@@ -91,7 +91,7 @@ interface ConsentRow {
 }
 
 /** Revokes the Space Durable Object's shadow grant for a consent. */
-export type ShadowRevoker = (grant: ExternalOAuthGrantInput) => Effect.Effect<void, AppError>;
+type ShadowRevoker = (grant: ExternalOAuthGrantInput) => Effect.Effect<void, AppError>;
 
 interface OAuthClientInfo {
   readonly clientId: string;
