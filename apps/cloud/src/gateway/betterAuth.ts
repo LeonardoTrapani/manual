@@ -1135,6 +1135,17 @@ export class BetterAuthRuntime extends Context.Service<
                     d1
                       .prepare("DELETE FROM oauthRefreshToken WHERE userId = ? AND clientId = ?")
                       .bind(userId, consent.client_id),
+                    // Codes issued but not yet redeemed: one redeemed after a new approval would
+                    // mint a token under the new consent.
+                    d1
+                      .prepare(
+                        `DELETE FROM verification
+                          WHERE json_valid(value)
+                            AND json_extract(value, '$.type') = 'authorization_code'
+                            AND json_extract(value, '$.userId') = ?
+                            AND json_extract(value, '$.query.client_id') = ?`,
+                      )
+                      .bind(userId, consent.client_id),
                   ]),
                 ),
               ),

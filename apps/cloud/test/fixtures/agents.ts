@@ -55,8 +55,14 @@ export const dcrRegister = (
     return { status: res.status, headers: res.headers, text };
   });
 
-/** Authorizes `clientId` as the jar's signed-in user, approving consent, and exchanges the code. */
-export const authorizeClient = (
+/** A code the authorization endpoint issued, with the PKCE verifier that redeems it. */
+export interface PendingCode {
+  readonly code: string;
+  readonly verifier: string;
+}
+
+/** Authorizes `clientId` as the jar's signed-in user, approving consent if asked, up to the code. */
+export const requestCode = (
   url: string,
   jar: BrowserJar,
   clientId: string,
@@ -81,15 +87,26 @@ export const authorizeClient = (
 
     assert.ok(code.length > 0, `expected an authorization code in ${callback.toString()}`);
 
+    return { code, verifier } satisfies PendingCode;
+  });
+
+/** Redeems a code at the token endpoint; the raw answer. */
+export const exchangeCode = (
+  url: string,
+  clientId: string,
+  redirectUri: string,
+  pending: PendingCode,
+) =>
+  Effect.gen(function* () {
     const res = yield* HttpClient.execute(
       HttpClientRequest.post(`${url}/api/auth/oauth2/token`).pipe(
         HttpClientRequest.bodyUrlParams(
           new URLSearchParams({
             grant_type: "authorization_code",
-            code,
+            code: pending.code,
             redirect_uri: redirectUri,
             client_id: clientId,
-            code_verifier: verifier,
+            code_verifier: pending.verifier,
             resource: `${url}/mcp`,
           }),
         ),
@@ -98,9 +115,24 @@ export const authorizeClient = (
 
     const text = yield* res.text;
 
-    assert.equal(res.status, 200, `token exchange returned ${res.status}: ${text}`);
+    return { status: res.status, text };
+  });
 
-    const issued = yield* Schema.decodeEffect(Schema.fromJsonString(IssuedTokens))(text);
+/** Authorizes `clientId` as the jar's signed-in user, approving consent, and exchanges the code. */
+export const authorizeClient = (
+  url: string,
+  jar: BrowserJar,
+  clientId: string,
+  clientName: string,
+  redirectUri: string,
+) =>
+  Effect.gen(function* () {
+    const pending = yield* requestCode(url, jar, clientId, clientName, redirectUri);
+    const res = yield* exchangeCode(url, clientId, redirectUri, pending);
+
+    assert.equal(res.status, 200, `token exchange returned ${res.status}: ${res.text}`);
+
+    const issued = yield* Schema.decodeEffect(Schema.fromJsonString(IssuedTokens))(res.text);
 
     return {
       clientId,

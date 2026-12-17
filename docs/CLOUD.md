@@ -105,7 +105,7 @@ An MCP client (such as Claude, ChatGPT or the official MCP SDK) connects to `htt
 sign-in starts only from `/signin/google` (a direct `POST /api/auth/sign-in/social` is refused).
 
 **Revoking** a client on the workspace page (`/`) first revokes its shadow grant, which ends its event
-streams, then deletes its consent and its access and refresh token rows; if a step fails, revoking again
+streams, then deletes its consent, its access and refresh token rows and any authorization code it has not redeemed; if a step fails, revoking again
 finishes it. `pnpm operator revoke <space> <credential>` takes the same path for an OAuth client. Better
 Auth's own client, consent and account management endpoints are disabled; a client may still revoke its
 own token at `/api/auth/oauth2/revoke`.
