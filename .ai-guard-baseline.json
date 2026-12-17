@@ -1,0 +1,18 @@
+{
+  "createdAt": "2026-12-17T20:27:50.452Z",
+  "preset": "recommended",
+  "mode": "stable",
+  "totalIssues": 0,
+  "entries": [],
+  "integrity": {
+    "accepted": [
+      {
+        "fingerprint": "cee801dbbfad035ee90b820dc29080fb",
+        "ruleId": "ai-guard/integrity-verification-script-weakened",
+        "file": "package.json",
+        "message": "Removed the `docker:smoke` script (was `node --test test/docker.smoke.ts`).",
+        "acceptedAt": "2026-12-17T20:27:50.452Z"
+      }
+    ]
+  }
+}
