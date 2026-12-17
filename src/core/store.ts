@@ -145,7 +145,7 @@ const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOStrin
 /** `now` is the service's clock (Effect's Clock in the running service, so tests can move it). */
 const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const project = (key: string): ProjectConfig | undefined =>
-    config.projects.find((p) => p.key === key);
+    Option.getOrUndefined(Arr.findFirst(config.projects, (p) => p.key === key));
 
   // ---------------------------------------------------------------- credentials
 
@@ -176,7 +176,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         hash,
       );
 
-      if (!row || row.used_at !== null || row.expires_at < t) {
+      if (row === undefined || row.used_at !== null || row.expires_at < t) {
         throw new AppError({
           status: 401,
           code: "invalid_pairing_code",
@@ -361,6 +361,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       revision,
     );
 
+  // SAFETY: source_json is written only from a normalized source (publish and revise here), and a
+  // restore checks each one with normalizeSource before it writes it.
   const sourceOf = (row: RevisionRow): DocSource => JSON.parse(row.source_json) as DocSource;
 
   const requireRevision = (documentId: string, revision?: number) => {
@@ -396,18 +398,22 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const resolveTarget = (deviceId: string, meta: PromptMeta) => {
     const t = meta.target;
 
-    if (t.documentId) {
+    if (t.documentId !== undefined && t.documentId !== "") {
       const doc = getDocumentRow(t.documentId) ?? notFound("Document");
 
       if (t.revision !== undefined) {
         const rev = getRevisionRow(doc.id, t.revision) ?? notFound("Revision");
 
-        if (t.sectionId && !sourceOf(rev).sections.some((s) => s.id === t.sectionId))
+        if (
+          t.sectionId !== undefined &&
+          t.sectionId !== "" &&
+          !Arr.some(sourceOf(rev).sections, (s) => s.id === t.sectionId)
+        )
           notFound("Section");
-      } else if (t.sectionId) {
-        const rev = getRevisionRow(doc.id, doc.latest_revision)!;
+      } else if (t.sectionId !== undefined && t.sectionId !== "") {
+        const rev = getRevisionRow(doc.id, doc.latest_revision) ?? notFound("Revision");
 
-        if (!sourceOf(rev).sections.some((s) => s.id === t.sectionId)) notFound("Section");
+        if (!Arr.some(sourceOf(rev).sections, (s) => s.id === t.sectionId)) notFound("Section");
       }
 
       return {
@@ -424,8 +430,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       t.pageKey,
     );
 
-    if (bound) {
-      const s = getSessionRow(bound.session_id)!;
+    if (bound !== undefined) {
+      const s = getSessionRow(bound.session_id) ?? notFound("Session");
 
       if (t.projectKey !== undefined && t.projectKey !== s.project_key) {
         // Never file a note under another project than the one the user picked.
@@ -441,7 +447,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       return { sessionId: bound.session_id, documentId: null, revision: null, created: false };
     }
 
-    if (!t.projectKey) {
+    if (t.projectKey === undefined || t.projectKey === "") {
       return unprocessable(
         "project_required",
         "A blank page needs target.projectKey from GET /v1/device/projects",
@@ -564,7 +570,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         },
       });
 
-      const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)!;
+      const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id) ?? notFound("Prompt");
 
       return { prompt: promptView(row), replayed: false };
     });
@@ -577,7 +583,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     const p = getPromptRow(id) ?? notFound("Prompt");
     const blobId = which === "image" ? p.image_blob_id : p.page_blob_id;
 
-    return (blobId ? getBlob(blobId) : undefined) ?? notFound("Image");
+    return (blobId !== null && blobId !== "" ? getBlob(blobId) : undefined) ?? notFound("Image");
   };
 
   const documentSummary = (d: DocumentRow) => ({
@@ -607,21 +613,23 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       projectKey: s.project_key,
       projectLabel: project(s.project_key)?.label ?? s.project_key,
       title: s.title,
-      documents: docs.map(documentSummary),
-      prompts: prompts.map(promptView),
+      documents: Arr.map(docs, documentSummary),
+      prompts: Arr.map(prompts, promptView),
       createdAt: iso(s.created_at),
       updatedAt: iso(s.updated_at),
     };
   };
 
   const listDocuments = (sessionId?: string) =>
-    (sessionId
-      ? db.all<DocumentRow>(
-          "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
-          sessionId,
-        )
-      : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200")
-    ).map(documentSummary);
+    Arr.map(
+      sessionId !== undefined && sessionId !== ""
+        ? db.all<DocumentRow>(
+            "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
+            sessionId,
+          )
+        : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200"),
+      documentSummary,
+    );
 
   const revisionList = (documentId: string) =>
     db
@@ -635,6 +643,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         baseRevision: r.base_revision,
         merged: r.merged === 1,
         note: r.note,
+        // SAFETY: resolves_json is written from an array of annotation ids, and a restore decodes
+        // each one as an array of strings before it writes it.
         resolves: JSON.parse(r.resolves_json) as string[],
         createdAt: iso(r.created_at),
       }));
@@ -660,16 +670,27 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- agent side
 
+  /** A section as the user saw it, its figure only when it has one. */
+  const sectionAsSeen = (section: Section) => {
+    const shown = { title: section.title, body: section.body };
+
+    return section.figure === undefined ? shown : { ...shown, figure: section.figure };
+  };
+
   const annotationView = (p: PromptRow) => {
     const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
     let target: Record<string, unknown> | null = null;
 
-    if (p.document_id) {
-      const doc = getDocumentRow(p.document_id)!;
+    if (p.document_id !== null && p.document_id !== "") {
+      const doc = getDocumentRow(p.document_id) ?? notFound("Document");
       const rev = p.revision === null ? undefined : getRevisionRow(p.document_id, p.revision);
 
       const section =
-        p.section_id && rev ? sourceOf(rev).sections.find((s) => s.id === p.section_id) : undefined;
+        p.section_id !== null && p.section_id !== "" && rev !== undefined
+          ? Option.getOrUndefined(
+              Arr.findFirst(sourceOf(rev).sections, (s) => s.id === p.section_id),
+            )
+          : undefined;
 
       target = {
         documentId: p.document_id,
@@ -678,19 +699,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         stale: p.revision !== null && p.revision < doc.latest_revision,
         sectionId: p.section_id,
         // The section exactly as the user saw it when writing the note.
-        sectionAtRevision: section
-          ? {
-              title: section.title,
-              body: section.body,
-              ...(section.figure ? { figure: section.figure } : {}),
-            }
-          : null,
+        sectionAtRevision: section === undefined ? null : sectionAsSeen(section),
       };
     }
 
     let ink: unknown = null;
 
-    if (p.ink_json)
+    if (p.ink_json !== null && p.ink_json !== "")
       ink =
         p.ink_json.length <= 20_000
           ? JSON.parse(p.ink_json)
@@ -741,14 +756,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       const reviewId = q.reviewId ?? Option.none();
       const after = q.after ?? Option.none();
 
-      if (q.sessionId) {
-        if (!getSessionRow(q.sessionId)) notFound("Session");
+      if (q.sessionId !== undefined && q.sessionId !== "") {
+        if (getSessionRow(q.sessionId) === undefined) notFound("Session");
         where.push("session_id = ?");
         params.push(q.sessionId);
       }
 
-      if (q.documentId) {
-        if (!getDocumentRow(q.documentId)) notFound("Document");
+      if (q.documentId !== undefined && q.documentId !== "") {
+        if (getDocumentRow(q.documentId) === undefined) notFound("Document");
         where.push("document_id = ?");
         params.push(q.documentId);
       }
@@ -831,7 +846,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
 
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
-      const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      const clause = where.length > 0 ? `WHERE ${Arr.join(where, " AND ")}` : "";
 
       const found = db.all<PromptRow>(
         // The pages of a review have one time: they stay together, in page order.
@@ -840,10 +855,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         q.limit,
       );
 
-      const total = db.get<{ n: number }>(
-        `SELECT count(*) AS n FROM prompts ${clause}`,
-        ...params,
-      )!.n;
+      const total =
+        db.get<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params)?.n ?? 0;
 
       const rows = found.slice(0, q.fitting(found));
 
@@ -867,12 +880,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     });
 
   const pendingIn = (sessionId: string) =>
-    db
-      .all<{ id: string }>(
+    Arr.map(
+      db.all<{ id: string }>(
         "SELECT id FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered') ORDER BY created_at",
         sessionId,
-      )
-      .map((r) => r.id);
+      ),
+      (r) => r.id,
+    );
 
   const applyResolves = (
     sessionId: string,
@@ -953,7 +967,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       ts,
     );
 
-    return getSessionRow(id)!;
+    return getSessionRow(id) ?? notFound("Session");
   };
 
   const publish = (input: {
@@ -972,14 +986,15 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         parseTypeface(input),
       );
 
-      const session = input.sessionId
-        ? (getSessionRow(input.sessionId) ?? notFound("Session"))
-        : input.binding
-          ? bindAgentSession(input.binding)
-          : unprocessable(
-              "session_required",
-              "Pass sessionId, or projectKey to publish in an allowlisted project",
-            );
+      const session =
+        input.sessionId !== undefined && input.sessionId !== ""
+          ? (getSessionRow(input.sessionId) ?? notFound("Session"))
+          : input.binding !== undefined
+            ? bindAgentSession(input.binding)
+            : unprocessable(
+                "session_required",
+                "Pass sessionId, or projectKey to publish in an allowlisted project",
+              );
 
       const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
       const id = newId("doc");
@@ -1021,7 +1036,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         documentId: id,
         revision: 1,
         typeface: typefaceOf(source),
-        sections: source.sections.map((s) => ({ id: s.id, title: s.title })),
+        sections: Arr.map(source.sections, (s) => ({ id: s.id, title: s.title })),
         viewPath: viewPath(id, 1),
         pendingAnnotations: pendingIn(session.id),
       };
@@ -1112,7 +1127,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       let merged = false;
 
       if (input.baseRevision !== doc.latest_revision) {
-        const current = sourceOf(getRevisionRow(doc.id, doc.latest_revision)!);
+        const current = sourceOf(
+          getRevisionRow(doc.id, doc.latest_revision) ?? notFound("Revision"),
+        );
+
         const m = merge3(base, current, ours);
 
         if (!m.ok) {
@@ -1170,39 +1188,40 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         revision,
         typeface: typefaceOf(next),
         merged,
-        sections: next.sections.map((s) => ({ id: s.id, title: s.title })),
+        sections: Arr.map(next.sections, (s) => ({ id: s.id, title: s.title })),
         viewPath: viewPath(doc.id, revision),
         pendingAnnotations: pendingIn(doc.session_id),
       };
     });
 
   const listSessions = () =>
-    db
-      .all<SessionRow & { pending: number; seen: number }>(
+    Arr.map(
+      db.all<SessionRow & { pending: number; seen: number }>(
         `SELECT s.*,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status = 'seen') AS seen
          FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
-      )
-      .map((s) => ({
+      ),
+      (s) => ({
         sessionId: s.id,
         project: s.project_key,
         title: s.title,
         pendingAnnotations: s.pending,
         /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
         seenUnresolvedAnnotations: s.seen,
-        documents: listDocuments(s.id).map((d) => ({
+        documents: Arr.map(listDocuments(s.id), (d) => ({
           documentId: d.id,
           title: d.title,
           latestRevision: d.latestRevision,
         })),
         updatedAt: iso(s.updated_at),
-      }));
+      }),
+    );
 
   const agentDocument = (documentId: string, revision?: number) => {
     const { doc, row, source } = requireRevision(documentId, revision);
 
-    const anns = sectionAnnotations(doc.id).map((p) => ({
+    const anns = Arr.map(sectionAnnotations(doc.id), (p) => ({
       id: p.id,
       sectionId: p.section_id,
       revision: p.revision,
@@ -1237,13 +1256,16 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       revision: row.revision,
       latestRevision: doc.latest_revision,
       createdAt: iso(row.created_at),
-      sections: source.sections.map((s: Section) => ({
+      sections: Arr.map(source.sections, (s: Section) => ({
         id: s.id,
         title: s.title,
         body: s.body,
         figure: s.figure ?? null,
         png: `/v1/device/documents/${doc.id}/revisions/${row.revision}/sections/${s.id}.png`,
-        annotations: anns.filter((a) => a.section_id === s.id).map(promptView),
+        annotations: Arr.map(
+          Arr.filter(anns, (a) => a.section_id === s.id),
+          promptView,
+        ),
       })),
     };
   };
@@ -1256,7 +1278,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       sectionId,
     );
 
-    return r ? getBlob(r.blob_id) : undefined;
+    return r === undefined ? undefined : getBlob(r.blob_id);
   };
 
   /** Caches a render, in place of one whose bytes were lost. */
@@ -1285,10 +1307,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     db.get<{ n: number }>(
       "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
       sessionId,
-    )!.n;
+    )?.n ?? 0;
 
   /** Allowlisted projects as agents and devices may see them: key and label, never the configured path. */
-  const listProjects = () => config.projects.map((p) => ({ key: p.key, label: p.label }));
+  const listProjects = () => Arr.map(config.projects, (p) => ({ key: p.key, label: p.label }));
 
   return {
     project,
