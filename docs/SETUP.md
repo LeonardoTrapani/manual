@@ -25,7 +25,7 @@ Already set up? [Everyday use](#everyday-use), [troubleshooting](#troubleshootin
 
 ## Hosted Manual (private alpha)
 
-The alpha address is `https://manual.ciao-d0a.workers.dev/mcp`. Creating a workspace takes a single-use invite; there is
+The alpha address is `https://manual.leotrapani.com/mcp`. Creating a workspace takes a single-use invite; there is
 no public sign-up. On your own Manual Cloud, use `https://<your-worker>/mcp` everywhere instead.
 
 1. **Connect your agent.** Add the address as a Streamable HTTP MCP server, or add the

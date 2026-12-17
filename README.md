@@ -14,7 +14,7 @@
 
 <p align="center">
   <strong>Private alpha, invite only.</strong><br>
-  <samp>https://manual.ciao-d0a.workers.dev/mcp</samp><br>
+  <samp>https://manual.leotrapani.com/mcp</samp><br>
   <a href="agent-plugin/mcp.json">MCP config</a> · <a href="docs/SETUP.md">Self-host Manual</a>
 </p>
 

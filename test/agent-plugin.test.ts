@@ -11,7 +11,7 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const SCHEMAS = "test/fixtures/agent-plugin-schemas";
 
-const ALPHA_URL = "https://manual.ciao-d0a.workers.dev/mcp";
+const ALPHA_URL = "https://manual.leotrapani.com/mcp";
 
 const JsonFile = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
 

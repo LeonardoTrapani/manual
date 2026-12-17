@@ -3,7 +3,7 @@
   "mcpServers": {
     "manual": {
       "type": "streamable-http",
-      "url": "https://manual.ciao-d0a.workers.dev/mcp"
+      "url": "https://manual.leotrapani.com/mcp"
     }
   }
 }

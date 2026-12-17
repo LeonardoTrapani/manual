@@ -5,8 +5,8 @@ its own (`apps/cloud/alchemy.run.ts`): it shares the service's code with a local
 Manual, and no data, state or credential. The device protocol ([PROTOCOL.md](PROTOCOL.md)), the MCP
 tools and the plugin are unchanged.
 
-It has run only on this repository's test machines, in `workerd`, Cloudflare's own runtime. It has never
-been deployed to a Cloudflare account: do the [first deploy](#first-deploy) with synthetic notes.
+The hosted private alpha runs at `https://manual.leotrapani.com/mcp`. When deploying your own stack, do
+the [first deploy](#first-deploy) with synthetic notes.
 
 ```
 MCP client   ──HTTPS──▶ Gateway (Worker) ──▶ Space (Durable Object, SQLite), one per workspace
@@ -121,6 +121,13 @@ enough. It takes a passkey confirmation on a single-use challenge made for this 
 | `MANUAL_WORKER_NAME`           | Optional (opt-in) | Stable Cloudflare Worker script name (`^[a-z0-9](?:[a-z0-9-]{0,52}[a-z0-9])?$`), e.g. `manual` gives `https://manual.<account>.workers.dev`.                                                                                                                                                                                       |
 | `MANUAL_PLUGIN_URL`            | Optional          | `https://` download link for `Manual.snplg`, shown on workspace and onboarding surfaces.                                                                                                                                                                                                                                           |
 
+Setting `MANUAL_PUBLIC_URL` to your own hostname on a Cloudflare zone in the same account attaches it to
+the Worker as a custom domain. Passkeys and OAuth follow that hostname, so existing passkeys created on
+another hostname stop working. The `workers.dev` address keeps serving the tablet and file API
+(`/v1/health`, `/v1/pair`, `/v1/device/*`, `/v1/files/*`) and redirects everything else (`308`) to the
+canonical origin; a plugin installed from `v0.1.0-alpha.1` is pre-filled with the `workers.dev` address,
+which keeps working for the tablet and is editable in **Settings**.
+
 > **Changing `MANUAL_WORKER_NAME` on an existing deployment**: Alchemy identifies the Worker by its
 > script name, and Cloudflare attaches Durable Object storage (`Space` and `Registry`) to that Worker
 > script. Changing `MANUAL_WORKER_NAME` (or setting it after a deployment that used Alchemy's generated
@@ -134,7 +141,8 @@ enough. It takes a passkey confirmation on a single-use challenge made for this 
 ## First deploy
 
 You need a Cloudflare account with Workers, Durable Objects and R2. Drawing a section takes far more CPU
-than the Free plan's allowance per request, so use Workers Paid.
+than the Free plan's allowance per request, so use Workers Paid. Workers, Durable Objects, R2 storage
+and operations, and account-wide usage can all incur charges depending on your Cloudflare plan.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -155,7 +163,8 @@ pnpm exec alchemy deploy --stage prod        # prints the Worker's https://….w
 ```
 
 - Outside a terminal, Alchemy takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Give the token
-  only Workers and R2 permissions on that account.
+  only Workers and R2 permissions on that account (plus Zone Read and Workers custom-domain permissions
+  on the target zone when attaching a custom hostname via `MANUAL_PUBLIC_URL`).
 - Always use the same `--stage`: another one is another, empty, Manual Cloud.
 - Alchemy's state is in `apps/cloud/.alchemy/`, outside git. Keep it, or deploy again with `--adopt`.
 - The Gateway and the R2 bucket are protected (`RemovalPolicy.protect()`), `workers.dev` is enabled, and
@@ -229,9 +238,9 @@ these reads them:
 
 ## Limits
 
-- Never deployed to Cloudflare: CPU time, memory and latency there are unmeasured. `workerd` on a laptop
-  does not enforce the 128 MB per isolate. Measured on one, resvg's WebAssembly memory stays under 50 MB
-  for the largest sections, because it draws half a page at a time.
+- `workerd` on a laptop does not enforce Cloudflare's 128 MB per-isolate memory limit. Measured locally,
+  resvg's WebAssembly memory stays under 50 MB for the largest sections, because it draws half a page at
+  a time; live CPU time, memory and latency depend on your Cloudflare plan and workload.
 - **Client ID Metadata Documents (CIMD / SEP-991)** are not supported (`client_id_metadata_document_supported: false`):
   dereferencing arbitrary caller-supplied HTTPS `client_id` URLs from the unauthenticated Gateway Worker
   would add an SSRF surface (Workers `fetch` cannot pin resolved IPs) and couple sign-in to third-party
@@ -243,9 +252,8 @@ these reads them:
 - One request with images runs at a time per space (60 s at most); the others wait. Cold review-PDF
   preparation (`/revisions/.../review`, up to 120 s) runs outside that lock, single-flight per
   `(document, revision)` and one plan at a time per space (both because measuring is CPU-bound on one
-  thread and because of the Cloudflare isolate's 128 MB memory limit, which has not been measured on a
-  real deploy); a second plan opened meanwhile waits and may need a second tap. Spaces do not wait for
-  each other.
+  thread and because of Cloudflare's 128 MB per-isolate memory limit); a second plan opened meanwhile
+  waits and may need a second tap. Spaces do not wait for each other.
 - A section embeds at most 12 MiB of images and 8 million source pixels, against 40 MiB and 16 million
   on a local Manual: one image at the protocol's limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`
