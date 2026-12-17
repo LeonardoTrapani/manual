@@ -57,6 +57,7 @@ export default Space.make(
         eventOrigins: origins,
         pluginUrl,
         publicOrigin,
+        waitUntil: (promise) => state.raw.waitUntil(promise),
       }).pipe(Layer.buildWithScope(scope), Effect.orDie);
 
       const host = Context.get(services, SpaceHost);

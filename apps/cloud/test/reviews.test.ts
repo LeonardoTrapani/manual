@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { sha256 } from "manual/src/core/ids.ts";
 import { readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
@@ -27,6 +27,20 @@ const MARKED = [1, 5, 10];
 const ONE = { concurrency: 1 } as const;
 
 const Published = Schema.Struct({ documentId: Schema.String, revision: Schema.Finite });
+
+const Updated = Schema.Struct({
+  status: Schema.Literal("updated"),
+  documentId: Schema.String,
+  revision: Schema.Finite,
+  merged: Schema.Boolean,
+  sections: Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String })),
+});
+
+const Conflict = Schema.Struct({
+  status: Schema.Literal("conflict"),
+  currentRevision: Schema.Finite,
+  conflicts: Schema.Array(Schema.Struct({ sectionId: Schema.String, reason: Schema.String })),
+});
 
 const Pending = Schema.Struct({ annotations: Schema.Array(Schema.Unknown) });
 
@@ -168,6 +182,181 @@ describe("Manual Cloud whole-plan review on workerd", () => {
         );
 
         assert.equal(done.review.resolvedRevision, 2);
+      }),
+    ));
+
+  it("replays merged manual_update requests by canonical request_hash on workerd", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* provisioned(url, "Replay Space");
+        const agent = yield* mcpClient(url, space.agent);
+        const tablet = reviewRoutes(overHttp(url, space.device));
+
+        const { data: doc } = yield* call(
+          agent,
+          "manual_publish",
+          {
+            projectKey: "locus",
+            title: "Workerd Replay",
+            sections: [
+              { id: "sec-a", title: "Alpha", body: "Alpha v1." },
+              { id: "sec-b", title: "Beta", body: "Beta v1." },
+            ],
+          },
+          Published,
+        );
+
+        const { reviewFile: file1 } = yield* Effect.flatMap(
+          tablet.file(doc.documentId, 1),
+          (answer) => parsed(answer, FileAnswer),
+        );
+
+        const { review } = yield* Effect.flatMap(
+          tablet.begin(announcement(file1, "cloud-replay-rvw", [0])),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* tablet.upload(review.id, 0, {
+          clientId: "cloud-replay-rvw-p0",
+          image: marked(0),
+        });
+        yield* Effect.flatMap(tablet.submit(review.id), (answer) => parsed(answer, SubmitAnswer));
+        yield* call(agent, "manual_annotations", { reviewId: review.id }, ReviewedNotes);
+
+        // Rev 2 edits sec-b.
+        const { data: rev2 } = yield* call(
+          agent,
+          "manual_update",
+          {
+            documentId: doc.documentId,
+            baseRevision: 1,
+            sections: [
+              { id: "sec-a", title: "Alpha", body: "Alpha v1." },
+              { id: "sec-b", title: "Beta", body: "Beta v2." },
+            ],
+            note: "Rev 2",
+          },
+          Updated,
+        );
+
+        assert.equal(rev2.revision, 2);
+
+        // Rev 3 merges from baseRevision 1, adding a section without an id and resolving the review.
+        const mergedArgs = {
+          documentId: doc.documentId,
+          baseRevision: 1,
+          sections: [
+            { id: "sec-a", title: "Alpha", body: "Alpha v3." },
+            { id: "sec-b", title: "Beta", body: "Beta v1." },
+            { title: "Gamma", body: "Added without id during merge." },
+          ],
+          resolves: [review.id],
+          note: "Merged review fix",
+        };
+
+        const { data: rev3 } = yield* call(agent, "manual_update", mergedArgs, Updated);
+        const { data: rev3Replay } = yield* call(agent, "manual_update", mergedArgs, Updated);
+
+        assert.deepEqual([rev3.revision, rev3.merged], [3, true]);
+        assert.deepEqual(rev3Replay, rev3);
+
+        const gammaId = rev3.sections[2]?.id ?? "";
+
+        // Rev 4 edits sec-a; a different request from base 1 that matches rev 3's merged output must conflict.
+        const { data: rev4 } = yield* call(
+          agent,
+          "manual_update",
+          {
+            documentId: doc.documentId,
+            baseRevision: 3,
+            sections: [
+              { id: "sec-a", title: "Alpha", body: "Alpha v4." },
+              { id: "sec-b", title: "Beta", body: "Beta v2." },
+              { id: gammaId, title: "Gamma", body: "Added without id during merge." },
+            ],
+            note: "Rev 4",
+          },
+          Updated,
+        );
+
+        assert.equal(rev4.revision, 4);
+
+        const { data: conflict } = yield* call(
+          agent,
+          "manual_update",
+          {
+            documentId: doc.documentId,
+            baseRevision: 1,
+            sections: [
+              { id: "sec-a", title: "Alpha", body: "Alpha v3." },
+              { id: "sec-b", title: "Beta", body: "Beta v2." },
+              { id: gammaId, title: "Gamma", body: "Added without id during merge." },
+            ],
+            note: "Merged review fix",
+          },
+          Conflict,
+        );
+
+        assert.equal(conflict.currentRevision, 4);
+        assert.equal(conflict.conflicts[0]?.sectionId, "sec-a");
+
+        // Replaying the original rev 3 request after rev 4 still returns rev 3 cleanly.
+        const { data: rev3AfterRev4 } = yield* call(agent, "manual_update", mergedArgs, Updated);
+
+        assert.deepEqual(rev3AfterRev4, rev3);
+      }),
+    ));
+
+  it("finishes and records review metadata on workerd after the first client disconnects", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* provisioned(url, "Disconnect Space");
+        const agent = yield* mcpClient(url, space.agent);
+        const tablet = reviewRoutes(overHttp(url, space.device));
+
+        const { data: doc } = yield* call(
+          agent,
+          "manual_publish",
+          { ...LONG_PLAN, projectKey: "locus" },
+          Published,
+        );
+
+        // Tap 1 disconnects after 250 ms while the Durable Object is still measuring.
+        const tap1 = yield* tablet.file(doc.documentId, 1).pipe(Effect.timeoutOption("250 millis"));
+
+        assert.equal(
+          Option.isNone(tap1),
+          true,
+          "first client request should time out while measuring",
+        );
+
+        // Wait with no client connected so workerd must rely on Durable Object waitUntil to finish.
+        yield* Effect.sleep("8 seconds");
+
+        const t0 = yield* Clock.currentTimeMillis;
+
+        const { reviewFile } = yield* Effect.flatMap(tablet.file(doc.documentId, 1), (answer) =>
+          parsed(answer, FileAnswer),
+        );
+
+        const tap2Ms = (yield* Clock.currentTimeMillis) - t0;
+
+        assert.equal(reviewFile.pageCount, 12);
+        assert.ok(
+          tap2Ms < 2000,
+          `expected tap 2 to hit the recorded review file (or join nearly-done work), took ${tap2Ms} ms`,
+        );
+
+        // Confirm the file is recorded by hash lookup as well.
+        const byHash = yield* Effect.flatMap(tablet.fileByHash(reviewFile.sha256), (answer) =>
+          parsed(answer, FileAnswer),
+        );
+
+        assert.equal(byHash.reviewFile.sha256, reviewFile.sha256);
       }),
     ));
 });

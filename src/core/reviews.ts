@@ -774,43 +774,75 @@ export const reviewTables = <PromptView>(
       ),
     );
 
-  /** Expands `resolves` for matching an already-committed revision on replay, allowing resolved reviews. */
-  const expandResolvesForReplay = (
-    sessionId: string,
-    documentId: string,
-    ids: ReadonlyArray<string>,
-  ): Option.Option<ReadonlyArray<string>> => {
-    const expanded: Array<string> = [];
+  /** Warnings for any mentioned review whose full page set is not present in this answer. */
+  const incompleteWarnings = (
+    answered: ReadonlyArray<Pick<PromptRow, "id" | "review_id" | "review_page">>,
+    status: "pending" | "unresolved" | "all",
+  ): ReadonlyArray<string> => {
+    const reviewIds = Arr.dedupe(
+      Arr.filterMap(answered, (prompt) => Result.fromNullishOr(prompt.review_id, () => undefined)),
+    );
 
-    for (const id of ids) {
-      const reviewId = reviewIdOf(id);
-
-      if (Option.isNone(reviewId)) {
-        expanded.push(id);
-        continue;
-      }
-
-      const review = reviewRow(reviewId.value);
-
-      if (
-        review === undefined ||
-        review.session_id !== sessionId ||
-        review.document_id !== documentId
-      ) {
-        return Option.none();
-      }
-
-      const prompts = Arr.filter(
-        promptsOf(reviewId.value),
-        (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId,
+    return Arr.filterMap(reviewIds, (id) => {
+      const prompts = db.all<{
+        readonly id: string;
+        readonly review_page: number;
+        readonly status: PromptRow["status"];
+      }>(
+        "SELECT id, review_page, status FROM prompts WHERE review_id = ? ORDER BY review_page",
+        id,
       );
 
-      if (prompts.length === 0 || Arr.some(prompts, isUnread)) return Option.none();
+      if (prompts.length === 0) return Result.failVoid;
 
-      for (const prompt of prompts) expanded.push(prompt.id);
-    }
+      const returnedRows = Arr.filter(answered, (prompt) => prompt.review_id === id);
+      const returnedIds = new Set(Arr.map(returnedRows, (prompt) => prompt.id));
+      const missing = Arr.filter(prompts, (prompt) => !returnedIds.has(prompt.id));
 
-    return Option.some(Arr.dedupe(expanded));
+      if (missing.length === 0) return Result.failVoid;
+
+      const lastReturned = Arr.last(returnedRows);
+
+      if (Option.isNone(lastReturned)) return Result.failVoid;
+
+      const lastPage = lastReturned.value.review_page ?? -1;
+      const missingPages = Arr.map(missing, (prompt) => prompt.review_page);
+      const pageList = Arr.join(Arr.map(missingPages, String), ", ");
+      const missingAfter = Arr.filter(missing, (prompt) => prompt.review_page > lastPage);
+      const missingBefore = Arr.filter(missing, (prompt) => prompt.review_page < lastPage);
+      const unread = Arr.filter(prompts, isUnread).length;
+      const followStatus = status === "all" ? "all" : "unresolved";
+
+      if (
+        status === "pending" &&
+        missingAfter.length > 0 &&
+        missingBefore.length === 0 &&
+        Arr.every(missingAfter, isUnread)
+      ) {
+        return Result.succeed(
+          `Review ${id} is not complete: ${missing.length} of its ${prompts.length} pages are missing from this answer (pages ${pageList}; ${unread} unread). Call manual_annotations({"reviewId":"${id}"}) until every page is read before you revise the document.`,
+        );
+      }
+
+      const nextCall = `manual_annotations({"reviewId":"${id}","status":"${followStatus}","after":"${lastReturned.value.id}"})`;
+      const startCall = `manual_annotations({"reviewId":"${id}","status":"${followStatus}"})`;
+
+      if (missingAfter.length > 0 && missingBefore.length === 0) {
+        return Result.succeed(
+          `Review ${id} is not complete: ${missing.length} of its ${prompts.length} pages are missing from this answer (pages ${pageList}). Call ${nextCall} to read the rest before you revise the document.`,
+        );
+      }
+
+      if (missingAfter.length > 0) {
+        return Result.succeed(
+          `Review ${id} is not complete: ${missing.length} of its ${prompts.length} pages are missing from this answer (pages ${pageList}). Call ${nextCall} for the next pages, or ${startCall} to read from the start.`,
+        );
+      }
+
+      return Result.succeed(
+        `Review ${id} is not complete: ${missing.length} of its ${prompts.length} pages are missing from this answer (pages ${pageList}). Call ${startCall} to read from the start.`,
+      );
+    });
   };
 
   return {
@@ -827,7 +859,7 @@ export const reviewTables = <PromptView>(
     submit,
     pageOf,
     summaries,
+    incompleteWarnings,
     expandResolves,
-    expandResolvesForReplay,
   };
 };

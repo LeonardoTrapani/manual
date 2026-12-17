@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
+import { Clock, Context, Effect, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -191,13 +191,10 @@ interface RevisionRow {
   resolves_json: string;
   merged: number;
   created_at: number;
+  request_hash: string | SqlNull;
 }
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
-
-const StoredResolves = Schema.String.pipe(Schema.Array, Schema.fromJsonString);
-
-const SectionWithId = Schema.Struct({ id: Schema.NonEmptyString });
 
 /** `now` is the service's clock (Effect's Clock in the running service, so tests can move it). */
 const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
@@ -857,6 +854,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const agentAnnotations = (q: {
     readonly sessionId?: string | undefined;
     readonly documentId?: string | undefined;
+    readonly reviewId?: Option.Option<string>;
+    readonly after?: Option.Option<string>;
     /** pending: unread; unresolved: unread + seen but not resolved; all: history. */
     readonly status: "pending" | "unresolved" | "all";
     readonly limit: number;
@@ -866,6 +865,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     db.tx(() => {
       const where: string[] = [];
       const params: (string | number)[] = [];
+      const sessionId = Option.fromUndefinedOr(q.sessionId);
+      const documentId = Option.fromUndefinedOr(q.documentId);
+      const reviewId = q.reviewId ?? Option.none();
+      const after = q.after ?? Option.none();
 
       if (q.sessionId) {
         if (!getSessionRow(q.sessionId)) notFound("Session");
@@ -879,6 +882,81 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         params.push(q.documentId);
       }
 
+      if (Option.isSome(reviewId)) {
+        const review =
+          db.get<{
+            readonly session_id: string;
+            readonly document_id: string;
+            readonly state: string;
+          }>("SELECT session_id, document_id, state FROM reviews WHERE id = ?", reviewId.value) ??
+          notFound("Review");
+
+        if (review.state !== "submitted") notFound("Review");
+
+        if (Option.isSome(sessionId) && review.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && review.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Review ${reviewId.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        where.push("review_id = ?");
+        params.push(reviewId.value);
+      }
+
+      if (Option.isSome(after)) {
+        const cursor =
+          db.get<{
+            readonly rowid: number;
+            readonly created_at: number;
+            readonly review_id: string | SqlNull;
+            readonly review_page: number | SqlNull;
+            readonly session_id: string;
+            readonly document_id: string | SqlNull;
+          }>(
+            "SELECT rowid, created_at, review_id, review_page, session_id, document_id FROM prompts WHERE id = ?",
+            after.value,
+          ) ?? notFound("Annotation");
+
+        if (Option.isSome(sessionId) && cursor.session_id !== sessionId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to session ${sessionId.value}`,
+          );
+        }
+
+        if (Option.isSome(documentId) && cursor.document_id !== documentId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to document ${documentId.value}`,
+          );
+        }
+
+        if (Option.isSome(reviewId) && cursor.review_id !== reviewId.value) {
+          unprocessable(
+            "invalid_arguments",
+            `Annotation ${after.value} does not belong to review ${reviewId.value}`,
+          );
+        }
+
+        where.push(
+          "(created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid) > (?, ?, ?, ?)",
+        );
+        params.push(
+          cursor.created_at,
+          cursor.review_id ?? "",
+          cursor.review_page ?? -1,
+          cursor.rowid,
+        );
+      }
+
       if (q.status === "pending") where.push("status IN ('received', 'delivered')");
 
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
@@ -886,7 +964,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       const found = db.all<PromptRow>(
         // The pages of a review have one time: they stay together, in page order.
-        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), review_page, rowid LIMIT ?`,
+        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
         ...params,
         q.limit,
       );
@@ -982,10 +1060,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       note: string | null;
       resolves: readonly string[];
       merged: boolean;
+      requestHash: Option.Option<string>;
     },
   ) =>
     db.run(
-      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       documentId,
       revision,
       extra.base,
@@ -994,6 +1073,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       JSON.stringify(extra.resolves),
       extra.merged ? 1 : 0,
       now(),
+      Option.getOrNull(extra.requestHash),
     );
 
   const viewPath = (documentId: string, revision: number) =>
@@ -1081,6 +1161,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         note: input.note,
         resolves,
         merged: false,
+        requestHash: Option.none(),
       });
       applyResolves(session.id, resolves, id, 1);
 
@@ -1153,97 +1234,43 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         );
       }
 
+      const requestHash = sha256(
+        canonicalJson({
+          documentId: doc.id,
+          baseRevision: input.baseRevision,
+          title: input.title,
+          sections: input.sections,
+          typeface: input.typeface,
+          resolves: input.resolves,
+          note: input.note,
+        }),
+      );
+
+      const replayed = db.get<RevisionRow>(
+        "SELECT * FROM revisions WHERE document_id = ? AND request_hash = ?",
+        doc.id,
+        requestHash,
+      );
+
+      if (replayed !== undefined) {
+        const replayedSource = sourceOf(replayed);
+
+        return {
+          status: "updated",
+          documentId: doc.id,
+          revision: replayed.revision,
+          typeface: typefaceOf(replayedSource),
+          merged: replayed.merged === 1,
+          sections: Arr.map(replayedSource.sections, ({ id, title }) => ({ id, title })),
+          viewPath: viewPath(doc.id, replayed.revision),
+          pendingAnnotations: pendingIn(doc.session_id),
+        };
+      }
+
       const ours = withTypeface(
         normalizeSource(input.title ?? base.title, input.sections),
         Option.fromUndefinedOr(base.typeface),
       );
-
-      const alignAutoIds = (candidate: DocSource): DocSource => {
-        if (!Arr.isArray(input.sections) || candidate.sections.length !== ours.sections.length) {
-          return ours;
-        }
-
-        const rawSections = input.sections;
-        const baseIds = new Set(Arr.map(base.sections, (section) => section.id));
-
-        const sections = Arr.map(ours.sections, (section, index) => {
-          const candidateId = Arr.get(candidate.sections, index).pipe(
-            Option.map((entry) => entry.id),
-          );
-
-          const hasCallerId = Arr.get(rawSections, index).pipe(
-            Option.flatMap(Schema.decodeUnknownOption(SectionWithId)),
-            Option.isSome,
-          );
-
-          return !hasCallerId && Option.isSome(candidateId) && !baseIds.has(candidateId.value)
-            ? { ...section, id: candidateId.value }
-            : section;
-        });
-
-        return withTypeface({ title: ours.title, sections }, Option.fromUndefinedOr(ours.typeface));
-      };
-
-      if (input.baseRevision !== doc.latest_revision) {
-        const candidates = db.all<RevisionRow>(
-          "SELECT * FROM revisions WHERE document_id = ? AND revision > ? AND base_revision = ? ORDER BY revision DESC",
-          doc.id,
-          input.baseRevision,
-          input.baseRevision,
-        );
-
-        const replayResolves =
-          candidates.length > 0
-            ? reviews.expandResolvesForReplay(doc.session_id, doc.id, input.resolves)
-            : Option.none();
-
-        if (Option.isSome(replayResolves)) {
-          const expectedResolves = canonicalJson(replayResolves.value);
-
-          for (const candidate of candidates) {
-            if (candidate.note !== input.note) continue;
-
-            const resolvesMatch = Option.match(
-              Schema.decodeOption(StoredResolves)(candidate.resolves_json),
-              {
-                onNone: () => false,
-                onSome: (stored) => canonicalJson(stored) === expectedResolves,
-              },
-            );
-
-            if (!resolvesMatch) continue;
-
-            const candidateSource = sourceOf(candidate);
-            const candidateJson = canonicalJson(candidateSource);
-            let sourceMatches = false;
-
-            if (candidate.merged === 0) {
-              sourceMatches = canonicalJson(alignAutoIds(candidateSource)) === candidateJson;
-            } else {
-              const prev = getRevisionRow(doc.id, candidate.revision - 1);
-
-              if (prev !== undefined) {
-                const m = merge3(base, sourceOf(prev), ours);
-
-                sourceMatches = m.ok && canonicalJson(m.source) === candidateJson;
-              }
-            }
-
-            if (sourceMatches) {
-              return {
-                status: "updated",
-                documentId: doc.id,
-                revision: candidate.revision,
-                typeface: typefaceOf(candidateSource),
-                merged: candidate.merged === 1,
-                sections: Arr.map(candidateSource.sections, ({ id, title }) => ({ id, title })),
-                viewPath: viewPath(doc.id, candidate.revision),
-                pendingAnnotations: pendingIn(doc.session_id),
-              };
-            }
-          }
-        }
-      }
 
       let next: DocSource = ours;
       let merged = false;
@@ -1275,6 +1302,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         note: input.note,
         resolves,
         merged,
+        requestHash: Option.some(requestHash),
       });
       db.run(
         "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",

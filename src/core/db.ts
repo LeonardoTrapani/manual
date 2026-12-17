@@ -428,6 +428,9 @@ const MIGRATIONS: ReadonlyArray<string> = [
   ALTER TABLE prompts ADD COLUMN review_id TEXT REFERENCES reviews(id);
   ALTER TABLE prompts ADD COLUMN review_page INTEGER;
   CREATE UNIQUE INDEX prompts_review ON prompts(review_id, review_page) WHERE review_id IS NOT NULL;
+
+  ALTER TABLE revisions ADD COLUMN request_hash TEXT;
+  CREATE UNIQUE INDEX revisions_request_hash ON revisions(document_id, request_hash) WHERE request_hash IS NOT NULL;
   `,
 ];
 

@@ -2,7 +2,17 @@
 // (export.ts), whose pages are as tall as their section, every page here has the shape of the tablet,
 // and belongs to exactly one section. Its page map says which rows of that section's image it shows.
 
-import { Context, Effect, Layer, Option, Stream } from "effect";
+import {
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  FiberSet,
+  Layer,
+  Option,
+  Semaphore,
+  Stream,
+} from "effect";
 import * as Arr from "effect/Array";
 
 import { Blobs } from "../core/blobs.ts";
@@ -10,7 +20,7 @@ import { typefaceOf } from "../core/document.ts";
 import { type AppError, attempt, toAppError } from "../core/errors.ts";
 import { createSha256 } from "../core/ids.ts";
 import type { BuiltReviewFile } from "../core/reviews.ts";
-import { Repository } from "../core/store.ts";
+import { Repository, type Store } from "../core/store.ts";
 import type { ReviewPage } from "../protocol/device.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
 import type { TextRun } from "../render/render.ts";
@@ -115,6 +125,14 @@ interface MadePage {
   readonly spec: PdfPageSpec;
 }
 
+type ReviewFileView = ReturnType<Store["reviews"]["recordFile"]>;
+
+/** Optional platform keep-alive hook (e.g. Cloudflare DurableObjectState.waitUntil). */
+export class ReviewPdfKeepAlive extends Context.Service<
+  ReviewPdfKeepAlive,
+  { readonly waitUntil: (promise: Promise<unknown>) => void }
+>()("manual/files/reviewPdf/ReviewPdfKeepAlive") {}
+
 export class ReviewPdf extends Context.Service<
   ReviewPdf,
   {
@@ -128,6 +146,15 @@ export class ReviewPdf extends Context.Service<
       documentId: string,
       revision: number,
     ) => Effect.Effect<BuiltReviewFile, AppError>;
+    /**
+     * Returns the recorded review file, or runs a single-flight background measurement per
+     * `(documentId, revision)` that finishes and records even if the caller disconnects.
+     */
+    readonly prepare: (
+      documentId: string,
+      revision: number,
+      refresh: boolean,
+    ) => Effect.Effect<ReviewFileView, AppError>;
   }
 >()("manual/files/reviewPdf", {
   make: Effect.gen(function* () {
@@ -136,6 +163,12 @@ export class ReviewPdf extends Context.Service<
       blobs: yield* Blobs,
       rasterizer: yield* Rasterizer,
     };
+
+    const fibers = yield* FiberSet.make<void>();
+    const runPromise = yield* FiberSet.makeRuntimePromise();
+    const measureLock = yield* Semaphore.make(1);
+    const keepAlive = yield* Effect.serviceOption(ReviewPdfKeepAlive);
+    const inFlight = new Map<string, Deferred.Deferred<ReviewFileView, AppError>>();
 
     const make = (
       documentId: string,
@@ -230,11 +263,69 @@ export class ReviewPdf extends Context.Service<
       };
     });
 
+    const prepare = Effect.fn("ReviewPdf.prepare")(function* (
+      documentId: string,
+      revision: number,
+      refresh: boolean,
+    ) {
+      if (!refresh) {
+        const recorded = yield* attempt(() =>
+          images.store.reviews.latestFile(documentId, revision),
+        );
+
+        if (Option.isSome(recorded)) return recorded.value;
+      }
+
+      const key = `${documentId}#${revision}`;
+      const existing = inFlight.get(key);
+
+      if (existing !== undefined) return yield* Deferred.await(existing);
+
+      // Fail fast on missing document/revision before starting background work.
+      yield* attempt(() => images.store.requireRevision(documentId, revision));
+
+      const done = yield* Deferred.make<ReviewFileView, AppError>();
+
+      inFlight.set(key, done);
+
+      const task = measureLock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const built = yield* measure(documentId, revision);
+
+            return yield* attempt(() =>
+              images.store.reviews.recordFile(documentId, revision, built),
+            );
+          }),
+        )
+        .pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => Deferred.done(done, exit)),
+          Effect.asVoid,
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (inFlight.get(key) === done) inFlight.delete(key);
+            }),
+          ),
+        );
+
+      const fiber = yield* FiberSet.run(fibers)(task);
+
+      if (Option.isSome(keepAlive)) {
+        const awaited = Fiber.await(fiber);
+
+        keepAlive.value.waitUntil(runPromise(awaited));
+      }
+
+      return yield* Deferred.await(done);
+    });
+
     return {
       stream: Effect.fn("ReviewPdf.stream")((documentId: string, revision: number) =>
         make(documentId, revision, () => undefined),
       ),
       measure,
+      prepare,
     };
   }),
 }) {
