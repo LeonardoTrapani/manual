@@ -4,7 +4,9 @@ import { createRequire } from "node:module";
 import { it } from "node:test";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
+import { ManualApiError } from "../build/test-dist/core/apiClient.js";
 import * as core from "../build/test-dist/core/controller.js";
+import { openTestPlan } from "./reviewFixtures.ts";
 
 const simulator = createRequire(
   new URL("../../packages/supernote-simulator/package.json", import.meta.url),
@@ -58,7 +60,7 @@ function loadView(name, controller) {
         },
       };
 
-    if (key === "eventBus") return { hostActionQueue: { attach: () => () => {} } };
+    if (key === "eventBus") return { hostActionQueue: controller.events };
 
     if (key === "supernoteBridge") return new Proxy({}, { get: () => () => ({}) });
 
@@ -89,7 +91,7 @@ const held = ["Plan C", "Plan E"].map((title, i) => ({
   state: "needs_confirmation",
 }));
 
-async function mount(t, extra) {
+async function mount(t, extra, overrides = () => ({})) {
   const controller = new core.ManualController({}, {}, {});
 
   let snap = {
@@ -101,6 +103,7 @@ async function mount(t, extra) {
   };
 
   let emit;
+  let dispatch;
 
   const update = (patch) => {
     snap = { ...snap, ...patch };
@@ -108,6 +111,13 @@ async function mount(t, extra) {
   };
 
   Object.assign(controller, {
+    events: {
+      attach(handler) {
+        dispatch = handler;
+
+        return () => {};
+      },
+    },
     getSnapshot: () => snap,
     subscribe: (fn) => {
       emit = fn;
@@ -127,6 +137,7 @@ async function mount(t, extra) {
         reviewRefusals: snap.reviewNotice?.outcome === "error" ? [] : snap.reviewRefusals,
       }),
     flushOutbox: async () => update({ reviewOutbox: [] }),
+    ...overrides(update),
   });
   const App = loadView("App", controller).default;
   let tree;
@@ -137,6 +148,7 @@ async function mount(t, extra) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
+    life: (state) => React.act(async () => dispatch({ type: "life_state", state })),
     text: () => text(tree.root),
     label: (value) => tree.root.findAllByType("Text").find((node) => text(node) === value),
     press: async (label) =>
@@ -512,4 +524,233 @@ it("shows Sending only while the matching queued item is sending", async (t) => 
 
   assert.ok(sending.label("Sending"));
   assert.equal(sending.label("Queued on this device"), undefined);
+});
+
+for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
+  it(`keeps Token revoked and a working re-pair action on ${tab} without an outbox`, async (t) => {
+    const ui = await mount(t, {
+      initialized: true,
+      auth: { origin: "https://manual.test", deviceId: "tablet", revoked: true },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewOutbox: [],
+      reviewRefusals: [],
+      reviewNotice:
+        tab === "PDF"
+          ? { outcome: "auth_required", pages: [1], title: "Field guide", revision: 1 }
+          : null,
+      banner: null,
+    });
+
+    if (tab !== "Home" && tab !== "PDF") {
+      await ui.press("⚙");
+
+      if (tab !== "Settings") await ui.press(tab);
+    }
+
+    assert.ok(ui.label("Token revoked"));
+    await ui.press("Token revokedPair again ›");
+    assert.ok(ui.label("Re-pair or switch server"));
+  });
+}
+
+for (const failure of ["offline", "503"]) {
+  it(`does not show Token revoked when a poll fails (${failure})`, async (t) => {
+    const plan = await openTestPlan();
+
+    t.after(() => plan.close());
+
+    if (failure === "offline") {
+      plan.server.offline = true;
+    } else {
+      t.mock.method(plan.controller.api, "listDocuments", async () => {
+        throw new ManualApiError({ status: 503, code: "unavailable", message: "Unavailable" });
+      });
+    }
+
+    await plan.controller.pollOnce();
+    const ui = await mount(t, plan.controller.getSnapshot());
+    assert.equal(ui.snapshot().auth.revoked, false);
+    assert.doesNotMatch(ui.text(), /Token revoked/);
+  });
+}
+
+it("clears Token revoked after a fresh pairing replaces the revoked login", async (t) => {
+  const plan = await openTestPlan();
+  const { controller, server } = plan;
+
+  t.after(() => plan.close());
+  server.revokeCurrentToken();
+  await controller.pollOnce();
+  const revoked = controller.getSnapshot();
+  let refresh;
+
+  const ui = await mount(t, revoked, (update) => {
+    refresh = () => update(controller.getSnapshot());
+
+    return {};
+  });
+
+  assert.ok(ui.label("Token revoked"));
+  assert.match(revoked.banner.text, /^Token revoked: pair again in Settings/);
+  server.pairCode("AGAIN-3");
+  await controller.pairDevice(server.origin, "AGAIN-3");
+  await React.act(async () => refresh());
+  assert.notEqual(ui.snapshot().auth.deviceId, revoked.auth.deviceId);
+  assert.doesNotMatch(ui.text(), /Token revoked/);
+});
+
+it("keeps expanded sections readable but disables opening notes during a resume check", async (t) => {
+  const check = Promise.withResolvers();
+  let hold = false;
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: 1 }],
+      activeRevisionView: {
+        documentId: "doc_notes",
+        revision: 1,
+        sections: [{ id: "player", title: "Audio player", annotations: [] }],
+      },
+    },
+    () => ({
+      refreshActivePage: async () => {
+        if (hold) await check.promise;
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Audio player"));
+  await ui.life(3);
+  hold = true;
+  await ui.life(2);
+  assert.ok(ui.label("Hide sections"));
+  assert.ok(ui.label("Audio player"));
+  assert.ok(ui.label("Checking for updates…"));
+  assert.equal(ui.label("Open section note").parent.props.disabled, true);
+  await React.act(async () => check.resolve());
+  assert.equal(ui.label("Checking for updates…"), undefined);
+  assert.equal(ui.label("Open section note").parent.props.disabled, false);
+  await ui.press("Hide sections");
+  assert.ok(ui.label("Sections"));
+  assert.equal(ui.label("Audio player"), undefined);
+});
+
+it("waits for the opening check before offering a cached section note", async (t) => {
+  const check = Promise.withResolvers();
+  const opened = [];
+
+  const plan = (revision) => ({
+    documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: revision }],
+    activeRevisionView: {
+      documentId: "doc_notes",
+      revision,
+      sections: [{ id: "player", title: "Audio player", annotations: [] }],
+    },
+  });
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      ...plan(1),
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update(plan(2));
+      },
+      openSectionForAnnotation: async (params) => opened.push(params.revision),
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Open ›"));
+  assert.equal(Boolean(ui.label("Open section note")), false);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(opened, []);
+  await ui.press("Open section note");
+  assert.deepEqual(opened, [2]);
+});
+
+it("loads the requested plan after the opening check refreshes a different note", async (t) => {
+  const check = Promise.withResolvers();
+  const selected = [];
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update({ activeRevisionView: { documentId: "doc_other", revision: 1 } });
+      },
+      loadDocument: async (documentId) => {
+        selected.push(documentId);
+        update({
+          activeRevisionView: {
+            documentId,
+            revision: 1,
+            sections: [{ id: "drafts", title: "Offline drafts", annotations: [] }],
+          },
+        });
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.deepEqual(selected, []);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(selected, ["doc_launch"]);
+  assert.ok(ui.label("Offline drafts"));
+});
+
+it("remembers a Sections tap while a send is finishing without starting work early", async (t) => {
+  const selected = [];
+  let release;
+
+  const ui = await mount(
+    t,
+    {
+      busy: true,
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => {
+      release = () => update({ busy: false });
+
+      return { loadDocument: async (id) => selected.push(id) };
+    },
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  assert.ok(ui.label("Open ›").parent.props.disabled);
+  assert.ok(!ui.label("Sections").parent.props.disabled);
+  await ui.press("Sections");
+  assert.ok(ui.label("Sections…"));
+  assert.deepEqual(selected, []);
+  await React.act(async () => release());
+  assert.deepEqual(selected, ["doc_launch"]);
 });
