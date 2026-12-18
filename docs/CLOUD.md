@@ -185,6 +185,11 @@ pnpm exec alchemy deploy --stage prod        # prints the Worker's https://….w
   account, verification, jwks, oauthClient, oauthConsent, oauthAccessToken, oauthRefreshToken and the
   plugin's others) and Manual's `user_spaces` (`apps/cloud/migrations/auth/`). Migrations only add; no
   deploy drops a table or deletes a row.
+- Each workspace's SQLite is migrated the next time it opens, from the files in `src/core/migrations/`
+  that the deploy embeds (`Cloudflare.SqlMigrations`), each file with its row in `__alchemy_migrations`
+  in one transaction. A workspace from before keeps its `schema_version` table, read once to record
+  the files it already ran and written after each new one, so an older deploy can still open it.
+  Never edit or renumber a deployed file: add the next one.
 - `BETTER_AUTH_SECRET`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` become Worker secrets
   (`secret_text`), not plain variables. Keep `BETTER_AUTH_SECRET` fixed: changing it signs everyone out.
 - Outside a terminal, Alchemy takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Give the token
