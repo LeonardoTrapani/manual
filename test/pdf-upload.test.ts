@@ -587,6 +587,81 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("answers a link that expires while its form is sent as any dead link, by what the client accepts", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 9 });
+        const boundary = "expiring-boundary";
+        const encoder = new TextEncoder();
+
+        // 24 MiB in a field before the file: past what the sockets buffer, so the server has
+        // looked the link up and is reading the form when the link expires under it.
+        const expiringForm = () =>
+          Stream.concat(
+            Stream.make(
+              encoder.encode(
+                `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+              ),
+            ),
+            Stream.range(1, 24).pipe(
+              Stream.tap((mib) =>
+                mib === 20
+                  ? Effect.sync(() => {
+                      h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+                    })
+                  : Effect.void,
+              ),
+              Stream.map(() => new Uint8Array(MIB).fill(97)),
+            ),
+          ).pipe(
+            Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                ),
+                pdf,
+                encoder.encode(`\r\n--${boundary}--\r\n`),
+              ),
+            ),
+          );
+
+        const sentWhileExpiring = (accept: string) =>
+          Effect.gen(function* () {
+            const link = yield* linkFor({ title: "Expiring", projectKey: "locus" });
+
+            return yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(link.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                expiringForm(),
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+          });
+
+        const page = yield* sentWhileExpiring("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.match(textOf(page), /This link has expired or was already used\./u);
+        assert.doesNotMatch(textOf(page), /Not sent|Send a PDF/u);
+
+        const agent = yield* sentWhileExpiring("application/json");
+
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
+
+        const stored = h.app.db.get<{ readonly n: number }>(
+          "SELECT COUNT(*) AS n FROM file_links WHERE used_at IS NOT NULL",
+        );
+
+        assert.equal(stored?.n, 0, "no expired link was spent");
+      }),
+    ));
+
   it("takes a PDF only as a raw PUT of application/pdf or the picker's form, and a form only from its own page", () =>
     run(
       Effect.gen(function* () {

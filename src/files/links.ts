@@ -587,6 +587,9 @@ export class FileLinks extends Context.Service<
             : receivePdf(request, row, target, boundary, tokenHash)
         ).pipe(Effect.tapError(() => releaseUnread(request)));
 
+        // The link expired or was spent while the PDF was read: answered as any dead link is.
+        const dead = (error: AppError) => error.status === 401 && error.code === "unauthorized";
+
         if (!browser) {
           const result = yield* stored;
           const response = yield* jsonResponse(result, 201);
@@ -609,7 +612,9 @@ export class FileLinks extends Context.Service<
               201,
             ),
           ),
-          Effect.catch((error) => Effect.succeed(error.pipe(refusedPage))),
+          Effect.catch((error) =>
+            dead(error) ? deadFileLink(request) : Effect.succeed(error.pipe(refusedPage)),
+          ),
         );
       });
 
