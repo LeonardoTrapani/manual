@@ -9,6 +9,7 @@ import * as Str from "effect/String";
 
 import {
   ReviewPageSchema,
+  SHA256_HEX,
   type ReviewCreateRequest,
   type ReviewPage,
   type ReviewPageMeta,
@@ -465,6 +466,15 @@ export const reviewTables = <PromptView>(
         return unprocessable(
           "invalid_review",
           "A review of a local PDF names its title and pageCount",
+        );
+      }
+
+      // The digest becomes a row a backup carries and a restore checks: it is checked as restore
+      // checks it, before anything is written.
+      if (!SHA256_HEX.test(body.fileSha256)) {
+        return unprocessable(
+          "invalid_review",
+          "A local PDF's fileSha256 is its SHA-256 in 64 lowercase hex digits",
         );
       }
 

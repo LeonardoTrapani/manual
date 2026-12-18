@@ -88,6 +88,9 @@ export const ReviewPageSchema = Schema.Struct({
 
 export type ReviewPage = typeof ReviewPageSchema.Type;
 
+/** A SHA-256 digest as Manual writes and restores it: 64 lowercase hex digits. */
+export const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
 /**
  * Body of `POST /v1/device/reviews`: a review of a Manual document (documentId and revision), or of
  * a PDF that is only on the tablet (`source: "local"`, its confirmed `title` and `pageCount`).

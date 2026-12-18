@@ -21,6 +21,7 @@ import {
   type Answer,
 } from "./fixtures/reviews.ts";
 import { Canvas } from "./fixtures/synth.ts";
+import { rewriteBackup } from "./fixtures/backupZip.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -496,6 +497,103 @@ describe("a review of a PDF", () => {
 
         assert.deepEqual([composite.width, composite.height], [612, 792]);
         assert.ok(inkRedPixels(composite) > 0, "the ink is drawn over the page in red");
+      }),
+    ));
+
+  /** The bytes of this harness's workspace backup. */
+  const backupZip = (on: Harness) =>
+    Effect.gen(function* () {
+      const { file } = yield* called(on, "manual_backup", {}, BackupFile);
+      const answer = yield* HttpClient.execute(HttpClientRequest.get(file.url));
+      const buffer = yield* answer.arrayBuffer;
+
+      return new Uint8Array(buffer);
+    });
+
+  /** Restores `zip` into a fresh workspace: its status, its answer, and that workspace. */
+  const restoredInto = (zip: Uint8Array) =>
+    Effect.gen(function* () {
+      const target = yield* Effect.promise(() => startHarness({}));
+
+      yield* Effect.addFinalizer(() => Effect.promise(() => target.close()));
+
+      const { upload } = yield* called(target, "manual_restore", {}, RestoreUpload);
+
+      const answer = yield* HttpClient.execute(
+        HttpClientRequest.bodyUint8Array(HttpClientRequest.put(upload.url), zip, "application/zip"),
+      );
+
+      return { status: answer.status, text: yield* answer.text, target };
+    });
+
+  it("refuses a backup whose PDF pieces are reordered: same length, other bytes", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, minBytes: 9 * 1024 * 1024, seed: 21 });
+
+        yield* uploadPdf({ title: "Pieces", projectKey: "locus" }, pdf);
+
+        const zip = yield* backupZip(h);
+        const entries = readZipIndependent(zip);
+        const path = "data/pdf_files.ndjson";
+        const text = new TextDecoder().decode(entries.get(path)?.bytes);
+
+        const row = yield* Schema.decodeEffect(
+          Schema.fromJsonString(Schema.Struct({ chunks: Schema.Array(Schema.String) })),
+        )(Str.trim(text));
+
+        assert.equal(row.chunks.length, 3);
+
+        const inOrder = yield* jsonText(row.chunks);
+        const reversed = yield* jsonText([...row.chunks].reverse());
+        const reordered = Str.replace(inOrder, reversed)(text);
+
+        const tampered = yield* rewriteBackup(zip, {
+          [path]: new TextEncoder().encode(reordered),
+        });
+
+        const { status, text: answer, target } = yield* restoredInto(tampered);
+
+        assert.equal(status, 422, answer);
+        assert.ok(Str.includes("digest_mismatch")(answer), answer);
+        assert.equal(target.app.db.all("SELECT 1 FROM pdf_files").length, 0);
+      }),
+    ));
+
+  it("refuses a local review whose digest is not one, and backs up a row written before that", () =>
+    run(
+      Effect.gen(function* () {
+        const local = {
+          source: "local",
+          title: "Pocket notes",
+          pageCount: 3,
+        };
+
+        const refused = yield* Effect.flatMap(
+          begin(announced("bad-digest", [0], { ...local, fileSha256: "bad" })),
+          codeOf,
+        );
+
+        assert.deepEqual(refused, [422, "invalid_review"]);
+        assert.equal(h.app.db.all("SELECT 1 FROM local_files").length, 0);
+
+        // A row from before the check: the backup leaves it out, and still restores.
+        yield* review(
+          announced("good-digest", [0], { ...local, fileSha256: Str.repeat(64)("d") }),
+          [0],
+        );
+        h.app.db.run("UPDATE local_files SET sha256 = 'bad'");
+
+        const zip = yield* backupZip(h);
+        const { status, text, target } = yield* restoredInto(zip);
+
+        assert.equal(status, 200, text);
+        assert.equal(target.app.db.all("SELECT 1 FROM local_files").length, 0);
+        assert.equal(
+          target.app.db.all("SELECT 1 FROM documents WHERE kind = 'local'").length,
+          1,
+          "the local document stays",
+        );
       }),
     ));
 
