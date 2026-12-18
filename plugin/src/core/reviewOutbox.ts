@@ -143,6 +143,16 @@ function revisionKey(item: ReviewOutboxItem): string {
   return JSON.stringify([item.origin, item.deviceId, item.source, document, item.revision]);
 }
 
+/** Old or damaged private records may have no usable order. Never coerce strings or null. */
+export function isReviewSequence(value: number | undefined): value is number {
+  // Number.isSafeInteger rejects all non-numbers before the range comparison.
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function reviewSequenceOrZero(value: number | undefined): number {
+  return isReviewSequence(value) ? value : 0;
+}
+
 function fingerprintPath(state: PersistedState, item: ReviewOutboxItem): string {
   return (
     item.fingerprintsRelPath ??
@@ -160,14 +170,14 @@ export async function assignReviewSequence(
 ): Promise<void> {
   const sequences = (state.reviewSequences ??= {});
   const key = sha256Hex(revisionKey(item));
-  let last = sequences[key] ?? 0;
+  let last = reviewSequenceOrZero(sequences[key]);
 
-  if (item.sequence === undefined) {
+  if (!isReviewSequence(item.sequence)) {
     // A downgrade can strip the counter from state while leaving the page receipts intact.
     const sent = await readReviewFingerprints(storage, privateRoot, fingerprintPath(state, item));
 
     for (const receipt of Object.values(sent)) {
-      last = Math.max(last, receipt.sequence ?? 0);
+      last = Math.max(last, reviewSequenceOrZero(receipt?.sequence));
     }
 
     item.sequence = last + 1;
@@ -182,7 +192,7 @@ export function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOut
 
   return queue.some(
     (other) =>
-      (other.sequence ?? 0) < (item.sequence ?? 0) &&
+      reviewSequenceOrZero(other.sequence) < reviewSequenceOrZero(item.sequence) &&
       revisionKey(other) === key &&
       (other.pages.some((p) => pages.has(p.page)) || other.cleared?.some((p) => pages.has(p.page))),
   );
@@ -216,7 +226,7 @@ export function collectActiveQueuedFingerprints(
     for (const p of reviewFingerprints(item)) {
       const existing = out.get(p.page);
 
-      const sequence = item.sequence ?? 0;
+      const sequence = reviewSequenceOrZero(item.sequence);
 
       if (!existing || existing.sequence < sequence) {
         out.set(p.page, { fingerprint: p.fingerprint, sequence, replaceable });
@@ -1312,16 +1322,17 @@ export class ReviewOutboxManager {
   ): Promise<void> {
     const fpRel = fingerprintPath(state, item);
     const sentPages = await readReviewFingerprints(this.storage, privateRoot, fpRel);
+    const sequence = reviewSequenceOrZero(item.sequence);
 
     for (const p of reviewFingerprints(item)) {
       const known = sentPages[String(p.page)];
 
       // An older review can arrive after a newer one; it must not hide what was sent last.
-      if (!known || (known.sequence ?? 0) <= (item.sequence ?? 0)) {
+      if (reviewSequenceOrZero(known?.sequence) <= sequence) {
         sentPages[String(p.page)] = {
           fingerprint: p.fingerprint,
           reviewedAt: item.createdAt,
-          sequence: item.sequence,
+          sequence,
         };
       }
     }

@@ -47,6 +47,7 @@ import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } f
 import {
   assignReviewSequence,
   hydratePersistedRecentReview,
+  isReviewSequence,
   normalizePersistedRecentReview,
   ReviewOutboxManager,
   toPersistedRecentReview,
@@ -1295,7 +1296,11 @@ export class ManualController {
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
-        reviewSequences: asRecordOrEmpty(parsed.reviewSequences),
+        reviewSequences: Object.fromEntries(
+          Object.entries(asRecordOrEmpty(parsed.reviewSequences)).filter(([, sequence]) =>
+            isReviewSequence(sequence),
+          ),
+        ),
         pendingPrivateDeletes: Array.isArray(parsed.pendingPrivateDeletes)
           ? parsed.pendingPrivateDeletes.filter((p) => Boolean(p))
           : [],
