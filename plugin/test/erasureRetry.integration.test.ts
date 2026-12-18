@@ -128,6 +128,7 @@ async function setupReview(t: TestContext) {
     controller,
     creates,
     disk,
+    storage,
     errors,
     history,
     host,
@@ -327,6 +328,87 @@ it("persists the replacement before sending and cannot trim erasures again after
   assert.ok((await plan.history())["1"].fingerprint);
 });
 
+it("seeds the sequence from page receipts after a downgrade loses the counter", async (t) => {
+  const plan = await setupReview(t);
+  const { host, disk, storage, history } = plan;
+  host.docElementsByPage[2] = [];
+
+  for (let i = 2; i <= 6; i++) {
+    plan.step();
+    host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 200 + i)];
+    assert.equal((await plan.controller.sendReview()).outcome, "sent");
+  }
+
+  const ink = (await history())["1"];
+  assert.equal(ink.sequence, 6);
+  const state = disk();
+  assert.deepEqual(state.reviewOutbox, []);
+  delete state.reviewSequences;
+  await storage.writePrivateText(
+    storage.privateRoot,
+    "state/manual-state.json",
+    JSON.stringify(state),
+  );
+
+  const restarted = plan.restart();
+  host.docElementsByPage[1] = [];
+  assert.equal((await restarted.sendReview()).outcome, "sent");
+  const erased = (await history())["1"];
+  assert.equal(erased.fingerprint, "");
+  assert.equal(erased.sequence, 7);
+
+  host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 206)];
+  const restored = await restarted.sendReview();
+  assert.equal(restored.outcome, "sent");
+  assert.deepEqual(restored.review?.received, [1]);
+  assert.equal((await history())["1"].fingerprint, ink.fingerprint);
+  assert.equal((await history())["1"].sequence, 8);
+});
+
+it("keeps a damaged older erasure ahead of a valid redraw after restart", async (t) => {
+  const plan = await setupReview(t);
+  const { host, network, storage, disk, history, h } = plan;
+  host.docElementsByPage[2] = [];
+  network.submitFault = "request";
+  assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+  plan.step();
+  host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 500)];
+  assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+  const state = disk();
+  const [erase, redraw] = state.reviewOutbox ?? [];
+  assert.ok(erase.submitAttempted);
+  assert.equal(redraw.sequence, 3);
+  delete erase.sequence;
+  await storage.writePrivateText(
+    storage.privateRoot,
+    "state/manual-state.json",
+    JSON.stringify(state),
+  );
+
+  const restarted = plan.restart();
+  await restarted.pollOnce();
+  const waiting = restarted.getSnapshot().reviewOutbox;
+  plan.reconnect();
+  await restarted.pollOnce();
+
+  const order = h.app.db.all<{ action: string }>(
+    "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
+  );
+
+  assert.deepEqual(
+    order.map((entry) => entry.action),
+    ["ink", "erase", "ink"],
+  );
+  assert.deepEqual(waiting, [
+    { ...erase, sequence: 4 },
+    { ...redraw, sequence: 5 },
+  ]);
+  assert.deepEqual(disk().reviewOutbox, []);
+  assert.equal((await history())["1"].sequence, 5);
+  assert.equal((await restarted.sendReview()).outcome, "already_sent");
+});
+
 for (const mode of ["request", "ack", "control", "restart", "clock"]) {
   it(`orders ink, erasure and redraw through the HTTP server (${mode})`, async (t) => {
     const plan = await setupReview(t);
@@ -443,3 +525,40 @@ for (const target of ["a separate page", "another document", "another revision"]
     assert.equal(queue[0].clientId, erase.outboxItem?.clientId);
   });
 }
+
+it("pauses during pre-submit freshness without marking the review attempted", async (t) => {
+  const { api, controller, disk } = await setupReview(t);
+  const lookup = api.getReviewFile.bind(api);
+  const submit = api.submitReview.bind(api);
+  let lookups = 0;
+  let submits = 0;
+
+  api.getReviewFile = async (...args) => {
+    const file = await lookup(...args);
+
+    if (++lookups === 2) controller.onForegroundSessionEnd();
+
+    return file;
+  };
+
+  api.submitReview = async (...args) => {
+    submits++;
+
+    return submit(...args);
+  };
+
+  const result = await controller.sendReview({ returnWhenSaved: true });
+  assert.equal(result.outcome, "saved");
+  await controller.flushOutbox(false);
+  assert.equal(lookups, 2);
+  assert.equal(submits, 0);
+  const item = disk().reviewOutbox?.[0];
+  assert.ok(item?.reviewId);
+  assert.equal(item.submitAttempted, false);
+  assert.equal(item.state, "pending");
+  controller.onForegroundSessionStart();
+  await controller.flushOutbox(false);
+  assert.equal(submits, 1);
+  assert.deepEqual(disk().reviewOutbox, []);
+  assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+});

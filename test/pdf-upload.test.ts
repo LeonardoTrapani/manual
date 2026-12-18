@@ -6,9 +6,11 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
+import { releaseUnread, settle } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
+import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
-import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { type SyntheticPdf, syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -37,6 +39,8 @@ const Uploaded = Schema.Struct({
 });
 
 const Refusal = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) });
+
+const RestoreLink = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
 
 const ToolRefusal = Schema.Struct({ error: Schema.String });
 
@@ -334,6 +338,181 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("shows a person who opens an expired, used or unknown link a plain page; an agent keeps the JSON 401", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2 });
+
+        const opened = (url: string, accept: Option.Option<string>) =>
+          send(
+            Option.match(accept, {
+              onNone: () => HttpClientRequest.get(url),
+              onSome: (value) =>
+                HttpClientRequest.get(url).pipe(HttpClientRequest.setHeader("accept", value)),
+            }),
+          );
+
+        const browser = Option.some("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        // A restore link is issued only into an empty workspace: taken first, then spent.
+        const restoreUrl = yield* Effect.flatMap(called("manual_restore", {}), ({ data }) =>
+          Effect.map(Schema.decodeUnknownEffect(RestoreLink)(data), (link) => link.upload.url),
+        );
+
+        h.app.db.run(
+          "UPDATE file_links SET used_at = 1 WHERE token_hash = ?",
+          sha256(
+            Str.slice(Str.lastIndexOf("/")(restoreUrl).pipe(Option.getOrElse(() => 0)) + 1)(
+              restoreUrl,
+            ),
+          ),
+        );
+
+        const used = yield* linkFor({ title: "Used", projectKey: "locus" });
+
+        assert.equal((yield* put(used.upload.url, pdf)).status, 201);
+        const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
+
+        h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        const unknown = `${used.upload.url}x`;
+
+        const expiredPage = yield* opened(expiring.upload.url, browser);
+        const unknownPage = yield* opened(unknown, browser);
+        const usedPage = yield* opened(used.picker.url, browser);
+
+        Arr.forEach([expiredPage, unknownPage, usedPage], (page) => {
+          const csp = page.headers.get("content-security-policy") ?? "";
+
+          assert.equal(page.status, 401);
+          assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+          assert.match(csp, /default-src 'none'/u);
+          assert.match(csp, /frame-ancestors 'none'/u);
+          assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+          assert.equal(page.headers.get("x-frame-options"), "DENY");
+          assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+          assert.equal(page.headers.get("cache-control"), "no-store");
+          assert.match(textOf(page), /Ask your agent for a new link\./u);
+          assert.doesNotMatch(textOf(page), /unauthorized|valid file link/u);
+        });
+
+        assert.match(textOf(expiredPage), /This link has expired or was already used\./u);
+        // Neutral words: a used link may have worked, and a download link sent nothing.
+        assert.match(textOf(expiredPage), /<title>Link unavailable<\/title>/u);
+        assert.match(textOf(expiredPage), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(expiredPage), /Not sent|Send a PDF/u);
+        assert.equal(textOf(unknownPage), textOf(expiredPage));
+
+        // Spent, whatever its kind and whatever is asked of it: it answers as an expired link
+        // does, and does not say that it was used.
+        const form = new FormData();
+
+        form.set("file", new Blob([new Uint8Array(pdf)], { type: "application/pdf" }), "x.pdf");
+
+        const resent = yield* send(
+          HttpClientRequest.bodyFormData(HttpClientRequest.post(used.picker.url), form).pipe(
+            HttpClientRequest.setHeader("accept", "text/html,*/*;q=0.8"),
+          ),
+        );
+
+        const restorePage = yield* opened(restoreUrl, browser);
+
+        assert.deepEqual([usedPage.status, resent.status, restorePage.status], [401, 401, 401]);
+        assert.equal(textOf(usedPage), textOf(expiredPage));
+        assert.equal(textOf(resent), textOf(expiredPage));
+        assert.equal(textOf(restorePage), textOf(expiredPage));
+
+        // Only a page the client prefers, by its quality weights, is a page.
+        const weighed = yield* Effect.forEach(
+          [
+            "application/json, text/html;q=0",
+            "text/html;q=0.5, application/json",
+            "text/*;q=0.2, */*;q=0.9",
+          ],
+          (accept) => Effect.flatMap(opened(unknown, Option.some(accept)), codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          weighed,
+          Arr.makeBy(3, () => [401, "unauthorized"] as const),
+        );
+
+        const preferred = yield* Effect.forEach(
+          ["application/json;q=0.5, text/html", "TEXT/HTML", "text/*, application/json;q=0.9"],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(preferred, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
+
+        // An agent, a script or curl: whatever it accepts but HTML, or a PUT, keeps the JSON 401.
+        const api = yield* Effect.forEach(
+          [
+            opened(expiring.upload.url, Option.none()),
+            opened(unknown, Option.some("application/json")),
+            opened(unknown, Option.some("*/*")),
+            opened(used.picker.url, Option.some("application/json")),
+            opened(restoreUrl, Option.some("application/json")),
+            send(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(unknown).pipe(
+                  HttpClientRequest.setHeader("accept", "text/html"),
+                ),
+                pdf,
+                "application/pdf",
+              ),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          api,
+          Arr.makeBy(6, () => [401, "unauthorized"] as const),
+        );
+
+        // A range that names what Manual does not serve, a charset but UTF-8, is not a range for
+        // its page; the most specific range that is one sets the page's weight.
+        const unserved = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some("text/html;charset=iso-8859-1, text/html;q=0, application/json;q=0.5"),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(unserved, [401, "unauthorized"]);
+
+        // A comma or a semicolon inside a quoted parameter splits nothing: no text/html range here
+        // but the one weighed 0.
+        const quoted = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some('text/plain;foo="x,text/html,y",text/html;q=0,application/json;q=0.5'),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(quoted, [401, "unauthorized"]);
+
+        const served = yield* Effect.forEach(
+          [
+            'text/html;charset="UTF-8", application/json;q=0.5',
+            "text/html;q=0, text/html;charset=utf-8, application/json;q=0.5",
+          ],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(served, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
+      }),
+    ));
+
   it("shows one picker with a strict policy, and takes the PDF its form sends", () =>
     run(
       Effect.gen(function* () {
@@ -374,8 +553,12 @@ describe("PDF documents handed over by link", () => {
           [[sha256(pdf), 3]],
         );
 
-        // The page again, once used.
-        const again = yield* send(HttpClientRequest.get(link.picker.url));
+        // The page again, once used, in a browser.
+        const again = yield* send(
+          HttpClientRequest.get(link.picker.url).pipe(
+            HttpClientRequest.setHeader("accept", "text/html"),
+          ),
+        );
 
         assert.equal(again.status, 401);
         assert.match(textOf(again), /already used/u);
@@ -441,6 +624,171 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("answers a link that expires while its form is sent as any dead link, by what the client accepts", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 9 });
+        const boundary = "expiring-boundary";
+        const encoder = new TextEncoder();
+
+        // 24 MiB in a field before the file: past what the sockets buffer, so the server has
+        // looked the link up and is reading the form when the link expires under it.
+        const expiringForm = () =>
+          Stream.concat(
+            Stream.make(
+              encoder.encode(
+                `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+              ),
+            ),
+            Stream.range(1, 24).pipe(
+              Stream.tap((mib) =>
+                mib === 20
+                  ? Effect.sync(() => {
+                      h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+                    })
+                  : Effect.void,
+              ),
+              Stream.map(() => new Uint8Array(MIB).fill(97)),
+            ),
+          ).pipe(
+            Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                ),
+                pdf,
+                encoder.encode(`\r\n--${boundary}--\r\n`),
+              ),
+            ),
+          );
+
+        const sentWhileExpiring = (accept: string) =>
+          Effect.gen(function* () {
+            const link = yield* linkFor({ title: "Expiring", projectKey: "locus" });
+
+            return yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(link.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                expiringForm(),
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+          });
+
+        const page = yield* sentWhileExpiring("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.match(textOf(page), /This link has expired or was already used\./u);
+        assert.doesNotMatch(textOf(page), /Not sent|Send a PDF/u);
+
+        const agent = yield* sentWhileExpiring("application/json");
+
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
+
+        const stored = h.app.db.get<{ readonly n: number }>(
+          "SELECT COUNT(*) AS n FROM file_links WHERE used_at IS NOT NULL",
+        );
+
+        assert.equal(stored?.n, 0, "no expired link was spent");
+      }),
+    ));
+
+  it("answers the loser of two uploads on one link as a dead link, and tells it no revision", () =>
+    run(
+      Effect.gen(function* () {
+        const boundary = "racing-boundary";
+        const encoder = new TextEncoder();
+
+        /** A form whose PUT twin, on the same link, is sent and stored while the form is read. */
+        const raced = (accept: string) =>
+          Effect.gen(function* () {
+            const created = yield* Effect.flatMap(
+              linkFor({ title: "Raced", projectKey: "locus" }),
+              (link) =>
+                Effect.flatMap(put(link.upload.url, syntheticPdf({ pages: 1 })), (sent) =>
+                  decoded(Uploaded, sent),
+                ),
+            );
+
+            const next = yield* linkFor({ documentId: created.documentId, baseRevision: 1 });
+            const client = yield* HttpClient.HttpClient;
+            const winner = { status: 0 };
+
+            const form = Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+                ),
+              ),
+              Stream.range(1, 24).pipe(
+                Stream.tap((mib) =>
+                  mib === 20
+                    ? client
+                        .execute(
+                          HttpClientRequest.bodyUint8Array(
+                            HttpClientRequest.put(next.upload.url),
+                            syntheticPdf({ pages: 2, seed: 4 }),
+                            "application/pdf",
+                          ),
+                        )
+                        .pipe(
+                          Effect.flatMap((response) =>
+                            Effect.map(response.arrayBuffer, () => {
+                              winner.status = response.status;
+                            }),
+                          ),
+                          Effect.orDie,
+                        )
+                    : Effect.void,
+                ),
+                Stream.map(() => new Uint8Array(MIB).fill(97)),
+              ),
+            ).pipe(
+              Stream.concat(
+                Stream.make(
+                  encoder.encode(
+                    `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                  ),
+                  syntheticPdf({ pages: 3, seed: 5 }),
+                  encoder.encode(`\r\n--${boundary}--\r\n`),
+                ),
+              ),
+            );
+
+            const answer = yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(next.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                form,
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+
+            assert.equal(winner.status, 201, "the PUT on the same link was stored first");
+
+            return answer;
+          });
+
+        const page = yield* raced("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(page), /revision|Not sent/iu);
+
+        const agent = yield* raced("application/json");
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
+      }),
+    ));
+
   it("takes a PDF only as a raw PUT of application/pdf or the picker's form, and a form only from its own page", () =>
     run(
       Effect.gen(function* () {
@@ -496,6 +844,21 @@ describe("PDF documents handed over by link", () => {
           ),
         );
 
+        // The raw bytes from another site's page too, answered in JSON.
+        const foreignPut = yield* Effect.flatMap(
+          send(
+            HttpClientRequest.bodyUint8Array(
+              HttpClientRequest.put(url).pipe(
+                HttpClientRequest.setHeader("origin", "https://attacker.example"),
+              ),
+              pdf,
+              "application/pdf",
+            ),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(foreignPut, [403, "origin_not_allowed"]);
         assert.equal(foreign.status, 403);
         assert.match(textOf(foreign), /sent from another website/u);
         assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
@@ -576,15 +939,231 @@ describe("PDF intake", () => {
   };
 
   it("counts pages only from a direct, positive root count", () => {
-    const counted = (count: string) =>
+    const counted = (count: string, beforeCount = "") =>
       Option.getOrNull(
-        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count }), 4096)).pageCount,
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
       );
 
     assert.equal(counted("1"), 1);
     assert.equal(counted("4 0 R"), null);
     assert.equal(counted("12  0  R"), null);
     assert.equal(counted("0"), null);
+
+    // A reference whatever is between its tokens: many spaces, line breaks, comments.
+    assert.equal(counted(`4${Str.repeat(17)(" ")}0 R`), null);
+    assert.equal(counted("4 % the count is elsewhere\n0 R"), null);
+    assert.equal(counted("4\r\n0\r\nR"), null);
+    assert.equal(counted("4 0 % then\n R"), null);
+    // However far apart its tokens are.
+    assert.equal(counted(`4${Str.repeat(300)(" ")}0 R`), null);
+    // A plain number, with a comment after it, is still read.
+    assert.equal(counted("1 % one page\n"), 1);
+  });
+
+  it("reads only the page tree's own /Count, not one in a comment, a string or a nested dictionary", () => {
+    const counted = (count: string, beforeCount: string) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
+      );
+
+    // PDF.js says 1 page for each: the root's own count is a reference, so the tablet counts.
+    assert.equal(counted("4 0 R", "% /Count 42\n"), null);
+    assert.equal(counted("4 0 R", "/Title (/Count 42) "), null);
+    assert.equal(counted("4 0 R", "/Title (a (nested\\) /Count 42) string) "), null);
+    assert.equal(counted("4 0 R", "/Title <2F436F756E74203432> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Count 42 >> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Inner << /Count 42 >> >> "), null);
+    assert.equal(counted("4 0 R", "/Kids2 [ /Count 42 ] "), null);
+
+    // Around a genuine direct count, the same things leave it as it is.
+    assert.equal(counted("1", "% /Count 42\n"), 1);
+    assert.equal(counted("1", "/Title (/Count 42) "), 1);
+    assert.equal(counted("1", "/Resources << /Count 42 >> "), 1);
+
+    // Two counts in the root itself: which one holds can not be told.
+    assert.equal(counted("1", "/Count 1 "), null);
+    // A dictionary that does not end within what is read: uncertain.
+    assert.equal(counted("1", "/Title (never closed "), null);
+  });
+
+  it("is not fooled by an object written in a comment or a string: the count is right or null", () => {
+    const counted = (options: Omit<SyntheticPdf, "pages">) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, ...options }), 4096)).pageCount,
+      );
+
+    const fake = "55 0 obj << /Type /Pages /Count 42 >> endobj";
+
+    // A comment between objects is read past whole: the count stays right.
+    assert.equal(counted({ afterRoot: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ afterRoot: `% ${fake}\n` }), 1);
+    // In the root's own dictionary, a comment or a string that holds an `endobj` is read as one.
+    assert.equal(counted({ beforeCount: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ beforeCount: `/Title (endobj ${fake}) ` }), 1);
+    // A page's text, in its content stream: skipped by the stream's own /Length.
+    assert.equal(counted({ firstPageText: fake }), 1);
+    // Even when the text says `endstream`, and opens a stream of its own after the fake object.
+    assert.equal(counted({ firstPageText: `endstream endobj ${fake}` }), 1);
+    assert.equal(
+      counted({ firstPageText: "endstream endobj 55 0 obj << /Type /Pages /Count 42 >> stream" }),
+      1,
+    );
+  });
+
+  it("does not take an escaped name for a plain one: a page tree with one is not counted", () => {
+    const encoder = new TextEncoder();
+
+    // Two pages under two child nodes, as PDF.js counts them.
+    const tree = (edit: (objects: ReadonlyArray<string>) => ReadonlyArray<string>) => {
+      const objects = edit([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Page /Parent 6 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+      ]);
+
+      const body = Arr.join(
+        Arr.map(objects, (object, index) => `${index + 1} 0 obj\n${object}\nendobj\n`),
+        "",
+      );
+
+      return Option.getOrNull(
+        Result.getOrThrow(
+          scanned(
+            encoder.encode(`%PDF-1.7\n${body}trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n`),
+            4096,
+          ),
+        ).pageCount,
+      );
+    };
+
+    const replaced =
+      (index: number, from: string, to: string) => (objects: ReadonlyArray<string>) =>
+        Arr.map(objects, (object, at) => (at === index ? Str.replace(from, to)(object) : object));
+
+    assert.equal(
+      tree((objects) => objects),
+      2,
+    );
+    // `/Par#65nt` is `/Parent`: the child is no root, and its count must not stand for the tree's.
+    assert.equal(tree(replaced(2, "/Parent", "/Par#65nt")), null);
+    assert.equal(tree(replaced(1, "/Type", "/Typ#65")), null);
+    assert.equal(tree(replaced(1, "/Pages", "/Pag#65s")), null);
+    assert.equal(tree(replaced(1, "/Count", "/C#6Funt")), null);
+  });
+
+  it("counts only a plain PDF: one revision, no object streams, direct stream lengths, one root", () => {
+    const encoder = new TextEncoder();
+    const end = "trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+
+    const pdf = (objects: ReadonlyArray<string>, tail = end) =>
+      encoder.encode(
+        `%PDF-1.7\n${Arr.join(
+          Arr.map(objects, (object, index) => `${index + 1} 0 obj\n${object}\nendobj\n`),
+          "",
+        )}${tail}`,
+      );
+
+    const content = "BT (endstream endobj) Tj ET";
+
+    const base = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+      `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    ];
+
+    const replaced = (index: number, object: string) =>
+      Arr.map(base, (current, at) => (at === index ? object : current));
+
+    // The same answer in pieces of any size.
+    const count = (bytes: Uint8Array) => {
+      const [first, ...others] = Arr.map([1, 3, 4096], (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    assert.equal(count(pdf(base)), 1);
+    // Comments are whitespace wherever they stand, and whitespace may follow the end marker.
+    assert.equal(
+      count(pdf(replaced(1, "<< /Type%a comment\n/Pages /Kids [3 0 R] /Count 1 >>"))),
+      1,
+    );
+    assert.equal(count(pdf(base, `${end}\r\n \n`)), 1);
+    // A stream's end of line may be CRLF, before its data and after it.
+    assert.equal(
+      count(pdf(replaced(3, `<< /Length ${content.length} >>\nstream\r\n${content}\r\nendstream`))),
+      1,
+    );
+
+    // An update that writes the root again, with a /Type that only a tokenizer reads, or in an
+    // object stream: PDF.js reads the update; a scan of a plain file does not try.
+    const updates = Arr.map(
+      [
+        "2 0 obj\n<< /Type%\n/Pages /Kids [3 0 R] /Count 42 >>\nendobj\n",
+        `9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 37 >>\nstream\n2 0 << /Type /Pages /Count 9 >>\nendstream\nendobj\n`,
+      ],
+      (update) => {
+        const first = syntheticPdf({ pages: 2 });
+
+        const tail = encoder.encode(
+          `${update}trailer\n<< /Root 1 0 R /Prev 9 >>\nstartxref\n0\n%%EOF\n`,
+        );
+
+        const joined = new Uint8Array(first.byteLength + tail.byteLength);
+
+        joined.set(first);
+        joined.set(tail, first.byteLength);
+
+        return joined;
+      },
+    );
+
+    const uncounted = [
+      ...updates,
+      // Not one revision: a second marker, a second startxref, or anything after the marker.
+      pdf(base, `${end}%%EOF\n`),
+      pdf(base, `${end}startxref\n0\n%%EOF\n`),
+      pdf(base, `${end}x\n`),
+      pdf(base, "trailer\n<< /Root 1 0 R >>\n%%EOF\n"),
+      // Object or cross-reference streams, under any spelling.
+      pdf([...base, "<< /Type /ObjStm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /Obj#53tm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /XRef /Size 6 /W [1 1 1] /Length 0 >>\nstream\n\nendstream"]),
+      pdf(base, "trailer\n<< /Root 1 0 R /XRefStm 0 >>\nstartxref\n0\n%%EOF\n"),
+      // A stream without a direct /Length that ends it exactly.
+      pdf([
+        ...replaced(3, `<< /Length 5 0 R >>\nstream\n${content}\nendstream`),
+        String(content.length),
+      ]),
+      pdf(replaced(3, `<< >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length - 1} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length + 2} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream\n${content}\n\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream ${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} /Length 0 >>\nstream\n${content}\nendstream`)),
+      // Not exactly one root whose direct count its pages agree with.
+      pdf([...base, "<< /Type /Pages /Kids [] /Count 1 >>"]),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+      pdf([...base, "<< /Type /Page /Parent 2 0 R >>"]),
+      // Malformed: a dictionary that does not close, a stray `>`, a key without its value.
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 1")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] > /Count 1 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count >>")),
+    ];
+
+    Arr.forEach(uncounted, (bytes, index) => {
+      assert.equal(count(bytes), null, `case ${index}`);
+    });
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
@@ -617,14 +1196,19 @@ describe("PDF intake", () => {
     );
   });
 
-  it("counts pages through incremental updates and in pieces of any size", () => {
+  it("counts pages in pieces of any size, and leaves an incrementally updated PDF to the tablet", () => {
+    const plain = syntheticPdf({ pages: 5 });
     const updated = syntheticPdf({ pages: 5, dropLastPageInUpdate: true });
 
     Arr.forEach([1, 7, 64, 4096, updated.byteLength], (piece) => {
-      const result = scanned(updated, piece);
+      const result = scanned(plain, piece);
+      const update = scanned(updated, piece);
 
       assert.ok(Result.isSuccess(result));
-      assert.deepEqual(result.success.pageCount, Option.some(4));
+      assert.deepEqual(result.success.pageCount, Option.some(5));
+      // An update writes objects again: which of them hold is the reader's to tell, not a scan's.
+      assert.ok(Result.isSuccess(update));
+      assert.deepEqual(update.success.pageCount, Option.none());
     });
 
     // A page tree inside object streams cannot be counted without inflating them.
@@ -683,6 +1267,108 @@ describe("PDF intake", () => {
     empty.push(encoder.encode(`--${boundary}--\r\n`));
     assert.ok(empty.finish().pipe(Result.isFailure));
   });
+});
+
+describe("a refused upload's rest", () => {
+  /** A PDF body of `total` bytes, in 1 MiB reads: how much was read, and whether it was cut. */
+  const streamed = (total: number) => {
+    const chunk = new Uint8Array(MIB);
+    const seen = { pulled: 0, cancelled: false };
+
+    chunk.set(new TextEncoder().encode("%PDF-1.7\n"));
+
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        const size = Math.min(MIB, total - seen.pulled);
+
+        if (size <= 0) {
+          controller.close();
+
+          return;
+        }
+
+        seen.pulled += size;
+        controller.enqueue(chunk.subarray(0, size));
+      },
+      cancel: () => {
+        seen.cancelled = true;
+      },
+    });
+
+    return { body, seen, total };
+  };
+
+  const oversized = (over: number) => streamed(LIMITS.pdfBytes + over);
+
+  it("is read to its end when it is a little over, so the sender reads the 413", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const near = oversized(3 * MIB);
+
+        const refused = yield* files
+          .receive(near.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        // Cancelled mid-upload, workerd reset the connection before the sender read the answer.
+        assert.equal(refused.code, "pdf_too_large");
+        assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+      }),
+    ));
+
+  it("is drained too when the request is refused before its body is read (a used link's 401)", () =>
+    Effect.gen(function* () {
+      const near = streamed(5 * MIB);
+
+      const request = new Request("http://manual.test/v1/files/x", {
+        method: "PUT",
+        body: near.body,
+        duplex: "half",
+      });
+
+      yield* releaseUnread(request);
+
+      assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+    }).pipe(Effect.runPromise));
+
+  it("is let go by the drain's deadline, even when the sender stops and its cancel never settles", () =>
+    Effect.gen(function* () {
+      const asked = { cancel: false };
+
+      const body = new ReadableStream<Uint8Array>({
+        // The sender stops sending, and its side never finishes cancelling either.
+        pull: () => Promise.withResolvers<void>().promise,
+        cancel: () => {
+          asked.cancel = true;
+
+          return Promise.withResolvers<void>().promise;
+        },
+      });
+
+      const started = performance.now();
+      const settled = yield* settle(body.getReader()).pipe(Effect.timeoutOption("8 seconds"));
+      const took = performance.now() - started;
+
+      assert.ok(Option.isSome(settled), "the answer does not wait on the cancel");
+      assert.ok(took < 6000, `let go after ${Math.round(took)} ms`);
+      assert.equal(asked.cancel, true, "the cancel is still asked for");
+    }).pipe(Effect.runPromise));
+
+  it("is cut after a bounded read when it is far over", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const far = oversized(40 * MIB);
+
+        const refused = yield* files
+          .receive(far.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        assert.equal(refused.code, "pdf_too_large");
+        assert.equal(far.seen.cancelled, true);
+        assert.ok(far.seen.pulled < far.total, "not read to its end");
+      }),
+    ));
 });
 
 describe("PDF bytes received in tiny reads", () => {

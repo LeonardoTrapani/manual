@@ -102,11 +102,7 @@ function OpenPlan({
       <View style={styles.spacer} />
       <View style={sharedStyles.row}>
         <Pressable
-          style={[
-            newer ? sharedStyles.secondaryBtn : sharedStyles.primaryBtn,
-            snap.busy && sharedStyles.disabledBtn,
-          ]}
-          disabled={snap.busy}
+          style={newer ? sharedStyles.secondaryBtn : sharedStyles.primaryBtn}
           onPress={onSendReview}
         >
           <Text style={newer ? sharedStyles.secondaryBtnText : sharedStyles.primaryBtnText}>
@@ -131,6 +127,7 @@ export function SheetView({
   onRetryReview,
   onCancelReview,
   onFinishReview,
+  onBackToPdf,
   onOpenPlan,
   onSendReview,
   onSendPage,
@@ -203,6 +200,7 @@ export function SheetView({
         onConfirmReview={onConfirmReview}
         onCancelReview={onCancelReview}
         onFinishReview={onFinishReview}
+        onBackToPdf={onBackToPdf}
       />
     );
   }

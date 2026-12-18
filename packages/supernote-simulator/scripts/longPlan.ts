@@ -171,7 +171,9 @@ function callPlanMcp<S extends Schema.Top & Schema.Decoder<unknown>>(
   args: JsonRecord,
   schema: S,
 ) {
-  return call(client, name, args, schema).pipe(
+  // Pixel comparisons can outlast an idle connection.
+  // Effect resumes via setImmediate so Node can drop a stale keep-alive socket first.
+  return Effect.andThen(Effect.yieldNow, call(client, name, args, schema)).pipe(
     Effect.mapError((cause) =>
       LongPlanError.make({ message: `MCP ${name} failed: ${String(cause)}` }),
     ),

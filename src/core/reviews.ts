@@ -179,6 +179,9 @@ const stored = <A>(value: Option.Option<A>): A =>
 export const UNSEEN_ERASURES =
   "state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL";
 
+/** Erasure-only reviews in one answer of `manual_annotations`. */
+const ERASURES_PER_ANSWER = 50;
+
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const isoOrNull = (ms: number | SqlNull): string | SqlNull => (ms === null ? null : iso(ms));
@@ -849,6 +852,12 @@ export const reviewTables = <PromptView>(
         t,
         reviewId,
       );
+      // Its place in the order reviews were submitted in: the inbox follows it, not when it began.
+      db.run("UPDATE review_sequence SET last = last + 1");
+      db.run(
+        "UPDATE reviews SET submitted_seq = (SELECT last FROM review_sequence) WHERE id = ?",
+        reviewId,
+      );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", t, review.session_id);
 
       // One event for the review: it names the first page, and its reader gets all of them. A review
@@ -1314,18 +1323,19 @@ export const reviewTables = <PromptView>(
 
   /**
    * Reviews that only say which pages were erased: no annotation carries them, so the agent reads
-   * them here, with a line saying what changed. `pending` gives the unread ones, oldest first, and
-   * marks them read; `unresolved` also the ones read already whose document has no newer revision
-   * since (after an interrupted turn); `all` every one. Those two give the newest and mark nothing.
+   * them here, with a line saying what changed, in the order they were submitted, 50 at a time.
+   * `pending` gives the unread ones and marks them read; `unresolved` also the ones read already
+   * whose document has no newer revision since (after an interrupted turn); `all` every one, and
+   * marks nothing. `after` (an erasure's review id) continues behind it. `remaining` counts the
+   * ones left out; `next`, for `unresolved` and `all`, is the `after` that reads them.
    */
   const erasures = (scope: {
     readonly sessionId: Option.Option<string>;
     readonly documentId: Option.Option<string>;
     readonly reviewId: Option.Option<string>;
     readonly status: "pending" | "unresolved" | "all";
+    readonly after: Option.Option<string>;
   }) => {
-    const pending = scope.status === "pending";
-
     const which = {
       pending: "r.erasures_seen_at IS NULL",
       unresolved:
@@ -1333,22 +1343,43 @@ export const reviewTables = <PromptView>(
       all: "1 = 1",
     }[scope.status];
 
-    const found = db.all<ReviewRow>(
-      `SELECT * FROM reviews r
+    const cursor = Option.map(
+      scope.after,
+      (id) =>
+        db.get<{ readonly seq: number; readonly rowid: number }>(
+          `SELECT coalesce(submitted_seq, 0) AS seq, rowid FROM reviews
+          WHERE id = ? AND state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'`,
+          id,
+        ) ?? notFound("Review"),
+    );
+
+    const clause = `FROM reviews r
         WHERE r.state = 'submitted' AND r.expected_json = '[]' AND r.cleared_json != '[]'
           AND ${which}
           AND (? IS NULL OR r.session_id = ?)
           AND (? IS NULL OR r.document_id = ?)
           AND (? IS NULL OR r.id = ?)
-        ORDER BY r.submitted_at ${pending ? "ASC" : "DESC"}, r.rowid ${pending ? "ASC" : "DESC"}
-        LIMIT 50`,
+          AND (? IS NULL OR (coalesce(r.submitted_seq, 0), r.rowid) > (?, ?))`;
+
+    const params = [
       ...Arr.flatMap([scope.sessionId, scope.documentId, scope.reviewId], (value) => [
         Option.getOrNull(value),
         Option.getOrNull(value),
       ]),
+      ...Option.match(cursor, {
+        onNone: () => [null, null, null],
+        onSome: ({ rowid, seq }) => [1, seq, rowid],
+      }),
+    ];
+
+    const rows = db.all<ReviewRow>(
+      `SELECT r.* ${clause} ORDER BY coalesce(r.submitted_seq, 0), r.rowid LIMIT ?`,
+      ...params,
+      ERASURES_PER_ANSWER,
     );
 
-    const rows = pending ? found : Arr.reverse(found);
+    const total =
+      db.get<{ readonly n: number }>(`SELECT count(*) AS n ${clause}`, ...params)?.n ?? 0;
 
     if (scope.status !== "all") {
       Arr.forEach(rows, (review) =>
@@ -1360,7 +1391,14 @@ export const reviewTables = <PromptView>(
       );
     }
 
-    return Arr.map(rows, (review) => {
+    const remaining = total - rows.length;
+
+    const next =
+      scope.status !== "pending" && remaining > 0
+        ? Option.map(Arr.last(rows), (review) => review.id)
+        : Option.none();
+
+    const found = Arr.map(rows, (review) => {
       const local = ports.documentKind(review.document_id) === "local";
       const title = titleOf(review);
       const pages = clearedPagesOf(review);
@@ -1374,6 +1412,8 @@ export const reviewTables = <PromptView>(
         line: `${doc} · review ${review.id}: the user erased pages ${pageList(pages)}. They had ink in this tablet's earlier review of the same ${local ? "file" : "revision"} and have none now; no page image comes with this, and nothing else changed.`,
       };
     });
+
+    return { found, remaining, next };
   };
 
   return {

@@ -982,6 +982,7 @@ describe("state resilience, section ink isolation & service status mapping", () 
       // 4. Plugin closes (foreground session ends) and reopens -> prompts once again; user grants "Allow this time only" (1)
       ctrl.onForegroundSessionEnd();
       h.requestPermissionHandler = () => 1;
+      ctrl.onForegroundSessionStart();
       await ctrl.pollOnce({ permissionPrompt: "once_per_session" });
       assert.equal(h.requestedPermissions.length, 3);
       assert.equal(docFetches, 1, "poll runs immediately once granted");

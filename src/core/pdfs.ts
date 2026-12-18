@@ -260,8 +260,8 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
     db.tx(() => {
       const { actorId, pdf, target } = input;
 
-      check(target);
-
+      // The link first: an upload that lost the race for it learns nothing of the document. A
+      // refusal after it rolls the transaction back, the spent link with it.
       if (!input.consume()) {
         throw new AppError({
           status: 401,
@@ -269,6 +269,8 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
           message: "A valid file link is required",
         });
       }
+
+      check(target);
 
       const t = now();
 

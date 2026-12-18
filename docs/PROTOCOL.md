@@ -205,8 +205,11 @@ GET /v1/device/documents/{id}/revisions/{n}/sections/{sectionId}.png
 Without `kinds`, the list has plans only, so a plugin older than PDF documents never sees one.
 A PDF document (`kind: "pdf"`) is a PDF the agent handed over (`manual_upload_pdf`): each revision
 is that file, byte for byte, and has no sections. Its `review` route answers a `ReviewFile` with
-`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount` (null when the
-server could not count the pages), `"pages": []`, and `"pdf"` pointing at:
+`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount`, `"pages": []`, and
+`"pdf"` pointing at the file below. The server counts pages only in a plain PDF: one revision (no
+incremental update), no object or cross-reference streams, a direct `/Length` for every stream, and
+one page tree root whose direct `/Count` its `/Page` objects agree with. For any other PDF
+`pageCount` is null, and the tablet's own count applies.
 
 ```
 GET /v1/device/documents/{id}/revisions/{n}/original.pdf
@@ -399,6 +402,18 @@ A link from `manual_upload_pdf` takes the PDF once: a `PUT` of the bytes with
 `Content-Type: application/pdf` (answered in JSON), or the picker page's
 `multipart/form-data` `POST` (answered as a page). The picker and any client match the refusal by
 its `code`, which stays stable; the message is plain words for a person and may change.
+
+A dead link (unknown, expired, revoked, or used once already, whatever its kind) answers the same
+way before its kind or the method is looked at, so nothing tells a used link from an expired one.
+A link that expires or is spent while its upload is read answers this way too.
+A `GET`, or the picker's `multipart/form-data` `POST`, whose `Accept` prefers `text/html` to
+`application/json` by its quality weights (a person in a browser) gets a plain 401 "Link
+unavailable" page. Each type takes the weight of its most specific matching range, and a range
+whose parameters Manual does not serve, such as a charset other than UTF-8, matches nothing. The
+page says: "This link has expired or was already used. Ask your agent for a new link." It
+carries the picker's security headers. Every other request keeps the JSON `401 unauthorized`: no
+`Accept`, `*/*` (a tie goes to JSON), `text/html;q=0`, and any `PUT`. On Manual Cloud the same holds
+for a link that names no space or a space that does not exist.
 
 | HTTP | code                     | when                                                                             |
 | ---- | ------------------------ | -------------------------------------------------------------------------------- |

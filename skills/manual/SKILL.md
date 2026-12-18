@@ -137,9 +137,12 @@ which marks are handwriting, or what a mark means, ask one short question.
   Read the notes first; use it for context (the page before a note, a page you
   are about to change). It marks nothing seen. A local PDF or a document of
   sections has no pages there.
-- If `remaining > 0`, call again (with `status: "pending"`, reading marks pages
-  seen; with `status: "unresolved"` or `"all"`, pass the previous answer's
-  `next` as `after` until `next` is absent).
+- If `remaining > 0`, call again. With `status: "pending"` the same call
+  gives the rest (reading marks pages seen). With `status: "unresolved"` or
+  `"all"`, notes and erasures page on their own: pass `next` as `after` until
+  `next` is absent, and pass `erasuresNext` as `after` (from the answer that
+  gave it) until `erasuresNext` is absent. No `next` does not mean no more
+  erasures.
 - For a note on a plan section, `target.sectionAtRevision` is the section as
   the user saw it. `stale: true` means the document changed since. `rect` is
   where on the page they drew.
@@ -149,8 +152,10 @@ which marks are handwriting, or what a mark means, ask one short question.
 - **When a mark is ambiguous** (a circle around a number, a lone question mark
   with no request), ask the user **one short question** in your reply, such as
   "You circled "75% threshold" on page 2: raise it, lower it, or explain it?".
-  Leave the note unresolved (keep its id out of `resolves`) until a next
-  version addresses it.
+  Resolving any annotation of a review resolves the whole review, so when any
+  page of a review has an ambiguous mark, pass **none** of that review's ids
+  (its `rvw_…` id or any of its annotation ids) in `resolves` until the user
+  clarifies and a next version addresses it.
 - **When it is clear**, do the work, then answer with **one new version** that
   passes `resolves` (the review's `rvw_…` id, or the annotation ids you
   addressed) and a one-line `note`:

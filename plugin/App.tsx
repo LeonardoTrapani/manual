@@ -41,31 +41,56 @@ function App(): React.JSX.Element {
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   const [tab, setTab] = useState<MainTab>(
-    snap.reviewNotice || snap.reviewPrompt ? "sheet" : "home",
+    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
   );
 
+  const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
+  const sessionGeneration = useRef(0);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
   useEffect(() => {
+    const startPanelSession = () => {
+      sessionGeneration.current++;
+      controller.onForegroundSessionStart();
+      setIsForeground(true);
+    };
+
+    // A buffered host stop, if present, takes precedence when the queue attaches.
+    startPanelSession();
     const unsubscribe = controller.subscribe(setSnap);
+
+    // A cached section can still point at the previous note while a resume
+    // refresh is queued behind a poll. Keep PDF actions independent of it.
+    const refreshOnOpen = async () => {
+      const check = controller.refreshOnOpen();
+
+      setOpeningCheck(check);
+
+      try {
+        await check;
+      } finally {
+        setOpeningCheck((current) => (current === check ? null : current));
+      }
+    };
 
     const handleAction = async (action: HostAction) => {
       if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
-          setIsForeground(true);
-          await controller.refreshActivePage();
-          await controller.pollOnce({ permissionPrompt: "once_per_session" });
+          startPanelSession();
+          await refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
-          controller.onForegroundSessionEnd();
+          controller.onForegroundSessionEnd({ suspended: action.state !== 3 });
         }
 
         return;
       }
+
+      startPanelSession();
 
       if (action.type === "open_settings") {
         setTab("settings");
@@ -80,21 +105,18 @@ function App(): React.JSX.Element {
           await controller.cancelReview();
         }
 
-        setIsForeground(true);
         setTab("home");
         controller.clearBanner();
-        await controller.refreshActivePage();
-        await controller.pollOnce({ permissionPrompt: "once_per_session" });
+        await refreshOnOpen();
         setPermissions(await controller.checkPermissions());
 
         return;
       }
 
       if (action.type === "send_review") {
-        setIsForeground(true);
         controller.clearBanner();
         setTab("sheet");
-        await controller.sendReview();
+        await controller.sendReview({ returnWhenSaved: true });
 
         return;
       }
@@ -139,14 +161,14 @@ function App(): React.JSX.Element {
       }
 
       setPermissions(await controller.checkPermissions());
-      await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: "once_per_session" });
+      await refreshOnOpen();
       setPermissions(await controller.checkPermissions());
     })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
     return () => {
       detachQueue();
       unsubscribe();
+      controller.onForegroundSessionEnd();
     };
   }, [controller]);
 
@@ -241,19 +263,28 @@ function App(): React.JSX.Element {
     else if (snap.reviewNotice) controller.clearReviewNotice();
   };
 
+  const endPanelSession = () => {
+    setIsForeground(false);
+    controller.onForegroundSessionEnd({ suspended: false });
+  };
+
   const handleClose = () => {
     dismissReview();
-    setIsForeground(false);
-    controller.onForegroundSessionEnd();
+    endPanelSession();
     PluginManager.closePluginView().catch(() => {});
   };
 
   const handleOpenPlan = (params: OpenPlanForReviewParams) => {
     if (openingPlan) return;
 
+    const generation = sessionGeneration.current;
     setOpeningPlan(true);
     controller
       .openPlanForReview(params)
+      .then(() => {
+        // The host may omit Stop or start a new session before close resolves.
+        if (generation === sessionGeneration.current) endPanelSession();
+      })
       .catch((err) => {
         controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
       })
@@ -292,6 +323,9 @@ function App(): React.JSX.Element {
       <View style={styles.topBar}>
         <Pressable style={styles.titleBlock} onPress={() => navigate("home")}>
           <Text style={styles.brand}>Manual</Text>
+          {isForeground && !authRevoked && tab === "home" && snap.homeSync ? (
+            <Text style={styles.syncStatus}>{snap.homeSync}</Text>
+          ) : null}
         </Pressable>
         <Pressable accessibilityLabel="Settings" style={styles.headerBtn} onPress={settings}>
           <Text style={styles.headerBtnText}>⚙</Text>
@@ -300,6 +334,18 @@ function App(): React.JSX.Element {
           <Text style={styles.headerBtnText}>✕</Text>
         </Pressable>
       </View>
+      {authRevoked ? (
+        <Pressable
+          accessibilityRole="button"
+          style={[styles.banner, { minHeight: 52 }]}
+          onPress={settings}
+        >
+          <Text style={sharedStyles.sectionTitle} accessibilityLiveRegion="polite">
+            Token revoked
+          </Text>
+          <Text style={sharedStyles.secondaryBtnText}>Pair again ›</Text>
+        </Pressable>
+      ) : null}
       {tab === "settings" || tab === "outbox" || tab === "plans" || snap.reviewRefusals.length ? (
         <View style={styles.navBar}>
           <Pressable style={styles.navTab} onPress={() => navigate("home")}>
@@ -324,6 +370,7 @@ function App(): React.JSX.Element {
           </Text>
         </View>
       ) : snap.banner &&
+        !(tab === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
         !(
           tab === "home" &&
           snap.banner.kind === "ok" &&
@@ -364,9 +411,10 @@ function App(): React.JSX.Element {
             snap={hideError ? { ...snap, reviewNotice: null } : snap}
             onOpenPlan={handleOpenPlan}
             onRetryReview={retry}
+            onBackToPdf={handleClose}
             onConfirmReview={() => {
               controller
-                .confirmReview()
+                .confirmReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
             onCancelReview={() => navigate("home")}
@@ -376,7 +424,7 @@ function App(): React.JSX.Element {
             }}
             onSendReview={() => {
               controller
-                .sendReview()
+                .sendReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
             onSendPage={() => {
@@ -424,6 +472,7 @@ function App(): React.JSX.Element {
         {tab === "plans" ? (
           <PlansView
             snap={snap}
+            checkingSections={openingCheck !== null}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
                 controller.setErrorBanner(getErrorMessage(err, "Could not load plan."));
@@ -513,7 +562,15 @@ const styles = StyleSheet.create({
     borderBottomColor: EINK.border,
     backgroundColor: EINK.bg,
   },
-  titleBlock: { flex: 1, minHeight: 56, justifyContent: "center", paddingLeft: 8 },
+  titleBlock: {
+    flex: 1,
+    minHeight: 56,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingLeft: 8,
+  },
+  syncStatus: { fontSize: 17, color: EINK.fg },
   brand: { fontSize: 26, fontWeight: "700", color: EINK.fg },
   headerBtn: { width: 58, minHeight: 56, alignItems: "center", justifyContent: "center" },
   headerBtnText: { fontSize: 28, color: EINK.fg },

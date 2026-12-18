@@ -35,7 +35,7 @@ import {
   reviewFingerprintsRelPath,
 } from "./reviewFile";
 import {
-  assignReviewSequence,
+  assignReviewSequences,
   collectActiveQueuedFingerprints,
   collectNonReplaceableDraftPagesWithNoInk,
   collectReplaceableQueuedPages,
@@ -256,6 +256,7 @@ export class ReviewSender {
   private queuedPromptShownOrder = new Map<string, number>();
   private queuedPromptSeq = 0;
   private running = false;
+  private returnWhenSaved = false;
   private sendingPages?: number[];
   private clearingPages?: number[];
 
@@ -307,6 +308,12 @@ export class ReviewSender {
     this.queuedPromptSeq = 0;
   }
 
+  pauseDelivery(): void {
+    if (this.notice?.outcome === "saved") {
+      this.notice = { ...this.notice, outcome: "queued_offline", message: "Queued on this device" };
+    }
+  }
+
   clearNotice(): void {
     const wasStandaloneError = this.notice?.outcome === "error" && this.prompt === null;
     this.notice = null;
@@ -321,6 +328,8 @@ export class ReviewSender {
 
     if (this.notice) {
       delete this.notice.refused;
+
+      if (this.notice.refusedAfterSave) this.notice.refusedAfterSave = false;
     }
   }
 
@@ -333,6 +342,17 @@ export class ReviewSender {
 
     const added = dropped.map(({ item, error }) => toRefusedReviewDetail(item, error));
     this.refusals = [...this.refusals, ...added];
+
+    // The notice also carries older refusals. Only a new drop for its own ID
+    // can explain why the saved item disappeared before delivery took over.
+    const notice = this.notice;
+
+    if (
+      notice?.refusedAfterSave === false &&
+      dropped.some(({ item }) => item.clientId === notice.clientId)
+    ) {
+      notice.refusedAfterSave = true;
+    }
 
     return added;
   }
@@ -412,7 +432,7 @@ export class ReviewSender {
     heldItems: ReviewOutboxItem[],
     opts: { force?: boolean; allHeld?: HeldReviewDetail[] } = {},
   ): { result: ReviewActionResult; clearedPersistedDismissal: boolean } | null {
-    if (this.prompt !== null || heldItems.length === 0) {
+    if (this.running || this.prompt !== null || heldItems.length === 0) {
       return null;
     }
 
@@ -643,29 +663,33 @@ export class ReviewSender {
 
   send(
     serialize: (fn: () => Promise<ReviewActionResult>) => Promise<ReviewActionResult>,
+    returnWhenSaved: boolean,
   ): Promise<ReviewActionResult> {
-    return this.runOnce(serialize, () => this.sendOpenFile());
+    return this.runOnce(serialize, () => this.sendOpenFile(), returnWhenSaved);
   }
 
   confirm(
     serialize: (fn: () => Promise<ReviewActionResult>) => Promise<ReviewActionResult>,
+    returnWhenSaved: boolean,
   ): Promise<ReviewActionResult> {
     // Read before the screen is cleared: the tap is about what it showed.
     const pending = this.pending;
 
-    return this.runOnce(serialize, () => this.confirmPending(pending));
+    return this.runOnce(serialize, () => this.confirmPending(pending), returnWhenSaved);
   }
 
   /** One gesture at a time. The old result disappears at the tap, not when the queue gets to it. */
   private async runOnce(
     serialize: (fn: () => Promise<ReviewActionResult>) => Promise<ReviewActionResult>,
     work: () => Promise<ReviewActionResult>,
+    returnWhenSaved: boolean,
   ): Promise<ReviewActionResult> {
-    if (this.running) {
+    if (this.running || this.notice?.outcome === "saved") {
       return { outcome: "already_queued", message: "A review is already running.", pages: [] };
     }
 
     this.running = true;
+    this.returnWhenSaved = returnWhenSaved;
     this.sendingPages = undefined;
     this.clearingPages = undefined;
     this.prompt = null;
@@ -729,6 +753,8 @@ export class ReviewSender {
           ? extras.review?.cleared?.map((p) => p.page)
           : (extras.outboxItem?.cleared?.map((p) => p.page) ?? this.clearingPages),
     };
+
+    if (outcome === "saved") notice.refusedAfterSave = false;
 
     if (title !== undefined) {
       notice.title = title;
@@ -821,7 +847,9 @@ export class ReviewSender {
       now: this.deps.now,
       allowServerLookup: true,
       localFallback: true,
-      refreshLatestFromServer: true,
+      // A verified local plan can be captured now. Delivery checks freshness
+      // before creating the review and again before submitting it.
+      refreshLatestFromServer: !this.returnWhenSaved,
     });
 
     if (identity.status !== "identified" && identity.status !== "local") {
@@ -885,7 +913,7 @@ export class ReviewSender {
     };
 
     const reconciled =
-      binding.source === "local"
+      binding.source === "local" || this.returnWhenSaved
         ? { reconciled: [], authRevoked: false }
         : await this.deps.outbox.reconcileSubmitAttempted(
             this.deps.getState(),
@@ -1127,6 +1155,10 @@ export class ReviewSender {
     return null;
   }
 
+  reportMissingQueuedReview(): ReviewActionResult {
+    return this.finish("error", "This queued review is no longer in Outbox.", { banner: "warn" });
+  }
+
   private async confirmQueuedStale(
     pending: QueuedPendingConfirmation,
   ): Promise<ReviewActionResult> {
@@ -1134,7 +1166,7 @@ export class ReviewSender {
     const item = (state.reviewOutbox ?? []).find((x) => x.clientId === pending.clientId);
 
     if (!item) {
-      return this.finish("error", "This queued review is no longer in Outbox.", { banner: "warn" });
+      return this.reportMissingQueuedReview();
     }
 
     item.confirmedLatestRevision = Math.max(
@@ -1150,6 +1182,9 @@ export class ReviewSender {
     const pages = item.pages.map((p) => p.page);
     this.sendingPages = pages;
     this.clearingPages = item.cleared?.map((p) => p.page);
+
+    if (this.returnWhenSaved) return this.saved(item);
+
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
@@ -1321,14 +1356,17 @@ export class ReviewSender {
     return { outcome: "needs_confirmation", message, pages: [...prompt.readyPages], prompt };
   }
 
-  private async flush(): Promise<ReviewFlushResult> {
+  private async flush(detached = false): Promise<ReviewFlushResult> {
     const flush = await this.deps.outbox.flush(
       this.deps.getState(),
       this.deps.getPrivateRoot(),
       this.deps.persist,
       {
+        // A Send gesture retries immediately, including any earlier reviews it waits for.
         forceAll: true,
-        onProgress: ({ step, done, total }) => this.showProgress(step, done, total),
+        onProgress: detached
+          ? () => this.deps.emit()
+          : ({ step, done, total }) => this.showProgress(step, done, total),
       },
     );
 
@@ -1374,6 +1412,12 @@ export class ReviewSender {
 
     if (scan.alreadyQueuedPages.length > 0) {
       const pages = scan.alreadyQueuedPages;
+
+      if (this.returnWhenSaved) {
+        const queued = matchSamePathOrHash(this.deps.getState().reviewOutbox ?? []);
+
+        if (queued?.state === "pending") return this.saved(queued, skippedPages);
+      }
 
       if (binding.source === "local") {
         return this.finish("already_queued", "Queued on this device", {
@@ -1688,7 +1732,7 @@ export class ReviewSender {
     );
 
     const remaining = before.filter((x) => !superseded.includes(x));
-    assignReviewSequence(state, outboxItem);
+    await assignReviewSequences(state, [outboxItem], this.deps.storage, this.deps.getPrivateRoot());
     state.reviewOutbox = [...remaining, outboxItem];
     queuePendingPrivateDeletes(state, supersededRelPaths);
 
@@ -1716,9 +1760,41 @@ export class ReviewSender {
       await this.deps.persist().catch(() => {});
     }
 
-    const pages = capture.pages.map((p) => p.page);
-    this.showProgress("sending", 0, pages.length);
-    const flush = await this.flush();
+    if (this.returnWhenSaved) return this.saved(outboxItem, skippedPages);
+
+    this.showProgress("sending", 0, capture.pages.length);
+
+    return this.finishDelivery(outboxItem, await this.flush(), skippedPages);
+  }
+
+  private saved(item: ReviewOutboxItem, skippedPages?: number[]): ReviewActionResult {
+    return this.finish("saved", "Saved on this device", {
+      banner: "info",
+      title: item.title,
+      revision: item.revision,
+      pages: item.pages.map((page) => page.page),
+      skippedPages,
+      outboxItem: item,
+    });
+  }
+
+  async deliverSaved(item: ReviewOutboxItem): Promise<void> {
+    const flush = await this.flush(true);
+
+    // Every receipt is persisted even after dismissal. Only the gesture that
+    // owns this sheet may replace its notice or ask for confirmation here.
+    if (this.running || this.notice?.clientId !== item.clientId) return;
+
+    this.finishDelivery(item, flush, this.notice.skippedPages);
+  }
+
+  private finishDelivery(
+    outboxItem: ReviewOutboxItem,
+    flush: ReviewFlushResult,
+    skippedPages?: number[],
+  ): ReviewActionResult {
+    const { clientId, title, revision } = outboxItem;
+    const pages = outboxItem.pages.map((page) => page.page);
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
 
     if (flush.noNewMarks.includes(outboxItem)) {
@@ -1730,14 +1806,14 @@ export class ReviewSender {
     if (delivered) {
       return this.finish(
         "sent",
-        `Review of v${binding.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
+        `Review of v${revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`,
         {
           banner: "ok",
-          title: binding.title,
-          revision: binding.revision,
+          title,
+          revision,
           pages,
           skippedPages,
-          unreadablePages: scan.unreadablePages.map(({ page }) => page),
+          unreadablePages: outboxItem.unreadable.map(({ page }) => page),
           held: allHeld,
           review: delivered.review,
         },
@@ -1747,8 +1823,8 @@ export class ReviewSender {
     if (flush.authRevoked) {
       return this.finish("auth_required", REVOKED, {
         banner: "error",
-        title: binding.title,
-        revision: binding.revision,
+        title,
+        revision,
         pages,
         held: allHeld,
         outboxItem,
@@ -1762,8 +1838,8 @@ export class ReviewSender {
     if (refused) {
       return this.finish("error", formatRefusalMessage(refused.error), {
         banner: "error",
-        title: binding.title,
-        revision: binding.revision,
+        title,
+        revision,
         pages,
         held: allHeld,
       });
@@ -1779,15 +1855,17 @@ export class ReviewSender {
       }
     }
 
-    const waiting = flush.waiting.includes(outboxItem);
+    const waiting =
+      flush.waiting.includes(outboxItem) ||
+      (flush.paused && !flush.deferred.some(({ item }) => item === outboxItem));
 
     return this.finish(
       "queued_offline",
       waiting ? "Queued on this device" : QUEUED_OFFLINE_MESSAGE,
       {
         banner: waiting ? "info" : "warn",
-        title: binding.title,
-        revision: binding.revision,
+        title,
+        revision,
         pages,
         skippedPages,
         held: allHeld,

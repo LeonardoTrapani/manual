@@ -1259,6 +1259,108 @@ describe("review: audit regression guards", () => {
     });
   });
 
+  for (const damaged of [
+    null,
+    { fingerprint: "old", sequence: "x" },
+    { fingerprint: "old", sequence: Number.MAX_SAFE_INTEGER },
+  ]) {
+    it(`seeds from the valid receipt beside a damaged entry (${JSON.stringify(damaged)})`, async () => {
+      await withPlan(async (plan) => {
+        plan.draw(1);
+        assert.equal((await plan.controller.sendReview()).outcome, "sent");
+        const state = readState(plan);
+        const [file] = Object.values(state.reviewFiles ?? {});
+        const path = join(plan.storage.privateRoot, file.fingerprintsRelPath);
+        const receipts = JSON.parse(readFileSync(path, "utf8"));
+        receipts["1"].sequence = 4;
+        receipts["0"] = damaged;
+        writeFileSync(path, JSON.stringify(receipts));
+        delete state.reviewSequences;
+        writeFileSync(statePath(plan), JSON.stringify(state));
+        const restarted = await plan.restart();
+        plan.draw(0);
+        const result = await restarted.sendReview();
+        assert.equal(result.outcome, "sent", result.message);
+        assert.deepEqual(result.review?.received, [0]);
+        assert.equal(JSON.parse(readFileSync(path, "utf8"))["0"].sequence, 5);
+        assert.deepEqual(Object.values(readState(plan).reviewSequences ?? {}), [5]);
+      });
+    });
+  }
+
+  it("removes invalid persisted counters on load and migrates an old queue despite damaged receipts", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(2);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      const state = readState(plan);
+      const old = state.reviewOutbox?.[0];
+      assert.ok(old?.fingerprintsRelPath);
+      delete old.sequence;
+      const [key] = Object.keys(state.reviewSequences ?? {});
+
+      // JSON serializes a non-finite counter as null.
+      const reviewSequences = {
+        [key]: Number.NaN,
+        broken: null,
+        wrong: "9",
+        negative: -1,
+        fractional: 1.5,
+        valid: 0,
+      };
+
+      writeFileSync(statePath(plan), JSON.stringify({ ...state, reviewSequences }));
+      await plan.storage.writePrivateText(
+        plan.storage.privateRoot,
+        old.fingerprintsRelPath,
+        JSON.stringify({
+          0: null,
+          1: { fingerprint: "", sequence: 4 },
+          2: { fingerprint: "old", sequence: "x" },
+          3: { fingerprint: "", sequence: Number.MAX_SAFE_INTEGER + 1 },
+        }),
+      );
+
+      const restarted = await plan.restart();
+      const [migrated] = restarted.getSnapshot().reviewOutbox;
+      assert.equal(migrated.sequence, 5);
+      assert.equal(migrated.clientId, old.clientId);
+      assert.deepEqual(migrated.pages, old.pages);
+      assert.equal((await restarted.sendReview()).outcome, "already_queued");
+      assert.deepEqual(readState(plan).reviewSequences, { [key]: 5, valid: 0 });
+      plan.server.offline = false;
+      await restarted.flushOutbox(true);
+      assert.equal((await restarted.sendReview()).outcome, "already_sent");
+    });
+  });
+
+  it("renumbers only the damaged revision in saved order above its last receipt", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(1);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      const state = readState(plan);
+      const original = state.reviewOutbox?.[0];
+      assert.ok(original?.fingerprintsRelPath);
+      const unrelated = { ...original, revision: 2, sequence: 14, clientId: "other" };
+      const damaged = { ...original, sequence: Number.MAX_SAFE_INTEGER, clientId: "later" };
+      state.reviewOutbox = [original, unrelated, damaged];
+      await plan.storage.writePrivateText(
+        plan.storage.privateRoot,
+        original.fingerprintsRelPath,
+        JSON.stringify({ 0: { fingerprint: "", sequence: 4 } }),
+      );
+      writeFileSync(statePath(plan), JSON.stringify(state));
+
+      const restarted = await plan.restart();
+      assert.deepEqual(restarted.getSnapshot().reviewOutbox, [
+        { ...original, sequence: 5 },
+        unrelated,
+        { ...damaged, sequence: 6 },
+      ]);
+    });
+  });
+
   it("keeps a legacy uncertain submit immutable ahead of newer ink after restart", async () => {
     await withPlan(async (plan) => {
       plan.draw(2, 200);
