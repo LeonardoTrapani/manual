@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { sha256 } from "../src/core/ids.ts";
 import { migrate } from "../src/core/migrations.ts";
+import { numberSubmitted } from "../src/core/reviews.ts";
 import { alchemyMigrations } from "./fixtures/alchemyMigrations.ts";
 import { MIGRATION_RECORDS, migrationsOf, sqliteStorage } from "./fixtures/sqlite.ts";
 
@@ -20,7 +21,8 @@ const FIXTURES = `${import.meta.dirname}/fixtures`;
 /**
  * SHA-256 of each migration as the code before Alchemy's migrations held it (src/core/db.ts
  * `MIGRATIONS`: 1 to 9 at 1aea2e7, 10 to 13 at the PDF release 461e884, 14 at its review fixes
- * fc13716): deployed spaces ran exactly these, so the files never change.
+ * fc13716, 15 at c96ba77 as it ran, its numbering interpolated): deployed spaces ran exactly these,
+ * so the files never change.
  */
 const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
   ["0001_core.sql", "256760e6ce9365a1d62c0da47aa226bf44b382affc2dc6d5af6635e509eeca31"],
@@ -49,6 +51,10 @@ const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
     "0014_reviews_unseen_erasures.sql",
     "6dc70cdce82c308b2fbc2fca12d68c87a5a8dcf6a6831d0254dd178197c7b6fd",
   ],
+  [
+    "0015_review_submission_order.sql",
+    "21735595c234afcaf49caa5c457ed8c3ed70fc9a726676a6e28455c7076cb86c",
+  ],
 ];
 
 const HISTORY = "__alchemy_migrations";
@@ -63,6 +69,7 @@ const DUMPS = await Effect.runPromise(
       "workspace-v9.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v9.sql`),
       "workspace-v13.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
       "workspace-v14.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v14.sql`),
+      "workspace-v15.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v15.sql`),
     };
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -163,6 +170,22 @@ const THIRTEEN = Arr.take(MIGRATION_RECORDS, 13);
 
 /** The files deployed with the PDF review fixes, before Alchemy's migrations: what workspace-v14.sql ran. */
 const FOURTEEN = Arr.take(MIGRATION_RECORDS, 14);
+
+/** The files deployed with c96ba77, before Alchemy's migrations: what workspace-v15.sql ran. */
+const FIFTEEN = Arr.take(MIGRATION_RECORDS, 15);
+
+/** Each submitted review by its place in the order they were submitted in, and the counter. */
+const submissionOf = (raw: DatabaseSync) => ({
+  reviews: Arr.map(
+    raw
+      .prepare(
+        "SELECT client_id, submitted_seq FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+      )
+      .all(),
+    ({ client_id, submitted_seq }) => [client_id, submitted_seq],
+  ),
+  last: raw.prepare("SELECT last FROM review_sequence").get()?.last,
+});
 
 const recorded = (records: typeof MIGRATION_RECORDS) =>
   Arr.map(records, ({ name, hash }) => ({ name, hash, applied: true }));
@@ -274,11 +297,10 @@ describe("migrations", () => {
 
     // Running 14 again would fail: its index is there.
     open(raw, FOURTEEN);
-    open(raw);
 
     assert.equal(cookieOf(raw), cookie, "no DDL on a later open");
     assert.equal(changesOf(raw), changes, "no write on a later open");
-    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(historyOf(raw), recorded(FOURTEEN));
   });
 
   it("adopts a version 14 database of the review fixes as it is: nothing runs, nothing is written twice", () => {
@@ -286,12 +308,89 @@ describe("migrations", () => {
     const schema = schemaOf(raw);
     const data = dataOf(raw);
 
-    open(raw);
+    open(raw, FOURTEEN);
 
     assert.deepEqual(historyOf(raw), recorded(FOURTEEN));
     assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
     assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
     assert.deepEqual(versionsOf(raw), upTo(14));
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    open(raw, FOURTEEN);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on the second open");
+    assert.equal(changesOf(raw), changes, "no write on the second open");
+    assert.deepEqual(historyOf(raw), recorded(FOURTEEN));
+  });
+
+  it("upgrades a version 14 database to c96ba77: adopts 1 to 14, runs only 15, once, numbering the reviews as submitted", () => {
+    const before = databaseOf("workspace-v14.sql");
+    const raw = databaseOf("workspace-v14.sql");
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(versionsOf(raw), upTo(15));
+    assert.deepEqual(
+      Arr.filter(schemaOf(raw), ({ name }) => name !== "reviews" && name !== "review_sequence"),
+      Arr.filter(schemaOf(before), ({ name }) => name !== "reviews"),
+      "nothing but reviews' new column and the counter",
+    );
+    assert.deepEqual(keptOf(raw, before), keptOf(before, before), "every row as it was");
+
+    // As c96ba77 numbers them: the submitted reviews in the order of their submission, 1, 2, 3…
+    const submitted = Arr.map(
+      before
+        .prepare(
+          "SELECT client_id FROM reviews WHERE state = 'submitted' ORDER BY submitted_at, rowid",
+        )
+        .all(),
+      ({ client_id }) => client_id,
+    );
+
+    assert.ok(submitted.length > 1);
+    assert.deepEqual(submissionOf(raw), {
+      reviews: Arr.map(submitted, (clientId, index) => [clientId, index + 1]),
+      last: submitted.length,
+    });
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    // Running 15 again would fail: the column is there.
+    open(raw);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on a later open");
+    assert.equal(changesOf(raw), changes, "no write on a later open");
+    assert.deepEqual(historyOf(raw), RECORDED);
+  });
+
+  it("adopts a version 15 database of c96ba77 as it is: nothing runs, nothing is written twice", () => {
+    const raw = databaseOf("workspace-v15.sql");
+    const schema = schemaOf(raw);
+    const data = dataOf(raw);
+    const submission = submissionOf(raw);
+
+    // It holds reviews sent in another order than begun.
+    assert.deepEqual(
+      Arr.filter(submission.reviews, ([clientId]) =>
+        Str.startsWith("v15-begun-")(String(clientId)),
+      ),
+      [
+        ["v15-begun-second", 4],
+        ["v15-begun-first", 5],
+      ],
+    );
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), recorded(FIFTEEN));
+    assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
+    assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
+    assert.deepEqual(versionsOf(raw), upTo(15));
+    assert.deepEqual(submissionOf(raw), submission);
 
     const cookie = cookieOf(raw);
     const changes = changesOf(raw);
@@ -303,7 +402,17 @@ describe("migrations", () => {
     assert.deepEqual(historyOf(raw), RECORDED);
   });
 
-  it("brings a version 7, 9, 13 or 14 database to the schema of a new space", () => {
+  it("holds in migration 15 the numbering the restore of a backup uses too", () => {
+    const fifteen = Arr.findFirst(MIGRATION_RECORDS, ({ name }) => Str.startsWith("0015_")(name));
+
+    assert.ok(
+      Option.exists(fifteen, ({ sql }) =>
+        Str.includes(numberSubmitted("submitted_seq IS NULL", "submitted_at, rowid"))(sql),
+      ),
+    );
+  });
+
+  it("brings a version 7, 9, 13, 14 or 15 database to the schema of a new space", () => {
     const fresh = new DatabaseSync(":memory:");
 
     open(fresh);
@@ -313,6 +422,7 @@ describe("migrations", () => {
       "workspace-v9.sql",
       "workspace-v13.sql",
       "workspace-v14.sql",
+      "workspace-v15.sql",
     ] as const) {
       const raw = databaseOf(fixture);
 

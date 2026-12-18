@@ -117,6 +117,25 @@ const versionFourteenDatabase = databaseOf((fs) =>
   fs.readFileString(`${FIXTURES}/workspace-v14.sql`),
 );
 
+/**
+ * The database of c96ba77 (version 15): besides version 14's, reviews submitted in another order
+ * than begun, numbered in the order they were submitted in, and an erasure an agent read.
+ */
+const versionFifteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v15.sql`),
+);
+
+/** Each submitted review by its place in the order they were submitted in. */
+const submissionOf = (h: Harness) =>
+  Arr.map(
+    h.app.db.sql
+      .exec<{ readonly client_id: string; readonly submitted_seq: number }>(
+        "SELECT client_id, submitted_seq FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+      )
+      .toArray(),
+    ({ client_id, submitted_seq }) => [client_id, submitted_seq] as const,
+  );
+
 /** Erasure-only reviews the agent has not seen: what wakes it. */
 const UNSEEN_ERASURES = `SELECT id FROM reviews
   WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
@@ -488,6 +507,79 @@ describe("reviews across versions of Manual", () => {
         const restored = yield* called(target, "manual_annotations", { status: "all" }, NotedInk);
 
         assert.deepEqual(restored, mended);
+      }),
+    ));
+
+  it("restores a space upgraded from c96ba77 in the order its reviews were submitted in, and an older backup by their times", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionFifteenDatabase });
+
+        // A backup refuses ink that is not JSON (backup.ts, as at fc13716): mend it to carry the rest.
+        source.app.db.sql.exec(
+          `UPDATE prompts SET ink_json = '{"strokes":[]}' WHERE ink_json IS NOT NULL AND NOT json_valid(ink_json)`,
+        );
+
+        const order = submissionOf(source);
+        const clientIds = Arr.map(order, ([clientId]) => clientId);
+
+        // Begun first, submitted last: the order is not the rows'.
+        assert.ok(
+          clientIds.indexOf("v15-begun-second") < clientIds.indexOf("v15-begun-first"),
+          Arr.join(clientIds, ", "),
+        );
+        assert.deepEqual(
+          Arr.map(order, ([, seq]) => seq),
+          Arr.range(1, order.length),
+        );
+
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const restored = yield* restore(target, zip);
+
+        assert.equal(restored, 200);
+        assert.deepEqual(submissionOf(target), order, "the order kept, place for place");
+        assert.deepEqual(
+          Arr.map(target.app.db.sql.exec("SELECT last FROM review_sequence").toArray(), (row) => ({
+            ...row,
+          })),
+          [{ last: order.length }],
+          "the counter past every place",
+        );
+
+        // A backup from before reviews kept their place: the times they were submitted at decide.
+        const entries = readZipIndependent(zip);
+        const reviews = yield* ndjsonRows(entries, "data/reviews.ndjson");
+
+        assert.ok(Arr.every(reviews, (row) => "submitted_seq" in row));
+
+        // One review's time moved past every other's: it comes last, whatever its place was.
+        const latest = Math.max(...Arr.map(reviews, (row) => Number(row["submitted_at"])));
+
+        const older = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson(
+            Arr.map(reviews, (row) => {
+              const { submitted_seq: _, ...rest } = row;
+
+              return row["client_id"] === "v15-local-1"
+                ? { ...rest, submitted_at: latest + 1000 }
+                : rest;
+            }),
+          ),
+        });
+
+        const byTime = Arr.map(
+          [...Arr.filter(clientIds, (clientId) => clientId !== "v15-local-1"), "v15-local-1"],
+          (clientId, index) => [clientId, index + 1] as const,
+        );
+
+        const fromOlder = yield* started();
+
+        const restoredOlder = yield* restore(fromOlder, older);
+
+        assert.equal(restoredOlder, 200);
+        assert.deepEqual(submissionOf(fromOlder), byTime);
       }),
     ));
 

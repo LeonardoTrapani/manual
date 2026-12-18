@@ -17,6 +17,7 @@ interface Bindings {
   readonly V9: string;
   readonly V13: string;
   readonly V14: string;
+  readonly V15: string;
 }
 
 const HISTORY = "__alchemy_migrations";
@@ -206,7 +207,7 @@ export class WorkerdSql {
     };
   }
 
-  /** A version 13 database of the PDF release, opened twice with every file: 14 runs, once. */
+  /** A version 13 database of the PDF release, opened twice with the files to 14: 14 runs, once. */
   #v13to14() {
     this.#load(this.#env.V13);
 
@@ -214,7 +215,7 @@ export class WorkerdSql {
     const schema = this.#schema();
     const data = this.#data("schema_version");
 
-    this.#migrate();
+    this.#migrate(Arr.take(this.#env.MIGRATIONS, 14));
 
     const opened = {
       history: this.#history(),
@@ -226,11 +227,50 @@ export class WorkerdSql {
     const upgraded = { schema: this.#schema(), data: this.#data() };
 
     // Running 14 again would throw: its index is there.
-    this.#migrate();
+    this.#migrate(Arr.take(this.#env.MIGRATIONS, 14));
 
     return {
       ...opened,
       again: this.#history(),
+      keptAgain: this.#schema() === upgraded.schema && this.#data() === upgraded.data,
+      versions: this.#versions(),
+    };
+  }
+
+  /**
+   * A version 14 database opened with every file: 15 runs, once, and numbers the submitted reviews
+   * in the order of their submission.
+   */
+  #v14to15() {
+    this.#load(this.#env.V14);
+
+    const bySubmission = Arr.map(
+      this.#rows(
+        "SELECT client_id FROM reviews WHERE state = 'submitted' ORDER BY submitted_at, rowid",
+      ),
+      (row) => String(row.client_id),
+    );
+
+    this.#migrate();
+
+    const opened = {
+      history: this.#history(),
+      numbered: Arr.map(
+        this.#rows(
+          "SELECT client_id, submitted_seq FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+        ),
+        (row) => [String(row.client_id), Number(row.submitted_seq)],
+      ),
+      bySubmission,
+    };
+
+    const upgraded = { schema: this.#schema(), data: this.#data() };
+
+    // Running 15 again would throw: its column is there.
+    this.#migrate();
+
+    return {
+      ...opened,
       keptAgain: this.#schema() === upgraded.schema && this.#data() === upgraded.data,
       versions: this.#versions(),
     };
@@ -302,7 +342,11 @@ export class WorkerdSql {
       case "/v13to14":
         return Response.json(this.#v13to14());
       case "/v14":
-        return Response.json(this.#adopted(this.#env.V14, this.#env.MIGRATIONS));
+        return Response.json(this.#adopted(this.#env.V14, Arr.take(this.#env.MIGRATIONS, 14)));
+      case "/v14to15":
+        return Response.json(this.#v14to15());
+      case "/v15":
+        return Response.json(this.#adopted(this.#env.V15, this.#env.MIGRATIONS));
       case "/v7":
         return Response.json(this.#v7());
       default:

@@ -169,11 +169,13 @@ export const workerdSql = workerd(
     `(name = "V9", text = embed "workspace-v9.sql")`,
     `(name = "V13", text = embed "workspace-v13.sql")`,
     `(name = "V14", text = embed "workspace-v14.sql")`,
+    `(name = "V15", text = embed "workspace-v15.sql")`,
   ],
   {
     "workspace-v7.sql": `${fixtures}/workspace-v7.sql`,
     "workspace-v9.sql": `${fixtures}/workspace-v9.sql`,
     "workspace-v13.sql": `${fixtures}/workspace-v13.sql`,
     "workspace-v14.sql": `${fixtures}/workspace-v14.sql`,
+    "workspace-v15.sql": `${fixtures}/workspace-v15.sql`,
   },
 );
