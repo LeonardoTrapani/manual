@@ -182,14 +182,16 @@ describe("the PDFium engine", () => {
         const engine = nodePdfiumEngine(wasm, instantiateNative, { deadlineMillis: 2000 });
         const pdf = diagramPdf({ pages: 1 });
         const transfer = { cancelAsked: false };
+        const context = yield* Effect.context<never>();
+        const runHere = Effect.runPromiseWith(context);
 
         // Nothing ever comes, and a cancel is never answered.
         const stuck = new ReadableStream<Uint8Array>({
-          pull: () => new Promise<void>(() => {}),
+          pull: () => runHere(Effect.never),
           cancel: () => {
             transfer.cancelAsked = true;
 
-            return new Promise<void>(() => {});
+            return runHere(Effect.never);
           },
         });
 

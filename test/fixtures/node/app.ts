@@ -60,15 +60,20 @@ export const nodeApp = (config: AppConfig) => {
     Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
     SetupEnvironment.localLayer(config),
     WebhookEvents.disabledLayer,
-    Layer.succeed(PdfReadDeadline, config.readPages?.deadlineMillis ?? PdfReadDeadline.defaultValue()),
+    Layer.succeed(
+      PdfReadDeadline,
+      config.readPages?.deadlineMillis ?? PdfReadDeadline.defaultValue(),
+    ),
   );
 
   const layer = NodeRequests.layer.pipe(
     Layer.provideMerge(ServiceLayer),
-    Layer.provideMerge(Layer.mergeAll(
+    Layer.provideMerge(
+      Layer.mergeAll(
         resvgRasterizerLayer(config.render),
         config.readPages?.renderer ?? pdfiumPagesLayer,
-      )),
+      ),
+    ),
     Layer.provideMerge(platform),
   );
 

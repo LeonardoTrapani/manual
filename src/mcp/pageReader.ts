@@ -400,7 +400,13 @@ export class PdfPageReader extends Context.Service<
         ? yield* Effect.asSome(
             until(
               deadline,
-              draw(detail.id, file.revision, file.byte_length, missing, missing.length < pages.length),
+              draw(
+                detail.id,
+                file.revision,
+                file.byte_length,
+                missing,
+                missing.length < pages.length,
+              ),
               () => Effect.fail(timedOut(callMillis)),
             ),
           )

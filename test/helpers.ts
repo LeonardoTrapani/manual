@@ -35,14 +35,18 @@ export const startHarness = async (
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
 
-  const config = appConfig({
+  const base = appConfig({
     dataDir: join(dir, "data"),
     projects: opts.projects ?? PROJECTS,
     render: {
       fontFile: Option.fromUndefinedOr(opts.render?.fontFile),
       fontFamily: opts.render?.fontFamily ?? "monospace",
     },
-    ...(opts.readPages === undefined ? {} : { readPages: opts.readPages }),
+  });
+
+  const config = Option.match(Option.fromUndefinedOr(opts.readPages), {
+    onNone: () => base,
+    onSome: (readPages): AppConfig => ({ ...base, readPages }),
   });
 
   // SAFETY: boot() sets app and url, and pairing the tokens, before the harness is returned.

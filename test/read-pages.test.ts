@@ -64,6 +64,9 @@ const ToolResult = Schema.Struct({
 
 const ToolError = Schema.Struct({ error: Schema.String });
 
+/** An answer's page count, which is null when neither the upload nor PDFium could count. */
+const Counted = Schema.Struct({ pageCount: Schema.NullOr(Schema.Int) });
+
 const Published = Schema.Struct({ documentId: Schema.String });
 
 const ToolList = Schema.Struct({
@@ -519,7 +522,10 @@ describe("manual_read_pages", () => {
           ['Page 1 · "Opaque" v1'],
         );
         assert.equal(imagesOf(read.content).length, 1);
-        assert.equal(yield* pageCountOf(read.data), null);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
       }),
     ));
 
@@ -528,12 +534,14 @@ describe("manual_read_pages", () => {
     draw: (job: PdfPagesJob) => ReturnType<(typeof PdfPageRenderer)["Service"]["draw"]>,
     deadlineMillis: number,
   ) =>
-    Effect.promise(async () => {
-      await h.close();
+    Effect.gen(function* () {
+      yield* Effect.promise(() => h.close());
 
-      h = await startHarness({
-        readPages: { renderer: Layer.succeed(PdfPageRenderer, { draw }), deadlineMillis },
-      });
+      h = yield* Effect.promise(() =>
+        startHarness({
+          readPages: { renderer: Layer.succeed(PdfPageRenderer, { draw }), deadlineMillis },
+        }),
+      );
     });
 
   /** An uncounted PDF whose page 1 was drawn and cached before (here by hand). */
@@ -558,15 +566,6 @@ describe("manual_read_pages", () => {
 
     return uploaded;
   });
-
-  const pageCountOf = (data: unknown) =>
-    Effect.map(
-      Schema.decodeUnknownEffect(
-        Schema.Struct({ pageCount: Schema.NullOr(Schema.Int) }),
-        lenient,
-      )(data),
-      (read) => read.pageCount,
-    );
 
   it("sends the cached pages when counting an uncounted PDF runs out of time", () =>
     run(
@@ -600,7 +599,10 @@ describe("manual_read_pages", () => {
           ['Page 1 · "Opaque" v1'],
         );
         assert.equal(imagesOf(read.content).length, 1);
-        assert.equal(yield* pageCountOf(read.data), null);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
       }),
     ));
 
@@ -608,6 +610,7 @@ describe("manual_read_pages", () => {
     run(
       Effect.gen(function* () {
         const asked = { count: 0 };
+
         const refused = () =>
           new AppError({ status: 422, code: "pdf_too_complex", message: "too complex here" });
 
@@ -655,7 +658,10 @@ describe("manual_read_pages", () => {
           ['Page 1 · "Opaque" v1', 'Page 2 · "Opaque" v1 · not drawn: too complex here'],
         );
         assert.equal(imagesOf(read.content).length, 1);
-        assert.equal(yield* pageCountOf(read.data), null);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
       }),
     ));
 
