@@ -394,9 +394,12 @@ its `code`, which stays stable; the message is plain words for a person and may 
 
 A dead link (unknown, expired, revoked, or used once already, whatever its kind) answers the same
 way before its kind or the method is looked at, so nothing tells a used link from an expired one.
+A link that expires or is spent while its upload is read answers this way too.
 A `GET`, or the picker's `multipart/form-data` `POST`, whose `Accept` prefers `text/html` to
 `application/json` by its quality weights (a person in a browser) gets a plain 401 "Link
-unavailable" page: "This link has expired or was already used. Ask your agent for a new link." It
+unavailable" page. Each type takes the weight of its most specific matching range, and a range
+whose parameters Manual does not serve, such as a charset other than UTF-8, matches nothing. The
+page says: "This link has expired or was already used. Ask your agent for a new link." It
 carries the picker's security headers. Every other request keeps the JSON `401 unauthorized`: no
 `Accept`, `*/*` (a tie goes to JSON), `text/html;q=0`, and any `PUT`. On Manual Cloud the same holds
 for a link that names no space or a space that does not exist.

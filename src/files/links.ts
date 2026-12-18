@@ -175,28 +175,54 @@ const pageResponse = (view: PdfPickerView, status: number) => {
   return new Response(page.html, { status, headers: page.headers });
 };
 
-/** How much a client wants `type`, by its Accept header's most specific range (RFC 9110). */
+/**
+ * A media range's parameters Manual serves: none, or a charset of UTF-8, the only one it writes.
+ * A range that asks for anything else is not a range for what Manual sends.
+ */
+const servedParameters = (parameters: ReadonlyArray<string>) =>
+  Arr.every(parameters, (parameter) =>
+    Arr.contains(["charset=utf-8", 'charset="utf-8"'], Str.replace(/\s+/gu, "")(parameter)),
+  );
+
+/**
+ * How much a client wants `type`, by the most specific range of its Accept header that matches
+ * (RFC 9110): an exact type with parameters, then without, then `major/*`, then `*\/*`.
+ */
 const qualityOf = (accept: string, type: string) => {
   const [major] = Str.split("/")(type);
 
   const ranges = Arr.map(Str.split(",")(accept), (part) => {
-    const [range = "", ...parameters] = Arr.map(Str.split(";")(part), (piece) =>
+    const [range = "", ...rest] = Arr.map(Str.split(";")(part), (piece) =>
       Str.toLowerCase(Str.trim(piece)),
     );
 
+    // The media type's own parameters come before q; what follows q extends the range.
+    const q = Arr.findFirstIndex(rest, Str.startsWith("q="));
+    const parameters = Option.match(q, { onNone: () => rest, onSome: (at) => Arr.take(rest, at) });
+
     const weight = pipe(
-      Arr.findFirst(parameters, Str.startsWith("q=")),
+      q,
+      Option.flatMap((at) => Arr.get(rest, at)),
       Option.map((parameter) => Number(Str.slice(2)(parameter))),
       Option.getOrElse(() => 1),
     );
 
-    // A weight that is no weight from 0 to 1 says nothing: the range is passed over.
-    return { range, weight: weight >= 0 && weight <= 1 ? weight : -1 };
+    // A weight that is no weight from 0 to 1 says nothing, and neither does a range for what
+    // Manual does not serve: either is passed over.
+    return {
+      range,
+      specific: parameters.length > 0,
+      weight: weight >= 0 && weight <= 1 && servedParameters(parameters) ? weight : -1,
+    };
   });
 
   const weightOf = (range: string) =>
     pipe(
-      Arr.findFirst(ranges, (entry) => entry.range === range && entry.weight >= 0),
+      Arr.filter(ranges, (entry) => entry.range === range && entry.weight >= 0),
+      (matching) =>
+        Arr.findFirst(matching, (entry) => entry.specific).pipe(
+          Option.orElse(() => Arr.head(matching)),
+        ),
       Option.map((entry) => entry.weight),
     );
 

@@ -473,6 +473,31 @@ describe("PDF documents handed over by link", () => {
           api,
           Arr.makeBy(6, () => [401, "unauthorized"] as const),
         );
+
+        // A range that names what Manual does not serve, a charset but UTF-8, is not a range for
+        // its page; the most specific range that is one sets the page's weight.
+        const unserved = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some("text/html;charset=iso-8859-1, text/html;q=0, application/json;q=0.5"),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(unserved, [401, "unauthorized"]);
+
+        const served = yield* Effect.forEach(
+          [
+            'text/html;charset="UTF-8", application/json;q=0.5',
+            "text/html;q=0, text/html;charset=utf-8, application/json;q=0.5",
+          ],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(served, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
       }),
     ));
 
