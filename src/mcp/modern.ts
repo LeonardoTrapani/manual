@@ -7,6 +7,7 @@
 // (basic/lifecycle, server/discover, basic/transports/streamable-http, server/utilities/caching).
 
 import { Data, Effect, Option, Predicate, Schema } from "effect";
+import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import * as Record from "effect/Record";
 import * as Str from "effect/String";
@@ -64,15 +65,19 @@ const NAME_SOURCE: Readonly<Record<string, string>> = {
   "prompts/get": "name",
 };
 
-/** Versions are dates: one before the first modern revision is a handshake (legacy) version. */
+/** Versions are dates: a header naming one from the first modern revision on is a modern one. */
 const DATED = /^\d{4}-\d{2}-\d{2}$/u;
-
-const isLegacyVersion = (version: Schema.Json) =>
-  Predicate.isString(version) && DATED.test(version) && version < MODERN_VERSION;
 
 const isModernVersion = (version: string) => DATED.test(version) && version >= MODERN_VERSION;
 
+const CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
+
+const INVALID_REQUEST = -32600;
+
 const RequestId = Schema.Union([Schema.String, Schema.Finite, Schema.Null]);
+
+/** A modern request's id: "a string or integer ID", which "MUST NOT be null" (basic, Requests). */
+const ModernId = Schema.Union([Schema.String, Schema.Int]);
 
 /** A JSON-RPC response, as src/mcp/server.ts answers. */
 interface Answer {
@@ -82,11 +87,18 @@ interface Answer {
   readonly error?: { readonly code: number; readonly message: string; readonly data?: Schema.Json };
 }
 
+/** A refusal: without an id when the request's could not be read, as a modern error response is. */
+interface Refusal {
+  readonly jsonrpc: "2.0";
+  readonly id?: typeof ModernId.Type;
+  readonly error: { readonly code: number; readonly message: string; readonly data?: Schema.Json };
+}
+
 /** How the HTTP binding takes a request: as before, modern, or refused before any method runs. */
 type Era = Data.TaggedEnum<{
   Legacy: {};
   Modern: {};
-  Refused: { readonly status: 400; readonly answer: Answer };
+  Refused: { readonly status: 400; readonly answer: Refusal };
 }>;
 
 export const Era = Data.taggedEnum<Era>();
@@ -97,9 +109,6 @@ const decodeFields = Schema.decodeUnknownOption(Schema.Record(Schema.String, Sch
 
 const fieldsOf = (value: Option.Option<Schema.Json>): Fields =>
   Option.getOrElse(Option.flatMap(value, decodeFields), () => ({}));
-
-const idOf = (body: Fields) =>
-  Option.getOrNull(Option.flatMap(Record.get(body, "id"), Schema.decodeUnknownOption(RequestId)));
 
 const SENTINEL_PREFIX = "=?base64?";
 
@@ -115,24 +124,26 @@ const headerText = (value: string): Option.Option<string> =>
       )
     : Option.some(value);
 
+/** Every refusal is HTTP 400; -32600 has no status in the spec, and 400 is its malformed-request one. */
 const refused = (
-  id: typeof RequestId.Type,
+  id: Option.Option<typeof ModernId.Type>,
   code: number,
   message: string,
   data?: Schema.Json,
-): Era =>
-  Era.Refused({
+): Era => {
+  const error = data === undefined ? { code, message } : { code, message, data };
+
+  return Era.Refused({
     status: 400,
-    answer: {
-      jsonrpc: "2.0",
-      id,
-      error: data === undefined ? { code, message } : { code, message, data },
-    },
+    answer: Option.match(id, {
+      onNone: () => ({ jsonrpc: "2.0", error }),
+      onSome: (value) => ({ jsonrpc: "2.0", id: value, error }),
+    }),
   });
+};
 
 /** The standard request headers that must mirror the body (Mcp-Method, and Mcp-Name if it applies). */
-const mirrored = (headers: Headers, body: Fields, params: Fields): Option.Option<string> => {
-  const method = Option.getOrNull(Record.get(body, "method"));
+const mirrored = (headers: Headers, method: string, params: Fields): Option.Option<string> => {
   const sentMethod = headers.get("mcp-method");
 
   if (sentMethod === null) return Option.some("the Mcp-Method header is required");
@@ -141,43 +152,80 @@ const mirrored = (headers: Headers, body: Fields, params: Fields): Option.Option
     return Option.some(`Mcp-Method header value '${sentMethod}' does not match the body's method`);
   }
 
-  const field = Option.flatMap(Option.liftPredicate(method, Predicate.isString), (name) =>
-    Record.get(NAME_SOURCE, name),
-  );
+  const field = Record.get(NAME_SOURCE, method);
 
   if (Option.isNone(field)) return Option.none();
 
   const value = Option.filter(Record.get(params, field.value), Predicate.isString);
-  const sent = Option.map(Option.fromNullOr(headers.get("mcp-name")), headerText);
 
-  return Option.match(sent, {
-    onNone: () => Option.map(value, () => `the Mcp-Name header is required for ${sentMethod}`),
-    onSome: (text) =>
-      Option.isSome(value) && Option.contains(text, value.value)
+  // Required for these methods whatever the body holds: a missing Mcp-Name is always a refusal.
+  return Option.match(Option.fromNullOr(headers.get("mcp-name")), {
+    onNone: () => Option.some(`the Mcp-Name header is required for ${method}`),
+    onSome: (sent) =>
+      Option.isSome(value) && Option.contains(headerText(sent), value.value)
         ? Option.none()
         : Option.some(`Mcp-Name header does not match params.${field.value}`),
   });
 };
 
 /**
- * The era of an HTTP request to /mcp, from its headers and JSON body. Modern when `params._meta`
- * names a version that is not a legacy one, or the MCP-Protocol-Version header names a modern one;
- * then the header and `_meta` must agree (-32020), the version must be served (-32022), and a
- * request's Mcp-Method and Mcp-Name must mirror its body (-32020). All three refusals are HTTP 400.
+ * The era of an HTTP request to /mcp, from its headers and JSON body.
+ *
+ * Legacy, served exactly as before: no `_meta` protocol version, or one of LEGACY_VERSIONS, and no
+ * MCP-Protocol-Version header from 2026-07-28 on. Every other request is modern, and is checked in
+ * this order, each refusal HTTP 400:
+ *
+ * 1. The envelope: `jsonrpc` "2.0", a string `method`, and for a request a string or integer id,
+ *    never null (-32600).
+ * 2. `_meta` names the protocol version (-32602): "A request missing any required field is
+ *    malformed". Before the headers, since without that field there is nothing for the
+ *    MCP-Protocol-Version header to mirror.
+ * 3. The MCP-Protocol-Version header is there and equals `_meta`'s version (-32020).
+ * 4. That version is served (-32022): unknown dates, non-dates and pre-2026 dates not in
+ *    LEGACY_VERSIONS alike.
+ * 5. `_meta` declares the client's capabilities (-32602), a 2026-07-28 requirement: checked once
+ *    that version is known, so a client on another version is told to switch, not to fix fields.
+ * 6. Mcp-Method mirrors the method, and Mcp-Name, required for tools/call, resources/read and
+ *    prompts/get, the name or URI (-32020).
+ *
+ * A notification is held to the envelope only: the required `_meta` fields are per request, and
+ * "header requirements for notification POSTs are not defined by this revision". It gets 202.
  */
 export const eraOf = (headers: Headers, json: Schema.Json): Era => {
   const body = fieldsOf(Option.some(json));
   const params = fieldsOf(Record.get(body, "params"));
-  const claim = Record.get(fieldsOf(Record.get(params, "_meta")), VERSION_KEY);
+  const meta = fieldsOf(Record.get(params, "_meta"));
+  const claim = Record.get(meta, VERSION_KEY);
   const header = Option.fromNullOr(headers.get("mcp-protocol-version"));
 
   const modern =
-    Option.exists(claim, (version) => !isLegacyVersion(version)) ||
+    Option.exists(claim, (version) => !Arr.contains(LEGACY_VERSIONS, version)) ||
     Option.exists(header, isModernVersion);
 
   if (!modern) return Era.Legacy();
 
-  const id = idOf(body);
+  const sentId = Record.get(body, "id");
+  const id = Option.flatMap(sentId, Schema.decodeUnknownOption(ModernId));
+  const method = Option.filter(Record.get(body, "method"), Predicate.isString);
+  const request = Option.isSome(sentId);
+
+  if (
+    !Option.contains(Record.get(body, "jsonrpc"), "2.0") ||
+    Option.isNone(method) ||
+    (request && Option.isNone(id))
+  ) {
+    return refused(
+      id,
+      INVALID_REQUEST,
+      'Invalid Request: jsonrpc must be "2.0", method a string, and a request id a string or integer',
+    );
+  }
+
+  if (!request) return Era.Modern();
+
+  if (Option.isNone(claim)) {
+    return refused(id, INVALID_PARAMS, `Invalid params: params._meta lacks "${VERSION_KEY}"`);
+  }
 
   if (Option.isNone(header)) {
     return refused(
@@ -202,10 +250,15 @@ export const eraOf = (headers: Headers, json: Schema.Json): Era => {
     });
   }
 
-  // A notification carries no header requirements in 2026-07-28; it is accepted (202) as before.
-  if (!Record.has(body, "id")) return Era.Modern();
+  if (!Option.exists(Record.get(meta, CLIENT_CAPABILITIES_KEY), Predicate.isObject)) {
+    return refused(
+      id,
+      INVALID_PARAMS,
+      `Invalid params: params._meta lacks "${CLIENT_CAPABILITIES_KEY}", an object`,
+    );
+  }
 
-  return Option.match(mirrored(headers, body, params), {
+  return Option.match(mirrored(headers, method.value, params), {
     onNone: () => Era.Modern(),
     onSome: (reason) => refused(id, HEADER_MISMATCH, `Header mismatch: ${reason}`),
   });

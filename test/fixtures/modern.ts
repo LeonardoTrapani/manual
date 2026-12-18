@@ -37,9 +37,13 @@ interface ModernCall {
   /** Headers the client would send, left out. */
   readonly omit?: ReadonlyArray<string>;
   /** The `_meta` protocol version, when it is not the header's. */
-  readonly version?: string;
-  /** A notification has none. */
-  readonly id?: Option.Option<number>;
+  readonly version?: Schema.Json;
+  /** `_meta` keys the client would send, left out. */
+  readonly omitMeta?: ReadonlyArray<string>;
+  /** Defaults to "2.0". */
+  readonly jsonrpc?: string;
+  /** Defaults to 1; a notification has none. */
+  readonly id?: Option.Option<Schema.Json>;
   /** Defaults to the agent token. */
   readonly token?: Option.Option<string>;
 }
@@ -77,19 +81,23 @@ export const modernPost = (url: string, token: string) => (call: ModernCall) =>
     const fetch = yield* FetchHttpClient.Fetch;
     const version = call.version ?? MODERN;
 
-    const meta = {
-      "io.modelcontextprotocol/protocolVersion": version,
-      "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1.0.0" },
-      "io.modelcontextprotocol/clientCapabilities": {},
-    };
+    const meta = Record.filter(
+      {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+      },
+      (_, key) => !Arr.contains(call.omitMeta ?? [], key),
+    );
 
-    const id = Option.getOrUndefined(call.id ?? Option.some(1));
     const params = { ...call.params, _meta: meta };
+    const envelope = { jsonrpc: call.jsonrpc ?? "2.0", method: call.method, params };
 
     const body = yield* jsonText(
-      id === undefined
-        ? { jsonrpc: "2.0", method: call.method, params }
-        : { jsonrpc: "2.0", id, method: call.method, params },
+      Option.match(call.id ?? Option.some(1), {
+        onNone: () => envelope,
+        onSome: (id) => ({ ...envelope, id }),
+      }),
     );
 
     const headers = new Headers({
@@ -319,6 +327,131 @@ export const assertServesModern = (post: Post) =>
       [notified.status, notified.text, Option.isNone(notified.sessionId)],
       [202, "", true],
     );
+
+    yield* assertRefusesMalformed(post);
+  });
+
+const statusAndCode = (post: Post) => (call: ModernCall) =>
+  Effect.map(errorOf(post, call), (error) => [error.status, error.code]);
+
+const ALL = [
+  "io.modelcontextprotocol/protocolVersion",
+  "io.modelcontextprotocol/clientCapabilities",
+];
+
+/**
+ * What src/mcp/modern.ts refuses before any method runs, in its order: the envelope (-32600), a
+ * missing `_meta` version (-32602), the version header (-32020), the version (-32022), missing
+ * client capabilities (-32602), then Mcp-Method and Mcp-Name (-32020). Every refusal is HTTP 400.
+ */
+const assertRefusesMalformed = (post: Post) =>
+  Effect.gen(function* () {
+    const refusal = statusAndCode(post);
+
+    // A request without a required `_meta` field is malformed (-32602), even with a modern
+    // header: a missing version is that, not a header mismatch.
+    const missing = yield* Effect.forEach(
+      [
+        { method: "tools/call", params: { name: "manual_list" }, omitMeta: [ALL[1] ?? ""] },
+        { method: "server/discover", omitMeta: [ALL[1] ?? ""] },
+        { method: "tools/list", omitMeta: [ALL[0] ?? ""] },
+        { method: "tools/list", omitMeta: ALL },
+        { method: "tools/list", version: { not: "a string" }, omitMeta: [ALL[1] ?? ""] },
+      ] satisfies ReadonlyArray<ModernCall>,
+      refusal,
+      { concurrency: 1 },
+    );
+
+    assert.deepEqual(missing, [
+      [400, -32602],
+      [400, -32602],
+      [400, -32602],
+      [400, -32602],
+      // A version that is not a string cannot equal the header: that is checked first.
+      [400, -32020],
+    ]);
+
+    // Any `_meta` version but the legacy ones is the modern path: unknown dates, a day before
+    // 2026-07-28, non-dates; unsupported once the header agrees, a mismatch while it does not.
+    const versions = yield* Effect.forEach(
+      ["1900-01-01", "2026-07-27", "2024-11-05", "draft"],
+      (version) =>
+        Effect.map(
+          errorOf(post, {
+            method: "server/discover",
+            version,
+            headers: { "mcp-protocol-version": version },
+          }),
+          (error) => [error.status, error.code, error.data],
+        ),
+      { concurrency: 1 },
+    );
+
+    assert.deepEqual(
+      versions,
+      Arr.map(["1900-01-01", "2026-07-27", "2024-11-05", "draft"], (requested) => [
+        400,
+        -32022,
+        { supported: SUPPORTED, requested },
+      ]),
+    );
+
+    const disagreeing = yield* refusal({ method: "tools/list", version: "2026-07-27" });
+
+    assert.deepEqual(disagreeing, [400, -32020]);
+
+    // The envelope, for every method: JSON-RPC 2.0, and an id that is a string or an integer.
+    const envelopes = yield* Effect.forEach(
+      [
+        { method: "server/discover", jsonrpc: "1.0" },
+        { method: "tools/list", jsonrpc: "1.0" },
+        { method: "server/discover", id: Option.some(null) },
+        { method: "skills/list", id: Option.some(null) },
+        { method: "tools/list", id: Option.some(1.5) },
+      ] satisfies ReadonlyArray<ModernCall>,
+      (call) =>
+        Effect.map(post(call), (posted) => {
+          const answer = Option.getOrThrow(posted.answer);
+
+          return [posted.status, answer.error?.code, answer.id ?? "no id"];
+        }),
+      { concurrency: 1 },
+    );
+
+    assert.deepEqual(envelopes, [
+      [400, -32600, 1],
+      [400, -32600, 1],
+      [400, -32600, "no id"],
+      [400, -32600, "no id"],
+      [400, -32600, "no id"],
+    ]);
+
+    const asText = yield* resultOf(post, { method: "tools/list", id: Option.some("req-7") });
+
+    assert.equal(asText["resultType"], "complete", "a string id is a request id");
+
+    // Mcp-Name is required for these methods, whether or not the body has the name or URI.
+    const unnamed = yield* Effect.forEach(
+      [
+        { method: "tools/call", omit: ["mcp-name"] },
+        { method: "tools/call", params: { arguments: {} }, omit: ["mcp-name"] },
+        { method: "resources/read", omit: ["mcp-name"] },
+        { method: "tools/call", headers: { "mcp-name": "manual_list" } },
+      ] satisfies ReadonlyArray<ModernCall>,
+      refusal,
+      { concurrency: 1 },
+    );
+
+    assert.deepEqual(unnamed, Arr.replicate([400, -32020], 4));
+
+    // A notification needs no `_meta` fields: they are required on requests.
+    const bare = yield* post({
+      method: "notifications/initialized",
+      id: Option.none(),
+      omitMeta: ALL,
+    });
+
+    assert.deepEqual([bare.status, bare.text], [202, ""]);
   });
 
 /** Without a credential, a modern request is refused exactly as a legacy one is. */
