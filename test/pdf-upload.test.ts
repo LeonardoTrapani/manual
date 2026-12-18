@@ -496,6 +496,21 @@ describe("PDF documents handed over by link", () => {
           ),
         );
 
+        // The raw bytes from another site's page too, answered in JSON.
+        const foreignPut = yield* Effect.flatMap(
+          send(
+            HttpClientRequest.bodyUint8Array(
+              HttpClientRequest.put(url).pipe(
+                HttpClientRequest.setHeader("origin", "https://attacker.example"),
+              ),
+              pdf,
+              "application/pdf",
+            ),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(foreignPut, [403, "origin_not_allowed"]);
         assert.equal(foreign.status, 403);
         assert.match(textOf(foreign), /sent from another website/u);
         assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
@@ -585,6 +600,16 @@ describe("PDF intake", () => {
     assert.equal(counted("4 0 R"), null);
     assert.equal(counted("12  0  R"), null);
     assert.equal(counted("0"), null);
+
+    // A reference whatever is between its tokens: many spaces, line breaks, comments.
+    assert.equal(counted(`4${Str.repeat(17)(" ")}0 R`), null);
+    assert.equal(counted("4 % the count is elsewhere\n0 R"), null);
+    assert.equal(counted("4\r\n0\r\nR"), null);
+    assert.equal(counted("4 0 % then\n R"), null);
+    // Too much between the tokens to tell: left to the tablet.
+    assert.equal(counted(`4${Str.repeat(300)(" ")}0 R`), null);
+    // A plain number, with a comment after it, is still read.
+    assert.equal(counted("1 % one page\n"), 1);
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {

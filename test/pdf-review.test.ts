@@ -214,22 +214,35 @@ describe("a review of a PDF", () => {
   it("leaves an indirect page count to the tablet, so the review of a one-page PDF begins", () =>
     run(
       Effect.gen(function* () {
-        // `/Count 4 0 R` points at object 4: it is no count of 4 pages.
-        const pdf = syntheticPdf({ pages: 1, count: "4 0 R" });
-        const uploaded = yield* uploadPdf({ title: "Indirect", projectKey: "locus" }, pdf);
+        // `/Count 4 0 R` points at object 4: it is no count of 4 pages, however it is spaced.
+        const references = ["4 0 R", `4${Str.repeat(17)(" ")}0 R`, "4 % elsewhere\n0 R"];
 
-        assert.equal(uploaded.pageCount, null);
+        const begun = yield* Effect.forEach(
+          references,
+          (count, index) =>
+            Effect.gen(function* () {
+              const pdf = syntheticPdf({ pages: 1, count, seed: 30 + index });
+              const uploaded = yield* uploadPdf({ title: "Indirect", projectKey: "locus" }, pdf);
 
-        const answer = yield* begin(
-          announced("indirect", [0], {
-            documentId: uploaded.documentId,
-            revision: 1,
-            fileSha256: uploaded.sha256,
-            pageCount: 1,
-          }),
+              const answer = yield* begin(
+                announced(`indirect-${index}`, [0], {
+                  documentId: uploaded.documentId,
+                  revision: 1,
+                  fileSha256: uploaded.sha256,
+                  pageCount: 1,
+                }),
+              );
+
+              return [uploaded.pageCount, answer.status];
+            }),
+          ONE,
         );
 
-        assert.equal(answer.status, 201, new TextDecoder().decode(answer.bytes));
+        assert.deepEqual(begun, [
+          [null, 201],
+          [null, 201],
+          [null, 201],
+        ]);
       }),
     ));
 

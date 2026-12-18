@@ -435,7 +435,7 @@ export class FileLinks extends Context.Service<
      * A pdf-upload link: GET shows the picker, a multipart/form-data POST sends its file (both
      * answered as pages), and a PUT of the bytes with Content-Type application/pdf sends the PDF and
      * is answered in JSON. Every other method and content type is refused before a byte is read, so
-     * a form envelope can never be stored as the PDF. A form POST from another site's page is
+     * a form envelope can never be stored as the PDF. Either upload from another site's page is
      * refused too; a request without Origin (curl, an agent) is not a browser's and stays allowed.
      */
     const handlePdfUpload = (
@@ -512,16 +512,18 @@ export class FileLinks extends Context.Service<
           );
         }
 
-        if (form && !sameOrigin(request)) {
+        // A browser page of another site may send neither the form nor the bytes; a request without
+        // Origin (curl, an agent) is no browser's.
+        if (!sameOrigin(request)) {
           yield* releaseUnread(request);
 
-          return refusedPage(
-            new AppError({
-              status: 403,
-              code: "origin_not_allowed",
-              message: "A form from another site may not send a PDF here",
-            }),
-          );
+          const foreign = new AppError({
+            status: 403,
+            code: "origin_not_allowed",
+            message: "A page of another site may not send a PDF here",
+          });
+
+          return form ? refusedPage(foreign) : yield* foreign;
         }
 
         const boundary = form ? multipartBoundary(contentType) : Option.none<string>();
