@@ -34,8 +34,11 @@ const LINE_END = /[\r\n]/gu;
 
 const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
 
-/** The most `/Page` objects remembered: past it the count is left to the tablet. */
-const MAX_PAGE_OBJECTS = 20_000;
+/**
+ * The most objects of a page tree kept, and the most `/Kids` entries read in all: past either, the
+ * count is left to the tablet.
+ */
+const MAX_TREE_ENTRIES = 20_000;
 
 /** The deepest nesting of dictionaries and arrays read: deeper, the count is left to the tablet. */
 const MAX_DEPTH = 64;
@@ -48,28 +51,23 @@ const MAX_WORD = 32;
 const INTEGER = /^\d{1,10}$/u;
 
 /** Names that say what a page tree is: escaped, they are not taken at their word. */
-const TREE_NAMES = new Set(["/Type", "/Pages", "/Page", "/Parent", "/Count", "/Kids", "/Length"]);
+const TREE_NAMES = new Set([
+  "/Type",
+  "/Catalog",
+  "/Root",
+  "/Pages",
+  "/Page",
+  "/Parent",
+  "/Count",
+  "/Kids",
+  "/Length",
+]);
 
 /** Names of object and cross-reference streams: objects a plain read of the file does not see. */
 const HIDDEN_OBJECTS = new Set(["/ObjStm", "/XRefStm", "/XRef"]);
 
 /** Keywords of the file's structure: never a value in a dictionary. */
 const STRUCTURE = new Set(["obj", "endobj", "stream", "endstream", "xref", "trailer", "startxref"]);
-
-/** One token of the file: comments and whitespace are not tokens, but the `%%EOF` marker is. */
-type Token =
-  | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" | "eof" }
-  | { readonly kind: "integer"; readonly value: number }
-  /** A keyword or a number that is no plain integer; empty when too long to be one read. */
-  | { readonly kind: "word"; readonly text: string }
-  /** With its `#xx` escapes decoded: `/Par#65nt` is `/Parent`. */
-  | { readonly kind: "name"; readonly text: string };
-
-/** What a key of an object's own dictionary holds, as far as the count needs to know. */
-type Value =
-  | { readonly kind: "integer"; readonly value: number }
-  | { readonly kind: "name"; readonly text: string }
-  | { readonly kind: "other" };
 
 /** A name's text with its `#xx` escapes decoded. */
 const decodedName = (raw: string) => {
@@ -115,6 +113,68 @@ const isHexDigit = (byte: number) =>
 
 const isWord = (token: Token, text: string) => token.kind === "word" && token.text === text;
 
+/** One token of the file: comments and whitespace are not tokens, but the `%%EOF` marker is. */
+type Token =
+  | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" | "eof" }
+  | { readonly kind: "integer"; readonly value: number }
+  /** A keyword or a number that is no plain integer; empty when too long to be one read. */
+  | { readonly kind: "word"; readonly text: string }
+  /** With its `#xx` escapes decoded: `/Par#65nt` is `/Parent`. Empty when too long to be read. */
+  | { readonly kind: "name"; readonly text: string };
+
+interface Reference {
+  readonly number: number;
+  readonly generation: number;
+}
+
+/** What a key of an object's own dictionary holds, as far as the page tree needs to know. */
+type Value =
+  | { readonly kind: "integer"; readonly value: number }
+  | { readonly kind: "name"; readonly text: string }
+  | { readonly kind: "reference"; readonly reference: Reference }
+  /** An array of references and nothing else, as `/Kids` is. */
+  | { readonly kind: "references"; readonly references: ReadonlyArray<Reference> }
+  | { readonly kind: "other" };
+
+/** The keys of an object's own dictionary, or the trailer's, that the page tree is read from. */
+const TREE_KEYS = new Set(["/Type", "/Kids", "/Count", "/Pages", "/Length", "/Root", "/Prev"]);
+
+/** The types of the objects a page tree is made of: no other object is kept. */
+const TREE_TYPES = new Set(["/Catalog", "/Pages", "/Page"]);
+
+/** The most keys of the dictionaries open at once, each kept to find one given twice. */
+const MAX_OPEN_KEYS = 4096;
+
+/** An object of the page tree, as written: where it starts and what it says. */
+interface TreeObject {
+  readonly generation: number;
+  readonly offset: number;
+  readonly keys: ReadonlyMap<string, Value>;
+}
+
+/** A cross-reference table entry: where the reader looks for an object. */
+interface XrefEntry {
+  readonly offset: number;
+  readonly generation: number;
+  readonly used: boolean;
+}
+
+type Frame =
+  | {
+      readonly kind: "dict";
+      entry: "key" | "value" | "integer" | "reference";
+      key: string;
+      integer: number;
+      generation: number;
+      readonly keys: Set<string>;
+    }
+  | {
+      readonly kind: "array";
+      /** The references of a `/Kids` array, while it holds nothing else; none otherwise. */
+      kids: Option.Option<Array<Reference>>;
+      pending: Array<number>;
+    };
+
 /** Where the file is, for its grammar: between objects, inside one, or past its trailer. */
 type Place =
   | "top"
@@ -125,6 +185,10 @@ type Place =
   | "endstream"
   | "afterStream"
   | "xref"
+  | "xrefCount"
+  | "xrefOffset"
+  | "xrefGeneration"
+  | "xrefUse"
   | "trailer"
   | "afterTrailer"
   | "startxref"
@@ -133,58 +197,46 @@ type Place =
 
 /**
  * The grammar of a plain PDF, read token by token: objects, one cross-reference table, one trailer,
- * one `startxref` and one `%%EOF` at the end. It knows the page count only when the file holds
- * exactly that: one page tree root with a direct `/Count` that agrees with its `/Page` objects.
- * Anything else, such as an incremental update, an object stream or a token out of place, ends the
- * reading, and the count is then the tablet's.
+ * one `startxref` and one `%%EOF` at the end. Every dictionary is read strictly (a key given twice
+ * ends the reading), and of the objects only those of the page tree are kept, by type: a catalog,
+ * its nodes and its pages. The count is then walked as a reader finds it, from the trailer's
+ * `/Root` through the catalog's `/Pages` and every `/Kids`, each object where the cross-reference
+ * table says it is: the pages reached, when every node's direct `/Count` agrees with them.
+ * Anything else ends the reading, and the count is then the tablet's.
  */
 const pageTree = () => {
   let place: Place = "top";
   let objectNumber = 0;
-  const stack: Array<"dict" | "array"> = [];
-  let entry: "key" | "value" | "integer" | "reference" = "key";
-  let key = "";
-  let integer = 0;
+  let objectGeneration = 0;
+  let objectOffset = 0;
+  const stack: Array<Frame> = [];
+  let openKeys = 0;
   let trailers = 0;
+  let kidsTotal = 0;
 
-  // The current object's own dictionary.
+  // The current object's, or the trailer's, own dictionary: the keys the tree is read from.
   let dictionary = false;
-  let type = Option.none<string>();
-  let types = 0;
-  let parent = false;
-  let counts: Array<Value> = [];
-  let lengths: Array<Value> = [];
+  let own = new Map<string, Value>();
 
-  let roots = 0;
-  let rootCount = Option.none<number>();
-  const pages = new Set<number>();
+  const objects = new Map<number, TreeObject>();
+  const xref = new Map<number, XrefEntry>();
+  let xrefAt = -1;
+  let startxref = -1;
+  let root = Option.none<Value>();
   let streamLength = 0;
+
+  // The subsection of the cross-reference table being read.
+  let xrefNumber = 0;
+  let xrefLeft = 0;
+  let entryOffset = 0;
+  let entryGeneration = 0;
 
   const fresh = () => {
     dictionary = false;
-    type = Option.none();
-    types = 0;
-    parent = false;
-    counts = [];
-    lengths = [];
-    entry = "key";
+    own = new Map();
   };
 
-  const record = (value: Value) => {
-    if (key === "/Type") {
-      types += 1;
-
-      if (value.kind === "name") type = Option.some(value.text);
-    }
-
-    if (key === "/Parent") parent = true;
-
-    if (key === "/Count") counts.push(value);
-
-    if (key === "/Length") lengths.push(value);
-
-    entry = "key";
-  };
+  const top = () => stack[stack.length - 1];
 
   /** The object's value, or the trailer's dictionary, is read whole. */
   const valueDone = () => {
@@ -193,149 +245,194 @@ const pageTree = () => {
     return true;
   };
 
+  /** A value of the dictionary on top is read whole: its own key's, kept when the tree needs it. */
+  const completed = (value: Value) => {
+    const frame = top();
+
+    if (frame?.kind !== "dict") return true;
+
+    if (stack.length === 1 && TREE_KEYS.has(frame.key)) own.set(frame.key, value);
+
+    frame.entry = "key";
+
+    return true;
+  };
+
+  const pushDict = () => {
+    if (stack.length >= MAX_DEPTH) return false;
+
+    if (stack.length === 0) dictionary = true;
+
+    stack.push({ kind: "dict", entry: "key", key: "", integer: 0, generation: 0, keys: new Set() });
+
+    return true;
+  };
+
+  const pushArray = (kids: boolean) => {
+    if (stack.length >= MAX_DEPTH) return false;
+
+    stack.push({ kind: "array", kids: kids ? Option.some([]) : Option.none(), pending: [] });
+
+    return true;
+  };
+
+  const pop = () => {
+    const frame = stack.pop();
+
+    if (frame === undefined) return false;
+
+    let value: Value = { kind: "other" };
+
+    if (frame.kind === "dict") openKeys -= frame.keys.size;
+    else if (Option.isSome(frame.kids) && frame.pending.length === 0) {
+      value = { kind: "references", references: frame.kids.value };
+    }
+
+    if (stack.length === 0) return valueDone();
+
+    return completed(value);
+  };
+
+  /** Whether a word may stand as a value: not a keyword of the file's structure. */
+  const plainWord = (token: Token) =>
+    token.kind === "word" && !STRUCTURE.has(token.text) && token.text !== "R";
+
   /** One token of an object's value, or of the trailer's dictionary. */
   const value = (token: Token): boolean => {
-    const depth = stack.length;
+    const frame = top();
 
-    if (depth === 0) {
-      if (token.kind === "open") {
-        stack.push("dict");
-        dictionary = true;
-        entry = "key";
-
-        return true;
-      }
+    if (frame === undefined) {
+      if (token.kind === "open") return pushDict();
 
       if (place === "trailer") return false;
 
-      if (token.kind === "openArray") {
-        stack.push("array");
+      if (token.kind === "openArray") return pushArray(false);
 
-        return true;
-      }
-
-      if (
-        token.kind === "close" ||
-        token.kind === "closeArray" ||
-        token.kind === "eof" ||
-        (token.kind === "word" && (STRUCTURE.has(token.text) || token.text === "R"))
-      ) {
-        return false;
-      }
-
-      return valueDone();
+      return (
+        (token.kind === "integer" ||
+          token.kind === "name" ||
+          token.kind === "string" ||
+          plainWord(token)) &&
+        valueDone()
+      );
     }
 
-    // The object's own dictionary: its keys, each with one value.
-    if (depth === 1 && stack[0] === "dict") {
-      if (entry === "key") {
-        if (token.kind === "name") {
-          key = token.text;
-          entry = "value";
+    if (frame.kind === "dict") {
+      switch (frame.entry) {
+        case "key": {
+          if (token.kind === "close") return pop();
+
+          // A key given twice, or one too long to tell from another: which holds can not be told.
+          if (
+            token.kind !== "name" ||
+            token.text === "" ||
+            frame.keys.has(token.text) ||
+            openKeys >= MAX_OPEN_KEYS
+          ) {
+            return false;
+          }
+
+          frame.keys.add(token.text);
+          openKeys += 1;
+          frame.key = token.text;
+          frame.entry = "value";
 
           return true;
         }
 
-        if (token.kind !== "close") return false;
+        case "integer": {
+          if (token.kind === "integer") {
+            frame.generation = token.value;
+            frame.entry = "reference";
 
-        stack.pop();
+            return true;
+          }
 
-        return valueDone();
-      }
+          completed({ kind: "integer", value: frame.integer });
 
-      if (entry === "integer") {
-        if (token.kind === "integer") {
-          entry = "reference";
-
-          return true;
+          return value(token);
         }
 
-        record({ kind: "integer", value: integer });
+        case "reference": {
+          return (
+            isWord(token, "R") &&
+            completed({
+              kind: "reference",
+              reference: { number: frame.integer, generation: frame.generation },
+            })
+          );
+        }
 
-        return value(token);
+        case "value": {
+          if (token.kind === "open") return pushDict();
+
+          if (token.kind === "openArray")
+            return pushArray(stack.length === 1 && frame.key === "/Kids");
+
+          if (token.kind === "integer") {
+            frame.integer = token.value;
+            frame.entry = "integer";
+
+            return true;
+          }
+
+          if (token.kind === "name") return completed({ kind: "name", text: token.text });
+
+          return (token.kind === "string" || plainWord(token)) && completed({ kind: "other" });
+        }
       }
-
-      if (entry === "reference") {
-        if (!isWord(token, "R")) return false;
-
-        record({ kind: "other" });
-
-        return true;
-      }
-
-      if (token.kind === "open" || token.kind === "openArray") {
-        stack.push(token.kind === "open" ? "dict" : "array");
-
-        return true;
-      }
-
-      if (token.kind === "integer") {
-        integer = token.value;
-        entry = "integer";
-
-        return true;
-      }
-
-      if (token.kind === "name") {
-        record({ kind: "name", text: token.text });
-
-        return true;
-      }
-
-      if (
-        token.kind === "string" ||
-        (token.kind === "word" && !STRUCTURE.has(token.text) && token.text !== "R")
-      ) {
-        record({ kind: "other" });
-
-        return true;
-      }
-
-      return false;
     }
 
-    // Inside a nested dictionary or an array: only its brackets matter, and nothing in it is the
-    // object's own.
-    if (token.kind === "open" || token.kind === "openArray") {
-      if (depth >= MAX_DEPTH) return false;
+    if (token.kind === "closeArray") return pop();
 
-      stack.push(token.kind === "open" ? "dict" : "array");
+    // A `/Kids` array keeps its references while it holds nothing else.
+    if (Option.isSome(frame.kids)) {
+      const kids = frame.kids.value;
 
-      return true;
+      if (token.kind === "integer" && frame.pending.length < 2) {
+        frame.pending.push(token.value);
+
+        return true;
+      }
+
+      if (isWord(token, "R") && frame.pending.length === 2) {
+        const [number = 0, generation = 0] = frame.pending;
+
+        kidsTotal += 1;
+        kids.push({ number, generation });
+        frame.pending = [];
+
+        return kidsTotal <= MAX_TREE_ENTRIES;
+      }
+
+      frame.kids = Option.none();
     }
 
-    if (token.kind === "close" || token.kind === "closeArray") {
-      if (stack[depth - 1] !== (token.kind === "close" ? "dict" : "array")) return false;
+    if (token.kind === "open") return pushDict();
 
-      stack.pop();
+    if (token.kind === "openArray") return pushArray(false);
 
-      if (stack.length === 0) return valueDone();
-
-      if (stack.length === 1 && stack[0] === "dict") record({ kind: "other" });
-
-      return true;
-    }
-
-    return token.kind !== "eof" && !(token.kind === "word" && STRUCTURE.has(token.text));
+    return (
+      token.kind === "integer" ||
+      token.kind === "name" ||
+      token.kind === "string" ||
+      isWord(token, "R") ||
+      plainWord(token)
+    );
   };
 
   const objectDone = () => {
-    if (types > 1) return false;
+    const type = own.get("/Type");
 
-    if (Option.contains(type, "/Pages") && !parent) {
-      const [only] = counts;
+    // Only the objects a page tree is made of are kept: any other on the way ends the walk.
+    if (type?.kind === "name" && TREE_TYPES.has(type.text)) {
+      if (objects.has(objectNumber) || objects.size >= MAX_TREE_ENTRIES) return false;
 
-      roots += 1;
-      rootCount =
-        counts.length === 1 && only?.kind === "integer" && only.value > 0
-          ? Option.some(only.value)
-          : Option.none();
-    }
-
-    if (Option.contains(type, "/Page")) {
-      if (pages.has(objectNumber) || pages.size >= MAX_PAGE_OBJECTS) return false;
-
-      pages.add(objectNumber);
+      objects.set(objectNumber, {
+        generation: objectGeneration,
+        offset: objectOffset,
+        keys: own,
+      });
     }
 
     place = "top";
@@ -351,29 +448,32 @@ const pageTree = () => {
     return trailers === 1;
   };
 
-  /** Takes the next token: false when the file is not one whose pages are counted. */
-  const step = (token: Token): boolean => {
+  /** Takes the next token, which starts at byte `start`: false when the file is not plain. */
+  const step = (token: Token, start: number): boolean => {
     if (token.kind === "name" && HIDDEN_OBJECTS.has(token.text)) return false;
 
     switch (place) {
       case "top": {
         if (token.kind === "integer") {
           objectNumber = token.value;
+          objectOffset = start;
           place = "generation";
 
           return true;
         }
 
         if (isWord(token, "xref")) {
+          xrefAt = start;
           place = "xref";
 
           return true;
         }
 
-        return isWord(token, "trailer") && trailer();
+        return false;
       }
 
       case "generation": {
+        objectGeneration = token.kind === "integer" ? token.value : 0;
         place = "obj";
 
         return token.kind === "integer";
@@ -394,16 +494,14 @@ const pageTree = () => {
       case "afterBody": {
         if (isWord(token, "endobj")) return objectDone();
 
-        const [length] = lengths;
+        const length = own.get("/Length");
 
-        if (!isWord(token, "stream") || lengths.length !== 1 || length?.kind !== "integer") {
-          return false;
-        }
+        if (!isWord(token, "stream") || !dictionary || length?.kind !== "integer") return false;
 
         streamLength = length.value;
         place = "endstream";
 
-        return dictionary;
+        return true;
       }
 
       case "endstream": {
@@ -419,16 +517,63 @@ const pageTree = () => {
       case "xref": {
         if (isWord(token, "trailer")) return trailer();
 
-        return token.kind === "integer" || isWord(token, "n") || isWord(token, "f");
+        xrefNumber = token.kind === "integer" ? token.value : 0;
+        place = "xrefCount";
+
+        return token.kind === "integer";
+      }
+
+      case "xrefCount": {
+        xrefLeft = token.kind === "integer" ? token.value : 0;
+        place = xrefLeft === 0 ? "xref" : "xrefOffset";
+
+        return token.kind === "integer";
+      }
+
+      case "xrefOffset": {
+        entryOffset = token.kind === "integer" ? token.value : 0;
+        place = "xrefGeneration";
+
+        return token.kind === "integer";
+      }
+
+      case "xrefGeneration": {
+        entryGeneration = token.kind === "integer" ? token.value : 0;
+        place = "xrefUse";
+
+        return token.kind === "integer";
+      }
+
+      case "xrefUse": {
+        if (!isWord(token, "n") && !isWord(token, "f")) return false;
+
+        // Entries are kept only for the page tree's objects: they are the ones the walk resolves.
+        if (objects.has(xrefNumber)) {
+          if (xref.has(xrefNumber)) return false;
+
+          xref.set(xrefNumber, {
+            offset: entryOffset,
+            generation: entryGeneration,
+            used: isWord(token, "n"),
+          });
+        }
+
+        xrefNumber += 1;
+        xrefLeft -= 1;
+        place = xrefLeft === 0 ? "xref" : "xrefOffset";
+
+        return true;
       }
 
       case "afterTrailer": {
+        root = Option.fromUndefinedOr(own.get("/Root"));
         place = "startxref";
 
-        return isWord(token, "startxref");
+        return isWord(token, "startxref") && !own.has("/Prev");
       }
 
       case "startxref": {
+        startxref = token.kind === "integer" ? token.value : -1;
         place = "eof";
 
         return token.kind === "integer";
@@ -446,11 +591,86 @@ const pageTree = () => {
     }
   };
 
-  /** The pages, when the whole file was read and holds one root whose count its pages agree with. */
-  const count = () =>
-    place === "end" && roots === 1 && Option.contains(rootCount, pages.size)
-      ? rootCount
-      : Option.none<number>();
+  /** The object a reference names, where the cross-reference table says a reader finds it. */
+  const resolve = (named: Option.Option<Value>): Option.Option<TreeObject> => {
+    const value = Option.getOrUndefined(named);
+
+    if (value?.kind !== "reference") return Option.none();
+
+    const { number, generation } = value.reference;
+    const object = objects.get(number);
+    const entry = xref.get(number);
+
+    return object !== undefined &&
+      entry !== undefined &&
+      entry.used &&
+      object.generation === generation &&
+      entry.generation === generation &&
+      entry.offset === object.offset
+      ? Option.some(object)
+      : Option.none();
+  };
+
+  const typeOf = (object: TreeObject) => {
+    const type = object.keys.get("/Type");
+
+    return type?.kind === "name" ? type.text : "";
+  };
+
+  /**
+   * The pages under a node, each node reached once, its `/Count` direct and in agreement with
+   * them; none for anything else.
+   */
+  const pagesUnder = (
+    node: TreeObject,
+    depth: number,
+    reached: Set<TreeObject>,
+  ): Option.Option<number> => {
+    if (depth > MAX_DEPTH || reached.has(node)) return Option.none();
+
+    reached.add(node);
+
+    if (typeOf(node) === "/Page") return Option.some(1);
+
+    const kids = node.keys.get("/Kids");
+    const count = node.keys.get("/Count");
+
+    if (typeOf(node) !== "/Pages" || kids?.kind !== "references" || count?.kind !== "integer") {
+      return Option.none();
+    }
+
+    let pages = 0;
+
+    for (const kid of kids.references) {
+      const under = Option.flatMap(
+        resolve(Option.some({ kind: "reference", reference: kid })),
+        (object) => pagesUnder(object, depth + 1, reached),
+      );
+
+      if (Option.isNone(under)) return Option.none();
+
+      pages += under.value;
+    }
+
+    return pages === count.value ? Option.some(pages) : Option.none();
+  };
+
+  /** The pages a reader reaches from the trailer, when the whole file was read as a plain PDF. */
+  const count = () => {
+    if (place !== "end" || startxref !== xrefAt) return Option.none<number>();
+
+    return Option.flatMap(resolve(root), (catalog) => {
+      const pagesRoot = resolve(Option.fromUndefinedOr(catalog.keys.get("/Pages")));
+
+      return typeOf(catalog) === "/Catalog"
+        ? Option.flatMap(pagesRoot, (node) =>
+            typeOf(node) === "/Pages"
+              ? Option.filter(pagesUnder(node, 0, new Set()), (pages) => pages > 0)
+              : Option.none(),
+          )
+        : Option.none();
+    });
+  };
 
   return { step, count, streamLength: () => streamLength };
 };
@@ -489,8 +709,12 @@ const pageCounter = () => {
   // Right after a stream's data and its end of line: `endstream` must start here.
   let mustStart = false;
 
+  // Where the token being read starts, in bytes from the start of the file.
+  let start = 0;
+  let consumed = 0;
+
   const emit = (token: Token) => {
-    if (!tree.step(token)) failed = true;
+    if (!tree.step(token, start)) failed = true;
   };
 
   const endWord = () => {
@@ -566,6 +790,7 @@ const pageCounter = () => {
           if (mustStart && (isWhitespace(byte) || byte === 0x25)) failed = true;
 
           mustStart = false;
+          start = consumed + at;
           begin(byte);
           at += 1;
           break;
@@ -673,6 +898,8 @@ const pageCounter = () => {
         }
       }
     }
+
+    consumed += bytes.byteLength;
   };
 
   /** The page count, when the file was read to its end as a plain PDF. */
