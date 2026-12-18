@@ -392,9 +392,11 @@ it("keeps a damaged older erasure ahead of a valid redraw after restart", async 
   plan.reconnect();
   await restarted.pollOnce();
 
-  const order = h.app.db.all<{ action: string }>(
-    "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
-  );
+  const order = h.app.db.sql
+    .exec<{ action: string }>(
+      "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
+    )
+    .toArray();
 
   assert.deepEqual(
     order.map((entry) => entry.action),
@@ -467,9 +469,11 @@ for (const mode of ["request", "ack", "control", "restart", "clock"]) {
     await controller.pollOnce();
     assert.deepEqual(disk().reviewOutbox, []);
 
-    const order = h.app.db.all<{ action: string }>(
-      "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
-    );
+    const order = h.app.db.sql
+      .exec<{ action: string }>(
+        "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
+      )
+      .toArray();
 
     assert.deepEqual(
       order.map((entry) => entry.action),
