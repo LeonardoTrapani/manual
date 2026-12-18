@@ -224,8 +224,7 @@ export async function scanReviewPages(params: {
     const sent = params.sentFingerprints[String(page)];
     const rawQueued = params.queuedFingerprints.get(page);
 
-    const queued =
-      rawQueued && (!sent || rawQueued.createdAt >= sent.reviewedAt) ? rawQueued : undefined;
+    const queued = rawQueued && rawQueued.sequence > (sent?.sequence ?? 0) ? rawQueued : undefined;
 
     if (queued && queued.fingerprint === inspection.fingerprint) {
       alreadyQueuedPages.push(page);
@@ -296,7 +295,7 @@ export async function scanReviewPages(params: {
 
     const queued = params.queuedFingerprints.get(page);
 
-    if (queued?.fingerprint === "" && queued.createdAt >= sent.reviewedAt) {
+    if (queued?.fingerprint === "" && queued.sequence > (sent.sequence ?? 0)) {
       if (queued.replaceable) queuedClears.push(page);
       alreadyQueuedPages.push(page);
     } else {

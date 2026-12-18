@@ -35,6 +35,7 @@ import {
   reviewFingerprintsRelPath,
 } from "./reviewFile";
 import {
+  assignReviewSequence,
   collectActiveQueuedFingerprints,
   collectNonReplaceableDraftPagesWithNoInk,
   collectReplaceableQueuedPages,
@@ -1215,14 +1216,20 @@ export class ReviewSender {
       });
     }
 
-    return this.finish("queued_offline", QUEUED_OFFLINE_MESSAGE, {
-      banner: "warn",
-      title: item.title,
-      revision: item.revision,
-      pages,
-      held: allHeld,
-      outboxItem: item,
-    });
+    const waiting = flush.waiting.includes(item);
+
+    return this.finish(
+      "queued_offline",
+      waiting ? "Queued on this device" : QUEUED_OFFLINE_MESSAGE,
+      {
+        banner: waiting ? "info" : "warn",
+        title: item.title,
+        revision: item.revision,
+        pages,
+        held: allHeld,
+        outboxItem: item,
+      },
+    );
   }
 
   private async scan(
@@ -1384,6 +1391,19 @@ export class ReviewSender {
       if (flush.authRevoked) {
         return this.finish("auth_required", REVOKED, {
           banner: "error",
+          title: binding.title,
+          revision: binding.revision,
+          pages,
+          held: allHeld,
+        });
+      }
+
+      const waiting = matchSamePathOrHash(flush.waiting);
+
+      if (waiting) {
+        return this.finish("already_queued", "Queued on this device", {
+          outboxItem: waiting,
+          banner: "info",
           title: binding.title,
           revision: binding.revision,
           pages,
@@ -1668,6 +1688,7 @@ export class ReviewSender {
     );
 
     const remaining = before.filter((x) => !superseded.includes(x));
+    assignReviewSequence(state, outboxItem);
     state.reviewOutbox = [...remaining, outboxItem];
     queuePendingPrivateDeletes(state, supersededRelPaths);
 
@@ -1758,14 +1779,20 @@ export class ReviewSender {
       }
     }
 
-    return this.finish("queued_offline", QUEUED_OFFLINE_MESSAGE, {
-      banner: "warn",
-      title: binding.title,
-      revision: binding.revision,
-      pages,
-      skippedPages,
-      held: allHeld,
-      outboxItem,
-    });
+    const waiting = flush.waiting.includes(outboxItem);
+
+    return this.finish(
+      "queued_offline",
+      waiting ? "Queued on this device" : QUEUED_OFFLINE_MESSAGE,
+      {
+        banner: waiting ? "info" : "warn",
+        title: binding.title,
+        revision: binding.revision,
+        pages,
+        skippedPages,
+        held: allHeld,
+        outboxItem,
+      },
+    );
   }
 }

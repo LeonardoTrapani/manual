@@ -11,7 +11,7 @@ import type {
   ReviewProgress,
   ReviewState,
 } from "./types";
-import { generateClientId, normalizeDevicePath } from "./crypto";
+import { generateClientId, normalizeDevicePath, sha256Hex } from "./crypto";
 import { getErrorMessage, isErrorValue } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
@@ -27,6 +27,7 @@ export interface ReviewFlushResult {
   noNewMarks: ReviewOutboxItem[];
   dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   deferred: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
+  waiting: ReviewOutboxItem[];
   needsConfirmation: ReviewOutboxItem[];
   newlyNeedsConfirmation: ReviewOutboxItem[];
   blockedOrigin: ReviewOutboxItem[];
@@ -40,7 +41,7 @@ export interface NonReplaceableErasedPages {
 
 export interface QueuedPageFingerprint {
   fingerprint: string;
-  createdAt: string;
+  sequence: number;
   replaceable: boolean;
 }
 
@@ -87,7 +88,8 @@ export interface QueuedPageFingerprint {
  * - lost answer / kill:
  *     - before submit -> stays unsubmitted; after `submitAttempted` is persisted -> stays
  *       submit_attempted and reconciles via GET before any resend.
- * - delivery:   record fingerprints (newest `createdAt` wins), remove ONLY that item.
+ * - delivery:   overlapping pages follow capture sequence, including erasures. Other pages
+ *               can proceed independently. Only the newest receipt for each page counts.
  * - refusal:    retry a refused create once without rejected erasures, with fresh ids.
  *               Other definitive 4xx remove ONLY that item and leave fingerprints untouched.
  * - dismissal:  user removes ONLY that item (no fingerprints written).
@@ -135,6 +137,33 @@ function reviewFingerprints(item: ReviewOutboxItem) {
   return [...item.pages, ...(item.cleared ?? []).map(({ page }) => ({ page, fingerprint: "" }))];
 }
 
+function revisionKey(item: ReviewOutboxItem): string {
+  const document = item.source === "local" ? item.fileSha256 : item.documentId;
+
+  return JSON.stringify([item.origin, item.deviceId, item.source, document, item.revision]);
+}
+
+/** Allocate once, before persisting a capture. Older queues migrate in their saved order. */
+export function assignReviewSequence(state: PersistedState, item: ReviewOutboxItem): void {
+  const sequences = (state.reviewSequences ??= {});
+  const key = sha256Hex(revisionKey(item));
+  const last = sequences[key] ?? 0;
+  item.sequence ??= last + 1;
+  sequences[key] = Math.max(last, item.sequence);
+}
+
+function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOutboxItem): boolean {
+  const key = revisionKey(item);
+  const pages = new Set(reviewFingerprints(item).map((p) => p.page));
+
+  return queue.some(
+    (other) =>
+      (other.sequence ?? 0) < (item.sequence ?? 0) &&
+      revisionKey(other) === key &&
+      (other.pages.some((p) => pages.has(p.page)) || other.cleared?.some((p) => pages.has(p.page))),
+  );
+}
+
 export function collectActiveQueuedFingerprints(
   state: PersistedState,
   auth: AuthState,
@@ -163,8 +192,10 @@ export function collectActiveQueuedFingerprints(
     for (const p of reviewFingerprints(item)) {
       const existing = out.get(p.page);
 
-      if (!existing || existing.createdAt <= item.createdAt) {
-        out.set(p.page, { fingerprint: p.fingerprint, createdAt: item.createdAt, replaceable });
+      const sequence = item.sequence ?? 0;
+
+      if (!existing || existing.sequence < sequence) {
+        out.set(p.page, { fingerprint: p.fingerprint, sequence, replaceable });
       }
     }
   }
@@ -1250,10 +1281,11 @@ export class ReviewOutboxManager {
       const known = sentPages[String(p.page)];
 
       // An older review can arrive after a newer one; it must not hide what was sent last.
-      if (!known || known.reviewedAt <= item.createdAt) {
+      if (!known || (known.sequence ?? 0) <= (item.sequence ?? 0)) {
         sentPages[String(p.page)] = {
           fingerprint: p.fingerprint,
           reviewedAt: item.createdAt,
+          sequence: item.sequence,
         };
       }
     }
@@ -1351,6 +1383,7 @@ export class ReviewOutboxManager {
       noNewMarks: [],
       dropped: [],
       deferred: [],
+      waiting: [],
       needsConfirmation: [],
       newlyNeedsConfirmation: [],
       blockedOrigin: [],
@@ -1398,6 +1431,13 @@ export class ReviewOutboxManager {
 
       if (item.state === "needs_confirmation") {
         result.needsConfirmation.push(item);
+        continue;
+      }
+
+      // Check the live queue, including earlier items skipped for backoff. A completed
+      // predecessor has already left it, so its successor can run in this same flush.
+      if (waitsForEarlierReview(state.reviewOutbox ?? [], item)) {
+        result.waiting.push(item);
         continue;
       }
 

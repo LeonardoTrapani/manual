@@ -388,6 +388,8 @@ export interface ReviewOutboxPageItem {
 }
 
 export interface ReviewOutboxItem {
+  /** Private capture order within this document revision. Absent on legacy drafts. */
+  sequence?: number;
   source?: "local";
   cleared?: Array<{ page: number }>;
   fingerprintsRelPath?: string;
@@ -518,6 +520,8 @@ export interface PersistedState {
   /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
   localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;
   reviewOutbox?: ReviewOutboxItem[];
+  /** Last allocated sequence per paired document revision, including dismissed drafts. */
+  reviewSequences?: Record<string, number>;
   /** Private relative paths scheduled for deletion after an outbox mutation persisted; cleaned on startup if a kill interrupted deletion. */
   pendingPrivateDeletes?: string[];
   /** Compact summaries of recent submitted reviews across all plans (no prompt records). */

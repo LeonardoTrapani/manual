@@ -1211,19 +1211,19 @@ describe("review: audit regression guards", () => {
       assert.equal(repeatB.outcome, "already_sent");
       assert.equal(plan.server.submittedReviews.length, 1);
 
-      const uploadedYs = plan.server.pageUploads
-        .filter((u) => u.page === 2)
-        .map((u) => {
-          // SAFETY: the plugin wrote this ink JSON payload.
-          const parsed = JSON.parse(u.ink) as { strokes: Array<{ segments: number[][][] }> };
+      const uploadedYs = (page: number) =>
+        plan.server.pageUploads
+          .filter((u) => u.page === page)
+          .map((u) => {
+            // SAFETY: the plugin wrote this ink JSON payload.
+            const parsed = JSON.parse(u.ink) as { strokes: Array<{ segments: number[][][] }> };
 
-          return parsed.strokes[0]?.segments[0]?.[0]?.[1];
-        });
+            return parsed.strokes[0]?.segments[0]?.[0]?.[1];
+          });
 
-      assert.deepEqual(uploadedYs, [200]);
+      assert.deepEqual(uploadedYs(2), [200]);
 
-      // Even when two separate copies queue older ink A and newer ink B and A arrives after B,
-      // the newer delivered ink stays remembered so resending unchanged latest ink is already_sent.
+      // Separate copies retain their own drafts, but overlapping ink must arrive in capture order.
       const copyB = await plan.downloadSecondCopy();
 
       plan.server.offline = true;
@@ -1245,14 +1245,57 @@ describe("review: audit regression guards", () => {
           : null;
 
       await restarted.flushOutbox(true);
-      assert.equal(plan.server.submittedReviews.length, 2);
-      assert.equal(restarted.getSnapshot().reviewOutbox.length, 1);
-      assert.equal((await restarted.sendReview()).outcome, "already_sent");
-      assert.equal(plan.server.submittedReviews.length, 2);
+      assert.equal(plan.server.submittedReviews.length, 1);
+      assert.equal(restarted.getSnapshot().reviewOutbox.length, 2);
+      assert.equal(legacyBegins, 1);
+      assert.deepEqual(uploadedYs(3), []);
 
-      // Deliver the deferred older item last: newer ink (600) is still already_sent.
+      // Deliver both exactly once. The server and the local record agree on the newest ink.
       await restarted.flushOutbox(true);
       assert.equal(restarted.getSnapshot().reviewOutbox.length, 0);
+      assert.deepEqual(uploadedYs(3), [100, 300]);
+      assert.equal((await restarted.sendReview()).outcome, "already_sent");
+      assert.equal(plan.server.submittedReviews.length, 3);
+    });
+  });
+
+  it("keeps a legacy uncertain submit immutable ahead of newer ink after restart", async () => {
+    await withPlan(async (plan) => {
+      plan.draw(2, 200);
+      plan.server.reviewSubmitFault = () => ({
+        status: 503,
+        code: "unavailable",
+        message: "Submit unavailable",
+      });
+
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      const state = readState(plan);
+      const first = state.reviewOutbox?.[0];
+      assert.ok(first?.submitAttempted);
+      delete first.sequence;
+      delete state.reviewSequences;
+      writeFileSync(statePath(plan), JSON.stringify(state));
+      const original = readFileSync(first.pages[0].imageAbsPath);
+      plan.advance(-60000);
+      const restarted = await plan.restart();
+      plan.draw(2, 500);
+      const result = await restarted.sendReview();
+      assert.equal(result.outcome, "queued_offline");
+      assert.equal(result.message, "Queued on this device");
+      const [old, next] = readState(plan).reviewOutbox ?? [];
+      assert.equal(old.sequence, 1);
+      assert.equal(next.sequence, 2);
+      assert.equal(old.clientId, first.clientId);
+      assert.equal(old.reviewId, first.reviewId);
+      assert.deepEqual(old.pages, first.pages);
+      assert.deepEqual(readFileSync(old.pages[0].imageAbsPath), original);
+      assert.equal(plan.server.reviewBodies.length, 1);
+      plan.server.reviewSubmitFault = null;
+      await restarted.flushOutbox(true);
+      assert.deepEqual(
+        plan.server.submittedReviews.map((review) => review.clientId),
+        [old.clientId, next.clientId],
+      );
       assert.equal((await restarted.sendReview()).outcome, "already_sent");
     });
   });

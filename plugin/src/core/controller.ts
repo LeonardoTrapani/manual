@@ -45,6 +45,7 @@ import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
 import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
 import {
+  assignReviewSequence,
   hydratePersistedRecentReview,
   normalizePersistedRecentReview,
   ReviewOutboxManager,
@@ -1288,11 +1289,16 @@ export class ManualController {
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
+        reviewSequences: asRecordOrEmpty(parsed.reviewSequences),
         pendingPrivateDeletes: Array.isArray(parsed.pendingPrivateDeletes)
           ? parsed.pendingPrivateDeletes.filter((p) => Boolean(p))
           : [],
         recentReviews: normalizedRecent.map((n) => n.summary),
       };
+
+      for (const item of this.state.reviewOutbox ?? []) {
+        assignReviewSequence(this.state, item);
+      }
 
       this.reviews = normalizedRecent.map((n) =>
         hydratePersistedRecentReview(n.summary, activePrompts, n.legacyPrompts),

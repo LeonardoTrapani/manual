@@ -46,7 +46,14 @@ async function setupReview(t: TestContext) {
   host.docElementsByPage[0] = [];
   host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 200)];
   host.docElementsByPage[2] = [];
-  const network = { offline: false };
+
+  const network = {
+    offline: false,
+    submitFault: "control",
+    blockedSubmit: "",
+    failures: 0,
+  };
+
   let clock = Date.now();
 
   const api = new ManualApiClient({
@@ -54,6 +61,21 @@ async function setupReview(t: TestContext) {
     buildMultipartFile: makeNodeMultipartBuilder(),
     fetchImpl: async (url, init) => {
       if (network.offline) throw new Error("Offline");
+
+      if (network.submitFault !== "control" && url.endsWith("/submit")) {
+        network.blockedSubmit ||= url;
+
+        if (url === network.blockedSubmit) {
+          network.failures++;
+
+          if (network.submitFault === "ack") {
+            const response = await fetch(url, init);
+            await response.text();
+          }
+
+          throw new Error("Submit interrupted");
+        }
+      }
 
       return fetch(url, init);
     },
@@ -110,9 +132,15 @@ async function setupReview(t: TestContext) {
     history,
     host,
     network,
+    h,
+    documentId,
+    step(ms = 1000) {
+      clock += ms;
+    },
     restart: () => new ManualController(host, storage, api, () => clock),
     reconnect() {
       network.offline = false;
+      network.submitFault = "control";
       clock += 60000;
     },
     // The tablet remembers a mark on page 0 absent from a restored server.
@@ -298,3 +326,120 @@ it("persists the replacement before sending and cannot trim erasures again after
   assert.deepEqual(restarted.getSnapshot().reviewOutbox, []);
   assert.ok((await plan.history())["1"].fingerprint);
 });
+
+for (const mode of ["request", "ack", "control", "restart", "clock"]) {
+  it(`orders ink, erasure and redraw through the HTTP server (${mode})`, async (t) => {
+    const plan = await setupReview(t);
+    const { host, disk, network, history, h } = plan;
+    let { controller } = plan;
+    const interrupted = mode === "request" || mode === "restart";
+    host.docElementsByPage[2] = [];
+
+    if (mode === "clock") plan.step(-61000);
+
+    if (interrupted) network.submitFault = "request";
+
+    if (mode === "ack") network.submitFault = "ack";
+
+    const erase = await controller.sendReview();
+    const [older] = disk().reviewOutbox ?? [];
+    assert.equal(erase.outcome, interrupted || mode === "ack" ? "queued_offline" : "sent");
+
+    if (mode === "clock") {
+      assert.equal((await history())["1"].fingerprint, "");
+      controller = plan.restart();
+    }
+
+    plan.step();
+    host.docElementsByPage[1] = [makeVisibleStroke("first", 1, mode === "clock" ? 200 : 500)];
+    const redraw = await controller.sendReview();
+    assert.equal(redraw.outcome, interrupted ? "queued_offline" : "sent");
+
+    if (interrupted) {
+      const queued = disk().reviewOutbox ?? [];
+      assert.equal(queued.length, 2);
+      assert.equal(network.failures, 2);
+      assert.equal(queued[0].clientId, older.clientId);
+      assert.equal(queued[0].reviewId, older.reviewId);
+      assert.deepEqual(queued[0].cleared, [{ page: 1 }]);
+      assert.deepEqual(queued[0].pages, []);
+      assert.equal(queued[0].submitAttempted, true);
+      assert.equal(queued[1].reviewId, null);
+      assert.equal(queued[1].attempts, 0);
+      assert.equal(queued[0].sequence, 2);
+      assert.equal(queued[1].sequence, 3);
+      assert.equal(redraw.message, "Queued on this device");
+      assert.equal(controller.getSnapshot().reviewNotice?.clientId, queued[1].clientId);
+      assert.equal(plan.creates.length, 1);
+
+      if (mode === "restart") controller = plan.restart();
+
+      // The redraw is due immediately. The older erase is still in backoff.
+      await controller.pollOnce();
+      assert.equal(network.failures, 2);
+      assert.equal(plan.creates.length, 1);
+      assert.equal(disk().reviewOutbox?.length, 2);
+    }
+
+    plan.reconnect();
+    await controller.pollOnce();
+    assert.deepEqual(disk().reviewOutbox, []);
+
+    const order = h.app.db.all<{ action: string }>(
+      "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
+    );
+
+    assert.deepEqual(
+      order.map((entry) => entry.action),
+      ["ink", "erase", "ink"],
+    );
+    assert.ok((await history())["1"].fingerprint);
+    assert.equal((await history())["1"].sequence, 3);
+    assert.equal((await controller.sendReview()).outcome, "already_sent");
+    assert.equal(plan.creates.length, 2);
+  });
+}
+
+for (const target of ["a separate page", "another document", "another revision"]) {
+  it(`allows a review on ${target} while a submit is unresolved`, async (t) => {
+    const { controller, host, network, documentId, h } = await setupReview(t);
+    host.docElementsByPage[2] = [];
+    network.submitFault = "request";
+    const erase = await controller.sendReview();
+    assert.equal(erase.outcome, "queued_offline");
+    const page = target === "a separate page" ? 2 : 1;
+
+    if (target !== "a separate page") {
+      const args =
+        target === "another document"
+          ? { title: "Other", projectKey: "locus" }
+          : { documentId, baseRevision: 1 };
+
+      const { data } = await tool(h, "manual_upload_pdf", args);
+
+      const response = await fetch(data.upload.url, {
+        method: "PUT",
+        body: syntheticPdf({ pages: 3 }),
+        headers: { "content-type": "application/pdf" },
+      });
+
+      assert.equal(response.status, 201);
+      const next = await response.json();
+
+      const opened = await controller.openPlanForReview({
+        documentId: next.documentId,
+        revision: next.revision,
+      });
+
+      host.currentFilePath = opened.path;
+    }
+
+    host.docElementsByPage[page] = [makeVisibleStroke("other", 1, 600)];
+    const sent = await controller.sendReview();
+    assert.equal(sent.outcome, "sent", sent.message);
+    assert.deepEqual(sent.review?.received, [page]);
+    const queue = controller.getSnapshot().reviewOutbox;
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].clientId, erase.outboxItem?.clientId);
+  });
+}
