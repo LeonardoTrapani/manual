@@ -143,6 +143,8 @@ it("resumes a paused handoff after restart and checks for a newer revision", asy
   await controller.flushOutbox(false);
   assert.equal(server.pageUploads.length, 0);
   assert.equal(controller.getSnapshot().reviewOutbox[0].state, "pending");
+  assert.equal(controller.getSnapshot().reviewNotice?.message, "Queued on this device");
+  assert.equal(controller.getSnapshot().banner?.kind, "info");
   const resumed = await plan.restart();
   server.setLatestRevision(PLAN_ID, 2);
   await resumed.flushOutbox(true);
@@ -218,4 +220,56 @@ it("never delivers a saved review through a replacement pairing", async (t) => {
   await controller.flushOutbox(true);
   assert.equal(controller.getSnapshot().reviewOutbox[0].state, "blocked_origin_mismatch");
   assert.equal(server.pageUploads.length, 0);
+});
+
+it("retries a saved review immediately on Send during offline backoff", async (t) => {
+  const plan = await openTestPlan();
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  plan.draw(2);
+  server.offline = true;
+  const first = await controller.sendReview(gesture);
+  await controller.flushOutbox(false);
+  assert.equal(controller.getSnapshot().reviewNotice?.outcome, "queued_offline");
+  assert.equal(controller.getSnapshot().banner?.kind, "warn");
+  assert.equal(server.submittedReviews.length, 0);
+  server.offline = false;
+  const next = await controller.sendReview(gesture);
+  assert.equal(next.outboxItem?.clientId, first.outboxItem?.clientId);
+  await controller.flushOutbox(false);
+  assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+  assert.deepEqual(
+    server.submittedReviews.map((r) => r.clientId),
+    [first.outboxItem?.clientId],
+  );
+});
+
+it("finishes a saved sheet when another flush has already recorded its receipt", async (t) => {
+  const plan = await openTestPlan();
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  plan.draw(2);
+
+  const off = controller.subscribe(({ reviewNotice }) => {
+    if (reviewNotice?.outcome !== "saved") return;
+
+    off();
+    // A competing serialized delivery records its receipt without taking over the sheet.
+    controller.runSerialized(async () => {
+      const result = await controller.reviewOutbox.flush(
+        controller.state,
+        controller.privateRoot,
+        () => controller.persist(),
+      );
+
+      for (const sent of result.sent) controller.upsertReview(sent.review);
+    });
+  });
+
+  await controller.sendReview(gesture);
+  await controller.flushOutbox(false);
+  assert.equal(server.submittedReviews.length, 1);
+  assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
+  assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+  assert.equal((await controller.sendReview(gesture)).outcome, "already_sent");
 });

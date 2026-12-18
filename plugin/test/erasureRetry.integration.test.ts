@@ -525,3 +525,40 @@ for (const target of ["a separate page", "another document", "another revision"]
     assert.equal(queue[0].clientId, erase.outboxItem?.clientId);
   });
 }
+
+it("pauses during pre-submit freshness without marking the review attempted", async (t) => {
+  const { api, controller, disk } = await setupReview(t);
+  const lookup = api.getReviewFile.bind(api);
+  const submit = api.submitReview.bind(api);
+  let lookups = 0;
+  let submits = 0;
+
+  api.getReviewFile = async (...args) => {
+    const file = await lookup(...args);
+
+    if (++lookups === 2) controller.onForegroundSessionEnd();
+
+    return file;
+  };
+
+  api.submitReview = async (...args) => {
+    submits++;
+
+    return submit(...args);
+  };
+
+  const result = await controller.sendReview({ returnWhenSaved: true });
+  assert.equal(result.outcome, "saved");
+  await controller.flushOutbox(false);
+  assert.equal(lookups, 2);
+  assert.equal(submits, 0);
+  const item = disk().reviewOutbox?.[0];
+  assert.ok(item?.reviewId);
+  assert.equal(item.submitAttempted, false);
+  assert.equal(item.state, "pending");
+  controller.onForegroundSessionStart();
+  await controller.flushOutbox(false);
+  assert.equal(submits, 1);
+  assert.deepEqual(disk().reviewOutbox, []);
+  assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+});

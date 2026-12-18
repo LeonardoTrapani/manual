@@ -48,6 +48,7 @@ import {
   assignReviewSequences,
   hydratePersistedRecentReview,
   isReviewSequence,
+  isVerifiedSubmittedReview,
   normalizePersistedRecentReview,
   ReviewOutboxManager,
   toPersistedRecentReview,
@@ -3721,7 +3722,26 @@ export class ManualController {
           return;
         }
 
-        if (!this.state.reviewOutbox?.includes(item)) return;
+        if (!this.state.reviewOutbox?.includes(item)) {
+          // A serialized flush may have finished between capture and this handoff.
+          const notice = this.reviewSender.notice;
+
+          if (notice?.outcome !== "saved" || notice.clientId !== item.clientId) return;
+
+          const receipt = this.reviews.find((review) =>
+            isVerifiedSubmittedReview(item, review, item.reviewId),
+          );
+
+          if (receipt) {
+            this.reviewSender.reportDeliveredQueuedReview(item, { cleared: receipt.cleared });
+          } else {
+            this.reviewSender.pauseDelivery();
+          }
+
+          this.emit();
+
+          return;
+        }
 
         await this.reviewSender.deliverSaved(item);
         this.emit();

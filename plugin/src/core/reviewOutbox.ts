@@ -28,6 +28,7 @@ export interface ReviewFlushResult {
   dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   deferred: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   waiting: ReviewOutboxItem[];
+  paused: boolean;
   needsConfirmation: ReviewOutboxItem[];
   newlyNeedsConfirmation: ReviewOutboxItem[];
   blockedOrigin: ReviewOutboxItem[];
@@ -721,7 +722,7 @@ function matchesReviewIdentity(
   );
 }
 
-function isVerifiedSubmittedReview(
+export function isVerifiedSubmittedReview(
   item: ReviewOutboxItem,
   review: Review,
   expectedReviewId: string | null,
@@ -1157,6 +1158,20 @@ export class ReviewOutboxManager {
     }
   }
 
+  private async submit({ auth, item, persist }: DeliverReviewParams, reviewId: string) {
+    // Persist before the request can leave. If suspension interrupts this write,
+    // restore only the flag we just set. The pause handler saves it with the draft.
+    if (!item.submitAttempted && this.canDeliver()) {
+      const previous = item.submitAttempted;
+      item.submitAttempted = true;
+      await persist();
+
+      if (!this.canDeliver()) item.submitAttempted = previous;
+    }
+
+    return this.deliveryApi.submitReview(auth, reviewId);
+  }
+
   private async deliverOnce(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
     const { state, auth, item, privateRoot, persist, onProgress } = params;
 
@@ -1254,14 +1269,7 @@ export class ReviewOutboxManager {
     }
 
     try {
-      // Persist submitAttempted BEFORE the first submit request leaves so a kill or lost reply
-      // never lets a later capture silently replace a review the server may have accepted.
-      if (!item.submitAttempted) {
-        item.submitAttempted = true;
-        await persist();
-      }
-
-      const submitted = await this.deliveryApi.submitReview(auth, reviewId);
+      const submitted = await this.submit(params, reviewId);
 
       if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
         throw unexpectedReviewResponseError(
@@ -1322,12 +1330,7 @@ export class ReviewOutboxManager {
           return stopBeforeRetrySubmit;
         }
 
-        if (!item.submitAttempted) {
-          item.submitAttempted = true;
-          await persist();
-        }
-
-        const submitted = await this.deliveryApi.submitReview(auth, reviewId);
+        const submitted = await this.submit(params, reviewId);
 
         if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
           throw unexpectedReviewResponseError(
@@ -1458,6 +1461,7 @@ export class ReviewOutboxManager {
       dropped: [],
       deferred: [],
       waiting: [],
+      paused: false,
       needsConfirmation: [],
       newlyNeedsConfirmation: [],
       blockedOrigin: [],
@@ -1474,7 +1478,10 @@ export class ReviewOutboxManager {
     let dirty = false;
 
     for (const clientId of snapshotClientIds) {
-      if (!this.canDeliver()) break;
+      if (!this.canDeliver()) {
+        result.paused = true;
+        break;
+      }
 
       const auth: AuthState | null = state.auth;
 
@@ -1582,6 +1589,7 @@ export class ReviewOutboxManager {
               });
 
         if (apiErr.status === 0 && apiErr.code === "review_paused") {
+          result.paused = true;
           item.state = "pending";
           item.nextRetryAt = currentTime;
           await persist();

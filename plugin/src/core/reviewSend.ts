@@ -1343,7 +1343,8 @@ export class ReviewSender {
       this.deps.getPrivateRoot(),
       this.deps.persist,
       {
-        forceAll: !detached,
+        // A Send gesture retries immediately, including any earlier reviews it waits for.
+        forceAll: true,
         onProgress: detached
           ? () => this.deps.emit()
           : ({ step, done, total }) => this.showProgress(step, done, total),
@@ -1835,7 +1836,9 @@ export class ReviewSender {
       }
     }
 
-    const waiting = flush.waiting.includes(outboxItem);
+    const waiting =
+      flush.waiting.includes(outboxItem) ||
+      (flush.paused && !flush.deferred.some(({ item }) => item === outboxItem));
 
     return this.finish(
       "queued_offline",

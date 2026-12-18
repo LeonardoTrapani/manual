@@ -49,6 +49,8 @@ function App(): React.JSX.Element {
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
   useEffect(() => {
+    // A buffered host stop, if present, takes precedence when the queue attaches.
+    controller.onForegroundSessionStart();
     const unsubscribe = controller.subscribe(setSnap);
 
     const handleAction = async (action: HostAction) => {

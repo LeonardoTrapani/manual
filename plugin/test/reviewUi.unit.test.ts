@@ -140,6 +140,16 @@ async function mount(t, extra) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
+    remount: async () => {
+      await React.act(async () => tree.unmount());
+      assert.equal(controller.reviewDeliveryActive, false);
+
+      await React.act(async () => {
+        tree = renderer.create(React.createElement(App));
+      });
+
+      return controller.reviewDeliveryActive;
+    },
     text: () => text(tree.root),
     label: (value) => tree.root.findAllByType("Text").find((node) => text(node) === value),
     press: async (label) =>
@@ -576,4 +586,9 @@ it("keeps Retry and Back to PDF available while delivery is paused", async (t) =
   assert.ok(ui.label("Retry"));
   assert.ok(ui.label("Back to PDF"));
   assert.equal(ui.label("Sending"), undefined);
+});
+
+it("resumes delivery when the panel remounts with the same controller", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.remount(), true);
 });
