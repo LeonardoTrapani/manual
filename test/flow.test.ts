@@ -139,7 +139,11 @@ describe("Locus wireframe: two rounds", () => {
     });
     const images = result.content.filter((c: { type: string }) => c.type === "image");
     assert.equal(images.length, 2, "lasso image + page context");
-    assert.ok(Buffer.from(images[0].data, "base64").equals(wireframe), "image bytes round-trip");
+    // The page with its stroke drawn in red over it, the same size; the context as it was sent.
+    const drawn = Buffer.from(images[0].data, "base64");
+    assert.deepEqual(pngInfo(drawn), pngInfo(wireframe));
+    assert.ok(!drawn.equals(wireframe), "the ink is drawn over the page");
+    assert.ok(Buffer.from(images[1].data, "base64").equals(wireframe), "image bytes round-trip");
 
     // Reading pending again returns nothing: they were marked seen.
     const again = await tool(h, "manual_annotations", { sessionId });

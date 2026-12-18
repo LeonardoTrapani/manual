@@ -332,6 +332,40 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const getBlob = (id: string) =>
     db.get<StoredBlob>("SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?", id);
 
+  /** An image's row with what it is: its digest and size. */
+  const blobInfo = (id: string) =>
+    db.get<
+      StoredBlob & {
+        readonly sha256: string;
+        readonly width: number | SqlNull;
+        readonly height: number | SqlNull;
+      }
+    >("SELECT id, mime, sha256, width, height, bytes AS inline FROM blobs WHERE id = ?", id);
+
+  /** The composite (src/mcp/inkComposites.ts) made under this key, if it was made. */
+  const inkComposite = (key: string) => {
+    const row = db.get<{ blob_id: string }>(
+      "SELECT blob_id FROM ink_composites WHERE key = ?",
+      key,
+    );
+
+    return row === undefined ? undefined : getBlob(row.blob_id);
+  };
+
+  /** Caches a composite, in place of one whose bytes were lost. */
+  const putInkComposite = (key: string, blob: StagedBlob) =>
+    db.tx(() => {
+      const previous = inkComposite(key);
+      db.run(
+        "INSERT OR REPLACE INTO ink_composites (key, blob_id, created_at) VALUES (?, ?, ?)",
+        key,
+        putBlob(blob),
+        now(),
+      );
+
+      if (previous !== undefined) db.run("DELETE FROM blobs WHERE id = ?", previous.id);
+    });
+
   // ---------------------------------------------------------------- documents (read)
 
   const getDocumentRow = (id: string) =>
@@ -1324,6 +1358,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     agentAnnotations,
     markSeen,
     getBlob,
+    blobInfo,
+    inkComposite,
+    putInkComposite,
     publish,
     update,
     listSessions,

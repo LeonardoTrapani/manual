@@ -842,7 +842,175 @@ export const reviewTables = <PromptView>(
     });
   };
 
+  // ---------------------------------------------------------------- what the agent is told
+
+  /**
+   * What a note's page is made of: its image's digest and its ink's. Computed once and kept, so that
+   * comparing review pages never holds more than one page's ink.
+   */
+  const contentSha = (promptId: string): Option.Option<string> =>
+    Option.gen(function* () {
+      const row = yield* Option.fromUndefinedOr(
+        db.get<{
+          readonly content_sha256: string | SqlNull;
+          readonly image_sha256: string | SqlNull;
+          readonly ink_json: string | SqlNull;
+        }>(
+          `SELECT p.content_sha256, b.sha256 AS image_sha256, p.ink_json
+             FROM prompts p LEFT JOIN blobs b ON b.id = p.image_blob_id WHERE p.id = ?`,
+          promptId,
+        ),
+      );
+
+      if (row.content_sha256 !== null) return row.content_sha256;
+
+      const imageSha = yield* Option.fromNullOr(row.image_sha256);
+      const content = sha256(`${imageSha}\n${sha256(row.ink_json ?? "")}`);
+
+      db.run("UPDATE prompts SET content_sha256 = ? WHERE id = ?", content, promptId);
+
+      return content;
+    });
+
+  /** The review the same device submitted last before this one, of the same document revision. */
+  const earlierReview = (review: ReviewRow): Option.Option<string> =>
+    Option.map(
+      Option.fromUndefinedOr(
+        db.get<{ readonly id: string }>(
+          `SELECT id FROM reviews
+            WHERE device_id = ? AND document_id = ? AND revision = ? AND state = 'submitted' AND id <> ?
+              AND (submitted_at < ? OR (submitted_at = ? AND rowid < (SELECT rowid FROM reviews WHERE id = ?)))
+            ORDER BY submitted_at DESC, rowid DESC LIMIT 1`,
+          review.device_id,
+          review.document_id,
+          review.revision,
+          review.id,
+          review.submitted_at ?? 0,
+          review.submitted_at ?? 0,
+          review.id,
+        ),
+      ),
+      ({ id }) => id,
+    );
+
+  const titleOf = (review: ReviewRow) =>
+    Result.getOrElse(
+      Result.try(() => ports.requireRevision(review.document_id, review.revision).source.title),
+      () => review.document_id,
+    );
+
+  /** One page compared with the same page of the earlier review. */
+  const sinceEarlier = (
+    earlier: string,
+    page: number,
+    sha: Option.Option<string>,
+  ): "changed" | "unchanged" | "new" => {
+    const before = db.get<{ readonly id: string }>(
+      "SELECT id FROM prompts WHERE review_id = ? AND review_page = ?",
+      earlier,
+      page,
+    );
+
+    if (before === undefined) return "new";
+
+    return Option.isSome(sha) && Option.contains(contentSha(before.id), sha.value)
+      ? "unchanged"
+      : "changed";
+  };
+
+  const pageList = (pages: ReadonlyArray<number>) =>
+    pages.length === 0
+      ? "none"
+      : Arr.join(
+          Arr.map(pages, (page) => `${page + 1}`),
+          ", ",
+        );
+
+  /**
+   * For each review these notes belong to: a line before each page image naming it for a person
+   * (`Page 3 of 12 · "Title" v1 · review rvw_… · changed since rvw_…`, pages counted from 1), and
+   * one summary of the whole review: its marked pages, and how they compare with the review the
+   * same device sent before of the same revision.
+   */
+  const reading = (
+    answered: ReadonlyArray<Pick<PromptRow, "id" | "review_id" | "review_page">>,
+  ) => {
+    const labels = new Map<string, string>();
+    const summaries: Array<string> = [];
+
+    const ids = Arr.dedupe(
+      Arr.filterMap(answered, (prompt) => Result.fromNullishOr(prompt.review_id, () => undefined)),
+    );
+
+    for (const id of ids) {
+      const review = reviewRow(id);
+
+      if (review === undefined) continue;
+
+      const title = titleOf(review);
+      const earlier = earlierReview(review);
+
+      const pages = Arr.map(
+        db.all<{ readonly id: string; readonly review_page: number }>(
+          "SELECT id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
+          id,
+        ),
+        (prompt) => {
+          const since = Option.map(earlier, (other) =>
+            sinceEarlier(other, prompt.review_page, contentSha(prompt.id)),
+          );
+
+          return { ...prompt, since };
+        },
+      );
+
+      const doc = `"${title}" v${review.revision}`;
+      const head = `${doc} · review ${id}`;
+
+      for (const page of pages) {
+        const compared = Option.match(
+          Option.zipWith(page.since, earlier, (since, other) => ` · ${since} since ${other}`),
+          { onNone: () => "", onSome: (text) => text },
+        );
+
+        labels.set(
+          page.id,
+          `Page ${page.review_page + 1} of ${review.page_count} · ${head}${compared}`,
+        );
+      }
+
+      const marked = Arr.map(pages, (page) => page.review_page);
+      const unreadable = stored(unreadablePagesOf(review.unreadable_json));
+
+      const comparison = Option.match(earlier, {
+        onNone: () => "",
+        onSome: (other) => {
+          const by = (kind: "changed" | "unchanged" | "new") =>
+            Arr.filterMap(pages, (page) =>
+              Option.contains(page.since, kind)
+                ? Result.succeed(page.review_page)
+                : Result.failVoid,
+            );
+
+          return ` Compared with ${other}, the review this tablet sent before of the same revision: changed pages ${pageList(by("changed"))}; unchanged pages ${pageList(by("unchanged"))}; newly marked pages ${pageList(by("new"))}.`;
+        },
+      });
+
+      const left =
+        unreadable.length === 0
+          ? ""
+          : ` The tablet could not read pages ${pageList(Arr.map(unreadable, ({ page }) => page))}: ask the user about them.`;
+
+      summaries.push(
+        `Review ${id} of ${doc}, ${review.page_count} pages: marked pages ${pageList(marked)}.${comparison}${left}`,
+      );
+    }
+
+    return { labels, summaries };
+  };
+
   return {
+    reading,
     fileByHash,
     latestFile,
     recordFile,

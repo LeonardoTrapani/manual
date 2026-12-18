@@ -439,6 +439,16 @@ const MIGRATIONS: ReadonlyArray<string> = [
   UPDATE oauth_grants SET revoked_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
    WHERE id LIKE 'grt!_%' ESCAPE '!' AND revoked_at IS NULL;
   `,
+  // A page image with the tablet's strokes drawn over it for the agent, cached by what it is made of
+  // (src/mcp/inkComposites.ts), and what a note's image and ink are, to compare review pages.
+  `
+  CREATE TABLE ink_composites (
+    key TEXT PRIMARY KEY,
+    blob_id TEXT NOT NULL REFERENCES blobs(id),
+    created_at INTEGER NOT NULL
+  );
+  ALTER TABLE prompts ADD COLUMN content_sha256 TEXT;
+  `,
 ];
 
 interface VersionRow {
