@@ -613,3 +613,19 @@ it("keeps the active delivery alive on host Stop only until Unmount or Destroy",
   assert.equal(await ui.life(2), true);
   assert.equal(await ui.life(5), false);
 });
+
+it("shows the small Home sync status with the document and an enabled Open button", async (t) => {
+  const ui = await mount(t, {
+    auth: { deviceId: "test" },
+    documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+    reviewRefusals: [],
+    reviewOutbox: [],
+    homeSync: "Syncing…",
+  });
+
+  assert.match(ui.text(), /ManualSyncing…⚙✕Field guidev1Open ›/);
+  await ui.press("Open ›");
+  assert.deepEqual(ui.actions, ["open"]);
+  await ui.press("⚙");
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+});

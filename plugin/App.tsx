@@ -59,8 +59,7 @@ function App(): React.JSX.Element {
         if (action.state === 2) {
           controller.onForegroundSessionStart();
           setIsForeground(true);
-          await controller.refreshActivePage();
-          await controller.pollOnce({ permissionPrompt: "once_per_session" });
+          await controller.refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
@@ -88,8 +87,7 @@ function App(): React.JSX.Element {
         setIsForeground(true);
         setTab("home");
         controller.clearBanner();
-        await controller.refreshActivePage();
-        await controller.pollOnce({ permissionPrompt: "once_per_session" });
+        await controller.refreshOnOpen();
         setPermissions(await controller.checkPermissions());
 
         return;
@@ -144,8 +142,7 @@ function App(): React.JSX.Element {
       }
 
       setPermissions(await controller.checkPermissions());
-      await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: "once_per_session" });
+      await controller.refreshOnOpen();
       setPermissions(await controller.checkPermissions());
     })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
@@ -298,6 +295,9 @@ function App(): React.JSX.Element {
       <View style={styles.topBar}>
         <Pressable style={styles.titleBlock} onPress={() => navigate("home")}>
           <Text style={styles.brand}>Manual</Text>
+          {isForeground && tab === "home" && snap.homeSync ? (
+            <Text style={styles.syncStatus}>{snap.homeSync}</Text>
+          ) : null}
         </Pressable>
         <Pressable accessibilityLabel="Settings" style={styles.headerBtn} onPress={settings}>
           <Text style={styles.headerBtnText}>⚙</Text>
@@ -521,7 +521,15 @@ const styles = StyleSheet.create({
     borderBottomColor: EINK.border,
     backgroundColor: EINK.bg,
   },
-  titleBlock: { flex: 1, minHeight: 56, justifyContent: "center", paddingLeft: 8 },
+  titleBlock: {
+    flex: 1,
+    minHeight: 56,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingLeft: 8,
+  },
+  syncStatus: { fontSize: 17, color: EINK.fg },
   brand: { fontSize: 26, fontWeight: "700", color: EINK.fg },
   headerBtn: { width: 58, minHeight: 56, alignItems: "center", justifyContent: "center" },
   headerBtnText: { fontSize: 28, color: EINK.fg },

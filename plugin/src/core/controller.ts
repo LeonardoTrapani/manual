@@ -186,6 +186,7 @@ export interface ControllerSnapshot {
   activePage: ActivePageContext | null;
   projects: ProjectItem[];
   documents: DocumentSummary[];
+  homeSync: "Syncing…" | "Offline" | "Sync failed" | null;
   activeDocumentDetail: DocumentDetail | null;
   activeRevisionView: RevisionView | null;
   previousRevisionView: RevisionView | null;
@@ -536,6 +537,8 @@ export class ManualController {
   private stateLoadFailed = false;
   private initPromise: Promise<void> | null = null;
   private opChain: Promise<void> = Promise.resolve();
+  private pollEpoch = 0;
+  private homeSync: ControllerSnapshot["homeSync"] = null;
   private pollPromise: Promise<void> | null = null;
   private pollPromiseIncludesPrompt = false;
   private pollNetPromptedThisSession = false;
@@ -669,6 +672,7 @@ export class ManualController {
       activePage: this.activePage ? { ...this.activePage } : null,
       projects: [...this.projects],
       documents: [...this.documents],
+      homeSync: this.homeSync,
       activeDocumentDetail: this.activeDocumentDetail,
       activeRevisionView: this.activeRevisionView,
       previousRevisionView: this.previousRevisionView,
@@ -1463,6 +1467,7 @@ export class ManualController {
           await this.invalidateAccountDataKeepingOutbox();
         }
 
+        this.cancelPoll();
         this.state.auth = auth;
         this.state.lastAccount = { origin: auth.origin, deviceId: auth.deviceId };
 
@@ -1511,6 +1516,7 @@ export class ManualController {
         };
       }
 
+      this.cancelPoll();
       this.state.auth = null;
       this.projects = [];
       this.documents = [];
@@ -2712,13 +2718,15 @@ export class ManualController {
   onForegroundSessionEnd({ suspended = true } = {}): void {
     this.pollNetPromptedThisSession = false;
     this.inForeground = false;
+    this.cancelPoll();
 
     // Close and Stop allow the current durable send to finish. Only Unmount
     // and Destroy also stop the remaining requests for that item.
-    if (!suspended) return;
+    if (suspended) {
+      this.reviewDeliveryActive = false;
+      this.reviewSender.pauseDelivery();
+    }
 
-    this.reviewDeliveryActive = false;
-    this.reviewSender.pauseDelivery();
     this.emit();
   }
 
@@ -2728,52 +2736,108 @@ export class ManualController {
     this.emit();
   }
 
-  /**
-   * Active foreground poll: serialized with gestures/re-pairing and coalesced across
-   * overlapping interval ticks so slow networks (>6s) never duplicate or clobber state.
-   */
-  async pollOnce(opts: PollOptions = {}): Promise<void> {
+  private cancelPoll(): void {
+    this.pollEpoch++;
+    this.homeSync = null;
+    this.pollPromise = null;
+    this.pollPromiseIncludesPrompt = false;
+  }
+
+  async refreshOnOpen(): Promise<void> {
+    const epoch = this.pollEpoch;
     await this.init();
+
+    if (epoch !== this.pollEpoch || !this.inForeground) return;
+
+    if (this.pollPromiseIncludesPrompt && this.pollPromise) return this.pollPromise;
+
+    await Promise.all([
+      this.pollOnce({ permissionPrompt: "once_per_session" }),
+      this.refreshActivePage(),
+    ]);
+  }
+
+  /** Coalesce duplicate opens and interval ticks within one foreground session. */
+  async pollOnce(opts: PollOptions = {}): Promise<void> {
     const promptMode = opts.permissionPrompt ?? "never";
+    const opening = promptMode === "once_per_session";
+
+    if (!this.inForeground && opening) this.onForegroundSessionStart();
+
+    const epoch = this.pollEpoch;
+    await this.init();
+
+    if (epoch !== this.pollEpoch || !this.inForeground) return;
 
     while (this.pollPromise) {
-      if (
-        promptMode === "never" ||
-        (promptMode === "once_per_session" && this.pollPromiseIncludesPrompt)
-      ) {
+      if (promptMode === "never" || (opening && this.pollPromiseIncludesPrompt)) {
         return this.pollPromise;
       }
 
       await this.pollPromise.catch(() => {});
+
+      if (epoch !== this.pollEpoch) return;
     }
 
+    const auth = this.state.auth;
+
+    if (!auth || auth.revoked) return;
+
+    const current = () => epoch === this.pollEpoch && this.state.auth === auth;
     this.pollPromiseIncludesPrompt = promptMode !== "never";
-    this.pollPromise = this.runSerialized(() => this.doPollOnce(promptMode)).finally(() => {
-      this.pollPromise = null;
-      this.pollPromiseIncludesPrompt = false;
-    });
+
+    // Keep outbox writes serialized. The read-only Home request can wait for
+    // the network without locking Open or Send. Discard replies after close or pairing.
+    this.pollPromise = this.runSerialized(async () => {
+      if (!current() || auth.revoked) return;
+
+      const ready = await this.preparePoll(auth, promptMode, current);
+
+      if (!ready || !current()) return;
+
+      if (opening) return { update: this.updateDocuments(auth, current, true) };
+
+      await this.updateDocuments(auth, current, false);
+    })
+      .then((work) => work?.update)
+      .finally(() => {
+        if (!current()) return;
+
+        this.pollPromise = null;
+        this.pollPromiseIncludesPrompt = false;
+
+        if (this.homeSync === "Syncing…") {
+          this.homeSync = "Sync failed";
+          this.emit();
+        }
+      });
+
+    if (opening) {
+      this.homeSync = "Syncing…";
+      this.emit();
+    }
 
     return this.pollPromise;
   }
 
-  private async doPollOnce(promptMode: "never" | "once_per_session" | "always"): Promise<void> {
-    const auth = this.state.auth;
-
-    if (!auth || auth.revoked) {
-      return;
-    }
-
+  private async preparePoll(
+    auth: AuthState,
+    promptMode: "never" | "once_per_session" | "always",
+    current: () => boolean,
+  ): Promise<boolean> {
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
+
+    if (!current()) return false;
 
     if (currentNet > 0) {
       this.pollNetPromptedThisSession = false;
     } else {
       if (promptMode === "never") {
-        return;
+        return false;
       }
 
       if (promptMode === "once_per_session" && this.pollNetPromptedThisSession) {
-        return;
+        return false;
       }
 
       const granted = await this.host
@@ -2782,6 +2846,8 @@ export class ManualController {
           "Manual needs HTTPS network access to sync updates and the outbox with the server.",
         )
         .catch(() => 0);
+
+      if (!current()) return false;
 
       if (granted === 1 || granted === 2) {
         this.pollNetPromptedThisSession = false;
@@ -2792,7 +2858,7 @@ export class ManualController {
           "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
         );
 
-        return;
+        return false;
       }
     }
 
@@ -2807,6 +2873,8 @@ export class ManualController {
         forceAll,
       },
     );
+
+    if (!current()) return false;
 
     const reviewFlush = await this.reviewOutbox.flush(
       this.state,
@@ -2826,6 +2894,7 @@ export class ManualController {
     const allHeld = reviewFlush.needsConfirmation.map((h) => toHeldReviewDetail(h));
 
     const canPollPrompt =
+      current() &&
       this.busyCount === 0 &&
       this.reviewSender.canPollPromptHeldReview(reviewFlush.newlyNeedsConfirmation);
 
@@ -2871,125 +2940,158 @@ export class ManualController {
       this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }
 
-    if (
-      !this.state.auth ||
-      this.state.auth.revoked ||
-      !isSameOriginAndDevice(auth, this.state.auth)
-    ) {
+    if (!current() || auth.revoked) {
       this.emit();
 
-      return;
+      return false;
     }
 
+    return true;
+  }
+
+  private async updateDocuments(
+    auth: AuthState,
+    current: () => boolean,
+    outsideQueue: boolean,
+  ): Promise<void> {
+    const apply = (work: () => Promise<void>) => (outsideQueue ? this.runSerialized(work) : work());
+
     try {
-      // Publish the newest file before polling individual prompts or caching notebook sections.
       const docs = await this.api.listDocuments(auth);
-      this.documents = docs;
-      this.emit();
 
-      if (docs[0]) {
-        await this.refreshReviews(auth, docs[0].id);
-        this.emit();
-      }
+      await apply(async () => {
+        if (!current() || auth.revoked) return;
 
-      // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
-      const pendingPrompts = Object.values(this.state.activePrompts).filter(
-        (p) => p.status !== "resolved" && p.status !== "failed",
-      );
-
-      for (const p of pendingPrompts) {
-        try {
-          const updated = await this.api.getPrompt(auth, p.id);
-          this.state.activePrompts[updated.id] = updated;
-        } catch (err) {
-          if (err instanceof ManualApiError && err.isAuthRevoked) {
-            throw err;
-          }
-          // Transient per-prompt read failure: continue refreshing remaining state.
-        }
-      }
-
-      if (this.reviewFile) {
-        const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
-
-        if (matchedDoc) {
-          this.reviewFile = {
-            ...this.reviewFile,
-            title: matchedDoc.title,
-            latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
-          };
-        }
-      }
-
-      // 4. Refresh session & active document scoped strictly to active page/session.
-      const binding = this.activePage?.binding ?? null;
-      const sessionId = binding?.sessionId;
-
-      if (sessionId) {
-        try {
-          this.activeSession = await this.api.getSession(auth, sessionId);
-
-          for (const p of this.activeSession.prompts) {
-            this.state.activePrompts[p.id] = p;
-          }
-        } catch (err) {
-          if (err instanceof ManualApiError && err.isAuthRevoked) {
-            throw err;
-          }
-        }
-      } else {
-        this.activeSession = null;
-      }
-
-      const activeDetail = this.activeDocumentDetail;
-
-      const existingActiveDoc =
-        activeDetail &&
-        docs.some((d) => d.id === activeDetail.id) &&
-        (!sessionId || activeDetail.sessionId === sessionId)
-          ? activeDetail.id
-          : undefined;
-
-      const targetDocId =
-        binding?.documentId ??
-        this.reviewFile?.documentId ??
-        (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
-        existingActiveDoc;
-
-      if (targetDocId && docs.find((doc) => doc.id === targetDocId)?.kind !== "pdf") {
-        await this.loadDocumentUnlocked(
-          targetDocId,
-          binding?.revision ?? this.reviewFile?.revision,
-          targetDocId === docs[0]?.id,
-        );
-      } else {
-        this.activeDocumentDetail = null;
-        this.activeRevisionView = null;
-        this.previousRevisionView = null;
-        await this.persist();
-        this.emit();
-      }
+        this.homeSync = null;
+        await this.publishDocuments(auth, docs, current);
+      });
     } catch (err) {
-      if (err instanceof ManualApiError && err.isAuthRevoked) {
-        if (this.state.auth && isSameOriginAndDevice(auth, this.state.auth)) {
-          this.state.auth.revoked = true;
+      if (!current()) return;
+
+      const apiError = isErrorValue(err) && isManualApiError(err) ? err : null;
+
+      if (apiError?.isAuthRevoked) {
+        await apply(async () => {
+          if (!current()) return;
+
+          auth.revoked = true;
           await this.persist();
           this.setBanner(
             "error",
             "Device revoked on the server. Pair again in Settings; any queued items must be re-sent from the original sheet.",
           );
+        });
+
+        return;
+      }
+
+      if (this.homeSync === "Syncing…") {
+        this.homeSync = apiError?.isNetworkError ? "Offline" : "Sync failed";
+        this.emit();
+
+        return;
+      }
+
+      if (!apiError) throw err;
+    }
+  }
+
+  private async publishDocuments(
+    auth: AuthState,
+    docs: DocumentSummary[],
+    current: () => boolean,
+  ): Promise<void> {
+    this.documents = docs;
+    this.emit();
+
+    if (current() && docs[0]) {
+      await this.refreshReviews(auth, docs[0].id);
+      this.emit();
+    }
+
+    // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
+    const pendingPrompts = Object.values(this.state.activePrompts).filter(
+      (p) => p.status !== "resolved" && p.status !== "failed",
+    );
+
+    for (const p of pendingPrompts) {
+      if (!current()) return;
+
+      try {
+        const updated = await this.api.getPrompt(auth, p.id);
+        this.state.activePrompts[updated.id] = updated;
+      } catch (err) {
+        if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+          throw err;
         }
-
-        return;
+        // Transient per-prompt read failure: continue refreshing remaining state.
       }
+    }
 
-      if (err instanceof ManualApiError) {
-        // Transient network / server error during background poll: keep existing state intact.
-        return;
+    if (!current()) return;
+
+    if (this.reviewFile) {
+      const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
+
+      if (matchedDoc) {
+        this.reviewFile = {
+          ...this.reviewFile,
+          title: matchedDoc.title,
+          latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
+        };
       }
+    }
 
-      // Propagate non-API errors (e.g., local storage/state errors) with a readable message.
-      throw err;
+    // 4. Refresh session & active document scoped strictly to active page/session.
+    const binding = this.activePage?.binding ?? null;
+    const sessionId = binding?.sessionId;
+
+    if (sessionId) {
+      try {
+        this.activeSession = await this.api.getSession(auth, sessionId);
+
+        for (const p of this.activeSession.prompts) {
+          this.state.activePrompts[p.id] = p;
+        }
+      } catch (err) {
+        if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+          throw err;
+        }
+      }
+    } else {
+      this.activeSession = null;
+    }
+
+    if (!current()) return;
+
+    const activeDetail = this.activeDocumentDetail;
+
+    const existingActiveDoc =
+      activeDetail &&
+      docs.some((d) => d.id === activeDetail.id) &&
+      (!sessionId || activeDetail.sessionId === sessionId)
+        ? activeDetail.id
+        : undefined;
+
+    const targetDocId =
+      binding?.documentId ??
+      this.reviewFile?.documentId ??
+      (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
+      existingActiveDoc;
+
+    if (targetDocId && docs.find((doc) => doc.id === targetDocId)?.kind !== "pdf") {
+      await this.loadDocumentUnlocked(
+        targetDocId,
+        binding?.revision ?? this.reviewFile?.revision,
+        targetDocId === docs[0]?.id,
+        current,
+      );
+    } else {
+      this.activeDocumentDetail = null;
+      this.activeRevisionView = null;
+      this.previousRevisionView = null;
+      await this.persist();
+      this.emit();
     }
   }
 
@@ -3018,6 +3120,7 @@ export class ManualController {
     documentId: string,
     compareRevision?: number,
     reviewsAlreadyFetched = false,
+    current: () => boolean = () => true,
   ): Promise<RevisionView | null> {
     const auth = this.state.auth;
 
@@ -3026,7 +3129,13 @@ export class ManualController {
     }
 
     const detail = await this.api.getDocument(auth, documentId);
+
+    if (!current()) return null;
+
     const latest = await this.api.getRevision(auth, documentId, "latest");
+
+    if (!current()) return null;
+
     this.activeDocumentDetail = detail;
     this.activeRevisionView = latest;
 
@@ -3054,6 +3163,8 @@ export class ManualController {
 
     // Download & cache section PNGs for the latest revision (immutable by URL).
     for (const section of latest.sections ?? []) {
+      if (!current()) return null;
+
       try {
         await this.ensureSectionPngCachedUnlocked(
           documentId,
@@ -3072,6 +3183,8 @@ export class ManualController {
         .slice(0, 3);
 
       for (const ann of newestAnnotations) {
+        if (!current()) return null;
+
         if (!this.state.cachedPromptImages[ann.id]) {
           const rel = `history/prompt_${makeUniqueFileToken(ann.id, "prompt")}.png`;
 
@@ -3095,6 +3208,8 @@ export class ManualController {
     // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
       for (const prevSection of this.previousRevisionView.sections ?? []) {
+        if (!current()) return null;
+
         try {
           await this.ensureSectionPngCachedUnlocked(
             documentId,
@@ -3108,6 +3223,8 @@ export class ManualController {
         }
       }
     }
+
+    if (!current()) return null;
 
     if (!reviewsAlreadyFetched) await this.refreshReviews(auth, documentId);
 
