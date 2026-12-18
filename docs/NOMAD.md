@@ -55,7 +55,7 @@ outside its InkHub: install only this file.
 2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (`https://manual.leotrapani.com` from `v0.1.0-alpha.2`; the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings**).
 3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 15 minutes. Your workspace has
    one code at a time: asking the agent again gives you the same code, and a new one only if you say it expired or
-   was lost (the new one replaces it). After 10 wrong codes, pairing waits 10 minutes.
+   was lost (the new one replaces it). After 10 wrong codes, pairing waits 10 minutes: the agent tells you until when.
 
 Allow network access when Manual asks.
 
@@ -103,8 +103,8 @@ the chat and leaves the note open until its next version. When it answers, it se
 
 A PDF that is already on the Supernote, and did not come from Manual, can be reviewed too. Manual lists the marked
 pages and sends nothing until you confirm. Then it sends only those pages, as images with your ink, never the file.
-The agent finds that review in a session of its own. If you erase all the ink on a page and send the review again,
-the agent hears that the page was erased.
+The agent finds that review in a session of its own. Erasing ink on such a PDF does not update reviews you already
+sent: to withdraw a mark, tell your agent.
 
 To write on one section of a document your agent composed in sections, tap **Sections** under it in **Documents**,
 then **Open section note**. Outside Manual's documents, notebooks have **Send**, PDFs have **Send page**, and both have

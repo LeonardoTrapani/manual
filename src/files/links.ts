@@ -3,7 +3,8 @@
 // FileLinkRouter (Cloud appends `.<spaceId>`; the tests keep the bare token), expire after 10 minutes,
 // and stop working immediately when the issuing credential is revoked.
 
-import { Clock, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect";
+import { Clock, Context, DateTime, Duration, Effect, Layer, Option, pipe, Schema } from "effect";
+import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { failWith, FILES_PATH, jsonResponse, NOSNIFF, releaseUnread } from "../api/web.ts";
@@ -17,7 +18,7 @@ import { LIMITS } from "../protocol/device.ts";
 import { DEFAULT_RESTORE_LIMITS, WorkspaceBackup } from "./backup.ts";
 import { DocumentExporter } from "./export.ts";
 import { PdfFiles } from "./pdfFiles.ts";
-import { multipartBoundary, pdfTooLarge } from "./pdfIntake.ts";
+import { FORM_OVERHEAD_BYTES, multipartBoundary, pdfEmpty, pdfTooLarge } from "./pdfIntake.ts";
 import { pdfPickerPage, type PdfPickerView } from "./pdfPicker.ts";
 
 export { FILES_PATH };
@@ -127,6 +128,10 @@ const PLAIN_REFUSALS = new Map([
   ],
   ["not_a_pdf_document", "This document can't take a PDF. Ask your agent for a new link."],
   ["invalid_title", "This link's document title can't be used. Ask your agent for a new link."],
+  [
+    "origin_not_allowed",
+    "This file was sent from another website. Open the link your agent gave you and send it from there.",
+  ],
 ]);
 
 /** Words for a person on the picker page: a known refusal in plain words, else no internals. */
@@ -137,8 +142,22 @@ const plainRefusal = (error: AppError) =>
       : "Manual can't take this file through this link. Ask your agent for a new link.",
   );
 
-/** What a form may add around the PDF itself: its boundaries and part headers. */
-const FORM_OVERHEAD_BYTES = 64 * 1024;
+/** The media type of a Content-Type header, lower-cased, without its parameters. */
+const mediaTypeOf = (contentType: string) =>
+  pipe(
+    Str.split(";")(contentType),
+    Arr.head,
+    Option.getOrElse(() => ""),
+    Str.trim,
+    Str.toLowerCase,
+  );
+
+/** A browser's form from this link's own page: no Origin (not a browser) or this very origin. */
+const sameOrigin = (request: Request) =>
+  Option.match(Option.fromNullOr(request.headers.get("origin")), {
+    onNone: () => true,
+    onSome: (origin) => origin === new URL(request.url).origin,
+  });
 
 const targetOf = (target: PdfUploadTarget): PdfTarget =>
   target.kind === "new"
@@ -391,10 +410,9 @@ export class FileLinks extends Context.Service<
           return yield* pdfTooLarge(LIMITS.pdfBytes);
         }
 
-        const body = yield* Option.match(Option.fromNullOr(request.body), {
-          onNone: () => failWith(422, "pdf_empty", "The upload is empty: send the PDF's bytes"),
-          onSome: Effect.succeed,
-        });
+        const body = yield* Effect.fromOption(Option.fromNullOr(request.body)).pipe(
+          Effect.mapError(pdfEmpty),
+        );
 
         return yield* Effect.scoped(
           Effect.gen(function* () {
@@ -414,8 +432,11 @@ export class FileLinks extends Context.Service<
       });
 
     /**
-     * A pdf-upload link: GET shows the picker, a form POST sends its file (both answered as pages),
-     * and a PUT (or a POST of the bytes themselves) sends the PDF and is answered in JSON.
+     * A pdf-upload link: GET shows the picker, a multipart/form-data POST sends its file (both
+     * answered as pages), and a PUT of the bytes with Content-Type application/pdf sends the PDF and
+     * is answered in JSON. Every other method and content type is refused before a byte is read, so
+     * a form envelope can never be stored as the PDF. A form POST from another site's page is
+     * refused too; a request without Origin (curl, an agent) is not a browser's and stays allowed.
      */
     const handlePdfUpload = (
       request: Request,
@@ -426,7 +447,8 @@ export class FileLinks extends Context.Service<
       Effect.gen(function* () {
         const target = targetOf(payload);
         const contentType = request.headers.get("content-type") ?? "";
-        const form = request.method === "POST" && /^multipart\//iu.test(contentType);
+        const media = mediaTypeOf(contentType);
+        const form = request.method === "POST" && media === "multipart/form-data";
         const browser = request.method === "GET" || form;
 
         const refusedPage = (error: AppError) =>
@@ -476,6 +498,30 @@ export class FileLinks extends Context.Service<
           yield* releaseUnread(request);
 
           return yield* notAllowed("GET, PUT, POST");
+        }
+
+        if (!form && !(request.method === "PUT" && media === "application/pdf")) {
+          yield* releaseUnread(request);
+
+          return yield* failWith(
+            415,
+            "unsupported_media_type",
+            request.method === "PUT"
+              ? "PUT the PDF's bytes with Content-Type: application/pdf"
+              : "POST is for the picker page's form (multipart/form-data); PUT the PDF's bytes with Content-Type: application/pdf",
+          );
+        }
+
+        if (form && !sameOrigin(request)) {
+          yield* releaseUnread(request);
+
+          return refusedPage(
+            new AppError({
+              status: 403,
+              code: "origin_not_allowed",
+              message: "A form from another site may not send a PDF here",
+            }),
+          );
         }
 
         const boundary = form ? multipartBoundary(contentType) : Option.none<string>();

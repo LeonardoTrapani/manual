@@ -223,6 +223,8 @@ interface Pairing {
   readonly code: Option.Option<string>;
   /** When the code of this answer, new or active, was issued and expires; none when there is none. */
   readonly active: Option.Option<{ readonly issuedAt: string; readonly expiresAt: string }>;
+  /** Until when pairing is locked after too many wrong codes: no code works, none is given. */
+  readonly lockedUntil: Option.Option<string>;
 }
 
 const issuedAtOf = (pairing: Pairing) =>
@@ -237,6 +239,10 @@ const pairStep = (pairing: Pairing, origin: Option.Option<string>) => {
       "enter the https:// address where this Manual is reachable as the server URL (this server is not reachable from a tablet or this server does not know it: see docs/SETUP.md; http:// and local addresses are refused)",
     onSome: (url) => `check that the server URL is ${url}`,
   });
+
+  if (Option.isSome(pairing.lockedUntil)) {
+    return `Too many wrong pairing codes were tried, so pairing is locked until ${pairing.lockedUntil.value} UTC and no code works before then: ask the user to wait until then, and call manual_setup again for a new code.`;
+  }
 
   const code = Option.match(pairing.code, {
     onNone: () =>
@@ -334,19 +340,33 @@ const issuePairing = (
 ): Pairing => {
   db.run("DELETE FROM pairing_codes WHERE expires_at < ?", now);
 
+  const lockedUntil = store.pairingLockedUntil();
+
+  // Locked, every code was revoked, and a new one could not pair before the lock ends.
+  if (Option.isSome(lockedUntil))
+    return { code: Option.none(), active: Option.none(), lockedUntil };
+
   const active = store.activePairingCode();
 
   if (!wanted.newCode && (Option.isSome(active) || wanted.tabletsPaired)) {
-    return { code: Option.none(), active };
+    return { code: Option.none(), active, lockedUntil };
   }
 
   const { code, issuedAt, expiresAt } = store.createPairingCode();
 
-  return { code: Option.some(code), active: Option.some({ issuedAt, expiresAt }) };
+  return {
+    code: Option.some(code),
+    active: Option.some({ issuedAt, expiresAt }),
+    lockedUntil,
+  };
 };
 
 /** What the agent may do with this answer's pairing code. */
 const pairingUse = (pairing: Pairing) => {
+  if (Option.isSome(pairing.lockedUntil)) {
+    return `Pairing is locked after too many wrong codes until ${pairing.lockedUntil.value} (UTC): no code works before then. Call manual_setup again after it for a new code.`;
+  }
+
   if (Option.isSome(pairing.code)) {
     return "One tablet, once, until expiresAt. It replaces any code given before; repeated manual_setup calls keep it.";
   }
@@ -532,6 +552,7 @@ export class SetupTools extends Context.Service<
           issuedAt: issuedAtOf(pairing),
           expiresAt: expiresAtOf(pairing),
           new: Option.isSome(pairing.code),
+          lockedUntil: Option.getOrNull(pairing.lockedUntil),
           use: pairingUse(pairing),
         },
         sampleDocument: Option.getOrNull(found.sample),

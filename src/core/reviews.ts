@@ -9,6 +9,7 @@ import * as Str from "effect/String";
 
 import {
   ReviewPageSchema,
+  SHA256_HEX,
   type ReviewCreateRequest,
   type ReviewPage,
   type ReviewPageMeta,
@@ -149,6 +150,13 @@ const stored = <A>(value: Option.Option<A>): A =>
     value,
     () => new AppError({ status: 500, code: "internal", message: "A stored review is damaged" }),
   );
+
+/**
+ * A review that only says which pages were erased, and that no agent has read: it counts as an
+ * unread note in `manual_list`, the inbox and events. Columns of `reviews`, unqualified.
+ */
+export const UNSEEN_ERASURES =
+  "state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -468,6 +476,15 @@ export const reviewTables = <PromptView>(
         );
       }
 
+      // The digest becomes a row a backup carries and a restore checks: it is checked as restore
+      // checks it, before anything is written.
+      if (!SHA256_HEX.test(body.fileSha256)) {
+        return unprocessable(
+          "invalid_review",
+          "A local PDF's fileSha256 is its SHA-256 in 64 lowercase hex digits",
+        );
+      }
+
       const doc = ports.localDocument(deviceId, {
         sha256: body.fileSha256,
         title: body.title,
@@ -546,6 +563,34 @@ export const reviewTables = <PromptView>(
     };
   };
 
+  /**
+   * Whether a page has no ink to erase: in this device's submitted reviews of the document and
+   * revision, the newest that marked the page or erased it did not mark it (or there is none).
+   */
+  const notMarkedBefore = (
+    deviceId: string,
+    documentId: string,
+    revision: number,
+    page: number,
+  ) => {
+    const latest = db.get<{ readonly marked: number }>(
+      `SELECT EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS marked
+         FROM reviews r
+        WHERE r.device_id = ? AND r.document_id = ? AND r.revision = ? AND r.state = 'submitted'
+          AND (EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?)
+               OR EXISTS (SELECT 1 FROM json_each(r.cleared_json) c WHERE json_extract(c.value, '$.page') = ?))
+        ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1`,
+      page,
+      deviceId,
+      documentId,
+      revision,
+      page,
+      page,
+    );
+
+    return latest?.marked !== 1;
+  };
+
   /** Announces a review. The same request again is the same review, reopened if it had expired. */
   const begin = (deviceId: string, body: ReviewCreateRequest) =>
     db.tx(() => {
@@ -574,6 +619,21 @@ export const reviewTables = <PromptView>(
       }
 
       for (const page of request.pages) requireUnusedClientId(deviceId, page);
+
+      const unmarked = Arr.filter(request.cleared, ({ page }) =>
+        notMarkedBefore(deviceId, target.documentId, target.revision, page),
+      );
+
+      if (Arr.isReadonlyArrayNonEmpty(unmarked)) {
+        const numbers = Arr.map(unmarked, ({ page }) => page);
+        const many = numbers.length > 1;
+
+        return unprocessable(
+          "invalid_cleared",
+          `${many ? "Pages" : "Page"} ${pageList(numbers)} had no earlier marks from this tablet to erase`,
+          { pages: numbers },
+        );
+      }
 
       const expected = new Set(Arr.map(request.pages, ({ page }) => page));
       const pageMap = Arr.filter(target.pageMap, ({ page }) => expected.has(page));
@@ -770,9 +830,18 @@ export const reviewTables = <PromptView>(
       );
       db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", t, review.session_id);
 
-      // One event for the review: it names the first page, and its reader gets all of them. No field
-      // says so, because the published schema allows none that subscribers do not know yet.
-      for (const first of Arr.take(prompts, 1)) {
+      // One event for the review: it names the first page, and its reader gets all of them. A review
+      // that only says which pages were erased has no page to name: its event names the review.
+      // No field says which, because the published schema allows none that subscribers do not know.
+      const named = Option.orElse(
+        Option.map(Arr.head(prompts), (first) => ({ id: first.id, sectionId: first.sectionId })),
+        () =>
+          Option.some({ id: review.id, sectionId: null }).pipe(
+            Option.filter(() => clearedPagesOf(review).length > 0),
+          ),
+      );
+
+      for (const first of Option.toArray(named)) {
         recordEvent(db, t, {
           name: "annotation.created",
           sessionId: Option.some(review.session_id),
@@ -856,14 +925,22 @@ export const reviewTables = <PromptView>(
   ) => {
     const review = reviewRow(reviewId);
 
+    // A review is answered by its own document's next revision. A local PDF's has none Manual could
+    // revise: a new document in that review's own session answers it instead.
+    const answeredBy = (reviewed: string) =>
+      Option.match(documentId, {
+        onSome: (answer) => answer === reviewed,
+        onNone: () =>
+          db.get<{ readonly kind: string }>("SELECT kind FROM documents WHERE id = ?", reviewed)
+            ?.kind === "local",
+      });
+
     const prompts =
-      review !== undefined &&
-      review.session_id === sessionId &&
-      Option.isSome(documentId) &&
-      review.document_id === documentId.value
+      review !== undefined && review.session_id === sessionId && answeredBy(review.document_id)
         ? Arr.filter(
             promptsOf(reviewId),
-            (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId.value,
+            (prompt) =>
+              prompt.session_id === sessionId && prompt.document_id === review.document_id,
           )
         : [];
 
@@ -872,7 +949,7 @@ export const reviewTables = <PromptView>(
         "invalid_resolves",
         Option.isSome(documentId)
           ? `Review ${reviewId} does not belong to document ${documentId.value} in session ${sessionId}`
-          : `Review ${reviewId} can only be resolved by an update to its own document`,
+          : `Review ${reviewId} can only be resolved by an update to its own document, or, for a local PDF, by a new document in the review's own session (pass its sessionId)`,
       );
     }
 
@@ -1063,23 +1140,49 @@ export const reviewTables = <PromptView>(
       () => review.document_id,
     );
 
-  /** One page compared with the same page of the earlier review. */
+  /**
+   * One page compared with its latest state before this review: the newest earlier review of the
+   * same device, document and revision that marked the page or erased it. Reviews are incremental,
+   * so that is not always the review just before: page 1 changed after a review of page 2 alone is
+   * changed since the review that marked it, and a page marked after it was erased is new again.
+   */
   const sinceEarlier = (
-    earlier: string,
+    review: ReviewRow,
     page: number,
     sha: Option.Option<string>,
-  ): "changed" | "unchanged" | "new" => {
-    const before = db.get<{ readonly id: string }>(
-      "SELECT id FROM prompts WHERE review_id = ? AND review_page = ?",
-      earlier,
+  ): Option.Option<{ readonly kind: "changed" | "unchanged" | "new"; readonly since: string }> => {
+    const prior = db.get<{ readonly id: string; readonly prompt_id: string | SqlNull }>(
+      `SELECT r.id,
+              (SELECT p.id FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS prompt_id
+         FROM reviews r
+        WHERE r.device_id = ? AND r.document_id = ? AND r.revision = ? AND r.state = 'submitted'
+          AND r.id <> ?
+          AND (r.submitted_at < ? OR (r.submitted_at = ? AND r.rowid < (SELECT rowid FROM reviews WHERE id = ?)))
+          AND (EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?)
+               OR EXISTS (SELECT 1 FROM json_each(r.cleared_json) c WHERE json_extract(c.value, '$.page') = ?))
+        ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1`,
+      page,
+      review.device_id,
+      review.document_id,
+      review.revision,
+      review.id,
+      review.submitted_at ?? 0,
+      review.submitted_at ?? 0,
+      review.id,
+      page,
       page,
     );
 
-    if (before === undefined) return "new";
+    if (prior === undefined) {
+      return Option.map(earlierReview(review), (since) => ({ kind: "new" as const, since }));
+    }
 
-    return Option.isSome(sha) && Option.contains(contentSha(before.id), sha.value)
-      ? "unchanged"
-      : "changed";
+    // Erased there: marking it now is new ink, not a change.
+    if (prior.prompt_id === null) return Option.some({ kind: "new", since: prior.id });
+
+    const same = Option.isSome(sha) && Option.contains(contentSha(prior.prompt_id), sha.value);
+
+    return Option.some({ kind: same ? "unchanged" : "changed", since: prior.id });
   };
 
   const pageList = (pages: ReadonlyArray<number>) =>
@@ -1119,13 +1222,10 @@ export const reviewTables = <PromptView>(
           "SELECT id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
           id,
         ),
-        (prompt) => {
-          const since = Option.map(earlier, (other) =>
-            sinceEarlier(other, prompt.review_page, contentSha(prompt.id)),
-          );
-
-          return { ...prompt, since };
-        },
+        (prompt) => ({
+          ...prompt,
+          since: sinceEarlier(review, prompt.review_page, contentSha(prompt.id)),
+        }),
       );
 
       const local = ports.documentKind(review.document_id) === "local";
@@ -1133,10 +1233,10 @@ export const reviewTables = <PromptView>(
       const head = `${local ? `"${title}" (local PDF)` : doc} · review ${id}`;
 
       for (const page of pages) {
-        const compared = Option.match(
-          Option.zipWith(page.since, earlier, (since, other) => ` · ${since} since ${other}`),
-          { onNone: () => "", onSome: (text) => text },
-        );
+        const compared = Option.match(page.since, {
+          onNone: () => "",
+          onSome: ({ kind, since }) => ` · ${kind} since ${since}`,
+        });
 
         labels.set(
           page.id,
@@ -1152,12 +1252,12 @@ export const reviewTables = <PromptView>(
         onSome: (other) => {
           const by = (kind: "changed" | "unchanged" | "new") =>
             Arr.filterMap(pages, (page) =>
-              Option.contains(page.since, kind)
+              Option.exists(page.since, (since) => since.kind === kind)
                 ? Result.succeed(page.review_page)
                 : Result.failVoid,
             );
 
-          return ` Compared with ${other}, the review this tablet sent before of the same revision: changed pages ${pageList(by("changed"))}; unchanged pages ${pageList(by("unchanged"))}; newly marked pages ${pageList(by("new"))}.`;
+          return ` Compared with each page's latest state in the reviews this tablet sent before of the same revision (the latest is ${other}): changed pages ${pageList(by("changed"))}; unchanged pages ${pageList(by("unchanged"))}; newly marked pages ${pageList(by("new"))}.`;
         },
       });
 
@@ -1187,30 +1287,43 @@ export const reviewTables = <PromptView>(
 
   /**
    * Reviews that only say which pages were erased: no annotation carries them, so the agent reads
-   * them here, once (every time with `all`), with a line saying what changed.
+   * them here, with a line saying what changed. `pending` gives the unread ones, oldest first, and
+   * marks them read; `unresolved` also the ones read already whose document has no newer revision
+   * since (after an interrupted turn); `all` every one. Those two give the newest and mark nothing.
    */
   const erasures = (scope: {
     readonly sessionId: Option.Option<string>;
     readonly documentId: Option.Option<string>;
     readonly reviewId: Option.Option<string>;
-    readonly all: boolean;
+    readonly status: "pending" | "unresolved" | "all";
   }) => {
-    const rows = db.all<ReviewRow>(
-      `SELECT * FROM reviews
-        WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
-          AND (? = 1 OR erasures_seen_at IS NULL)
-          AND (? IS NULL OR session_id = ?)
-          AND (? IS NULL OR document_id = ?)
-          AND (? IS NULL OR id = ?)
-        ORDER BY submitted_at, id LIMIT 50`,
-      scope.all ? 1 : 0,
+    const pending = scope.status === "pending";
+
+    const which = {
+      pending: "r.erasures_seen_at IS NULL",
+      unresolved:
+        "(r.erasures_seen_at IS NULL OR NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = r.document_id AND d.latest_revision > r.revision))",
+      all: "1 = 1",
+    }[scope.status];
+
+    const found = db.all<ReviewRow>(
+      `SELECT * FROM reviews r
+        WHERE r.state = 'submitted' AND r.expected_json = '[]' AND r.cleared_json != '[]'
+          AND ${which}
+          AND (? IS NULL OR r.session_id = ?)
+          AND (? IS NULL OR r.document_id = ?)
+          AND (? IS NULL OR r.id = ?)
+        ORDER BY r.submitted_at ${pending ? "ASC" : "DESC"}, r.rowid ${pending ? "ASC" : "DESC"}
+        LIMIT 50`,
       ...Arr.flatMap([scope.sessionId, scope.documentId, scope.reviewId], (value) => [
         Option.getOrNull(value),
         Option.getOrNull(value),
       ]),
     );
 
-    if (!scope.all) {
+    const rows = pending ? found : Arr.reverse(found);
+
+    if (scope.status !== "all") {
       Arr.forEach(rows, (review) =>
         db.run(
           "UPDATE reviews SET erasures_seen_at = ? WHERE id = ? AND erasures_seen_at IS NULL",

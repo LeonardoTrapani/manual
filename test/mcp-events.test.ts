@@ -9,9 +9,10 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { Effect, Option, Queue, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Str from "effect/String";
 
+import { overHttp, parsed, ReviewAnswer, reviewRoutes } from "./fixtures/reviews.ts";
 import { locusWireframePng } from "./fixtures/synth.ts";
 import { sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -63,8 +64,8 @@ describe("MCP events (official SDK client)", () => {
   );
   afterEach(() => h.close());
 
-  const run = <A, E>(program: Effect.Effect<A, E, Scope.Scope>) =>
-    program.pipe(Effect.scoped, Effect.runPromise);
+  const run = <A, E>(program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient>) =>
+    program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
 
   const note = (clientId: string) =>
     Effect.promise(() => sendPrompt(h, page(clientId), locusWireframePng())).pipe(
@@ -196,6 +197,98 @@ describe("MCP events (official SDK client)", () => {
         assert.deepEqual(
           Arr.map([...first.sessions, ...rest.sessions], ({ sessionId }) => sessionId),
           expected,
+        );
+      }),
+    ));
+
+  it("tells of a review that only erased pages, also after a restart, until it is read", () =>
+    run(
+      Effect.gen(function* () {
+        const { client, cut, events } = yield* connected(EVENTS);
+        // The server's address changes when it restarts.
+        const tablet = () => reviewRoutes(overHttp(h.url, h.deviceToken));
+
+        const local = {
+          source: "local",
+          title: "Inbox guide",
+          pageCount: 3,
+          fileSha256: Str.repeat(64)("d"),
+        } as const;
+
+        const reviewed = (
+          clientId: string,
+          pages: ReadonlyArray<number>,
+          cleared: ReadonlyArray<number>,
+        ) =>
+          Effect.gen(function* () {
+            const begun = yield* tablet().begin({
+              clientId,
+              createdAt: "2026-12-18T10:00:00Z",
+              ...local,
+              pages: Arr.map(pages, (page) => ({ page, clientId: `${clientId}-p${page}` })),
+              cleared: Arr.map(cleared, (page) => ({ page })),
+            });
+
+            const { review } = yield* parsed(begun, ReviewAnswer);
+
+            yield* Effect.forEach(
+              pages,
+              (page) =>
+                tablet().upload(review.id, page, {
+                  clientId: `${clientId}-p${page}`,
+                  image: locusWireframePng(),
+                }),
+              ONE,
+            );
+
+            yield* tablet().submit(review.id);
+
+            return review.sessionId;
+          });
+
+        const read = Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        yield* subscribed(client);
+        yield* reviewed("inbox-mark-0001", [0], []);
+        yield* next(events);
+        yield* read;
+
+        const sessionId = yield* reviewed("inbox-erase-0001", [], [0]);
+        const heard = yield* next(events);
+        const { sessions } = yield* inbox(client);
+
+        assert.equal(heard, INBOX);
+        assert.deepEqual(
+          Arr.map(sessions, (entry) => [entry.sessionId, entry.pendingAnnotations]),
+          [[sessionId, 1]],
+        );
+
+        yield* read;
+
+        const emptied = yield* inbox(client);
+
+        assert.deepEqual(emptied, { sessions: [] });
+
+        // The stream's last event named the erasure: a newer one, sent while it was down, is news.
+        yield* reviewed("inbox-mark-0002", [1], []);
+        yield* next(events);
+        yield* read;
+
+        cut.add("down");
+        yield* Effect.promise(() => h.restart());
+        yield* reviewed("inbox-erase-0002", [], [1]);
+
+        const offline = yield* Queue.size(events);
+
+        cut.delete("down");
+
+        const again = yield* next(events);
+        const after = yield* inbox(client);
+
+        assert.deepEqual([offline, again], [0, INBOX]);
+        assert.deepEqual(
+          Arr.map(after.sessions, (entry) => [entry.sessionId, entry.pendingAnnotations]),
+          [[sessionId, 1]],
         );
       }),
     ));

@@ -4,6 +4,7 @@ import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { pngOfSize } from "manual/test/fixtures/memory.ts";
+import { PLUGIN_RELEASE, PLUGIN_VERSION_HEADER } from "manual/src/protocol/device.ts";
 import { SetupAnswer, SetupResult } from "manual/test/fixtures/setup.ts";
 
 import {
@@ -73,7 +74,11 @@ describe("Setting up a hosted workspace", () => {
 
         assert.equal((yield* pair(url, code)).status, 401);
 
-        const answer = yield* pair(url, latest.pairingCode.code);
+        // Through the gateway, which rebuilds the request: the plugin's version must come along.
+        const answer = yield* pair(url, latest.pairingCode.code, {
+          [PLUGIN_VERSION_HEADER]: PLUGIN_RELEASE,
+        });
+
         const tablet = yield* decoded(answer, Paired);
         const listed = yield* deviceGet(url, tablet.token, "/documents");
         const { documents } = yield* decoded(listed, Documents);
@@ -85,6 +90,15 @@ describe("Setting up a hosted workspace", () => {
 
         const paired = yield* setup;
         const sample = Option.getOrThrow(Option.fromNullOr(paired.sampleDocument));
+
+        assert.deepEqual(
+          Arr.map(paired.pairedTablets, ({ pluginVersion, pluginCurrent }) => [
+            pluginVersion,
+            pluginCurrent,
+          ]),
+          [[PLUGIN_RELEASE, true]],
+        );
+        assert.match(paired.plugin.installed, /^current/u);
 
         assert.equal(paired.status, "needs_sample_note");
 

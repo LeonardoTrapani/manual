@@ -36,8 +36,8 @@ The alpha address is `https://manual.leotrapani.com/mcp`. Early access: anyone c
    creates your workspace. Then approve the agent on **Approve access**. Never paste a password into the agent chat:
    the code the agent gives you is a short **Device code** for the tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
-   code that lasts 10 minutes. On the hosted alpha the link is the
-   [v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
+   code that lasts 15 minutes. On the hosted alpha the link is the
+   [v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
 4. **[Install the plugin](#install-the-supernote-plugin).** You copy the file once; reviews after that need no Drive or
    cloud sync.
 5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted

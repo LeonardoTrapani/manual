@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Schema, type Scope } from "effect";
+import { Effect, Option, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
@@ -21,6 +21,7 @@ import {
   type Answer,
 } from "./fixtures/reviews.ts";
 import { Canvas } from "./fixtures/synth.ts";
+import { rewriteBackup } from "./fixtures/backupZip.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -210,6 +211,28 @@ describe("a review of a PDF", () => {
   const codeOf = (answer: Answer) =>
     Effect.map(refused(answer), ({ status, code }) => [status, code]);
 
+  it("leaves an indirect page count to the tablet, so the review of a one-page PDF begins", () =>
+    run(
+      Effect.gen(function* () {
+        // `/Count 4 0 R` points at object 4: it is no count of 4 pages.
+        const pdf = syntheticPdf({ pages: 1, count: "4 0 R" });
+        const uploaded = yield* uploadPdf({ title: "Indirect", projectKey: "locus" }, pdf);
+
+        assert.equal(uploaded.pageCount, null);
+
+        const answer = yield* begin(
+          announced("indirect", [0], {
+            documentId: uploaded.documentId,
+            revision: 1,
+            fileSha256: uploaded.sha256,
+            pageCount: 1,
+          }),
+        );
+
+        assert.equal(answer.status, 201, new TextDecoder().decode(answer.bytes));
+      }),
+    ));
+
   it("reviews a handed-over PDF by its page numbers and resolves the notes with version 2", () =>
     run(
       Effect.gen(function* () {
@@ -308,6 +331,186 @@ describe("a review of a PDF", () => {
         );
 
         assert.equal(after.review.resolvedRevision, 2);
+      }),
+    ));
+
+  it("erases only pages that had ink, and wakes the agent for an erasure alone until it is answered", () =>
+    run(
+      Effect.gen(function* () {
+        const v1 = syntheticPdf({ pages: 3, seed: 11 });
+        const first = yield* uploadPdf({ title: "Erased guide", projectKey: "locus" }, v1);
+        const of = { documentId: first.documentId, revision: 1, fileSha256: first.sha256 };
+
+        const Refused = Schema.Struct({
+          error: Schema.Struct({
+            code: Schema.String,
+            message: Schema.String,
+            details: Schema.Struct({ pages: Schema.Array(Schema.Int) }),
+          }),
+        });
+
+        const refusal = (body: Readonly<Record<string, Schema.Json>>) =>
+          Effect.flatMap(begin(body), (answer) =>
+            Effect.map(parsed(answer, Refused), ({ error }) => [answer.status, error] as const),
+          );
+
+        const Sessions = Schema.Struct({
+          sessions: Schema.Array(
+            Schema.Struct({ sessionId: Schema.String, pendingAnnotations: Schema.Int }),
+          ),
+        });
+
+        const pendingOf = (sessionId: string) =>
+          Effect.map(called(h, "manual_list", {}, Sessions), ({ sessions }) =>
+            Arr.findFirst(sessions, (entry) => entry.sessionId === sessionId).pipe(
+              Option.map((entry) => entry.pendingAnnotations),
+            ),
+          );
+
+        const erasuresOf = (args: Readonly<Record<string, Schema.Json>>) =>
+          Effect.flatMap(
+            Effect.promise(() => tool(h, "manual_annotations", args)),
+            ({ data }) => Schema.decodeUnknownEffect(Erasures)(data),
+          ).pipe(Effect.map(({ erasures }) => Arr.map(erasures ?? [], (e) => e.reviewId)));
+
+        // Nothing was marked yet: the tablet hears which page, and sends the review without it.
+        const never = yield* refusal(
+          announced("erase-never", [], { ...of, cleared: [{ page: 1 }] }),
+        );
+
+        assert.deepEqual(never, [
+          422,
+          {
+            code: "invalid_cleared",
+            message: "Page 2 had no earlier marks from this tablet to erase",
+            details: { pages: [1] },
+          },
+        ]);
+
+        const { review: marked } = yield* review(announced("erase-marked", [0, 1], of), [0, 1]);
+
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        const some = yield* refusal(
+          announced("erase-some", [], { ...of, cleared: [{ page: 1 }, { page: 2 }] }),
+        );
+
+        assert.deepEqual(some[1].details.pages, [2]);
+
+        // An erasure alone: one event that names the review, and one unread note until it is read.
+        const { review: erasing } = yield* review(
+          announced("erase-alone", [], { ...of, cleared: [{ page: 1 }] }),
+          [],
+        );
+
+        const [event] = h.app.db.all<{ readonly name: string; readonly data_json: string }>(
+          "SELECT name, data_json FROM events ORDER BY seq DESC LIMIT 1",
+        );
+
+        const data = yield* Schema.decodeEffect(
+          Schema.fromJsonString(
+            Schema.Struct({ annotationId: Schema.String, pendingAnnotations: Schema.Int }),
+          ),
+          { onExcessProperty: "ignore" },
+        )(event?.data_json ?? "");
+
+        assert.equal(event?.name, "annotation.created");
+        const unread = yield* pendingOf(marked.sessionId);
+
+        assert.deepEqual(data, { annotationId: erasing.id, pendingAnnotations: 1 });
+        assert.deepEqual(unread, Option.some(1));
+
+        // Erased already: nothing left to erase on that page.
+        const twice = yield* refusal(
+          announced("erase-twice", [], { ...of, cleared: [{ page: 1 }] }),
+        );
+
+        assert.equal(twice[1].code, "invalid_cleared");
+
+        // Read once; after an interrupted turn `unresolved` gives it again, but not behind `after`.
+        const firstRead = yield* erasuresOf({});
+        const secondRead = yield* erasuresOf({});
+        const readAll = yield* pendingOf(marked.sessionId);
+        const recovered = yield* erasuresOf({ status: "unresolved" });
+        const behind = Arr.head(marked.prompts).pipe(Option.map((prompt) => prompt.id));
+        const paged = yield* erasuresOf({ status: "all", after: Option.getOrThrow(behind) });
+
+        assert.deepEqual(firstRead, [erasing.id]);
+        assert.deepEqual(secondRead, []);
+        assert.deepEqual(readAll, Option.some(0));
+        assert.deepEqual(recovered, [erasing.id]);
+        assert.deepEqual(paged, []);
+
+        // A newer revision answers it.
+        yield* uploadPdf(
+          { documentId: first.documentId, baseRevision: 1, resolves: [marked.id] },
+          syntheticPdf({ pages: 3, seed: 12 }),
+        );
+
+        const answered = yield* erasuresOf({ status: "unresolved" });
+        const history = yield* erasuresOf({ status: "all" });
+
+        assert.deepEqual(answered, []);
+        assert.deepEqual(history, [erasing.id]);
+      }),
+    ));
+
+  it("resolves a local PDF's review with a new PDF in its own session, once its pages were read", () =>
+    run(
+      Effect.gen(function* () {
+        const local = {
+          source: "local",
+          title: "Pocket guide",
+          pageCount: 4,
+          fileSha256: Str.repeat(64)("e"),
+        } as const;
+
+        const { review: sent } = yield* review(announced("local-answer", [0, 2], local), [0, 2]);
+        const answer = syntheticPdf({ pages: 4, seed: 31 });
+
+        const putWith = (args: Readonly<Record<string, Schema.Json>>) =>
+          Effect.gen(function* () {
+            const { upload } = yield* called(h, "manual_upload_pdf", args, UploadLink);
+
+            const response = yield* HttpClient.execute(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(upload.url),
+                answer,
+                "application/pdf",
+              ),
+            );
+
+            return { status: response.status, text: yield* response.text };
+          });
+
+        const revised = { title: "Pocket guide, revised", resolves: [sent.id] };
+
+        // Unread pages still stop it, and another session is no answer to it.
+        const unread = yield* putWith({ ...revised, sessionId: sent.sessionId });
+
+        assert.equal(unread.status, 422, unread.text);
+        assert.ok(Str.includes("review_unread")(unread.text), unread.text);
+
+        yield* Effect.promise(() =>
+          tool(h, "manual_annotations", { reviewId: sent.id, includePageImages: true }),
+        );
+
+        const elsewhere = yield* putWith({ ...revised, projectKey: "locus" });
+
+        assert.equal(elsewhere.status, 422, elsewhere.text);
+        assert.ok(Str.includes("invalid_resolves")(elsewhere.text), elsewhere.text);
+
+        // As the skill says: a new document in the review's own session, resolving it.
+        const done = yield* putWith({ ...revised, sessionId: sent.sessionId });
+
+        assert.equal(done.status, 201, done.text);
+
+        const open = h.app.db.all(
+          "SELECT 1 FROM prompts WHERE review_id = ? AND status != 'resolved'",
+          sent.id,
+        );
+
+        assert.equal(open.length, 0);
       }),
     ));
 
@@ -477,6 +680,103 @@ describe("a review of a PDF", () => {
       }),
     ));
 
+  /** The bytes of this harness's workspace backup. */
+  const backupZip = (on: Harness) =>
+    Effect.gen(function* () {
+      const { file } = yield* called(on, "manual_backup", {}, BackupFile);
+      const answer = yield* HttpClient.execute(HttpClientRequest.get(file.url));
+      const buffer = yield* answer.arrayBuffer;
+
+      return new Uint8Array(buffer);
+    });
+
+  /** Restores `zip` into a fresh workspace: its status, its answer, and that workspace. */
+  const restoredInto = (zip: Uint8Array) =>
+    Effect.gen(function* () {
+      const target = yield* Effect.promise(() => startHarness({}));
+
+      yield* Effect.addFinalizer(() => Effect.promise(() => target.close()));
+
+      const { upload } = yield* called(target, "manual_restore", {}, RestoreUpload);
+
+      const answer = yield* HttpClient.execute(
+        HttpClientRequest.bodyUint8Array(HttpClientRequest.put(upload.url), zip, "application/zip"),
+      );
+
+      return { status: answer.status, text: yield* answer.text, target };
+    });
+
+  it("refuses a backup whose PDF pieces are reordered: same length, other bytes", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, minBytes: 9 * 1024 * 1024, seed: 21 });
+
+        yield* uploadPdf({ title: "Pieces", projectKey: "locus" }, pdf);
+
+        const zip = yield* backupZip(h);
+        const entries = readZipIndependent(zip);
+        const path = "data/pdf_files.ndjson";
+        const text = new TextDecoder().decode(entries.get(path)?.bytes);
+
+        const row = yield* Schema.decodeEffect(
+          Schema.fromJsonString(Schema.Struct({ chunks: Schema.Array(Schema.String) })),
+        )(Str.trim(text));
+
+        assert.equal(row.chunks.length, 3);
+
+        const inOrder = yield* jsonText(row.chunks);
+        const reversed = yield* jsonText([...row.chunks].reverse());
+        const reordered = Str.replace(inOrder, reversed)(text);
+
+        const tampered = yield* rewriteBackup(zip, {
+          [path]: new TextEncoder().encode(reordered),
+        });
+
+        const { status, text: answer, target } = yield* restoredInto(tampered);
+
+        assert.equal(status, 422, answer);
+        assert.ok(Str.includes("digest_mismatch")(answer), answer);
+        assert.equal(target.app.db.all("SELECT 1 FROM pdf_files").length, 0);
+      }),
+    ));
+
+  it("refuses a local review whose digest is not one, and backs up a row written before that", () =>
+    run(
+      Effect.gen(function* () {
+        const local = {
+          source: "local",
+          title: "Pocket notes",
+          pageCount: 3,
+        };
+
+        const refused = yield* Effect.flatMap(
+          begin(announced("bad-digest", [0], { ...local, fileSha256: "bad" })),
+          codeOf,
+        );
+
+        assert.deepEqual(refused, [422, "invalid_review"]);
+        assert.equal(h.app.db.all("SELECT 1 FROM local_files").length, 0);
+
+        // A row from before the check: the backup leaves it out, and still restores.
+        yield* review(
+          announced("good-digest", [0], { ...local, fileSha256: Str.repeat(64)("d") }),
+          [0],
+        );
+        h.app.db.run("UPDATE local_files SET sha256 = 'bad'");
+
+        const zip = yield* backupZip(h);
+        const { status, text, target } = yield* restoredInto(zip);
+
+        assert.equal(status, 200, text);
+        assert.equal(target.app.db.all("SELECT 1 FROM local_files").length, 0);
+        assert.equal(
+          target.app.db.all("SELECT 1 FROM documents WHERE kind = 'local'").length,
+          1,
+          "the local document stays",
+        );
+      }),
+    ));
+
   it("backs up and restores PDF documents byte for byte, with their reviews", () =>
     run(
       Effect.gen(function* () {
@@ -492,14 +792,18 @@ describe("a review of a PDF", () => {
           [0, 4],
         );
 
+        const pocket = {
+          source: "local",
+          title: "Pocket notes",
+          pageCount: 12,
+          fileSha256: Str.repeat(64)("c"),
+        } as const;
+
+        // Page 6 has ink first, so that the next review may say it was erased.
+        yield* review(announced("local-before", [5], pocket), [5]);
+
         const { review: localReview } = yield* review(
-          announced("local-review", [2], {
-            source: "local",
-            title: "Pocket notes",
-            pageCount: 12,
-            fileSha256: Str.repeat(64)("c"),
-            cleared: [{ page: 5 }],
-          }),
+          announced("local-review", [2], { ...pocket, cleared: [{ page: 5 }] }),
           [2],
         );
 
@@ -564,7 +868,7 @@ describe("a review of a PDF", () => {
         const notes = yield* Schema.decodeUnknownEffect(Notes)(answer.data);
         const said = textsOf(answer.result);
 
-        assert.equal(notes.annotations.length, 3);
+        assert.equal(notes.annotations.length, 4);
         assert.ok(Str.includes('"Pocket notes" (local PDF)')(said), said);
         assert.ok(Str.includes("Erased pages 6")(said), said);
       }),

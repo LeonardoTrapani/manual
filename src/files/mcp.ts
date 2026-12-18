@@ -176,6 +176,11 @@ const uploadTargetOf = (args: typeof UploadPdfArgs.Type) => {
     );
   }
 
+  // Two competing targets: refused, as manual_publish does, rather than one silently chosen.
+  if (args.sessionId !== undefined && args.projectKey !== undefined) {
+    return Effect.fail(invalidArguments("Pass either sessionId or projectKey, not both"));
+  }
+
   return Effect.succeed({
     kind: "new" as const,
     title: args.title,

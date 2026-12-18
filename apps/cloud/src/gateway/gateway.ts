@@ -16,7 +16,7 @@ import { AppError } from "manual/src/core/errors.ts";
 import { jsonText } from "manual/src/core/json.ts";
 import { FILES_PATH } from "manual/src/files/links.ts";
 import { SERVER_VERSION } from "manual/src/mcp/server.ts";
-import { LIMITS, PairRequest } from "manual/src/protocol/device.ts";
+import { LIMITS, PairRequest, PLUGIN_VERSION_HEADER } from "manual/src/protocol/device.ts";
 
 import { GatewayConfig, LOOPBACK_HOSTS } from "../config.ts";
 import { INTERNAL_AGENT_HEADER } from "../space/contract.ts";
@@ -136,7 +136,14 @@ export class Gateway extends Context.Service<
 
         const { secret, space } = routed.value;
         const body = yield* jsonText({ code: secret, deviceName });
-        const inner = new Request(request.url, { method: "POST", body });
+        // The new body carries only the code of the space; the plugin's version goes with it, so
+        // setup knows a current plugin from its first request.
+        const headers = new Headers();
+        const version = request.headers.get(PLUGIN_VERSION_HEADER);
+
+        if (version !== null) headers.set(PLUGIN_VERSION_HEADER, version);
+
+        const inner = new Request(request.url, { method: "POST", body, headers });
         const response = yield* spaces.fetch(space, inner);
 
         return response.status === 201 ? yield* routedAnswer(response, space) : response;

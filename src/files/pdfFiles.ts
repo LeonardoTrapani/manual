@@ -3,7 +3,6 @@
 // in flight, whatever the file's size.
 
 import { Context, Effect, Layer, Option, type Scope, Stream } from "effect";
-import * as Arr from "effect/Array";
 
 import { unreadable } from "../api/web.ts";
 import { Blobs, type StagedBlob } from "../core/blobs.ts";
@@ -12,59 +11,55 @@ import { sha256 } from "../core/ids.ts";
 import { PDF_CHUNK_BYTES, type ReceivedPdf } from "../core/pdfs.ts";
 import { Repository } from "../core/store.ts";
 import { LIMITS } from "../protocol/device.ts";
-import { multipartFile, pdfScanner } from "./pdfIntake.ts";
+import { FORM_OVERHEAD_BYTES, multipartFile, pdfScanner, pdfTooLarge } from "./pdfIntake.ts";
 
 const PDF = "application/pdf";
 
-/** The first `size` bytes of `pieces`, and what is left of them. */
-const takeBytes = (pieces: ReadonlyArray<Uint8Array>, size: number) => {
-  const taken = new Uint8Array(size);
-  let filled = 0;
-  let index = 0;
-
-  for (; index < pieces.length && filled < size; index += 1) {
-    const piece = pieces[index] ?? new Uint8Array(0);
-    const part = piece.subarray(0, size - filled);
-
-    taken.set(part, filled);
-    filled += part.byteLength;
-
-    if (part.byteLength < piece.byteLength) {
-      return { taken, rest: [piece.subarray(part.byteLength), ...Arr.drop(pieces, index + 1)] };
-    }
-  }
-
-  return { taken, rest: Arr.drop(pieces, index) };
-};
-
-/** Cuts the bytes it is given into pieces of PDF_CHUNK_BYTES, the last one shorter. */
+/**
+ * Cuts the bytes it is given into pieces of PDF_CHUNK_BYTES, the last one shorter. The bytes are
+ * copied into one staging buffer of that size as they come, so a stream of tiny reads costs each
+ * byte one copy, never a growing list of pieces copied again with every read.
+ */
 const chunker = () => {
-  let pending: ReadonlyArray<Uint8Array> = [];
-  let pendingBytes = 0;
+  const staging = new Uint8Array(PDF_CHUNK_BYTES);
+  let filled = 0;
 
   /** The whole pieces `bytes` completes. */
   const push = (bytes: Uint8Array): ReadonlyArray<Uint8Array> => {
     const full: Array<Uint8Array> = [];
+    let offset = 0;
 
-    pending = [...pending, bytes];
-    pendingBytes += bytes.byteLength;
+    while (offset < bytes.byteLength) {
+      const taken = Math.min(PDF_CHUNK_BYTES - filled, bytes.byteLength - offset);
 
-    while (pendingBytes >= PDF_CHUNK_BYTES) {
-      const { rest, taken } = takeBytes(pending, PDF_CHUNK_BYTES);
+      staging.set(bytes.subarray(offset, offset + taken), filled);
+      filled += taken;
+      offset += taken;
 
-      pending = rest;
-      pendingBytes -= PDF_CHUNK_BYTES;
-      full.push(taken);
+      if (filled === PDF_CHUNK_BYTES) {
+        full.push(staging.slice());
+        filled = 0;
+      }
     }
 
     return full;
   };
 
   /** What is left at the end, if anything. */
-  const last = () =>
-    pendingBytes > 0 ? Option.some(takeBytes(pending, pendingBytes).taken) : Option.none();
+  const last = () => (filled > 0 ? Option.some(staging.slice(0, filled)) : Option.none());
 
   return { push, last };
+};
+
+/** Counts a body's bytes as they are read: false once more than `limit` came. */
+const bodyLimit = (limit: number) => {
+  let received = 0;
+
+  return (bytes: number) => {
+    received += bytes;
+
+    return received <= limit;
+  };
 };
 
 export class PdfFiles extends Context.Service<
@@ -113,6 +108,10 @@ export class PdfFiles extends Context.Service<
       const pieces = chunker();
       const chunks: Array<StagedBlob> = [];
 
+      const within = bodyLimit(
+        LIMITS.pdfBytes + (Option.isSome(boundary) ? FORM_OVERHEAD_BYTES : 0),
+      );
+
       const reader = yield* Effect.acquireRelease(
         Effect.sync(() => body.getReader()),
         (opened) =>
@@ -137,6 +136,10 @@ export class PdfFiles extends Context.Service<
         const next = yield* Effect.tryPromise({ try: () => reader.read(), catch: unreadable });
 
         if (next.done) break;
+
+        // Every byte of the body counts, the parts of a form that are skipped included, whether
+        // or not the request declared its length.
+        if (!within(next.value.byteLength)) return yield* pdfTooLarge(LIMITS.pdfBytes);
 
         const read = Option.isSome(form)
           ? yield* Effect.fromResult(form.value.push(next.value))

@@ -162,6 +162,17 @@ const decodeArgs = <S extends Schema.Decoder<unknown>>(
   );
 
 /** An image under its label, or the label saying why there is none. */
+/** The notes of an answer so far, their images as sent, and whether the next one did not fit. */
+interface AnsweredNotes {
+  readonly rows: ReadonlyArray<PromptRow>;
+  readonly images: ReadonlyArray<{
+    readonly content: ReadonlyArray<Content>;
+    readonly drawn: boolean;
+  }>;
+  readonly bytes: number;
+  readonly full: boolean;
+}
+
 const imageContent = (label: string, image: PageImage): ReadonlyArray<Content> => {
   const said = Option.match(image.note, {
     onNone: () => `${label}:`,
@@ -314,7 +325,7 @@ const envelopeOf = (body: Schema.Json) => {
 const ResourceParams = Schema.Struct({ uri: Schema.String });
 
 /** The inbox, or one of its later pages. */
-const INBOX_PAGE = /^manual:\/\/inbox(?:\?after=(\d{1,15}))?$/u;
+const INBOX_PAGE = /^manual:\/\/inbox(?:\?after=(s?)(\d{1,15}))?$/u;
 
 const unknownResource = (id: RpcId, uri: string) => rpcError(id, -32002, `No resource ${uri}`);
 
@@ -368,7 +379,9 @@ const resourceMethod = (
 
     if (page === null || Option.isNone(session)) return unknownResource(id, uri);
 
-    const content = yield* inbox.read(Number(page[1] ?? "0"));
+    // `after=s<rowid>` names a session. A bare number is a page link from before that: start over,
+    // which may repeat sessions but skips none.
+    const content = yield* inbox.read(page[1] === "s" ? Number(page[2] ?? "0") : 0);
     const text = yield* jsonText(content);
 
     return answer({ contents: [{ uri, mimeType: "application/json", text }] });
@@ -637,63 +650,105 @@ const makeTools = (
       return imageContent(image.label, page);
     };
 
-    const images = yield* Effect.forEach(
-      Arr.flatMap(read.rows, planOf),
-      (image) =>
-        Effect.map(composites.compose(image.id, image.ink), (composed) => ({
-          content: Option.match(composed, {
-            onNone: (): ReadonlyArray<Content> => [],
-            onSome: (page) => shown(image, page),
-          }),
-          drawn: Option.exists(composed, (page) => page.composited),
-        })),
-      { concurrency: 1 },
+    /** Bytes an image adds to the answer: none when it is named as identical to one sent before. */
+    const sizeOf = (image: { readonly page: boolean }, page: PageImage) =>
+      image.page && sent.has(page.identity) && Option.isSome(page.bytes)
+        ? 0
+        : Option.match(page.bytes, { onNone: () => 0, onSome: (bytes) => bytes.byteLength });
+
+    // Notes in order, each whole, while the images as sent fit the answer: drawn ink makes a page
+    // larger than the stored size that chose the rows. The first note always comes, and a note
+    // left out stays unread for the next call.
+    const answered = yield* Effect.reduce(
+      read.rows,
+      (): AnsweredNotes => ({ rows: [], images: [], bytes: 0, full: false }),
+      (so, row): Effect.Effect<AnsweredNotes, AppError> =>
+        so.full
+          ? Effect.succeed(so)
+          : Effect.gen(function* () {
+              const pages = yield* Effect.forEach(
+                planOf(row),
+                (image) =>
+                  Effect.map(composites.compose(image.id, image.ink), (page) => ({ image, page })),
+                { concurrency: 1 },
+              );
+
+              const size = Arr.reduce(pages, 0, (sum, { image, page }) =>
+                Option.match(page, {
+                  onNone: () => sum,
+                  onSome: (composed) => sum + sizeOf(image, composed),
+                }),
+              );
+
+              if (
+                so.rows.length > 0 &&
+                Option.exists(blobs.answerBytes, (max) => so.bytes + size > max)
+              ) {
+                return { ...so, full: true };
+              }
+
+              const images = Arr.map(pages, ({ image, page }) => ({
+                content: Option.match(page, {
+                  onNone: (): ReadonlyArray<Content> => [],
+                  onSome: (composed) => shown(image, composed),
+                }),
+                drawn: Option.exists(page, (composed) => composed.composited),
+              }));
+
+              return {
+                rows: Arr.append(so.rows, row),
+                images: Arr.appendAll(so.images, images),
+                bytes: so.bytes + size,
+                full: false,
+              };
+            }),
     );
+
+    const rows = answered.rows;
+    const images = answered.images;
+    const left = read.rows.length - rows.length;
+    const remaining = read.remaining + left;
+    const annotations = Arr.take(read.annotations, rows.length);
 
     const legend = Arr.some(images, (image) => image.drawn)
       ? [{ type: "text", text: INK_LEGEND } satisfies Content]
       : [];
 
     if (status !== "all") {
-      yield* attempt(() => store.markSeen(Arr.map(read.rows, (row) => row.id)));
+      yield* attempt(() => store.markSeen(Arr.map(rows, (row) => row.id)));
     }
 
-    const reviews = yield* attempt(() => store.reviews.summaries(read.rows));
+    const told = left === 0 ? reading : yield* attempt(() => store.reviews.reading(rows));
 
-    const erased = yield* attempt(() =>
-      store.reviews.erasures({
-        sessionId: Option.fromNullishOr(input.sessionId),
-        documentId: Option.fromNullishOr(input.documentId),
-        reviewId: Option.fromNullishOr(input.reviewId),
-        all: status === "all",
-      }),
-    );
+    const reviews = yield* attempt(() => store.reviews.summaries(rows));
+
+    // Erasures come with the first page of an answer: a page behind `after` repeats none.
+    const erased =
+      input.after === undefined || input.after === null
+        ? yield* attempt(() =>
+            store.reviews.erasures({
+              sessionId: Option.fromNullishOr(input.sessionId),
+              documentId: Option.fromNullishOr(input.documentId),
+              reviewId: Option.fromNullishOr(input.reviewId),
+              status,
+            }),
+          )
+        : [];
 
     // Only when there are some: older readers of this answer know no such field.
     const erasures = Arr.map(erased, ({ line: _line, ...erasure }) => erasure);
     const withErasures = Arr.isReadonlyArrayNonEmpty(erasures) ? { erasures } : {};
 
-    const warnings = yield* attempt(() => store.reviews.incompleteWarnings(read.rows, status));
+    const warnings = yield* attempt(() => store.reviews.incompleteWarnings(rows, status));
 
     const nextCursor =
-      status !== "pending" && read.remaining > 0
-        ? Arr.last(read.rows).pipe(Option.map((row) => row.id))
+      status !== "pending" && remaining > 0
+        ? Arr.last(rows).pipe(Option.map((row) => row.id))
         : Option.none();
 
     const summary = Option.match(nextCursor, {
-      onNone: () => ({
-        annotations: read.annotations,
-        reviews,
-        ...withErasures,
-        remaining: read.remaining,
-      }),
-      onSome: (next) => ({
-        annotations: read.annotations,
-        reviews,
-        ...withErasures,
-        remaining: read.remaining,
-        next,
-      }),
+      onNone: () => ({ annotations, reviews, ...withErasures, remaining }),
+      onSome: (next) => ({ annotations, reviews, ...withErasures, remaining, next }),
     });
 
     const text = yield* jsonText(summary);
@@ -702,7 +757,7 @@ const makeTools = (
       content: [
         { type: "text", text },
         ...Arr.map(warnings, (warning): Content => ({ type: "text", text: warning })),
-        ...Arr.map(reading.summaries, (line): Content => ({ type: "text", text: line })),
+        ...Arr.map(told.summaries, (line): Content => ({ type: "text", text: line })),
         ...Arr.map(erased, ({ line }): Content => ({ type: "text", text: line })),
         ...legend,
         ...Arr.flatMap(images, (image) => image.content),
