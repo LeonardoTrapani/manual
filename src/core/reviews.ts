@@ -1048,7 +1048,8 @@ export const reviewTables = <PromptView>(
 
   /**
    * What a note's page is made of: its image's digest and its ink's. Computed once and kept, so that
-   * comparing review pages never holds more than one page's ink.
+   * comparing review pages never holds more than one page's ink, and once kept reads none. Submission
+   * copies the ink inside SQL without reading it, so the digest is made here, on the first comparison.
    */
   const contentSha = (promptId: string): Option.Option<string> =>
     Option.gen(function* () {
@@ -1057,9 +1058,8 @@ export const reviewTables = <PromptView>(
           db.sql.exec<{
             readonly content_sha256: string | SqlNull;
             readonly image_sha256: string | SqlNull;
-            readonly ink_json: string | SqlNull;
           }>(
-            `SELECT p.content_sha256, b.sha256 AS image_sha256, p.ink_json
+            `SELECT p.content_sha256, b.sha256 AS image_sha256
              FROM prompts p LEFT JOIN blobs b ON b.id = p.image_blob_id WHERE p.id = ?`,
             promptId,
           ),
@@ -1069,7 +1069,15 @@ export const reviewTables = <PromptView>(
       if (row.content_sha256 !== null) return row.content_sha256;
 
       const imageSha = yield* Option.fromNullOr(row.image_sha256);
-      const content = sha256(`${imageSha}\n${sha256(row.ink_json ?? "")}`);
+
+      const ink = first(
+        db.sql.exec<{ readonly ink_json: string | SqlNull }>(
+          "SELECT ink_json FROM prompts WHERE id = ?",
+          promptId,
+        ),
+      )?.ink_json;
+
+      const content = sha256(`${imageSha}\n${sha256(ink ?? "")}`);
 
       db.sql.exec("UPDATE prompts SET content_sha256 = ? WHERE id = ?", content, promptId);
 

@@ -242,7 +242,46 @@ describe("whole-plan review bounded memory", () => {
         Arr.map(pages, (page) => [page, largeInkFor(`active-review-c-p${page}`)]),
       );
 
-      // 4. Resolving the review must not load ink_json.
+      // 4. Comparing a later review with this one reads each page's ink once, to make its digest,
+      // one page at a time; once the digests are kept, comparing again reads no ink at all.
+      const laterId = stageReview("later-review-d");
+
+      store.reviews.submit(paired.deviceId, laterId);
+
+      const laterPages = db.sql
+        .exec<{ readonly id: string; readonly review_id: string; readonly review_page: number }>(
+          "SELECT id, review_id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
+          laterId,
+        )
+        .toArray();
+
+      stats.active = true;
+      reset();
+
+      const compared = store.reviews.reading(laterPages);
+
+      assert.ok(
+        stats.maxInkBytesPerQuery <= INK_PAYLOAD_BYTES,
+        `a comparison query loaded ${stats.maxInkBytesPerQuery} bytes of ink_json`,
+      );
+      assert.ok(
+        Arr.every(laterPages, ({ id }) =>
+          Str.includes(`changed since ${activeId}`)(compared.labels.get(id) ?? ""),
+        ),
+      );
+
+      reset();
+
+      const again = store.reviews.reading(laterPages);
+
+      assert.equal(
+        stats.inkBytesLoaded,
+        0,
+        `a cached comparison loaded ${stats.inkBytesLoaded} bytes of ink_json`,
+      );
+      assert.deepEqual([...again.labels], [...compared.labels]);
+
+      // 5. Resolving the review must not load ink_json.
       store.markSeen(Arr.map(submitted.review.prompts, ({ id }) => id));
       stats.active = true;
       reset();
@@ -267,7 +306,7 @@ describe("whole-plan review bounded memory", () => {
         `resolve loaded ${stats.inkBytesLoaded} bytes of ink_json`,
       );
 
-      // 5. Expiry must not load ink_json and must process stale reviews one at a time.
+      // 6. Expiry must not load ink_json and must process stale reviews one at a time.
       reset();
       const expiredBlobs = store.reviews.expireStale();
 
