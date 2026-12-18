@@ -61,6 +61,19 @@ export class Database extends Context.Service<Database, Db>()("manual/core/db/Da
   static readonly layer = (open: Effect.Effect<SqlPort>) => Layer.effect(this, this.make(open));
 }
 
+/**
+ * Numbers the submitted reviews that have no place in the submission order yet (all of them once,
+ * restored ones after a restore), in the order they were submitted, after every number given before.
+ */
+export const NUMBER_SUBMITTED_REVIEWS = `
+  UPDATE reviews SET submitted_seq = numbered.seq
+    FROM (SELECT rowid AS rid,
+                 (SELECT last FROM review_sequence) + row_number() OVER (ORDER BY submitted_at, rowid) AS seq
+            FROM reviews WHERE state = 'submitted' AND submitted_seq IS NULL) AS numbered
+   WHERE reviews.rowid = numbered.rid;
+  UPDATE review_sequence SET last = max(last, (SELECT coalesce(max(submitted_seq), 0) FROM reviews));
+`;
+
 const MIGRATIONS: ReadonlyArray<string> = [
   `
   CREATE TABLE credentials (
@@ -522,6 +535,15 @@ const MIGRATIONS: ReadonlyArray<string> = [
   `
   CREATE INDEX reviews_unseen_erasures ON reviews(session_id)
     WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL;
+  `,
+  // 15: the order reviews were submitted in (src/core/reviews.ts SUBMITTED_SEQUENCE), from a
+  // counter that only grows: the inbox tells of an erasure submitted after the last one it told of,
+  // whichever was begun first.
+  `
+  ALTER TABLE reviews ADD COLUMN submitted_seq INTEGER;
+  CREATE TABLE review_sequence (one INTEGER PRIMARY KEY CHECK (one = 1), last INTEGER NOT NULL);
+  INSERT INTO review_sequence (one, last) VALUES (1, 0);
+  ${NUMBER_SUBMITTED_REVIEWS}
   `,
 ];
 

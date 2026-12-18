@@ -143,8 +143,10 @@ which marks are handwriting, or what a mark means, ask one short question.
 - **When a mark is ambiguous** (a circle around a number, a lone question mark
   with no request), ask the user **one short question** in your reply, such as
   "You circled "75% threshold" on page 2: raise it, lower it, or explain it?".
-  Leave the note unresolved (keep its id out of `resolves`) until a next
-  version addresses it.
+  Resolving any annotation of a review resolves the whole review, so when any
+  page of a review has an ambiguous mark, pass **none** of that review's ids
+  (its `rvw_…` id or any of its annotation ids) in `resolves` until the user
+  clarifies and a next version addresses it.
 - **When it is clear**, do the work, then answer with **one new version** that
   passes `resolves` (the review's `rvw_…` id, or the annotation ids you
   addressed) and a one-line `note`:

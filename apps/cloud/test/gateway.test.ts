@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AlchemyContext } from "alchemy/AlchemyContext";
-import { ConfigProvider, Effect, Layer, Option } from "effect";
+import { ConfigProvider, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { jsonResponse } from "manual/src/api/web.ts";
@@ -11,6 +11,7 @@ import { sha256 } from "manual/src/core/ids.ts";
 import { type AuthGateway, AuthService } from "../src/gateway/betterAuth.ts";
 import { Gateway } from "../src/gateway/gateway.ts";
 import { Spaces } from "../src/gateway/spaces.ts";
+import { refuse } from "../src/space/refusal.ts";
 import { gatewayWorkerProps } from "../src/gateway/worker.ts";
 import { OPERATOR_TOKEN } from "./fixtures/stack.ts";
 
@@ -55,6 +56,11 @@ const noAuth: AuthGateway = {
   deleteUserForSpace: () => Effect.succeed(false),
   deleteUserById: () => Effect.void,
 };
+
+/** The JSON a refused file link answers with. */
+const FileLinkRefusal = Schema.Struct({
+  error: Schema.Struct({ code: Schema.String, message: Schema.String }),
+});
 
 const NoSpaces = Layer.succeed(Spaces, noSpaces);
 
@@ -304,6 +310,62 @@ describe("The gateway", () => {
       ],
       [503, 503, 401],
     ));
+
+  it("shows a person a plain page for a file link that names no space, as a dead link does; an agent keeps the JSON 401", () =>
+    Effect.gen(function* () {
+      const gateway = yield* Gateway;
+      const html = { accept: "text/html,application/xhtml+xml,*/*;q=0.8" };
+
+      // No space in the token, at the gateway; and a space that does not exist, in its host.
+      const pages = [
+        yield* gateway.handle(
+          new Request("https://manual.example.com/v1/files/mnl_dl_x", { headers: html }),
+        ),
+        yield* refuse(
+          new Request("https://manual.example.com/v1/files/mnl_dl_x", { headers: html }),
+        ),
+      ];
+
+      const texts = yield* Effect.forEach(pages, (page) => Effect.promise(() => page.text()), {
+        concurrency: 1,
+      });
+
+      Arr.forEach(pages, (page) => {
+        assert.equal(page.status, 401);
+        assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+        assert.match(page.headers.get("content-security-policy") ?? "", /default-src 'none'/u);
+        assert.equal(page.headers.get("x-frame-options"), "DENY");
+        assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(page.headers.get("cache-control"), "no-store");
+      });
+      Arr.forEach(texts, (text) => {
+        assert.match(text, /This link has expired or was already used\./u);
+      });
+      assert.equal(texts[0], texts[1]);
+
+      const agents = yield* Effect.forEach(
+        [
+          gateway.handle(new Request("https://manual.example.com/v1/files/mnl_dl_x")),
+          refuse(new Request("https://manual.example.com/v1/files/mnl_dl_x")),
+        ],
+        (answer) =>
+          Effect.flatMap(answer, (response) =>
+            Effect.promise(() => response.text()).pipe(
+              Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(FileLinkRefusal))),
+              Effect.map((refusal) => [response.status, refusal] as const),
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(
+        agents,
+        Arr.makeBy(2, () => [
+          401,
+          { error: { code: "unauthorized", message: "A valid file link is required" } },
+        ]),
+      );
+    }).pipe(Effect.provide(platform), Effect.runPromise));
 
   it("routes only static agent tokens to a space on /mcp; any other routed bearer meets Better Auth", () => {
     const mcpWith = (token: string) =>

@@ -175,6 +175,31 @@ const pageResponse = (view: PdfPickerView, status: number) => {
   return new Response(page.html, { status, headers: page.headers });
 };
 
+/**
+ * A browser opening a link: a GET that asks for HTML. An agent or a script asks for anything else,
+ * or for nothing, and gets JSON.
+ */
+const wantsPage = (request: Request) =>
+  request.method === "GET" &&
+  Option.exists(Option.fromNullOr(request.headers.get("accept")), (accept) =>
+    Arr.some(Str.split(",")(accept), (part) => mediaTypeOf(part) === "text/html"),
+  );
+
+/**
+ * What a link answers when it is expired, used, revoked or unknown: a plain page for a person who
+ * opened it, the JSON 401 for everyone else. The Cloud gateway and a space that does not exist
+ * answer with it too, so that a link to no space looks like any other dead link.
+ */
+export const deadFileLink = (request: Request) =>
+  wantsPage(request)
+    ? Effect.succeed(
+        pageResponse(
+          { kind: "refused", message: "This link has expired or was already used.", retry: false },
+          401,
+        ),
+      )
+    : invalidLink;
+
 const notAllowed = (allow: string) =>
   Effect.map(
     jsonResponse({ error: { code: "method_not_allowed", message: `Use ${allow}` } }, 405),
@@ -435,7 +460,7 @@ export class FileLinks extends Context.Service<
      * A pdf-upload link: GET shows the picker, a multipart/form-data POST sends its file (both
      * answered as pages), and a PUT of the bytes with Content-Type application/pdf sends the PDF and
      * is answered in JSON. Every other method and content type is refused before a byte is read, so
-     * a form envelope can never be stored as the PDF. A form POST from another site's page is
+     * a form envelope can never be stored as the PDF. Either upload from another site's page is
      * refused too; a request without Origin (curl, an agent) is not a browser's and stays allowed.
      */
     const handlePdfUpload = (
@@ -512,16 +537,18 @@ export class FileLinks extends Context.Service<
           );
         }
 
-        if (form && !sameOrigin(request)) {
+        // A browser page of another site may send neither the form nor the bytes; a request without
+        // Origin (curl, an agent) is no browser's.
+        if (!sameOrigin(request)) {
           yield* releaseUnread(request);
 
-          return refusedPage(
-            new AppError({
-              status: 403,
-              code: "origin_not_allowed",
-              message: "A form from another site may not send a PDF here",
-            }),
-          );
+          const foreign = new AppError({
+            status: 403,
+            code: "origin_not_allowed",
+            message: "A page of another site may not send a PDF here",
+          });
+
+          return form ? refusedPage(foreign) : yield* foreign;
         }
 
         const boundary = form ? multipartBoundary(contentType) : Option.none<string>();
@@ -559,13 +586,13 @@ export class FileLinks extends Context.Service<
       });
 
     const handle = Effect.fn("FileLinks.handle")(function* (request: Request, token: string) {
-      if (token.length === 0) return yield* invalidLink;
+      if (token.length === 0) return yield* deadFileLink(request);
 
       const now = yield* Clock.currentTimeMillis;
       const tokenHash = sha256(token);
       const found = yield* attempt(() => lookupActiveLink(db, tokenHash, now));
 
-      if (Option.isNone(found)) return yield* invalidLink;
+      if (Option.isNone(found)) return yield* deadFileLink(request);
 
       const row = found.value;
 

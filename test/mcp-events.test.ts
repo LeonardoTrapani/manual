@@ -293,6 +293,78 @@ describe("MCP events (official SDK client)", () => {
       }),
     ));
 
+  it("tells of an erasure in the order it was submitted, not the order it was begun", () =>
+    run(
+      Effect.gen(function* () {
+        const { client, events } = yield* connected(EVENTS);
+        const tablet = reviewRoutes(overHttp(h.url, h.deviceToken));
+
+        const local = {
+          source: "local",
+          title: "Order guide",
+          pageCount: 3,
+          fileSha256: Str.repeat(64)("e"),
+        } as const;
+
+        const begun = (
+          clientId: string,
+          pages: ReadonlyArray<number>,
+          cleared: ReadonlyArray<number>,
+        ) =>
+          Effect.gen(function* () {
+            const answer = yield* tablet.begin({
+              clientId,
+              createdAt: "2026-12-18T10:00:00Z",
+              ...local,
+              pages: Arr.map(pages, (page) => ({ page, clientId: `${clientId}-p${page}` })),
+              cleared: Arr.map(cleared, (page) => ({ page })),
+            });
+
+            const { review } = yield* parsed(answer, ReviewAnswer);
+
+            yield* Effect.forEach(
+              pages,
+              (page) =>
+                tablet.upload(review.id, page, {
+                  clientId: `${clientId}-p${page}`,
+                  image: locusWireframePng(),
+                }),
+              ONE,
+            );
+
+            return review.id;
+          });
+
+        const read = Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        yield* subscribed(client);
+
+        const marking = yield* begun("order-mark-0001", [0, 1], []);
+
+        yield* tablet.submit(marking);
+        yield* next(events);
+        yield* read;
+
+        // A is begun before B, and submitted after B was submitted and read.
+        const first = yield* begun("order-erase-000a", [], [0]);
+        const second = yield* begun("order-erase-000b", [], [1]);
+
+        yield* tablet.submit(second);
+        yield* next(events);
+        yield* read;
+        yield* tablet.submit(first);
+
+        const heard = yield* next(events);
+        const { sessions } = yield* inbox(client);
+
+        assert.equal(heard, INBOX);
+        assert.deepEqual(
+          Arr.map(sessions, (entry) => entry.pendingAnnotations),
+          [1],
+        );
+      }),
+    ));
+
   it("gives no inbox, subscription or session to a client that did not ask", () =>
     run(
       Effect.gen(function* () {

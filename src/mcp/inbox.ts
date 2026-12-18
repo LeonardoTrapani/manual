@@ -6,7 +6,8 @@
 // Nothing is delivered through an event, so nothing is lost with one: a stream that opens says
 // whether there are unread notes newer than the last event the client received. Unread notes are
 // unread annotations and reviews that only say which pages were erased (UNSEEN_ERASURES): an event's
-// id names the newest of each, as `<annotation rowid>` or `<annotation rowid>-<review rowid>`.
+// id names the newest of each, as `<annotation rowid>` or `<annotation rowid>-<submitted_seq>`, the
+// erasure's place in the order reviews were submitted in (a review begun first may come later).
 
 import {
   Clock,
@@ -55,7 +56,10 @@ interface LatestRow {
   readonly erasure: number | SqlNull;
 }
 
-/** The newest unread annotation and erasure-only review a stream told of, by rowid; 0 for none. */
+/**
+ * The newest unread annotation (its rowid) and erasure-only review (its submitted_seq) a stream told
+ * of; 0 for none.
+ */
 export interface InboxCursor {
   readonly note: number;
   readonly erasure: number;
@@ -221,7 +225,7 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
     const latestUnread = attempt((): InboxCursor => {
       const row = db.get<LatestRow>(
         `SELECT (SELECT max(rowid) FROM prompts WHERE ${UNREAD}) AS note,
-                (SELECT max(rowid) FROM reviews WHERE ${UNSEEN_ERASURES}) AS erasure`,
+                (SELECT max(submitted_seq) FROM reviews WHERE ${UNSEEN_ERASURES}) AS erasure`,
       );
 
       return { note: row?.note ?? 0, erasure: row?.erasure ?? 0 };

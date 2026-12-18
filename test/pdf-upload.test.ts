@@ -6,7 +6,9 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
+import { releaseUnread } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
+import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
 import { syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
@@ -334,6 +336,78 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("shows a person who opens an expired, used or unknown link a plain page; an agent keeps the JSON 401", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2 });
+
+        const opened = (url: string, accept: Option.Option<string>) =>
+          send(
+            Option.match(accept, {
+              onNone: () => HttpClientRequest.get(url),
+              onSome: (value) =>
+                HttpClientRequest.get(url).pipe(HttpClientRequest.setHeader("accept", value)),
+            }),
+          );
+
+        const browser = Option.some("text/html,application/xhtml+xml,*/*;q=0.8");
+        const used = yield* linkFor({ title: "Used", projectKey: "locus" });
+
+        assert.equal((yield* put(used.upload.url, pdf)).status, 201);
+        const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
+
+        h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        const unknown = `${used.upload.url}x`;
+
+        const expiredPage = yield* opened(expiring.upload.url, browser);
+        const unknownPage = yield* opened(unknown, browser);
+        const usedPage = yield* opened(used.picker.url, browser);
+
+        Arr.forEach([expiredPage, unknownPage, usedPage], (page) => {
+          const csp = page.headers.get("content-security-policy") ?? "";
+
+          assert.equal(page.status, 401);
+          assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+          assert.match(csp, /default-src 'none'/u);
+          assert.match(csp, /frame-ancestors 'none'/u);
+          assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+          assert.equal(page.headers.get("x-frame-options"), "DENY");
+          assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+          assert.equal(page.headers.get("cache-control"), "no-store");
+          assert.match(textOf(page), /Ask your agent for a new link\./u);
+          assert.doesNotMatch(textOf(page), /unauthorized|valid file link/u);
+        });
+
+        assert.match(textOf(expiredPage), /This link has expired or was already used\./u);
+        assert.equal(textOf(unknownPage), textOf(expiredPage));
+
+        // An agent, a script or curl: whatever it accepts but HTML, or a PUT, keeps the JSON 401.
+        const api = yield* Effect.forEach(
+          [
+            opened(expiring.upload.url, Option.none()),
+            opened(unknown, Option.some("application/json")),
+            opened(unknown, Option.some("*/*")),
+            send(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(unknown).pipe(
+                  HttpClientRequest.setHeader("accept", "text/html"),
+                ),
+                pdf,
+                "application/pdf",
+              ),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          api,
+          Arr.makeBy(4, () => [401, "unauthorized"] as const),
+        );
+      }),
+    ));
+
   it("shows one picker with a strict policy, and takes the PDF its form sends", () =>
     run(
       Effect.gen(function* () {
@@ -496,6 +570,21 @@ describe("PDF documents handed over by link", () => {
           ),
         );
 
+        // The raw bytes from another site's page too, answered in JSON.
+        const foreignPut = yield* Effect.flatMap(
+          send(
+            HttpClientRequest.bodyUint8Array(
+              HttpClientRequest.put(url).pipe(
+                HttpClientRequest.setHeader("origin", "https://attacker.example"),
+              ),
+              pdf,
+              "application/pdf",
+            ),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(foreignPut, [403, "origin_not_allowed"]);
         assert.equal(foreign.status, 403);
         assert.match(textOf(foreign), /sent from another website/u);
         assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
@@ -585,6 +674,16 @@ describe("PDF intake", () => {
     assert.equal(counted("4 0 R"), null);
     assert.equal(counted("12  0  R"), null);
     assert.equal(counted("0"), null);
+
+    // A reference whatever is between its tokens: many spaces, line breaks, comments.
+    assert.equal(counted(`4${Str.repeat(17)(" ")}0 R`), null);
+    assert.equal(counted("4 % the count is elsewhere\n0 R"), null);
+    assert.equal(counted("4\r\n0\r\nR"), null);
+    assert.equal(counted("4 0 % then\n R"), null);
+    // Too much between the tokens to tell: left to the tablet.
+    assert.equal(counted(`4${Str.repeat(300)(" ")}0 R`), null);
+    // A plain number, with a comment after it, is still read.
+    assert.equal(counted("1 % one page\n"), 1);
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
@@ -683,6 +782,85 @@ describe("PDF intake", () => {
     empty.push(encoder.encode(`--${boundary}--\r\n`));
     assert.ok(empty.finish().pipe(Result.isFailure));
   });
+});
+
+describe("a refused upload's rest", () => {
+  /** A PDF body of `total` bytes, in 1 MiB reads: how much was read, and whether it was cut. */
+  const streamed = (total: number) => {
+    const chunk = new Uint8Array(MIB);
+    const seen = { pulled: 0, cancelled: false };
+
+    chunk.set(new TextEncoder().encode("%PDF-1.7\n"));
+
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        const size = Math.min(MIB, total - seen.pulled);
+
+        if (size <= 0) {
+          controller.close();
+
+          return;
+        }
+
+        seen.pulled += size;
+        controller.enqueue(chunk.subarray(0, size));
+      },
+      cancel: () => {
+        seen.cancelled = true;
+      },
+    });
+
+    return { body, seen, total };
+  };
+
+  const oversized = (over: number) => streamed(LIMITS.pdfBytes + over);
+
+  it("is read to its end when it is a little over, so the sender reads the 413", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const near = oversized(3 * MIB);
+
+        const refused = yield* files
+          .receive(near.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        // Cancelled mid-upload, workerd reset the connection before the sender read the answer.
+        assert.equal(refused.code, "pdf_too_large");
+        assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+      }),
+    ));
+
+  it("is drained too when the request is refused before its body is read (a used link's 401)", () =>
+    Effect.gen(function* () {
+      const near = streamed(5 * MIB);
+
+      const request = new Request("http://manual.test/v1/files/x", {
+        method: "PUT",
+        body: near.body,
+        duplex: "half",
+      });
+
+      yield* releaseUnread(request);
+
+      assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+    }).pipe(Effect.runPromise));
+
+  it("is cut after a bounded read when it is far over", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const far = oversized(40 * MIB);
+
+        const refused = yield* files
+          .receive(far.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        assert.equal(refused.code, "pdf_too_large");
+        assert.equal(far.seen.cancelled, true);
+        assert.ok(far.seen.pulled < far.total, "not read to its end");
+      }),
+    ));
 });
 
 describe("PDF bytes received in tiny reads", () => {

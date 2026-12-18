@@ -32,15 +32,62 @@ const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
 /** The most `/Page` objects remembered: past it the count is left to the tablet. */
 const MAX_PAGE_OBJECTS = 20_000;
 
-/** A page tree root's `/Count` read directly, never an indirect `n 0 R`, and only when positive. */
-const directCount = (dictionary: string): Option.Option<number> =>
-  Option.filter(
-    Option.flatMap(
-      Str.match(/\/Count\s{0,16}(\d{1,9})(?!\s{0,16}\d{1,10}\s{1,16}R\b)(?!\d)/u)(dictionary),
-      (match) => Option.fromUndefinedOr(match[1]),
-    ).pipe(Option.map(Number)),
-    (count) => count > 0,
+/** How far past `/Count` the tokens that say whether it is direct are looked for. */
+const COUNT_LOOKAHEAD = 256;
+
+/** PDF whitespace (NUL, tab, line feed, form feed, carriage return, space) and `%` comments. */
+const GAP = /^(?:[\0\t\n\f\r ]|%[^\r\n]*)*/u;
+
+/** Where the next token starts at or after `from`: whitespace and comments skipped. */
+const nextToken = (text: string, from: number): number =>
+  from +
+  Option.getOrElse(
+    Option.map(Str.match(GAP)(Str.slice(from)(text)), (match) => match[0].length),
+    () => 0,
   );
+
+/** The digits of an integer token at `from`, none when the token is not one. */
+const integerAt = (text: string, from: number) =>
+  Option.flatMap(
+    Str.match(/^\d{1,10}(?![^\0\t\n\f\r %/<>[\]()])/u)(Str.slice(from)(text)),
+    (match) => Option.fromUndefinedOr(match[0]),
+  );
+
+/**
+ * A page tree root's `/Count`, only when the tokens after it prove it a plain positive integer: an
+ * indirect `n 0 R` (whatever whitespace or comments are between its tokens), anything ambiguous, or
+ * tokens beyond a short look are left to the tablet.
+ */
+const directCount = (dictionary: string): Option.Option<number> => {
+  const after = Option.map(Str.indexOf("/Count")(dictionary), (key) => key + "/Count".length);
+
+  return Option.flatMap(after, (start) => {
+    const text = Str.slice(start, start + COUNT_LOOKAHEAD)(dictionary);
+
+    return countAt(text);
+  });
+};
+
+/** The integer at the start of `text`, when what follows it ends the value. */
+const countAt = (text: string): Option.Option<number> => {
+  const first = nextToken(text, 0);
+
+  return Option.flatMap(integerAt(text, first), (digits) => {
+    const second = nextToken(text, first + digits.length);
+
+    // The end of the look: what follows cannot be told.
+    if (second >= text.length) return Option.none();
+
+    const count = Number(digits);
+    const next = text[second] ?? "";
+
+    // Another key, or the dictionary's end: a direct number.
+    if (next === "/" || next === ">") return count > 0 ? Option.some(count) : Option.none();
+
+    // `n g R` is a reference; any other token after a number is not a page count either.
+    return Option.none();
+  });
+};
 
 /** What the server learns of a PDF without keeping it. */
 export interface PdfFacts {
