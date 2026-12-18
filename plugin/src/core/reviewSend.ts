@@ -1688,7 +1688,7 @@ export class ReviewSender {
     );
 
     const remaining = before.filter((x) => !superseded.includes(x));
-    assignReviewSequence(state, outboxItem);
+    await assignReviewSequence(state, outboxItem, this.deps.storage, this.deps.getPrivateRoot());
     state.reviewOutbox = [...remaining, outboxItem];
     queuePendingPrivateDeletes(state, supersededRelPaths);
 

@@ -1297,7 +1297,7 @@ export class ManualController {
       };
 
       for (const item of this.state.reviewOutbox ?? []) {
-        assignReviewSequence(this.state, item);
+        await assignReviewSequence(this.state, item, this.storage, this.privateRoot);
       }
 
       this.reviews = normalizedRecent.map((n) =>
