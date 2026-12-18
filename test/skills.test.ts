@@ -222,6 +222,7 @@ describe("What an agent is told, with or without the skill", () => {
           "never ask the user\n   to choose or create a project",
         );
         has(repo.text, "Red marks are the user's\nhandwriting", "may also contain red");
+        has(repo.text, "A local PDF's erasures never reach you", "`pairingCode.lockedUntil`");
 
         has(instructions, "newCode", "make one with your own tools", "only a fallback");
         has(instructions, "the page may hold red too", "one short question");

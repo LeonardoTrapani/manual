@@ -33,7 +33,8 @@ trigger: do not call Manual tools.
    from your earlier answer again. Call `manual_setup` with
    `{"newCode": true}` only when the user says the code expired, was lost or
    was refused, or to pair another tablet: the new code replaces the old one.
-   Ten wrong codes lock pairing for a few minutes.
+   Ten wrong codes lock pairing for ten minutes: setup then gives no code, and
+   `pairingCode.lockedUntil` says until when.
 
 - **Tablet**: Supernote Nomad or Manta with firmware 3.30.45 or later
   (3.32.46 or later recommended). A5 X and A6 X are not supported.
@@ -126,9 +127,10 @@ which marks are handwriting, or what a mark means, ask one short question.
   label says `(local PDF)`, and Manual files it in a session of its own. Manual
   never had that file: you have only the pages the user confirmed sending.
   Do not ask for the rest.
-- **Erased pages**: the text says which pages lost their ink since the user's
-  earlier review of the same version. When nothing else came, the answer lists
-  them in `erasures`. Treat an erased mark as withdrawn.
+- **Erased pages**: for a document Manual sent, the text says which pages lost
+  their ink since the user's earlier review of the same version. When nothing
+  else came, the answer lists them in `erasures`. Treat an erased mark as
+  withdrawn. A local PDF's erasures never reach you: the user tells you.
 - If `remaining > 0`, call again (with `status: "pending"`, reading marks pages
   seen; with `status: "unresolved"` or `"all"`, pass the previous answer's
   `next` as `after` until `next` is absent).

@@ -3,9 +3,11 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
-import { Effect, FileSystem, Schema } from "effect";
+import { Effect, FileSystem, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
+
+import { PLUGIN_RELEASE } from "../src/protocol/device.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -82,6 +84,29 @@ describe("The agent plugin folder", () => {
           assert.match(page, /early access/iu);
           assert.match(page, /self-host/iu);
         });
+      }),
+    ));
+});
+
+describe("The tablet's guides", () => {
+  it("link the current plugin, and promise nothing the plugin does not do", () =>
+    run(
+      Effect.gen(function* () {
+        const setup = yield* text("docs/SETUP.md");
+        const nomad = yield* text("docs/NOMAD.md");
+
+        const links = Arr.map(
+          Str.match(/releases\/download\/v[^/]+/gu)(setup).pipe(Option.getOrElse(() => [])),
+          String,
+        );
+
+        assert.ok(Arr.isReadonlyArrayNonEmpty(links));
+        Arr.forEach(links, (link) => assert.equal(link, `releases/download/v${PLUGIN_RELEASE}`));
+        assert.ok(Str.includes("code that lasts 15 minutes")(setup));
+
+        // The plugin sends no erasures of a local PDF: "Erasing local ink does not update earlier reviews".
+        assert.ok(!Str.includes("the agent hears that the page was erased")(nomad));
+        assert.ok(Str.includes("does not update reviews you already\nsent")(nomad));
       }),
     ));
 });
