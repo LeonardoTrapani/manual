@@ -6,7 +6,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
-import { releaseUnread } from "../src/api/web.ts";
+import { releaseUnread, settle } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
@@ -942,6 +942,29 @@ describe("a refused upload's rest", () => {
       yield* releaseUnread(request);
 
       assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+    }).pipe(Effect.runPromise));
+
+  it("is let go by the drain's deadline, even when the sender stops and its cancel never settles", () =>
+    Effect.gen(function* () {
+      const asked = { cancel: false };
+
+      const body = new ReadableStream<Uint8Array>({
+        // The sender stops sending, and its side never finishes cancelling either.
+        pull: () => Promise.withResolvers<void>().promise,
+        cancel: () => {
+          asked.cancel = true;
+
+          return Promise.withResolvers<void>().promise;
+        },
+      });
+
+      const started = performance.now();
+      const settled = yield* settle(body.getReader()).pipe(Effect.timeoutOption("8 seconds"));
+      const took = performance.now() - started;
+
+      assert.ok(Option.isSome(settled), "the answer does not wait on the cancel");
+      assert.ok(took < 6000, `let go after ${Math.round(took)} ms`);
+      assert.equal(asked.cancel, true, "the cancel is still asked for");
     }).pipe(Effect.runPromise));
 
   it("is cut after a bounded read when it is far over", () =>

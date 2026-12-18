@@ -1,7 +1,7 @@
 // What the HTTP surfaces share (the service in handler.ts, the gateway in apps/cloud): bounded bodies,
 // JSON answers and one error shape.
 
-import { Cause, Effect, Option } from "effect";
+import { Cause, Clock, Effect, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -45,7 +45,8 @@ export const unreadable = (cause: unknown) =>
  */
 const DRAIN_BYTES = 16 * 1024 * 1024;
 
-const DRAIN_TIME = "5 seconds";
+/** How long a body's rest may hold an answer, its cancel included. */
+const DRAIN_MILLIS = 5000;
 
 /** Reads and drops what is left of a body, up to `budget` bytes. */
 const drained = (
@@ -60,15 +61,25 @@ const drained = (
     ),
   );
 
-/** Stops reading a body: a bounded rest is drained first, then it is cancelled. */
+/**
+ * Stops reading a body: a bounded rest is drained first, then it is cancelled. The cancel is always
+ * asked for, but waited on only until the drain's deadline: a sender whose side never finishes
+ * cancelling must not hold the answer.
+ */
 export const settle = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
-  drained(reader, DRAIN_BYTES).pipe(
-    Effect.timeout(DRAIN_TIME),
-    Effect.ignore,
-    Effect.andThen(
-      Effect.tryPromise({ try: () => reader.cancel(), catch: unreadable }).pipe(Effect.ignore),
-    ),
-  );
+  Effect.gen(function* () {
+    const started = yield* Clock.currentTimeMillis;
+
+    yield* drained(reader, DRAIN_BYTES).pipe(Effect.timeout(DRAIN_MILLIS), Effect.ignore);
+
+    const now = yield* Clock.currentTimeMillis;
+
+    // Asked for as the wait starts, whatever is left of the deadline (none, after a full drain).
+    yield* Effect.tryPromise({ try: () => reader.cancel(), catch: unreadable }).pipe(
+      Effect.timeout(Math.max(0, started + DRAIN_MILLIS - now)),
+      Effect.ignore,
+    );
+  }).pipe(Effect.ignore);
 
 /** Stops reading a body no one has a reader of, judged when it runs: by then one may have taken it. */
 const release = (body: ReadableStream<Uint8Array>) =>
