@@ -1326,6 +1326,78 @@ describe("PDF intake", () => {
     assert.equal(pageCount(Str.replace("/Kids [3 0 R]", "/Kids [3 1 R]")(text)), null);
   });
 
+  it("gives no count where PDF.js reads a crafted file its own way", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const page = "<< /Type /Page /Parent 2 0 R >>";
+
+    const base = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      page,
+    ];
+
+    const count = (bytes: Uint8Array) => {
+      const [first, ...others] = Arr.map([1, 7, 4096], (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    const text = decoder.decode(rawPdf(base));
+
+    const edited = (from: string | RegExp, to: string) =>
+      encoder.encode(Str.replace(from, to)(text));
+
+    assert.equal(count(rawPdf(base)), 1);
+
+    // An xref subsection that does not start at object 0, a second one, or an object 0 in use:
+    // PDF.js renumbers some of these, and then finds an object this reading does not.
+    assert.equal(count(edited("xref\n0 4\n0000000000 65535 f \n", "xref\n1 3\n")), null);
+    assert.equal(count(edited("xref\n0 4\n", "xref\n1 4\n")), null);
+    assert.equal(count(edited(/xref\n0 4\n(\d{10} \d{5} f \n)/u, "xref\n0 1\n$1" + "1 3\n")), null);
+    assert.equal(count(edited("0000000000 65535 f", "0000000000 65535 n")), null);
+
+    // A catalog, a node or a page written as a stream: PDF.js takes none of them.
+    const asStream = (object: string) =>
+      `${Str.slice(0, -2)(object)}/Length 0 >>\nstream\n\nendstream`;
+
+    assert.equal(
+      count(rawPdf([asStream(Arr.getUnsafe(base, 0)), Arr.getUnsafe(base, 1), page])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([Arr.getUnsafe(base, 0), asStream(Arr.getUnsafe(base, 1)), page])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([Arr.getUnsafe(base, 0), Arr.getUnsafe(base, 1), asStream(page)])),
+      null,
+    );
+
+    // A linearization dictionary, in any object, at any depth: PDF.js may count from it.
+    assert.equal(count(rawPdf([...base, "<< /Linearized 1 /L 1000 /N 1 >>"])), null);
+    assert.equal(count(rawPdf([...base, "<< /Hint << /Linearized 1 >> >>"])), null);
+
+    // `startxref` anywhere but the one marker: in a comment, a string or a stream, PDF.js may take
+    // it for the file's.
+    assert.equal(
+      count(rawPdf([...Arr.take(base, 2), "<< /Type /Page /Parent 2 0 R % startxref 0\n>>"])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([...Arr.take(base, 2), "<< /Type /Page /Parent 2 0 R /T (startxref) >>"])),
+      null,
+    );
+    assert.equal(count(rawPdf([...base, "<< /Length 9 >>\nstream\nstartxref\nendstream"])), null);
+    assert.equal(count(rawPdf(base, { after: "%startxref\n" })), null);
+  });
+
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
     const encoder = new TextEncoder();
     const digits = Str.repeat(1024 * 1024)("7");
@@ -1382,17 +1454,143 @@ describe("PDF intake", () => {
     assert.deepEqual(counted.success.pageCount, Option.none());
   });
 
-  it("never counts other than PDF.js: every PDF counted above gives its number or none", () =>
-    Effect.forEach(
-      counted.values(),
-      ({ bytes, counts }) =>
-        Effect.map(pdfJsPageCount(bytes), (pdfJs) => {
-          Arr.forEach(Arr.fromIterable(counts), (count) => {
-            assert.deepEqual(Option.some(count), pdfJs, `PDF.js reads ${Option.getOrNull(pdfJs)}`);
-          });
-        }),
-      { concurrency: 1, discard: true },
-    ).pipe(Effect.runPromise));
+  /**
+   * The differential's own PDFs, so that it compares even when run alone: the synthetic fixtures
+   * and every crafted file the reviews found, each built as the tests above build it.
+   */
+  const corpus = (): ReadonlyArray<Uint8Array> => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const fake = "55 0 obj << /Type /Pages /Count 42 >> endobj";
+    const page = (parent: number) => `<< /Type /Page /Parent ${parent} 0 R >>`;
+    const catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+    const base = [catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page(2)];
+    const text = decoder.decode(rawPdf(base));
+
+    const edited = (from: string | RegExp, to: string) =>
+      encoder.encode(Str.replace(from, to)(text));
+
+    const asStream = (object: string) =>
+      `${Str.slice(0, -2)(object)}/Length 0 >>\nstream\n\nendstream`;
+
+    const updated = (update: string) => {
+      const first = syntheticPdf({ pages: 2 });
+
+      const tail = encoder.encode(
+        `${update}trailer\n<< /Root 1 0 R /Prev 9 >>\nstartxref\n0\n%%EOF\n`,
+      );
+
+      const joined = new Uint8Array(first.byteLength + tail.byteLength);
+
+      joined.set(first);
+      joined.set(tail, first.byteLength);
+
+      return joined;
+    };
+
+    const twoLevels = [
+      catalog,
+      "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+      "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>",
+      page(3),
+      page(6),
+      "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+    ];
+
+    return [
+      // The synthetic fixtures.
+      ...Arr.map(
+        [
+          { pages: 1 },
+          { pages: 5 },
+          { pages: 36 },
+          { pages: 12, minBytes: 2 * MIB },
+          { pages: 5, dropLastPageInUpdate: true },
+          { pages: 3, count: "4 0 R" },
+          { pages: 3, count: "4" },
+          { pages: 1, beforeCount: "% /Count 42\n" },
+          { pages: 1, beforeCount: "/Title (/Count 42) " },
+          { pages: 1, beforeCount: "/Resources << /Count 42 >> " },
+          // Round 5: an object written in a comment, a string or a content stream.
+          { pages: 1, afterRoot: `% endobj ${fake}\n` },
+          { pages: 1, beforeCount: `% endobj ${fake}\n` },
+          { pages: 1, beforeCount: `/Title (endobj ${fake}) ` },
+          { pages: 1, firstPageText: `endstream endobj ${fake}` },
+          // Round 6: a content stream that fakes both of a stream's ends.
+          {
+            pages: 1,
+            firstPageText: "endstream endobj 55 0 obj << /Type /Pages /Count 42 >> stream",
+          },
+        ],
+        (options) => syntheticPdf(options),
+      ),
+      // Round 5: escaped names in a two-level tree.
+      rawPdf(twoLevels),
+      rawPdf(
+        Arr.map(twoLevels, (object, at) =>
+          at === 2 ? Str.replace("/Parent", "/Par#65nt")(object) : object,
+        ),
+      ),
+      // Round 6: an update that writes the root again, by a split /Type or in an object stream.
+      updated("2 0 obj\n<< /Type%\n/Pages /Kids [3 0 R] /Count 42 >>\nendobj\n"),
+      updated(
+        "9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 37 >>\nstream\n2 0 << /Type /Pages /Count 9 >>\nendstream\nendobj\n",
+      ),
+      // Round 7: an orphan page, an indirect /Type on the live root, an unused root.
+      rawPdf([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>", page(2), page(2)]),
+      rawPdf([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page(2), page(2)]),
+      rawPdf([
+        catalog,
+        "<< /Type 6 0 R /Kids [3 0 R] /Count 1 >>",
+        page(2),
+        "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>",
+        "<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+        "/Pages",
+        page(4),
+      ]),
+      rawPdf([...base, "<< /Type /Pages /Kids [] /Count 1 >>"]),
+      // Round 8: xref subsections, streams in the tree, linearization, a second startxref.
+      edited("xref\n0 4\n0000000000 65535 f \n", "xref\n1 3\n"),
+      edited("xref\n0 4\n", "xref\n1 4\n"),
+      edited("0000000000 65535 f", "0000000000 65535 n"),
+      rawPdf([asStream(catalog), Arr.getUnsafe(base, 1), page(2)]),
+      rawPdf([catalog, asStream(Arr.getUnsafe(base, 1)), page(2)]),
+      rawPdf([catalog, Arr.getUnsafe(base, 1), asStream(page(2))]),
+      rawPdf([...base, "<< /Linearized 1 /L 1000 /N 1 >>"]),
+      rawPdf([catalog, Arr.getUnsafe(base, 1), "<< /Type /Page /Parent 2 0 R % startxref 0\n>>"]),
+      rawPdf([...base, "<< /Length 9 >>\nstream\nstartxref\nendstream"]),
+    ];
+  };
+
+  it("never counts other than PDF.js, on its own corpus and on every PDF counted above", () =>
+    Effect.gen(function* () {
+      // Its own corpus first, in pieces of a few sizes: each is then in `counted` too.
+      Arr.forEach(corpus(), (bytes) => {
+        Arr.forEach(bytes.byteLength < 64 * 1024 ? [1, 7, 4096] : [4096, 65_536], (piece) => {
+          scanned(bytes, piece);
+        });
+      });
+
+      const compared = yield* Effect.reduce(
+        Arr.fromIterable(counted.values()),
+        () => 0,
+        (sum, { bytes, counts }) =>
+          Effect.map(pdfJsPageCount(bytes), (pdfJs) => {
+            Arr.forEach(Arr.fromIterable(counts), (count) => {
+              assert.deepEqual(
+                Option.some(count),
+                pdfJs,
+                `PDF.js reads ${Option.getOrNull(pdfJs)}`,
+              );
+            });
+
+            return sum + counts.size;
+          }),
+      );
+
+      // Not a check that passes by comparing nothing.
+      assert.ok(compared >= 10, `${compared} counts compared with PDF.js`);
+    }).pipe(Effect.runPromise));
 
   it("reads the file part of a form cut anywhere", () => {
     const pdf = syntheticPdf({ pages: 1 });

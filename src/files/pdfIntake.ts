@@ -1,6 +1,7 @@
 // What an uploaded PDF is checked for while its bytes stream past, and the one file a picker form
-// sends. Both keep a bounded window of the bytes, never the whole file: a 50 MiB upload costs the
-// same few kilobytes here as a small one (workerd gives an isolate 128 MB).
+// sends. Neither keeps the file: a few kilobytes of its bytes at a time, and for the page count
+// the objects of its page tree, at most 20,000 of them and 20,000 `/Kids` entries: about 6 MiB at
+// those caps, whatever the names in them (workerd gives an isolate 128 MB).
 
 import { Option, Result } from "effect";
 import * as Arr from "effect/Array";
@@ -113,6 +114,9 @@ const isHexDigit = (byte: number) =>
 
 const isWord = (token: Token, text: string) => token.kind === "word" && token.text === text;
 
+const isInteger = (token: Token, value: number) =>
+  token.kind === "integer" && token.value === value;
+
 /** One token of the file: comments and whitespace are not tokens, but the `%%EOF` marker is. */
 type Token =
   | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" | "eof" }
@@ -145,11 +149,19 @@ const TREE_TYPES = new Set(["/Catalog", "/Pages", "/Page"]);
 /** The most keys of the dictionaries open at once, each kept to find one given twice. */
 const MAX_OPEN_KEYS = 4096;
 
-/** An object of the page tree, as written: where it starts and what it says. */
+/**
+ * An object of the page tree, as written: where it starts, and only what the walk reads of it, so
+ * that each kept object costs a few dozen bytes beside its share of the `/Kids` entries.
+ */
 interface TreeObject {
   readonly generation: number;
   readonly offset: number;
-  readonly keys: ReadonlyMap<string, Value>;
+  readonly type: string;
+  /** A stream: PDF.js takes no stream for a catalog, a node or a page. */
+  readonly stream: boolean;
+  readonly kids: Option.Option<ReadonlyArray<Reference>>;
+  readonly count: Option.Option<number>;
+  readonly pages: Option.Option<Value>;
 }
 
 /** A cross-reference table entry: where the reader looks for an object. */
@@ -226,6 +238,7 @@ const pageTree = () => {
   let streamLength = 0;
 
   // The subsection of the cross-reference table being read.
+  let subsections = 0;
   let xrefNumber = 0;
   let xrefLeft = 0;
   let entryOffset = 0;
@@ -323,9 +336,11 @@ const pageTree = () => {
           if (token.kind === "close") return pop();
 
           // A key given twice, or one too long to tell from another: which holds can not be told.
+          // A linearization dictionary lets PDF.js count from it instead of the page tree.
           if (
             token.kind !== "name" ||
             token.text === "" ||
+            token.text === "/Linearized" ||
             frame.keys.has(token.text) ||
             openKeys >= MAX_OPEN_KEYS
           ) {
@@ -421,17 +436,25 @@ const pageTree = () => {
     );
   };
 
-  const objectDone = () => {
+  const objectDone = (stream: boolean) => {
     const type = own.get("/Type");
+    const kids = own.get("/Kids");
+    const count = own.get("/Count");
+    const pages = own.get("/Pages");
 
-    // Only the objects a page tree is made of are kept: any other on the way ends the walk.
+    // Only the objects a page tree is made of are kept, each with only what the walk reads: any
+    // other on the way ends the walk, and so does an indirect /Kids or /Count, kept as none.
     if (type?.kind === "name" && TREE_TYPES.has(type.text)) {
       if (objects.has(objectNumber) || objects.size >= MAX_TREE_ENTRIES) return false;
 
       objects.set(objectNumber, {
         generation: objectGeneration,
         offset: objectOffset,
-        keys: own,
+        type: type.text,
+        stream,
+        kids: kids?.kind === "references" ? Option.some(kids.references) : Option.none(),
+        count: count?.kind === "integer" ? Option.some(count.value) : Option.none(),
+        pages: pages?.kind === "reference" ? Option.some(pages) : Option.none(),
       });
     }
 
@@ -492,7 +515,7 @@ const pageTree = () => {
       }
 
       case "afterBody": {
-        if (isWord(token, "endobj")) return objectDone();
+        if (isWord(token, "endobj")) return objectDone(false);
 
         const length = own.get("/Length");
 
@@ -511,16 +534,19 @@ const pageTree = () => {
       }
 
       case "afterStream": {
-        return isWord(token, "endobj") && objectDone();
+        return isWord(token, "endobj") && objectDone(true);
       }
 
       case "xref": {
         if (isWord(token, "trailer")) return trailer();
 
-        xrefNumber = token.kind === "integer" ? token.value : 0;
+        // One subsection, from object 0: PDF.js renumbers some others, and then finds objects
+        // where this reading does not.
+        subsections += 1;
+        xrefNumber = 0;
         place = "xrefCount";
 
-        return token.kind === "integer";
+        return isInteger(token, 0) && subsections === 1;
       }
 
       case "xrefCount": {
@@ -545,7 +571,7 @@ const pageTree = () => {
       }
 
       case "xrefUse": {
-        if (!isWord(token, "n") && !isWord(token, "f")) return false;
+        if (!isWord(token, "f") && (xrefNumber === 0 || !isWord(token, "n"))) return false;
 
         // Entries are kept only for the page tree's objects: they are the ones the walk resolves.
         if (objects.has(xrefNumber)) {
@@ -602,6 +628,7 @@ const pageTree = () => {
     const entry = xref.get(number);
 
     return object !== undefined &&
+      !object.stream &&
       entry !== undefined &&
       entry.used &&
       object.generation === generation &&
@@ -609,12 +636,6 @@ const pageTree = () => {
       entry.offset === object.offset
       ? Option.some(object)
       : Option.none();
-  };
-
-  const typeOf = (object: TreeObject) => {
-    const type = object.keys.get("/Type");
-
-    return type?.kind === "name" ? type.text : "";
   };
 
   /**
@@ -630,18 +651,15 @@ const pageTree = () => {
 
     reached.add(node);
 
-    if (typeOf(node) === "/Page") return Option.some(1);
+    if (node.type === "/Page") return Option.some(1);
 
-    const kids = node.keys.get("/Kids");
-    const count = node.keys.get("/Count");
-
-    if (typeOf(node) !== "/Pages" || kids?.kind !== "references" || count?.kind !== "integer") {
+    if (node.type !== "/Pages" || Option.isNone(node.kids) || Option.isNone(node.count)) {
       return Option.none();
     }
 
     let pages = 0;
 
-    for (const kid of kids.references) {
+    for (const kid of node.kids.value) {
       const under = Option.flatMap(
         resolve(Option.some({ kind: "reference", reference: kid })),
         (object) => pagesUnder(object, depth + 1, reached),
@@ -652,7 +670,7 @@ const pageTree = () => {
       pages += under.value;
     }
 
-    return pages === count.value ? Option.some(pages) : Option.none();
+    return pages === node.count.value ? Option.some(pages) : Option.none();
   };
 
   /** The pages a reader reaches from the trailer, when the whole file was read as a plain PDF. */
@@ -660,11 +678,11 @@ const pageTree = () => {
     if (place !== "end" || startxref !== xrefAt) return Option.none<number>();
 
     return Option.flatMap(resolve(root), (catalog) => {
-      const pagesRoot = resolve(Option.fromUndefinedOr(catalog.keys.get("/Pages")));
+      const pagesRoot = resolve(catalog.pages);
 
-      return typeOf(catalog) === "/Catalog"
+      return catalog.type === "/Catalog"
         ? Option.flatMap(pagesRoot, (node) =>
-            typeOf(node) === "/Pages"
+            node.type === "/Pages"
               ? Option.filter(pagesUnder(node, 0, new Set()), (pages) => pages > 0)
               : Option.none(),
           )
@@ -695,7 +713,8 @@ type Lexing =
  * Reads a PDF's bytes as they stream past into tokens for {@link pageTree}, holding only the token
  * being read: comments are whitespace, strings are read past with their nesting and escapes, and a
  * stream's data is skipped by its direct `/Length`, after which `endstream` must stand, after at
- * most one end of line. Linear in the bytes, and a few kilobytes whatever their number.
+ * most one end of line. Linear in the bytes; beside the page tree's objects that {@link pageTree}
+ * keeps (about 6 MiB at its caps), a few kilobytes whatever their number.
  */
 const pageCounter = () => {
   const tree = pageTree();
@@ -987,6 +1006,27 @@ const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array, from = 0): numbe
   return -1;
 };
 
+/** The keyword that names the cross-reference table PDF.js starts from. */
+const STARTXREF = ascii("startxref");
+
+/**
+ * How often `startxref` stands in `bytes`. A piece's first bytes are searched again with the end
+ * of the one before, so one cut in two is found; one that fits in neither is in only one search.
+ */
+const occurrences = (bytes: Uint8Array) => {
+  let found = 0;
+
+  for (
+    let at = indexOfBytes(bytes, STARTXREF);
+    at !== -1;
+    at = indexOfBytes(bytes, STARTXREF, at + 1)
+  ) {
+    found += 1;
+  }
+
+  return found;
+};
+
 /**
  * Whether an object's dictionary (or a trailer's, with no object number) names an encryption
  * dictionary: a trailer that does, or a cross-reference stream's. Best effort, as an encrypted PDF
@@ -1004,6 +1044,10 @@ const encrypts = (object: boolean, dictionary: string) =>
 export const pdfScanner = (maxBytes: number) => {
   const hash = createSha256();
   const counter = pageCounter();
+  // Every `startxref` in the bytes, in comments, strings and streams too: PDF.js may take any of
+  // them for the file's, so a count is given only when the one the grammar reads is the only one.
+  let startxrefs = 0;
+  let beforePiece = new Uint8Array(0);
   let encrypted = false;
   let byteLength = 0;
   let head = new Uint8Array(0);
@@ -1120,6 +1164,9 @@ export const pdfScanner = (maxBytes: number) => {
 
     tail = lastBytes(tail, bytes, TAIL_WINDOW);
     counter.push(bytes);
+    startxrefs += occurrences(concat(beforePiece, bytes.subarray(0, STARTXREF.byteLength - 1)));
+    startxrefs += occurrences(bytes);
+    beforePiece = lastBytes(beforePiece, bytes, STARTXREF.byteLength - 1);
     scan(latin1(bytes), false);
 
     return Option.none();
@@ -1158,7 +1205,7 @@ export const pdfScanner = (maxBytes: number) => {
     return Result.succeed({
       sha256: hash.digest("hex"),
       byteLength,
-      pageCount: counter.finish(),
+      pageCount: startxrefs === 1 ? counter.finish() : Option.none(),
     });
   };
 
