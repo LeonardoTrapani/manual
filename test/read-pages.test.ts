@@ -474,6 +474,33 @@ describe("manual_read_pages", () => {
       }),
     ));
 
+  it("keeps the page count PDFium found when a replay draws nothing, and never says of 0", () =>
+    run(
+      Effect.gen(function* () {
+        // Uncounted by the upload, and page 1 stops the engine.
+        const scan = yield* uploadPdf(
+          { title: "Uncounted scan", projectKey: "locus" },
+          imagePdf({ width: 3000, height: 2400, count: "4 0 R" }),
+        );
+
+        assert.equal(scan.pageCount, null);
+
+        const of = { documentId: scan.documentId, revision: 1, pages: [1, 2] };
+        const first = yield* readPages(of);
+        const replay = yield* readPages(of);
+
+        const labels = (content: ReadonlyArray<Item>) =>
+          Arr.map(labelsOf(content), (item) => Str.split(" · ")(item.text ?? "")[0]);
+
+        assert.deepEqual(labels(first.content), ["Page 1 of 2", "Page 2 of 2"]);
+        assert.deepEqual(labels(replay.content), ["Page 1 of 2", "Page 2 of 2"]);
+
+        const summary = yield* Schema.decodeUnknownEffect(ReadPages, lenient)(replay.data);
+
+        assert.equal(summary.pageCount, 2);
+      }),
+    ));
+
   it("counts the pages with PDFium when the upload could not, and reads over modern MCP", () =>
     run(
       Effect.gen(function* () {

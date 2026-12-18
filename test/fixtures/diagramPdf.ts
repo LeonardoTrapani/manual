@@ -180,7 +180,12 @@ export const diagramPdf = (options: { readonly pages: number; readonly title?: s
  * scaled onto the page, and whose second page holds one line of text: a scan-like page whose
  * decoding needs as much memory as the image's pixels.
  */
-export const imagePdf = (options: { readonly width: number; readonly height: number }) => {
+export const imagePdf = (options: {
+  readonly width: number;
+  readonly height: number;
+  /** What the page tree root's `/Count` says instead of 2, such as `4 0 R`. */
+  readonly count?: string;
+}) => {
   const pixels = new Uint8Array(options.width * options.height * 3);
 
   for (let at = 0; at < pixels.byteLength; at += 3) {
@@ -215,7 +220,7 @@ export const imagePdf = (options: { readonly width: number; readonly height: num
   };
 
   object("<< /Type /Catalog /Pages 2 0 R >>");
-  object("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>");
+  object(`<< /Type /Pages /Kids [4 0 R 6 0 R] /Count ${options.count ?? "2"} >>`);
   object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
   object(
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 8 0 R >> /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",

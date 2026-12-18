@@ -393,11 +393,26 @@ export class PdfPageReader extends Context.Service<
             )
           : Option.none<DrawnPdfPages>();
 
-      const pageCount = Option.getOrElse(known, () =>
-        Option.match(drawn, { onNone: () => 0, onSome: (some) => some.pageCount }),
-      );
+      const engineCount = Option.match(drawn, {
+        onNone: () => 0,
+        onSome: (some) => some.pageCount,
+      });
 
-      // A count of 0 is none: the engine drew no page of a file the upload could not count.
+      // Uncounted by the upload, and no page drawn now (the others cached): the count alone is asked
+      // of the engine. When it cannot say either, the pages are labelled without one.
+      const pageCount =
+        Option.isSome(known) || engineCount > 0
+          ? Option.getOrElse(known, () => engineCount)
+          : yield* drawOnce(detail.id, file.revision, file.byte_length, []).pipe(
+              Effect.map((counted) => counted.pageCount),
+              Effect.timeoutOrElse({
+                duration: Duration.millis(PDF_PAGE_LIMITS.callMillis),
+                orElse: () => Effect.succeed(0),
+              }),
+              Effect.orElseSucceed(() => 0),
+            );
+
+      // A count of 0 is none: the engine could not count the pages of a file the upload did not.
       if (pageCount > 0 && Arr.isReadonlyArrayNonEmpty(beyond(pageCount))) {
         return yield* outOfRange(detail.id, file.revision, pageCount, beyond(pageCount));
       }
@@ -447,14 +462,16 @@ export class PdfPageReader extends Context.Service<
       const notSent = Arr.map(Arr.drop(answers, sent.length), (answer) => answer.page);
 
       const label = (page: number) =>
-        `Page ${page} of ${pageCount} · "${detail.title}" v${file.revision}`;
+        pageCount > 0
+          ? `Page ${page} of ${pageCount} · "${detail.title}" v${file.revision}`
+          : `Page ${page} · "${detail.title}" v${file.revision}`;
 
       const read = {
         documentId: detail.id,
         title: detail.title,
         revision: file.revision,
         latestRevision: detail.latestRevision,
-        pageCount,
+        pageCount: pageCount > 0 ? pageCount : null,
         pages: Arr.map(sent, (answer) => ({
           page: answer.page,
           drawn: Option.isSome(answer.png),
