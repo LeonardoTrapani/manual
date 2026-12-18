@@ -90,7 +90,7 @@ interface PdfStorePorts {
 }
 
 /** A document title: one line, at most 200 characters. */
-export const pdfTitle = (title: string) => {
+const pdfTitle = (title: string) => {
   const trimmed = Str.trim(Str.replace(/\s+/gu, " ")(title));
 
   return trimmed.length === 0 || trimmed.length > 200

@@ -49,7 +49,7 @@ const PdfUploadTarget = Schema.Union([
   }),
 ]);
 
-export type PdfUploadTarget = typeof PdfUploadTarget.Type;
+type PdfUploadTarget = typeof PdfUploadTarget.Type;
 
 const FileLinkPayload = Schema.Union([
   Schema.Struct({

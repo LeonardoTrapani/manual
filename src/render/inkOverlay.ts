@@ -11,9 +11,9 @@ import * as Arr from "effect/Array";
 export const COMPOSITE_VERSION = "ink-composite-1";
 
 /** The one ink colour, which no page content uses. */
-export const INK_COLOUR = "#E00000";
+const INK_COLOUR = "#E00000";
 
-export const INK_LIMITS = {
+const INK_LIMITS = {
   /** Stroke JSON longer than this is not parsed: the protocol accepts 512 KiB per upload. */
   maxChars: 1024 * 1024,
   maxStrokes: 20_000,

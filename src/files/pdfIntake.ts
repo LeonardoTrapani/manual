@@ -74,7 +74,7 @@ const lastBytes = (left: Uint8Array, right: Uint8Array, size: number) =>
     : concat(left.subarray(Math.max(0, left.byteLength - (size - right.byteLength))), right);
 
 /** Where `needle` starts in `haystack` at `from` or after; -1 when it does not. */
-export const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array, from = 0): number => {
+const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array, from = 0): number => {
   const first = needle[0];
 
   if (first === undefined) return from;
