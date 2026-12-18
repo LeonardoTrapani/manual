@@ -59,8 +59,16 @@ const ImageRead = Schema.Struct({
   params: Schema.Struct({ name: Schema.Literal("manual_annotations") }),
 });
 
+/** Notes read without their images: `includeImages` is true unless the call says false. */
+const ImageFreeRead = Schema.Struct({
+  params: Schema.Struct({ arguments: Schema.Struct({ includeImages: Schema.Literal(false) }) }),
+});
+
 /** A call whose answer may carry notes' images: megabytes, several times that once encoded. */
-export const readsImages = Schema.is(ImageRead);
+export const readsImages: Predicate.Predicate<unknown> = Predicate.and(
+  Schema.is(ImageRead),
+  Predicate.not(Schema.is(ImageFreeRead)),
+);
 
 const InitializeParams = Schema.Struct({ protocolVersion: Schema.optionalKey(Schema.Unknown) });
 

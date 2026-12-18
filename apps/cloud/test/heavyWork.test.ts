@@ -127,18 +127,32 @@ describe("the space's permit for requests with images", () => {
 
         assert.equal(listed.status, 200);
 
-        // Heavy: waits for the permit.
+        // Notes without their images, the whole history included: light too.
+        const metadata = yield* mcp(agent, "manual_annotations", {
+          status: "all",
+          includeImages: false,
+        }).pipe(Effect.timeout("5 seconds"));
+
+        assert.equal(metadata.status, 200);
+
+        // Heavy: waits for the permit, images asked for or left to their default.
         const notes = yield* Effect.forkChild(mcp(agent, "manual_annotations", {}));
+
+        const withImages = yield* Effect.forkChild(
+          mcp(agent, "manual_annotations", { status: "all", includeImages: true }),
+        );
 
         yield* Effect.sleep("200 millis");
         assert.equal(notes.pollUnsafe(), undefined, "reading images waited for the permit");
+        assert.equal(withImages.pollUnsafe(), undefined, "asking for images waited for it too");
 
         yield* Deferred.succeed(release, undefined);
 
         const drawn = yield* Fiber.join(section);
         const read = yield* Fiber.join(notes);
+        const readWithImages = yield* Fiber.join(withImages);
 
-        assert.deepEqual([drawn.status, read.status], [200, 200]);
+        assert.deepEqual([drawn.status, read.status, readWithImages.status], [200, 200, 200]);
       }),
     );
   });
