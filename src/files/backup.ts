@@ -22,7 +22,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
-import { Database, type Db, NUMBER_SUBMITTED_REVIEWS, type SqlNull } from "../core/db.ts";
+import { Database, type Db, NUMBER_RESTORED_REVIEWS, type SqlNull } from "../core/db.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
@@ -2365,15 +2365,16 @@ export class WorkspaceBackup extends Context.Service<
               `INSERT INTO reviews
                  (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
                   file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-                  cleared_json, device_created_at, created_at, updated_at, submitted_at)
+                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq)
                SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json"])},
                       coalesce(${field("cleared_json")}, '[]'),
-                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at"])}
+                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq"])}
                ${fromStaged("reviews")}`,
               restoreId,
             );
-            // Restored reviews take places in the submission order after every one given here.
-            db.exec(NUMBER_SUBMITTED_REVIEWS);
+            // Restored reviews take places in the submission order after every one given here, in
+            // the order the backup kept.
+            db.exec(NUMBER_RESTORED_REVIEWS);
 
             db.run(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,

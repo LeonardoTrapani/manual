@@ -61,18 +61,31 @@ export class Database extends Context.Service<Database, Db>()("manual/core/db/Da
   static readonly layer = (open: Effect.Effect<SqlPort>) => Layer.effect(this, this.make(open));
 }
 
-/**
- * Numbers the submitted reviews that have no place in the submission order yet (all of them once,
- * restored ones after a restore), in the order they were submitted, after every number given before.
- */
-export const NUMBER_SUBMITTED_REVIEWS = `
+/** Gives the submitted reviews `which` picks places after every number given before, in `order`. */
+const numberSubmitted = (which: string, order: string) => `
   UPDATE reviews SET submitted_seq = numbered.seq
     FROM (SELECT rowid AS rid,
-                 (SELECT last FROM review_sequence) + row_number() OVER (ORDER BY submitted_at, rowid) AS seq
-            FROM reviews WHERE state = 'submitted' AND submitted_seq IS NULL) AS numbered
+                 (SELECT last FROM review_sequence) + row_number() OVER (ORDER BY ${order}) AS seq
+            FROM reviews WHERE state = 'submitted' AND ${which}) AS numbered
    WHERE reviews.rowid = numbered.rid;
   UPDATE review_sequence SET last = max(last, (SELECT coalesce(max(submitted_seq), 0) FROM reviews));
 `;
+
+/**
+ * Numbers the submitted reviews that have no place in the submission order yet (all of them once,
+ * at the migration), in the order they were submitted, after every number given before.
+ */
+const NUMBER_SUBMITTED_REVIEWS = numberSubmitted("submitted_seq IS NULL", "submitted_at, rowid");
+
+/**
+ * Numbers the reviews a restore just wrote, the only ones in a workspace that was empty, after every
+ * number given before. A backup that keeps each review's place gives back its order exactly; one
+ * from before it kept them leaves `submitted_seq` empty, and the times of submission decide.
+ */
+export const NUMBER_RESTORED_REVIEWS = numberSubmitted(
+  "1",
+  "submitted_seq IS NULL, submitted_seq, submitted_at, rowid",
+);
 
 const MIGRATIONS: ReadonlyArray<string> = [
   `
