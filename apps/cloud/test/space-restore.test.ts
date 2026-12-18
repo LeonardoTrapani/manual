@@ -198,12 +198,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
       const { storage, alarm, bucket } = workerHost();
       const stagedBlob = Deferred.makeUnsafe<void>();
 
-      const originalPut = bucket.binding.put;
-
-      bucket.binding.put = (key, value, options) =>
-        originalPut(key, value, options).pipe(
-          Effect.tap(() => Deferred.done(stagedBlob, Exit.void)),
-        );
+      bucket.hooks.afterPut = Effect.asVoid(Deferred.done(stagedBlob, Exit.void));
 
       const ports: SpacePorts = {
         storage,

@@ -127,6 +127,29 @@ describe("images in R2", () => {
     );
   });
 
+  it("commits no note when R2 answers null for its image: the object was not written", () => {
+    const host = workerHost();
+
+    return inWorker(
+      Effect.gen(function* () {
+        const { device } = yield* credentials;
+        const before = yield* counts("prompts", "blobs");
+
+        host.bucket.refuseNext(3);
+        const refused = yield* upload(device, "null-0001", pngOfSize(64));
+        const failure = yield* failureOf(refused);
+
+        assert.deepEqual(failure, [503, "blob_store_unavailable"]);
+
+        const after = yield* counts("prompts", "blobs");
+
+        assert.deepEqual(after, before);
+        assert.equal(host.bucket.objects.size, 0);
+      }),
+      host,
+    );
+  });
+
   it("creates one note from the same upload sent twice at once", () => {
     const host = workerHost();
 

@@ -113,6 +113,13 @@ const unavailable = (cause: unknown) =>
     cause,
   });
 
+const notStored = (key: string) =>
+  new AppError({
+    status: 503,
+    code: "blob_store_unavailable",
+    message: `Blob store did not write ${key}`,
+  });
+
 const alarmFailed = (cause: unknown) =>
   new AppError({ status: 503, code: "alarm_unavailable", message: "Alarm failed", cause });
 
@@ -185,7 +192,12 @@ export class R2Blobs extends Context.Service<
     const write = (key: string, image: UploadedImage, contentType: string) => {
       const options = { httpMetadata: { contentType }, sha256: image.sha256 };
 
-      return Effect.retry(r2(bucket.put(key, image.bytes, options)), RETRY);
+      return r2(bucket.put(key, image.bytes, options)).pipe(
+        // R2 answers null when it did not write the object, and Alchemy's client passes that on
+        // whatever its put's type says: never report that as stored.
+        Effect.filterOrFail(Predicate.isNotNull, () => notStored(key)),
+        Effect.retry(RETRY),
+      );
     };
 
     const removeObjects = (ids: ReadonlyArray<string>) =>

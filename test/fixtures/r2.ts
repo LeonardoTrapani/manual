@@ -16,6 +16,9 @@ type Operation = "put" | "get" | "head" | "delete";
 
 type PutValue = Parameters<R2.WriteBucketClient["put"]>[1];
 
+/** R2 answers a put it did not write with null. */
+type NotWritten = null;
+
 /** A failed R2 call, as Alchemy's client reports one. */
 export const r2Failure = (message: string) => new R2Error({ message, cause: new Error(message) });
 
@@ -89,12 +92,15 @@ export const objectBodyOf = (
  * An R2-shaped bucket in memory, called as Alchemy's client is: every call requires the runtime
  * context. `failNext` makes calls of an operation fail before they do anything: the next ones, or
  * those that follow `after` successful ones; `calls` counts every attempt. Like R2, it refuses bytes
- * that do not match the digest.
+ * that do not match the digest. `refuseNext` makes the next puts answer null without writing, as R2
+ * does and Alchemy's client passes on whatever its put's type says; `afterPut` runs after each write.
  */
 export const memoryBucket = () => {
   const objects = new Map<string, MemoryObject>();
   const failures = new Map<Operation, { readonly after: number; readonly times: number }>();
   const calls = { put: 0, get: 0, head: 0, delete: 0 };
+  const refusals = { put: 0 };
+  const hooks = { afterPut: Effect.void };
 
   const answer = <A>(operation: Operation, run: Effect.Effect<A, R2.R2Error>) =>
     Effect.andThen(
@@ -116,20 +122,42 @@ export const memoryBucket = () => {
       }),
     );
 
+  // The client's own overloads: a conditional put may answer null, an unconditional one says it
+  // cannot, which is what a refused put breaks.
+  function put(
+    key: string,
+    value: PutValue,
+    options: R2.PutOptions & { onlyIf: R2.Conditional | Headers },
+  ): Effect.Effect<R2.R2Object | NotWritten, R2.R2Error, RuntimeContext>;
+  function put(
+    key: string,
+    value: PutValue,
+    options?: R2.PutOptions,
+  ): Effect.Effect<R2.R2Object, R2.R2Error, RuntimeContext>;
+  function put(key: string, value: PutValue, options?: R2.PutOptions) {
+    return answer(
+      "put",
+      Effect.gen(function* () {
+        if (refusals.put > 0) {
+          refusals.put -= 1;
+
+          return null;
+        }
+
+        const bytes = yield* putBytes(value);
+        const contentType = putContentType(Option.fromUndefinedOr(options));
+
+        yield* checkDigest(bytes, Option.fromUndefinedOr(options));
+        objects.set(key, { bytes, contentType });
+        yield* hooks.afterPut;
+
+        return objectOf(key, bytes.byteLength, contentType);
+      }),
+    );
+  }
+
   const binding = {
-    put: (key: string, value: PutValue, options?: R2.PutOptions) =>
-      answer(
-        "put",
-        Effect.gen(function* () {
-          const bytes = yield* putBytes(value);
-          const contentType = putContentType(Option.fromUndefinedOr(options));
-
-          yield* checkDigest(bytes, Option.fromUndefinedOr(options));
-          objects.set(key, { bytes, contentType });
-
-          return objectOf(key, bytes.byteLength, contentType);
-        }),
-      ),
+    put,
     get: (key: string) =>
       answer(
         "get",
@@ -165,6 +193,10 @@ export const memoryBucket = () => {
     objects,
     calls,
     binding,
+    hooks,
+    refuseNext: (times: number) => {
+      refusals.put = times;
+    },
     failNext: (operation: Operation, times: number, { after = 0 }: { after?: number } = {}) =>
       failures.set(operation, { after, times }),
   };

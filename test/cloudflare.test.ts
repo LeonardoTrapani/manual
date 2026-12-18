@@ -285,6 +285,33 @@ describe("R2 object store", () => {
     );
   });
 
+  it("fails when R2 answers null: the object was not written, and nothing refers to it", () => {
+    const host = workerHost();
+
+    host.bucket.refuseNext(3);
+
+    return inWorker(
+      Effect.gen(function* () {
+        const blobs = yield* Blobs;
+        const failure = yield* blobs.stage(imageOfSize(64)).pipe(Effect.scoped, Effect.flip);
+
+        assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
+        assert.match(failure.message, /did not write/u);
+        assert.deepEqual([host.bucket.calls.put, host.bucket.objects.size], [3, 0]);
+
+        const [blobRows] = yield* rows("blobs");
+
+        assert.equal(blobRows, 0);
+
+        // One null is a blip: the next attempt writes it.
+        host.bucket.refuseNext(1);
+        yield* Effect.scoped(blobs.stage(imageOfSize(64)));
+        assert.equal(host.bucket.calls.put, 5);
+      }),
+      host,
+    );
+  });
+
   it("answers 503 while R2 fails a put or a get, and keeps no object without its row", () => {
     const host = workerHost();
 
