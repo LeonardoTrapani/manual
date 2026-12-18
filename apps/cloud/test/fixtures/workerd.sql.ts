@@ -15,12 +15,16 @@ interface Bindings {
   /** Databases the code before Alchemy's migrations wrote (manual/test/fixtures). */
   readonly V7: string;
   readonly V9: string;
+  readonly V13: string;
 }
 
 const HISTORY = "__alchemy_migrations";
 
 /** The files deployed before Alchemy's migrations, which the version 9 database ran. */
 const DEPLOYED = 9;
+
+/** The files deployed with the PDF release, which the version 13 database ran. */
+const PDF_RELEASE = 13;
 
 export class WorkerdSql {
   readonly #storage: DurableObjectStorage;
@@ -123,6 +127,67 @@ export class WorkerdSql {
     return { ...opened, again: this.#history(), versions: this.#versions() };
   }
 
+  /**
+   * A dump, a statement at a time: workerd refuses a statement over 100 KB. Each of a dump ends a
+   * line, and the next one starts with a keyword in capitals.
+   */
+  #load(dump: string) {
+    Arr.forEach(Str.split(/;\n(?=[A-Z])/u)(dump), (statement) => {
+      this.#storage.sql.exec(statement);
+    });
+  }
+
+  /** Every row of every table, as one text SQLite writes (`quote`): what no migration may change. */
+  #data() {
+    const tables = this.#rows(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '!_%' ESCAPE '!' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`,
+    );
+
+    return Arr.join(
+      Arr.map(tables, ({ name }) => {
+        const columns = Arr.map(
+          this.#rows(`PRAGMA table_info("${String(name)}")`),
+          (column) => `quote("${String(column.name)}")`,
+        );
+
+        const rows = this.#storage.sql
+          .exec<{ readonly text: string }>(
+            `SELECT coalesce(group_concat(${Arr.join(columns, " || '|' || ")}, ';'), '') AS text
+             FROM (SELECT * FROM "${String(name)}" ORDER BY rowid)`,
+          )
+          .one().text;
+
+        return `${String(name)}: ${rows}`;
+      }),
+      "\n",
+    );
+  }
+
+  /** A version 13 database of the PDF release, opened twice with the files it ran. */
+  #v13() {
+    this.#load(this.#env.V13);
+
+    const schema = this.#schema();
+    const data = this.#data();
+
+    this.#migrate(Arr.take(this.#env.MIGRATIONS, PDF_RELEASE));
+
+    const opened = {
+      history: this.#history(),
+      schemaKept: this.#schema() === schema,
+      dataKept: this.#data() === data,
+    };
+
+    this.#migrate(Arr.take(this.#env.MIGRATIONS, PDF_RELEASE));
+
+    return {
+      ...opened,
+      again: this.#history(),
+      keptAgain: this.#schema() === schema && this.#data() === data,
+      versions: this.#versions(),
+    };
+  }
+
   /** A version 7 database whose migration 8 fails, then opened as it is. */
   #v7() {
     this.#storage.sql.exec(this.#env.V7);
@@ -178,6 +243,8 @@ export class WorkerdSql {
         return Response.json(this.#fresh());
       case "/v9":
         return Response.json(this.#v9());
+      case "/v13":
+        return Response.json(this.#v13());
       case "/v7":
         return Response.json(this.#v7());
       default:

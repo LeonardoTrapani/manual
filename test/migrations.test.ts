@@ -18,8 +18,9 @@ import { MIGRATION_RECORDS, migrationsOf, sqliteStorage } from "./fixtures/sqlit
 const FIXTURES = `${import.meta.dirname}/fixtures`;
 
 /**
- * SHA-256 of each migration as the code before Alchemy's migrations held it (1aea2e7,
- * src/core/db.ts `MIGRATIONS`): deployed spaces ran exactly these, so the files never change.
+ * SHA-256 of each migration as the code before Alchemy's migrations held it (src/core/db.ts
+ * `MIGRATIONS`: 1 to 9 at 1aea2e7, 10 to 13 at the PDF release 461e884): deployed spaces ran exactly
+ * these, so the files never change.
  */
 const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
   ["0001_core.sql", "256760e6ce9365a1d62c0da47aa226bf44b382affc2dc6d5af6635e509eeca31"],
@@ -37,6 +38,13 @@ const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
     "0009_revoke_retired_oauth_grants.sql",
     "a2222c14380c40af843a232c8ced591d7621ff6a0aec65c9d36a523565672ab7",
   ],
+  ["0010_ink_composites.sql", "661481d81197d078624d4cf3fd0016fd9769fe4eabe546204df5ae69fce65986"],
+  ["0011_pdf_documents.sql", "deb7b674cfe5da460a62a193f5fc0879035567bf93db69242b719936f7d23fca"],
+  ["0012_pdf_reviews.sql", "6ccd21317c783c173517abac7c7b6528cb1789345283f018b103aff014f967ab"],
+  [
+    "0013_pairing_failures_plugin_versions.sql",
+    "b837063af3abd48a77816db956a1682bdcc6e3c1587163de8c453e20f71c496f",
+  ],
 ];
 
 const HISTORY = "__alchemy_migrations";
@@ -49,6 +57,7 @@ const DUMPS = await Effect.runPromise(
     return {
       "workspace-v7.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`),
       "workspace-v9.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v9.sql`),
+      "workspace-v13.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
     };
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -62,9 +71,14 @@ const databaseOf = (fixture: keyof typeof DUMPS) => {
   return raw;
 };
 
-/** Tables a space creates as it runs, not with a migration (links.ts, r2Blobs.ts, backup.ts). */
-const AT_RUNTIME =
-  "tbl_name NOT IN ('file_links', 'r2_objects') AND tbl_name NOT LIKE 'restore!_staged!_%' ESCAPE '!'";
+/**
+ * Tables a space creates as it runs, not with a migration (r2Blobs.ts, backup.ts). file_links is one
+ * of them before migration 11, which makes it if it is not there and rebuilds it.
+ */
+const AT_RUNTIME = "tbl_name <> 'r2_objects' AND tbl_name NOT LIKE 'restore!_staged!_%' ESCAPE '!'";
+
+/** The same, before migration 11. */
+const AT_RUNTIME_BEFORE_PDF = `${AT_RUNTIME} AND tbl_name <> 'file_links'`;
 
 /** The schema, Alchemy's history aside. */
 const schemaOf = (raw: DatabaseSync) =>
@@ -75,10 +89,10 @@ const schemaOf = (raw: DatabaseSync) =>
     .all();
 
 /** The schema the migrations make. */
-const migratedSchemaOf = (raw: DatabaseSync) =>
+const migratedSchemaOf = (raw: DatabaseSync, runtime = AT_RUNTIME) =>
   raw
     .prepare(
-      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name <> '${HISTORY}' AND ${AT_RUNTIME} ORDER BY type, name`,
+      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name <> '${HISTORY}' AND ${runtime} ORDER BY type, name`,
     )
     .all();
 
@@ -91,6 +105,32 @@ const dataOf = (raw: DatabaseSync) =>
       )
       .all(),
     ({ name }) => [name, raw.prepare(`SELECT * FROM "${String(name)}" ORDER BY rowid`).all()],
+  );
+
+/**
+ * The rows of every table `before` had, each with the columns it had: a later migration may add a
+ * column or a table, never change or lose what was there.
+ */
+const keptOf = (raw: DatabaseSync, before: DatabaseSync) =>
+  Arr.map(
+    before
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND name NOT IN ('${HISTORY}', 'schema_version') ORDER BY name`,
+      )
+      .all(),
+    ({ name }) => {
+      const columns = Arr.map(
+        before.prepare(`PRAGMA table_info("${String(name)}")`).all(),
+        (column) => `"${String(column.name)}"`,
+      );
+
+      return [
+        name,
+        raw
+          .prepare(`SELECT ${Arr.join(columns, ", ")} FROM "${String(name)}" ORDER BY rowid`)
+          .all(),
+      ];
+    },
   );
 
 /** SQLite's schema cookie: it changes with any change to the schema. */
@@ -110,8 +150,11 @@ const versionsOf = (raw: DatabaseSync) =>
     ({ version }) => version,
   );
 
-/** The files deployed before Alchemy's migrations: what the databases of test/fixtures ran. */
-const NINE = Arr.take(MIGRATION_RECORDS, DEPLOYED.length);
+/** The files deployed before the PDF release: what workspace-v9.sql ran. */
+const NINE = Arr.take(MIGRATION_RECORDS, 9);
+
+/** The files deployed with the PDF release, before Alchemy's migrations: what workspace-v13.sql ran. */
+const THIRTEEN = Arr.take(MIGRATION_RECORDS, 13);
 
 const recorded = (records: typeof MIGRATION_RECORDS) =>
   Arr.map(records, ({ name, hash }) => ({ name, hash, applied: true }));
@@ -157,6 +200,74 @@ describe("migrations", () => {
     assert.deepEqual(versionsOf(raw), upTo(MIGRATION_RECORDS.length));
   });
 
+  it("upgrades a version 9 database to the PDF release: adopts 1 to 9, runs 10 to 13 once, keeps every row", () => {
+    const before = databaseOf("workspace-v9.sql");
+    const raw = databaseOf("workspace-v9.sql");
+
+    open(raw, THIRTEEN);
+
+    assert.deepEqual(historyOf(raw), recorded(THIRTEEN));
+    assert.deepEqual(versionsOf(raw), upTo(13));
+    assert.deepEqual(keptOf(raw, before), keptOf(before, before), "every row as it was");
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    open(raw, THIRTEEN);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on the second open");
+    assert.equal(changesOf(raw), changes, "no write on the second open");
+  });
+
+  it("adopts a version 13 database of the PDF release as it is: nothing runs, nothing is written twice", () => {
+    const raw = databaseOf("workspace-v13.sql");
+    const schema = schemaOf(raw);
+    const data = dataOf(raw);
+
+    open(raw, THIRTEEN);
+
+    assert.deepEqual(historyOf(raw), recorded(THIRTEEN));
+    assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
+    assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
+    assert.deepEqual(versionsOf(raw), upTo(13));
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    open(raw, THIRTEEN);
+    open(raw);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on a later open");
+    assert.equal(changesOf(raw), changes, "no write on a later open");
+    assert.deepEqual(historyOf(raw), RECORDED);
+  });
+
+  it("brings a version 7, 9 or 13 database to the schema of a new space", () => {
+    const fresh = new DatabaseSync(":memory:");
+
+    open(fresh);
+
+    for (const fixture of ["workspace-v7.sql", "workspace-v9.sql", "workspace-v13.sql"] as const) {
+      const raw = databaseOf(fixture);
+
+      open(raw);
+
+      assert.deepEqual(migratedSchemaOf(raw), migratedSchemaOf(fresh), fixture);
+      assert.deepEqual(historyOf(raw), RECORDED, fixture);
+      assert.deepEqual(versionsOf(raw), versionsOf(fresh), fixture);
+    }
+  });
+
+  it("upgrades a version 7 database to the PDF release and keeps every row", () => {
+    const before = databaseOf("workspace-v7.sql");
+    const raw = databaseOf("workspace-v7.sql");
+
+    open(raw, THIRTEEN);
+
+    assert.deepEqual(historyOf(raw), recorded(THIRTEEN));
+    assert.deepEqual(keptOf(raw, before), keptOf(before, before));
+  });
+
   it("upgrades a version 7 database: adopts 1 to 7, runs 8 and 9 once, and lists them in schema_version", () => {
     const raw = databaseOf("workspace-v7.sql");
     const notes = raw.prepare("SELECT id, status FROM prompts ORDER BY id").all();
@@ -172,7 +283,11 @@ describe("migrations", () => {
 
     open(fresh, NINE);
 
-    assert.deepEqual(migratedSchemaOf(raw), migratedSchemaOf(fresh), "a new space's schema");
+    assert.deepEqual(
+      migratedSchemaOf(raw, AT_RUNTIME_BEFORE_PDF),
+      migratedSchemaOf(fresh, AT_RUNTIME_BEFORE_PDF),
+      "a new space's schema",
+    );
     assert.deepEqual(historyOf(fresh), recorded(NINE));
     assert.deepEqual(versionsOf(fresh), upTo(9));
 

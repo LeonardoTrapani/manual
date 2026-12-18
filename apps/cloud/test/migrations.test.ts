@@ -31,6 +31,15 @@ const V9 = Schema.Struct({
   versions: Versions,
 });
 
+const V13 = Schema.Struct({
+  history: History,
+  schemaKept: Schema.Boolean,
+  dataKept: Schema.Boolean,
+  again: History,
+  keptAgain: Schema.Boolean,
+  versions: Versions,
+});
+
 const V7 = Schema.Struct({
   failed: Schema.NullOr(Schema.String),
   schemaKept: Schema.Boolean,
@@ -88,6 +97,15 @@ describe("Durable Object SQLite", () => {
         assert.ok(v9.schemaKept, "no migration ran on a version 9 database");
         assert.deepEqual(v9.again, RECORDED, "files added since ran on the next open");
         assert.deepEqual(v9.versions, ALL);
+
+        const v13 = yield* scenario("/v13", V13);
+        const thirteen = Arr.take(RECORDED, 13);
+
+        assert.deepEqual(v13.history, thirteen, "1 to 13 adopted");
+        assert.ok(v13.schemaKept && v13.dataKept, "no migration ran on a version 13 database");
+        assert.deepEqual(v13.again, thirteen);
+        assert.ok(v13.keptAgain, "the second open wrote nothing");
+        assert.deepEqual(v13.versions, Arr.range(1, 13));
 
         const v7 = yield* scenario("/v7", V7);
 
