@@ -143,16 +143,40 @@ function revisionKey(item: ReviewOutboxItem): string {
   return JSON.stringify([item.origin, item.deviceId, item.source, document, item.revision]);
 }
 
+function fingerprintPath(state: PersistedState, item: ReviewOutboxItem): string {
+  return (
+    item.fingerprintsRelPath ??
+    state.reviewFiles?.[item.fileSha256]?.fingerprintsRelPath ??
+    reviewFingerprintsRelPath(item, item.fileSha256)
+  );
+}
+
 /** Allocate once, before persisting a capture. Older queues migrate in their saved order. */
-export function assignReviewSequence(state: PersistedState, item: ReviewOutboxItem): void {
+export async function assignReviewSequence(
+  state: PersistedState,
+  item: ReviewOutboxItem,
+  storage: NativeStorageBridge,
+  privateRoot: string,
+): Promise<void> {
   const sequences = (state.reviewSequences ??= {});
   const key = sha256Hex(revisionKey(item));
-  const last = sequences[key] ?? 0;
-  item.sequence ??= last + 1;
+  let last = sequences[key] ?? 0;
+
+  if (item.sequence === undefined) {
+    // A downgrade can strip the counter from state while leaving the page receipts intact.
+    const sent = await readReviewFingerprints(storage, privateRoot, fingerprintPath(state, item));
+
+    for (const receipt of Object.values(sent)) {
+      last = Math.max(last, receipt.sequence ?? 0);
+    }
+
+    item.sequence = last + 1;
+  }
+
   sequences[key] = Math.max(last, item.sequence);
 }
 
-function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOutboxItem): boolean {
+export function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOutboxItem): boolean {
   const key = revisionKey(item);
   const pages = new Set(reviewFingerprints(item).map((p) => p.page));
 
@@ -1270,11 +1294,7 @@ export class ReviewOutboxManager {
     privateRoot: string,
     item: ReviewOutboxItem,
   ): Promise<void> {
-    const fpRel =
-      item.fingerprintsRelPath ??
-      state.reviewFiles?.[item.fileSha256]?.fingerprintsRelPath ??
-      reviewFingerprintsRelPath(item, item.fileSha256);
-
+    const fpRel = fingerprintPath(state, item);
     const sentPages = await readReviewFingerprints(this.storage, privateRoot, fpRel);
 
     for (const p of reviewFingerprints(item)) {

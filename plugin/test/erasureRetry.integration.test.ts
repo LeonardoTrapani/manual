@@ -128,6 +128,7 @@ async function setupReview(t: TestContext) {
     controller,
     creates,
     disk,
+    storage,
     errors,
     history,
     host,
@@ -325,6 +326,43 @@ it("persists the replacement before sending and cannot trim erasures again after
   assert.deepEqual(creates[2].cleared, [{ page: 1 }]);
   assert.deepEqual(restarted.getSnapshot().reviewOutbox, []);
   assert.ok((await plan.history())["1"].fingerprint);
+});
+
+it("seeds the sequence from page receipts after a downgrade loses the counter", async (t) => {
+  const plan = await setupReview(t);
+  const { host, disk, storage, history } = plan;
+  host.docElementsByPage[2] = [];
+
+  for (let i = 2; i <= 6; i++) {
+    plan.step();
+    host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 200 + i)];
+    assert.equal((await plan.controller.sendReview()).outcome, "sent");
+  }
+
+  const ink = (await history())["1"];
+  assert.equal(ink.sequence, 6);
+  const state = disk();
+  assert.deepEqual(state.reviewOutbox, []);
+  delete state.reviewSequences;
+  await storage.writePrivateText(
+    storage.privateRoot,
+    "state/manual-state.json",
+    JSON.stringify(state),
+  );
+
+  const restarted = plan.restart();
+  host.docElementsByPage[1] = [];
+  assert.equal((await restarted.sendReview()).outcome, "sent");
+  const erased = (await history())["1"];
+  assert.equal(erased.fingerprint, "");
+  assert.equal(erased.sequence, 7);
+
+  host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 206)];
+  const restored = await restarted.sendReview();
+  assert.equal(restored.outcome, "sent");
+  assert.deepEqual(restored.review?.received, [1]);
+  assert.equal((await history())["1"].fingerprint, ink.fingerprint);
+  assert.equal((await history())["1"].sequence, 8);
 });
 
 for (const mode of ["request", "ack", "control", "restart", "clock"]) {
