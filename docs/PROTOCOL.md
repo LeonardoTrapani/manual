@@ -205,8 +205,16 @@ GET /v1/device/documents/{id}/revisions/{n}/sections/{sectionId}.png
 Without `kinds`, the list has plans only, so a plugin older than PDF documents never sees one.
 A PDF document (`kind: "pdf"`) is a PDF the agent handed over (`manual_upload_pdf`): each revision
 is that file, byte for byte, and has no sections. Its `review` route answers a `ReviewFile` with
-`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount` (null when the
-server could not count the pages), `"pages": []`, and `"pdf"` pointing at:
+`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount`, `"pages": []`, and
+`"pdf"` pointing at the file below. The server counts pages only in a plain PDF: one revision (no
+incremental update), no object or cross-reference streams, a direct `/Length` for every stream, no
+key given twice in any dictionary, one cross-reference subsection that starts at a free object 0, no
+`/Linearized` key, and no `startxref` but the one marker, not even in a comment, a string or a
+stream. The count is the pages a reader reaches from the trailer's `/Root`, through the catalog's
+`/Pages` and every `/Kids`, each object where the cross-reference table puts it: every node's
+`/Type` and `/Kids` direct, no node a stream, and every `/Pages` node's direct `/Count` equal to the
+pages under it. Orphan pages and unused page trees are ignored, as PDF.js ignores them. For any
+other PDF `pageCount` is null, and the tablet's own count applies.
 
 ```
 GET /v1/device/documents/{id}/revisions/{n}/original.pdf
@@ -394,9 +402,12 @@ its `code`, which stays stable; the message is plain words for a person and may 
 
 A dead link (unknown, expired, revoked, or used once already, whatever its kind) answers the same
 way before its kind or the method is looked at, so nothing tells a used link from an expired one.
+A link that expires or is spent while its upload is read answers this way too.
 A `GET`, or the picker's `multipart/form-data` `POST`, whose `Accept` prefers `text/html` to
 `application/json` by its quality weights (a person in a browser) gets a plain 401 "Link
-unavailable" page: "This link has expired or was already used. Ask your agent for a new link." It
+unavailable" page. Each type takes the weight of its most specific matching range, and a range
+whose parameters Manual does not serve, such as a charset other than UTF-8, matches nothing. The
+page says: "This link has expired or was already used. Ask your agent for a new link." It
 carries the picker's security headers. Every other request keeps the JSON `401 unauthorized`: no
 `Accept`, `*/*` (a tie goes to JSON), `text/html;q=0`, and any `PUT`. On Manual Cloud the same holds
 for a link that names no space or a space that does not exist.

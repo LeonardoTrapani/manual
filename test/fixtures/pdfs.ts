@@ -27,6 +27,10 @@ export interface SyntheticPdf {
   readonly count?: string;
   /** Written in the page tree root just before its `/Count` key: comments, strings, other keys. */
   readonly beforeCount?: string;
+  /** Written between objects, right after the page tree root: comments, stray text. */
+  readonly afterRoot?: string;
+  /** What the first page's text string says instead of naming the page. */
+  readonly firstPageText?: string;
 }
 
 const concat = (parts: ReadonlyArray<Uint8Array>) => {
@@ -87,13 +91,18 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
       " ",
     )}] ${options.beforeCount ?? ""}/Count ${options.count ?? String(pages)} >>`,
   );
+  add(encoder.encode(options.afterRoot ?? ""));
   object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 
   Arr.forEach(Arr.range(0, pages - 1), (index) => {
     const [width, height] = SIZES[index % SIZES.length] ?? SIZES[0];
 
     const text = encoder.encode(
-      `BT /F1 24 Tf 72 ${height - 96} Td (Synthetic page ${index + 1}) Tj ET`,
+      `BT /F1 24 Tf 72 ${height - 96} Td (${
+        index === 0 && options.firstPageText !== undefined
+          ? options.firstPageText
+          : `Synthetic page ${index + 1}`
+      }) Tj ET`,
     );
 
     object(
@@ -156,4 +165,42 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
   }
 
   return concat(parts);
+};
+
+export interface RawPdf {
+  /** Written in the trailer's dictionary after `/Root`. */
+  readonly trailer?: string;
+  /** Written after the end-of-file marker. */
+  readonly after?: string;
+  /** False for a file whose trailer no `startxref` follows. */
+  readonly startxref?: boolean;
+}
+
+/**
+ * A PDF of exactly `objects`, numbered from 1 (the first is the catalog), with a cross-reference
+ * table and a `startxref` that find each where it is written.
+ */
+export const rawPdf = (objects: ReadonlyArray<string>, options: RawPdf = {}): Uint8Array => {
+  const header = encoder.encode("%PDF-1.7\n");
+
+  const written = Arr.map(objects, (object, index) =>
+    encoder.encode(`${index + 1} 0 obj\n${object}\nendobj\n`),
+  );
+
+  // Where each object starts, in one pass: after the header and every object before it.
+  const offsets: Array<number> = [];
+  let xrefAt = header.byteLength;
+
+  for (const part of written) {
+    offsets.push(xrefAt);
+    xrefAt += part.byteLength;
+  }
+
+  const table = Str.replace("0000000000 00000 n", "0000000000 65535 f")(xrefOf([0, ...offsets], 0));
+
+  const tail = `${table}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${options.trailer ?? ""} >>\n${
+    options.startxref === false ? "" : `startxref\n${xrefAt}\n`
+  }%%EOF\n${options.after ?? ""}`;
+
+  return concat([header, ...written, encoder.encode(tail)]);
 };

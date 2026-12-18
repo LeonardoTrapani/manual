@@ -84,6 +84,24 @@ interface PdfJsImageObj {
   readonly data?: Uint8ClampedArray;
 }
 
+/** The page count Mozilla pdfjs-dist reads, or none when it can not open the file. */
+export const pdfJsPageCount = (bytes: Uint8Array): Effect.Effect<Option.Option<number>> =>
+  Effect.gen(function* () {
+    const loading = pdfjs.getDocument({
+      data: new Uint8Array(bytes),
+      verbosity: pdfjs.VerbosityLevel.ERRORS,
+    });
+
+    const pages = yield* Effect.tryPromise({
+      try: () => loading.promise.then((document) => document.numPages),
+      catch: () => "PDF.js could not open the file",
+    }).pipe(Effect.option);
+
+    yield* Effect.promise(() => loading.destroy());
+
+    return pages;
+  });
+
 /** Opens a PDF with Mozilla pdfjs-dist and extracts metadata, Unicode text and decoded images. */
 export const readPdfIndependent = (bytes: Uint8Array): Effect.Effect<ParsedPdf> =>
   Effect.gen(function* () {

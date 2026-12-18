@@ -10,7 +10,8 @@ import { releaseUnread, settle } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
-import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { pdfJsPageCount } from "./fixtures/pdfRead.ts";
+import { rawPdf, type SyntheticPdf, syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -482,6 +483,43 @@ describe("PDF documents handed over by link", () => {
           api,
           Arr.makeBy(6, () => [401, "unauthorized"] as const),
         );
+
+        // A range that names what Manual does not serve, a charset but UTF-8, is not a range for
+        // its page; the most specific range that is one sets the page's weight.
+        const unserved = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some("text/html;charset=iso-8859-1, text/html;q=0, application/json;q=0.5"),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(unserved, [401, "unauthorized"]);
+
+        // A comma or a semicolon inside a quoted parameter splits nothing: no text/html range here
+        // but the one weighed 0.
+        const quoted = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some('text/plain;foo="x,text/html,y",text/html;q=0,application/json;q=0.5'),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(quoted, [401, "unauthorized"]);
+
+        const served = yield* Effect.forEach(
+          [
+            'text/html;charset="UTF-8", application/json;q=0.5',
+            "text/html;q=0, text/html;charset=utf-8, application/json;q=0.5",
+          ],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(served, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
       }),
     ));
 
@@ -595,6 +633,175 @@ describe("PDF documents handed over by link", () => {
         assert.equal(raw.status, 415);
         assert.equal(said.error.code, "not_a_pdf");
         assert.match(said.error.message, /%PDF- header/u);
+      }),
+    ));
+
+  it("answers a link that expires while its form is sent as any dead link, by what the client accepts", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 9 });
+        const boundary = "expiring-boundary";
+        const encoder = new TextEncoder();
+
+        // 24 MiB in a field before the file: past what the sockets buffer, so the server has
+        // looked the link up and is reading the form when the link expires under it.
+        const expiringForm = () =>
+          Stream.concat(
+            Stream.make(
+              encoder.encode(
+                `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+              ),
+            ),
+            Stream.range(1, 24).pipe(
+              Stream.tap((mib) =>
+                mib === 20
+                  ? Effect.sync(() => {
+                      h.app.db.sql.exec(
+                        "UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL",
+                      );
+                    })
+                  : Effect.void,
+              ),
+              Stream.map(() => new Uint8Array(MIB).fill(97)),
+            ),
+          ).pipe(
+            Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                ),
+                pdf,
+                encoder.encode(`\r\n--${boundary}--\r\n`),
+              ),
+            ),
+          );
+
+        const sentWhileExpiring = (accept: string) =>
+          Effect.gen(function* () {
+            const link = yield* linkFor({ title: "Expiring", projectKey: "locus" });
+
+            return yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(link.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                expiringForm(),
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+          });
+
+        const page = yield* sentWhileExpiring("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.match(textOf(page), /This link has expired or was already used\./u);
+        assert.doesNotMatch(textOf(page), /Not sent|Send a PDF/u);
+
+        const agent = yield* sentWhileExpiring("application/json");
+
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
+
+        const [stored] = h.app.db.sql
+          .exec<{ readonly n: number }>(
+            "SELECT COUNT(*) AS n FROM file_links WHERE used_at IS NOT NULL",
+          )
+          .toArray();
+
+        assert.equal(stored?.n, 0, "no expired link was spent");
+      }),
+    ));
+
+  it("answers the loser of two uploads on one link as a dead link, and tells it no revision", () =>
+    run(
+      Effect.gen(function* () {
+        const boundary = "racing-boundary";
+        const encoder = new TextEncoder();
+
+        /** A form whose PUT twin, on the same link, is sent and stored while the form is read. */
+        const raced = (accept: string) =>
+          Effect.gen(function* () {
+            const created = yield* Effect.flatMap(
+              linkFor({ title: "Raced", projectKey: "locus" }),
+              (link) =>
+                Effect.flatMap(put(link.upload.url, syntheticPdf({ pages: 1 })), (sent) =>
+                  decoded(Uploaded, sent),
+                ),
+            );
+
+            const next = yield* linkFor({ documentId: created.documentId, baseRevision: 1 });
+            const client = yield* HttpClient.HttpClient;
+            const winner = { status: 0 };
+
+            const form = Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+                ),
+              ),
+              Stream.range(1, 24).pipe(
+                Stream.tap((mib) =>
+                  mib === 20
+                    ? client
+                        .execute(
+                          HttpClientRequest.bodyUint8Array(
+                            HttpClientRequest.put(next.upload.url),
+                            syntheticPdf({ pages: 2, seed: 4 }),
+                            "application/pdf",
+                          ),
+                        )
+                        .pipe(
+                          Effect.flatMap((response) =>
+                            Effect.map(response.arrayBuffer, () => {
+                              winner.status = response.status;
+                            }),
+                          ),
+                          Effect.orDie,
+                        )
+                    : Effect.void,
+                ),
+                Stream.map(() => new Uint8Array(MIB).fill(97)),
+              ),
+            ).pipe(
+              Stream.concat(
+                Stream.make(
+                  encoder.encode(
+                    `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                  ),
+                  syntheticPdf({ pages: 3, seed: 5 }),
+                  encoder.encode(`\r\n--${boundary}--\r\n`),
+                ),
+              ),
+            );
+
+            const answer = yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(next.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                form,
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+
+            assert.equal(winner.status, 201, "the PUT on the same link was stored first");
+
+            return answer;
+          });
+
+        const page = yield* raced("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(page), /revision|Not sent/iu);
+
+        const agent = yield* raced("application/json");
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
       }),
     ));
 
@@ -739,6 +946,9 @@ describe("PDF documents handed over by link", () => {
 });
 
 describe("PDF intake", () => {
+  /** Every PDF these tests count, by digest, with each count given: PDF.js checks them last. */
+  const counted = new Map<string, { readonly bytes: Uint8Array; readonly counts: Set<number> }>();
+
   const scanned = (bytes: Uint8Array, piece: number) => {
     const scanner = pdfScanner(50 * MIB);
 
@@ -746,7 +956,17 @@ describe("PDF intake", () => {
       scanner.push(bytes.subarray(index * piece, (index + 1) * piece)),
     );
 
-    return scanner.finish();
+    const result = scanner.finish();
+    const digest = sha256(bytes);
+    const seen = counted.get(digest) ?? { bytes, counts: new Set<number>() };
+
+    counted.set(digest, seen);
+
+    if (Result.isSuccess(result) && Option.isSome(result.success.pageCount)) {
+      seen.counts.add(result.success.pageCount.value);
+    }
+
+    return result;
   };
 
   it("counts pages only from a direct, positive root count", () => {
@@ -797,6 +1017,404 @@ describe("PDF intake", () => {
     assert.equal(counted("1", "/Title (never closed "), null);
   });
 
+  it("is not fooled by an object written in a comment or a string: the count is right or null", () => {
+    const counted = (options: Omit<SyntheticPdf, "pages">) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, ...options }), 4096)).pageCount,
+      );
+
+    const fake = "55 0 obj << /Type /Pages /Count 42 >> endobj";
+
+    // A comment between objects is read past whole: the count stays right.
+    assert.equal(counted({ afterRoot: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ afterRoot: `% ${fake}\n` }), 1);
+    // In the root's own dictionary, a comment or a string that holds an `endobj` is read as one.
+    assert.equal(counted({ beforeCount: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ beforeCount: `/Title (endobj ${fake}) ` }), 1);
+    // A page's text, in its content stream: skipped by the stream's own /Length.
+    assert.equal(counted({ firstPageText: fake }), 1);
+    // Even when the text says `endstream`, and opens a stream of its own after the fake object.
+    assert.equal(counted({ firstPageText: `endstream endobj ${fake}` }), 1);
+    assert.equal(
+      counted({ firstPageText: "endstream endobj 55 0 obj << /Type /Pages /Count 42 >> stream" }),
+      1,
+    );
+  });
+
+  it("does not take an escaped name for a plain one: a page tree with one is not counted", () => {
+    // Two pages under two child nodes, as PDF.js counts them.
+    const tree = (edit: (objects: ReadonlyArray<string>) => ReadonlyArray<string>) => {
+      const objects = edit([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Page /Parent 6 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+      ]);
+
+      return Option.getOrNull(Result.getOrThrow(scanned(rawPdf(objects), 4096)).pageCount);
+    };
+
+    const replaced =
+      (index: number, from: string, to: string) => (objects: ReadonlyArray<string>) =>
+        Arr.map(objects, (object, at) => (at === index ? Str.replace(from, to)(object) : object));
+
+    assert.equal(
+      tree((objects) => objects),
+      2,
+    );
+    // `/Par#65nt` is `/Parent`: the child is no root, and its count must not stand for the tree's.
+    assert.equal(tree(replaced(2, "/Parent", "/Par#65nt")), null);
+    assert.equal(tree(replaced(1, "/Type", "/Typ#65")), null);
+    assert.equal(tree(replaced(1, "/Pages", "/Pag#65s")), null);
+    assert.equal(tree(replaced(1, "/Count", "/C#6Funt")), null);
+  });
+
+  it("counts only a plain PDF: one revision, no object streams, direct stream lengths", () => {
+    const encoder = new TextEncoder();
+    const pdf = rawPdf;
+
+    const content = "BT (endstream endobj) Tj ET";
+
+    const base = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+      `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    ];
+
+    const replaced = (index: number, object: string) =>
+      Arr.map(base, (current, at) => (at === index ? object : current));
+
+    // The same answer in pieces of any size.
+    const count = (bytes: Uint8Array) => {
+      const [first, ...others] = Arr.map([1, 3, 4096], (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    assert.equal(count(pdf(base)), 1);
+    // Comments are whitespace wherever they stand, and whitespace may follow the end marker.
+    assert.equal(
+      count(pdf(replaced(1, "<< /Type%a comment\n/Pages /Kids [3 0 R] /Count 1 >>"))),
+      1,
+    );
+    assert.equal(count(pdf(base, { after: "\r\n \n" })), 1);
+    // A page tree no reference reaches, and a page none does: ignored, as PDF.js ignores them.
+    assert.equal(count(pdf([...base, "<< /Type /Pages /Kids [] /Count 1 >>"])), 1);
+    assert.equal(count(pdf([...base, "<< /Type /Page /Parent 2 0 R >>"])), 1);
+    // A stream's end of line may be CRLF, before its data and after it.
+    assert.equal(
+      count(pdf(replaced(3, `<< /Length ${content.length} >>\nstream\r\n${content}\r\nendstream`))),
+      1,
+    );
+
+    // An update that writes the root again, with a /Type that only a tokenizer reads, or in an
+    // object stream: PDF.js reads the update; a scan of a plain file does not try.
+    const updates = Arr.map(
+      [
+        "2 0 obj\n<< /Type%\n/Pages /Kids [3 0 R] /Count 42 >>\nendobj\n",
+        `9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 37 >>\nstream\n2 0 << /Type /Pages /Count 9 >>\nendstream\nendobj\n`,
+      ],
+      (update) => {
+        const first = syntheticPdf({ pages: 2 });
+
+        const tail = encoder.encode(
+          `${update}trailer\n<< /Root 1 0 R /Prev 9 >>\nstartxref\n0\n%%EOF\n`,
+        );
+
+        const joined = new Uint8Array(first.byteLength + tail.byteLength);
+
+        joined.set(first);
+        joined.set(tail, first.byteLength);
+
+        return joined;
+      },
+    );
+
+    const uncounted = [
+      ...updates,
+      // Not one revision: a second marker, a second startxref, or anything after the marker.
+      pdf(base, { after: "%%EOF\n" }),
+      pdf(base, { after: "startxref\n0\n%%EOF\n" }),
+      pdf(base, { after: "x\n" }),
+      pdf(base, { startxref: false }),
+      // Object or cross-reference streams, under any spelling.
+      pdf([...base, "<< /Type /ObjStm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /Obj#53tm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /XRef /Size 6 /W [1 1 1] /Length 0 >>\nstream\n\nendstream"]),
+      pdf(base, { trailer: " /XRefStm 0" }),
+      // A stream without a direct /Length that ends it exactly.
+      pdf([
+        ...replaced(3, `<< /Length 5 0 R >>\nstream\n${content}\nendstream`),
+        String(content.length),
+      ]),
+      pdf(replaced(3, `<< >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length - 1} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length + 2} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream\n${content}\n\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream ${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} /Length 0 >>\nstream\n${content}\nendstream`)),
+      // A root whose direct count its pages do not agree with, or that says its type twice.
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+      // Malformed: a dictionary that does not close, a stray `>`, a key without its value.
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 1")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] > /Count 1 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count >>")),
+    ];
+
+    Arr.forEach(uncounted, (bytes, index) => {
+      assert.equal(count(bytes), null, `case ${index}`);
+    });
+  });
+
+  it("counts only the page tree a reader reaches from the trailer, and every node in it", () => {
+    const count = (objects: ReadonlyArray<string>) => {
+      const bytes = rawPdf(objects);
+
+      // Byte by byte while that is quick; the 100,000 keys below in larger pieces.
+      const pieces = bytes.byteLength < 64 * 1024 ? [1, 7, 4096] : [4096, 65_536];
+
+      const [first, ...others] = Arr.map(pieces, (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    const page = (parent: number) => `<< /Type /Page /Parent ${parent} 0 R >>`;
+    const catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+
+    // A root whose /Count its kids do not reach, beside an orphan page: PDF.js reads 1. The orphan
+    // is not counted, and a count the walk does not find is no count.
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>", page(2), page(2)]),
+      null,
+    );
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page(2), page(2)]),
+      1,
+    );
+
+    // The root the catalog names has an indirect /Type; an unused root beside it says 2: PDF.js
+    // reads the first, with 1 page. Its type is not read, so it is not counted.
+    const hidden = [
+      catalog,
+      "<< /Type 6 0 R /Kids [3 0 R] /Count 1 >>",
+      page(2),
+      "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>",
+      "<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+      "/Pages",
+      page(4),
+    ];
+
+    assert.equal(count(hidden), null);
+    // Indirect /Kids or /Count on the way: not read either.
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids 4 0 R /Count 1 >>", page(2), "[3 0 R]"]),
+      null,
+    );
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 4 0 R >>", page(2), "1"]),
+      null,
+    );
+
+    // A key given twice, in any dictionary, however often: no count, and nothing kept for each.
+    const twice = (key: string, times: number) => Str.repeat(times)(`${key} `);
+
+    assert.equal(
+      count([catalog, `<< /Type /Pages /Kids [3 0 R] ${twice("/Count 1", 100_000)}>>`, page(2)]),
+      null,
+    );
+    assert.equal(
+      count([
+        catalog,
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        page(2),
+        `<< ${twice("/Length 0", 100_000)}>>\nstream\n\nendstream`,
+      ]),
+      null,
+    );
+    assert.equal(
+      count([
+        catalog,
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        `<< /Type /Page /Parent 2 0 R /Resources << /A 1 /A 2 >> >>`,
+      ]),
+      null,
+    );
+
+    // The walk: two levels, then a cycle, a node reached twice, a kid that is missing or no page,
+    // a kid that is no reference, and a tree deeper than any is read.
+    assert.equal(
+      count([
+        catalog,
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [6 0 R] /Count 1 >>",
+        page(3),
+        page(4),
+      ]),
+      2,
+    );
+    assert.equal(count([catalog, "<< /Type /Pages /Kids [2 0 R] /Count 1 >>"]), null);
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>", page(2)]),
+      null,
+    );
+    assert.equal(
+      count([catalog, "<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >>", page(2)]),
+      null,
+    );
+    assert.equal(
+      count([
+        catalog,
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        page(2),
+        "<< /Type /Font >>",
+      ]),
+      null,
+    );
+    assert.equal(count([catalog, "<< /Type /Pages /Kids [3 0 R 1] /Count 1 >>", page(2)]), null);
+
+    const chain = (levels: number) => [
+      catalog,
+      ...Arr.makeBy(levels, (level) =>
+        level === 0
+          ? "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+          : `<< /Type /Pages /Parent ${level + 1} 0 R /Kids [${level + 3} 0 R] /Count 1 >>`,
+      ),
+      page(levels + 1),
+    ];
+
+    assert.equal(count(chain(60)), 1);
+    assert.equal(count(chain(70)), null);
+  });
+
+  it("finds each object of the tree where the cross-reference table says a reader finds it", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const good = rawPdf([
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+
+    const text = decoder.decode(good);
+
+    const pageCount = (edited: string) =>
+      Option.getOrNull(Result.getOrThrow(scanned(encoder.encode(edited), 4096)).pageCount);
+
+    assert.equal(pageCount(text), 1);
+
+    const entry = (number: number) =>
+      Arr.getUnsafe(Str.split("\n")(Str.split("xref\n")(text)[1] ?? ""), number + 1);
+
+    const moved = (number: number, edit: (line: string) => string) =>
+      Str.replace(entry(number), edit(entry(number)))(text);
+
+    // The root's entry one byte off, or free; startxref that does not name the table.
+    assert.equal(
+      pageCount(
+        moved(
+          2,
+          (line) =>
+            `${Str.padStart(10, "0")(String(Number(Str.slice(0, 10)(line)) + 1))}${Str.slice(10)(line)}`,
+        ),
+      ),
+      null,
+    );
+    assert.equal(pageCount(moved(3, (line) => Str.replace(" n ", " f ")(line))), null);
+    assert.equal(pageCount(Str.replace(/startxref\n\d+/u, "startxref\n9")(text)), null);
+    // A generation the reference does not name.
+    assert.equal(pageCount(Str.replace("/Kids [3 0 R]", "/Kids [3 1 R]")(text)), null);
+  });
+
+  it("gives no count where PDF.js reads a crafted file its own way", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const page = "<< /Type /Page /Parent 2 0 R >>";
+
+    const base = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      page,
+    ];
+
+    const count = (bytes: Uint8Array) => {
+      const [first, ...others] = Arr.map([1, 7, 4096], (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    const text = decoder.decode(rawPdf(base));
+
+    const edited = (from: string | RegExp, to: string) =>
+      encoder.encode(Str.replace(from, to)(text));
+
+    assert.equal(count(rawPdf(base)), 1);
+
+    // An xref subsection that does not start at object 0, a second one, or an object 0 in use:
+    // PDF.js renumbers some of these, and then finds an object this reading does not.
+    assert.equal(count(edited("xref\n0 4\n0000000000 65535 f \n", "xref\n1 3\n")), null);
+    assert.equal(count(edited("xref\n0 4\n", "xref\n1 4\n")), null);
+    assert.equal(count(edited(/xref\n0 4\n(\d{10} \d{5} f \n)/u, "xref\n0 1\n$1" + "1 3\n")), null);
+    assert.equal(count(edited("0000000000 65535 f", "0000000000 65535 n")), null);
+
+    // A catalog, a node or a page written as a stream: PDF.js takes none of them.
+    const asStream = (object: string) =>
+      `${Str.slice(0, -2)(object)}/Length 0 >>\nstream\n\nendstream`;
+
+    assert.equal(
+      count(rawPdf([asStream(Arr.getUnsafe(base, 0)), Arr.getUnsafe(base, 1), page])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([Arr.getUnsafe(base, 0), asStream(Arr.getUnsafe(base, 1)), page])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([Arr.getUnsafe(base, 0), Arr.getUnsafe(base, 1), asStream(page)])),
+      null,
+    );
+
+    // A linearization dictionary, in any object, at any depth: PDF.js may count from it.
+    assert.equal(count(rawPdf([...base, "<< /Linearized 1 /L 1000 /N 1 >>"])), null);
+    assert.equal(count(rawPdf([...base, "<< /Hint << /Linearized 1 >> >>"])), null);
+
+    // `startxref` anywhere but the one marker: in a comment, a string or a stream, PDF.js may take
+    // it for the file's.
+    assert.equal(
+      count(rawPdf([...Arr.take(base, 2), "<< /Type /Page /Parent 2 0 R % startxref 0\n>>"])),
+      null,
+    );
+    assert.equal(
+      count(rawPdf([...Arr.take(base, 2), "<< /Type /Page /Parent 2 0 R /T (startxref) >>"])),
+      null,
+    );
+    assert.equal(count(rawPdf([...base, "<< /Length 9 >>\nstream\nstartxref\nendstream"])), null);
+    assert.equal(count(rawPdf(base, { after: "%startxref\n" })), null);
+  });
+
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
     const encoder = new TextEncoder();
     const digits = Str.repeat(1024 * 1024)("7");
@@ -827,14 +1445,19 @@ describe("PDF intake", () => {
     );
   });
 
-  it("counts pages through incremental updates and in pieces of any size", () => {
+  it("counts pages in pieces of any size, and leaves an incrementally updated PDF to the tablet", () => {
+    const plain = syntheticPdf({ pages: 5 });
     const updated = syntheticPdf({ pages: 5, dropLastPageInUpdate: true });
 
     Arr.forEach([1, 7, 64, 4096, updated.byteLength], (piece) => {
-      const result = scanned(updated, piece);
+      const result = scanned(plain, piece);
+      const update = scanned(updated, piece);
 
       assert.ok(Result.isSuccess(result));
-      assert.deepEqual(result.success.pageCount, Option.some(4));
+      assert.deepEqual(result.success.pageCount, Option.some(5));
+      // An update writes objects again: which of them hold is the reader's to tell, not a scan's.
+      assert.ok(Result.isSuccess(update));
+      assert.deepEqual(update.success.pageCount, Option.none());
     });
 
     // A page tree inside object streams cannot be counted without inflating them.
@@ -847,6 +1470,144 @@ describe("PDF intake", () => {
     assert.ok(Result.isSuccess(counted));
     assert.deepEqual(counted.success.pageCount, Option.none());
   });
+
+  /**
+   * The differential's own PDFs, so that it compares even when run alone: the synthetic fixtures
+   * and every crafted file the reviews found, each built as the tests above build it.
+   */
+  const corpus = (): ReadonlyArray<Uint8Array> => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const fake = "55 0 obj << /Type /Pages /Count 42 >> endobj";
+    const page = (parent: number) => `<< /Type /Page /Parent ${parent} 0 R >>`;
+    const catalog = "<< /Type /Catalog /Pages 2 0 R >>";
+    const base = [catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page(2)];
+    const text = decoder.decode(rawPdf(base));
+
+    const edited = (from: string | RegExp, to: string) =>
+      encoder.encode(Str.replace(from, to)(text));
+
+    const asStream = (object: string) =>
+      `${Str.slice(0, -2)(object)}/Length 0 >>\nstream\n\nendstream`;
+
+    const updated = (update: string) => {
+      const first = syntheticPdf({ pages: 2 });
+
+      const tail = encoder.encode(
+        `${update}trailer\n<< /Root 1 0 R /Prev 9 >>\nstartxref\n0\n%%EOF\n`,
+      );
+
+      const joined = new Uint8Array(first.byteLength + tail.byteLength);
+
+      joined.set(first);
+      joined.set(tail, first.byteLength);
+
+      return joined;
+    };
+
+    const twoLevels = [
+      catalog,
+      "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+      "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>",
+      page(3),
+      page(6),
+      "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+    ];
+
+    return [
+      // The synthetic fixtures.
+      ...Arr.map(
+        [
+          { pages: 1 },
+          { pages: 5 },
+          { pages: 36 },
+          { pages: 12, minBytes: 2 * MIB },
+          { pages: 5, dropLastPageInUpdate: true },
+          { pages: 3, count: "4 0 R" },
+          { pages: 3, count: "4" },
+          { pages: 1, beforeCount: "% /Count 42\n" },
+          { pages: 1, beforeCount: "/Title (/Count 42) " },
+          { pages: 1, beforeCount: "/Resources << /Count 42 >> " },
+          // Round 5: an object written in a comment, a string or a content stream.
+          { pages: 1, afterRoot: `% endobj ${fake}\n` },
+          { pages: 1, beforeCount: `% endobj ${fake}\n` },
+          { pages: 1, beforeCount: `/Title (endobj ${fake}) ` },
+          { pages: 1, firstPageText: `endstream endobj ${fake}` },
+          // Round 6: a content stream that fakes both of a stream's ends.
+          {
+            pages: 1,
+            firstPageText: "endstream endobj 55 0 obj << /Type /Pages /Count 42 >> stream",
+          },
+        ],
+        (options) => syntheticPdf(options),
+      ),
+      // Round 5: escaped names in a two-level tree.
+      rawPdf(twoLevels),
+      rawPdf(
+        Arr.map(twoLevels, (object, at) =>
+          at === 2 ? Str.replace("/Parent", "/Par#65nt")(object) : object,
+        ),
+      ),
+      // Round 6: an update that writes the root again, by a split /Type or in an object stream.
+      updated("2 0 obj\n<< /Type%\n/Pages /Kids [3 0 R] /Count 42 >>\nendobj\n"),
+      updated(
+        "9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 37 >>\nstream\n2 0 << /Type /Pages /Count 9 >>\nendstream\nendobj\n",
+      ),
+      // Round 7: an orphan page, an indirect /Type on the live root, an unused root.
+      rawPdf([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>", page(2), page(2)]),
+      rawPdf([catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page(2), page(2)]),
+      rawPdf([
+        catalog,
+        "<< /Type 6 0 R /Kids [3 0 R] /Count 1 >>",
+        page(2),
+        "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>",
+        "<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+        "/Pages",
+        page(4),
+      ]),
+      rawPdf([...base, "<< /Type /Pages /Kids [] /Count 1 >>"]),
+      // Round 8: xref subsections, streams in the tree, linearization, a second startxref.
+      edited("xref\n0 4\n0000000000 65535 f \n", "xref\n1 3\n"),
+      edited("xref\n0 4\n", "xref\n1 4\n"),
+      edited("0000000000 65535 f", "0000000000 65535 n"),
+      rawPdf([asStream(catalog), Arr.getUnsafe(base, 1), page(2)]),
+      rawPdf([catalog, asStream(Arr.getUnsafe(base, 1)), page(2)]),
+      rawPdf([catalog, Arr.getUnsafe(base, 1), asStream(page(2))]),
+      rawPdf([...base, "<< /Linearized 1 /L 1000 /N 1 >>"]),
+      rawPdf([catalog, Arr.getUnsafe(base, 1), "<< /Type /Page /Parent 2 0 R % startxref 0\n>>"]),
+      rawPdf([...base, "<< /Length 9 >>\nstream\nstartxref\nendstream"]),
+    ];
+  };
+
+  it("never counts other than PDF.js, on its own corpus and on every PDF counted above", () =>
+    Effect.gen(function* () {
+      // Its own corpus first, in pieces of a few sizes: each is then in `counted` too.
+      Arr.forEach(corpus(), (bytes) => {
+        Arr.forEach(bytes.byteLength < 64 * 1024 ? [1, 7, 4096] : [4096, 65_536], (piece) => {
+          scanned(bytes, piece);
+        });
+      });
+
+      const compared = yield* Effect.reduce(
+        Arr.fromIterable(counted.values()),
+        () => 0,
+        (sum, { bytes, counts }) =>
+          Effect.map(pdfJsPageCount(bytes), (pdfJs) => {
+            Arr.forEach(Arr.fromIterable(counts), (count) => {
+              assert.deepEqual(
+                Option.some(count),
+                pdfJs,
+                `PDF.js reads ${Option.getOrNull(pdfJs)}`,
+              );
+            });
+
+            return sum + counts.size;
+          }),
+      );
+
+      // Not a check that passes by comparing nothing.
+      assert.ok(compared >= 10, `${compared} counts compared with PDF.js`);
+    }).pipe(Effect.runPromise));
 
   it("reads the file part of a form cut anywhere", () => {
     const pdf = syntheticPdf({ pages: 1 });
