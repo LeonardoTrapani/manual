@@ -40,6 +40,16 @@ const V13 = Schema.Struct({
   versions: Versions,
 });
 
+const V13To14 = Schema.Struct({
+  history: History,
+  added: Schema.Array(Schema.String),
+  schemaKept: Schema.Boolean,
+  dataKept: Schema.Boolean,
+  again: History,
+  keptAgain: Schema.Boolean,
+  versions: Versions,
+});
+
 const V7 = Schema.Struct({
   failed: Schema.NullOr(Schema.String),
   schemaKept: Schema.Boolean,
@@ -106,6 +116,23 @@ describe("Durable Object SQLite", () => {
         assert.deepEqual(v13.again, thirteen);
         assert.ok(v13.keptAgain, "the second open wrote nothing");
         assert.deepEqual(v13.versions, Arr.range(1, 13));
+
+        const v13to14 = yield* scenario("/v13to14", V13To14);
+
+        assert.deepEqual(v13to14.history, RECORDED, "1 to 13 adopted, 14 recorded");
+        assert.deepEqual(v13to14.added, ["reviews_unseen_erasures"], "only migration 14 ran");
+        assert.ok(v13to14.schemaKept && v13to14.dataKept, "version 13's schema and rows kept");
+        assert.deepEqual(v13to14.again, RECORDED);
+        assert.ok(v13to14.keptAgain, "the second open ran nothing and wrote nothing");
+        assert.deepEqual(v13to14.versions, ALL);
+
+        const v14 = yield* scenario("/v14", V13);
+
+        assert.deepEqual(v14.history, RECORDED, "1 to 14 adopted");
+        assert.ok(v14.schemaKept && v14.dataKept, "no migration ran on a version 14 database");
+        assert.deepEqual(v14.again, RECORDED);
+        assert.ok(v14.keptAgain, "the second open wrote nothing");
+        assert.deepEqual(v14.versions, ALL);
 
         const v7 = yield* scenario("/v7", V7);
 

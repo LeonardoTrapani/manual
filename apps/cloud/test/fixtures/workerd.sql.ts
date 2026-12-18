@@ -16,6 +16,7 @@ interface Bindings {
   readonly V7: string;
   readonly V9: string;
   readonly V13: string;
+  readonly V14: string;
 }
 
 const HISTORY = "__alchemy_migrations";
@@ -25,6 +26,9 @@ const DEPLOYED = 9;
 
 /** The files deployed with the PDF release, which the version 13 database ran. */
 const PDF_RELEASE = 13;
+
+/** The index migration 14 makes, the one object a version 13 database lacks. */
+const UNSEEN_ERASURES = "reviews_unseen_erasures";
 
 export class WorkerdSql {
   readonly #storage: DurableObjectStorage;
@@ -43,15 +47,23 @@ export class WorkerdSql {
     this.#storage.sql.exec("INSERT INTO t (v) VALUES (?)", value);
   }
 
-  /** The schema as one text, every object but the history table, in a stable order. */
-  #schema() {
+  /** The schema as one text, every object but the history table and `except`, in a stable order. */
+  #schema(except = HISTORY) {
     return this.#storage.sql
       .exec<{ readonly text: string }>(
         `SELECT group_concat(type || ' ' || name || ' ' || ifnull(sql, ''), char(10)) AS text
-         FROM (SELECT type, name, sql FROM sqlite_master WHERE name <> '${HISTORY}'
+         FROM (SELECT type, name, sql FROM sqlite_master WHERE name NOT IN ('${HISTORY}', ?)
                ORDER BY type, name)`,
+        except,
       )
       .one().text;
+  }
+
+  #names() {
+    return Arr.map(
+      this.#rows(`SELECT name FROM sqlite_master WHERE name <> '${HISTORY}' ORDER BY name`),
+      (row) => String(row.name),
+    );
   }
 
   #history() {
@@ -137,11 +149,17 @@ export class WorkerdSql {
     });
   }
 
-  /** Every row of every table, as one text SQLite writes (`quote`): what no migration may change. */
-  #data() {
-    const tables = this.#rows(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '!_%' ESCAPE '!' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name`,
-    );
+  /**
+   * Every row of every table but `except`, as one text SQLite writes (`quote`): what no migration
+   * may change.
+   */
+  #data(except = "") {
+    const tables = this.#storage.sql
+      .exec(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '!_%' ESCAPE '!' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND name <> ? ORDER BY name`,
+        except,
+      )
+      .toArray();
 
     return Arr.join(
       Arr.map(tables, ({ name }) => {
@@ -163,14 +181,14 @@ export class WorkerdSql {
     );
   }
 
-  /** A version 13 database of the PDF release, opened twice with the files it ran. */
-  #v13() {
-    this.#load(this.#env.V13);
+  /** A database the code before wrote, opened twice with `files`, the files it ran. */
+  #adopted(dump: string, files: Bindings["MIGRATIONS"]) {
+    this.#load(dump);
 
     const schema = this.#schema();
     const data = this.#data();
 
-    this.#migrate(Arr.take(this.#env.MIGRATIONS, PDF_RELEASE));
+    this.#migrate(files);
 
     const opened = {
       history: this.#history(),
@@ -178,12 +196,42 @@ export class WorkerdSql {
       dataKept: this.#data() === data,
     };
 
-    this.#migrate(Arr.take(this.#env.MIGRATIONS, PDF_RELEASE));
+    this.#migrate(files);
 
     return {
       ...opened,
       again: this.#history(),
       keptAgain: this.#schema() === schema && this.#data() === data,
+      versions: this.#versions(),
+    };
+  }
+
+  /** A version 13 database of the PDF release, opened twice with every file: 14 runs, once. */
+  #v13to14() {
+    this.#load(this.#env.V13);
+
+    const names = this.#names();
+    const schema = this.#schema();
+    const data = this.#data("schema_version");
+
+    this.#migrate();
+
+    const opened = {
+      history: this.#history(),
+      added: Arr.difference(this.#names(), names),
+      schemaKept: this.#schema(UNSEEN_ERASURES) === schema,
+      dataKept: this.#data("schema_version") === data,
+    };
+
+    const upgraded = { schema: this.#schema(), data: this.#data() };
+
+    // Running 14 again would throw: its index is there.
+    this.#migrate();
+
+    return {
+      ...opened,
+      again: this.#history(),
+      keptAgain: this.#schema() === upgraded.schema && this.#data() === upgraded.data,
       versions: this.#versions(),
     };
   }
@@ -244,7 +292,13 @@ export class WorkerdSql {
       case "/v9":
         return Response.json(this.#v9());
       case "/v13":
-        return Response.json(this.#v13());
+        return Response.json(
+          this.#adopted(this.#env.V13, Arr.take(this.#env.MIGRATIONS, PDF_RELEASE)),
+        );
+      case "/v13to14":
+        return Response.json(this.#v13to14());
+      case "/v14":
+        return Response.json(this.#adopted(this.#env.V14, this.#env.MIGRATIONS));
       case "/v7":
         return Response.json(this.#v7());
       default:

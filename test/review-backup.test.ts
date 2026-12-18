@@ -50,6 +50,12 @@ const Noted = Schema.Struct({
   reviews: Schema.Array(Schema.Struct({ id: Schema.String })),
 });
 
+/** Notes as an agent reads them, with their ink: text, length only, or unreadable. */
+const NotedInk = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String, ink: Schema.Unknown })),
+  reviews: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
+
 const BackupFile = Schema.Struct({ file: Schema.Struct({ url: Schema.String }) });
 
 const RestoreUpload = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
@@ -102,6 +108,22 @@ const versionSevenDatabase = databaseOf((fs) => fs.readFileString(`${FIXTURES}/w
 const versionThirteenDatabase = databaseOf((fs) =>
   fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
 );
+
+/**
+ * The database of the PDF review fixes (version 14): besides version 13's, an unread erasure-only
+ * review, damaged ink, pairing failures and a plugin version.
+ */
+const versionFourteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v14.sql`),
+);
+
+/** Erasure-only reviews the agent has not seen: what wakes it. */
+const UNSEEN_ERASURES = `SELECT id FROM reviews
+  WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
+    AND erasures_seen_at IS NULL ORDER BY id`;
+
+const unseenErasuresOf = (h: Harness) =>
+  Arr.map(h.app.db.sql.exec<{ readonly id: string }>(UNSEEN_ERASURES).toArray(), ({ id }) => id);
 
 /** What a backup carries of a space, by content: blobs by their digest, not their id. */
 const KEPT = {
@@ -408,6 +430,59 @@ describe("reviews across versions of Manual", () => {
         const restored = yield* called(target, "manual_annotations", { status: "all" }, Noted);
 
         assert.deepEqual(restored, shown);
+      }),
+    ));
+
+  it("backs up a space upgraded from the review fixes and restores its reviews, erasures and long ink", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionFourteenDatabase });
+        const [prompts, reviews, pdfFiles, localFiles] = keptOf(source);
+        const unseen = unseenErasuresOf(source);
+
+        // The upgraded space holds what the review fixes wrote: something to carry.
+        assert.ok(
+          Arr.some(
+            prompts ?? [],
+            ({ ink_json }) => Predicate.isString(ink_json) && ink_json.length > 20_000,
+          ),
+        );
+        assert.ok(Arr.some(reviews ?? [], ({ expected_json }) => expected_json === "[]"));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(unseen), "an unread erasure-only review");
+        assert.ok(Arr.isReadonlyArrayNonEmpty(pdfFiles ?? []));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(localFiles ?? []));
+
+        const shown = yield* called(source, "manual_annotations", { status: "all" }, NotedInk);
+        const inks = Arr.map(shown.annotations, ({ ink }) => ink);
+
+        assert.ok(
+          Arr.some(inks, (ink) => Predicate.hasProperty(ink, "unreadable")),
+          "damaged ink answered, not refused",
+        );
+        assert.ok(
+          Arr.some(inks, (ink) => Predicate.hasProperty(ink, "omitted")),
+          "long ink by its length",
+        );
+
+        // A backup refuses ink that is not JSON (backup.ts, as at fc13716): mend it to carry the rest.
+        source.app.db.sql.exec(
+          `UPDATE prompts SET ink_json = '{"strokes":[]}' WHERE ink_json IS NOT NULL AND NOT json_valid(ink_json)`,
+        );
+
+        const kept = keptOf(source);
+        const mended = yield* called(source, "manual_annotations", { status: "all" }, NotedInk);
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const status = yield* restore(target, zip);
+
+        assert.equal(status, 200);
+        assert.deepEqual(keptOf(target), kept);
+        assert.deepEqual(unseenErasuresOf(target), unseen, "the erasure still unread");
+
+        const restored = yield* called(target, "manual_annotations", { status: "all" }, NotedInk);
+
+        assert.deepEqual(restored, mended);
       }),
     ));
 

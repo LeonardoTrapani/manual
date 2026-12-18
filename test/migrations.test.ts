@@ -19,8 +19,8 @@ const FIXTURES = `${import.meta.dirname}/fixtures`;
 
 /**
  * SHA-256 of each migration as the code before Alchemy's migrations held it (src/core/db.ts
- * `MIGRATIONS`: 1 to 9 at 1aea2e7, 10 to 13 at the PDF release 461e884): deployed spaces ran exactly
- * these, so the files never change.
+ * `MIGRATIONS`: 1 to 9 at 1aea2e7, 10 to 13 at the PDF release 461e884, 14 at its review fixes
+ * fc13716): deployed spaces ran exactly these, so the files never change.
  */
 const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
   ["0001_core.sql", "256760e6ce9365a1d62c0da47aa226bf44b382affc2dc6d5af6635e509eeca31"],
@@ -45,6 +45,10 @@ const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
     "0013_pairing_failures_plugin_versions.sql",
     "b837063af3abd48a77816db956a1682bdcc6e3c1587163de8c453e20f71c496f",
   ],
+  [
+    "0014_reviews_unseen_erasures.sql",
+    "6dc70cdce82c308b2fbc2fca12d68c87a5a8dcf6a6831d0254dd178197c7b6fd",
+  ],
 ];
 
 const HISTORY = "__alchemy_migrations";
@@ -58,6 +62,7 @@ const DUMPS = await Effect.runPromise(
       "workspace-v7.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`),
       "workspace-v9.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v9.sql`),
       "workspace-v13.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
+      "workspace-v14.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v14.sql`),
     };
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -156,6 +161,9 @@ const NINE = Arr.take(MIGRATION_RECORDS, 9);
 /** The files deployed with the PDF release, before Alchemy's migrations: what workspace-v13.sql ran. */
 const THIRTEEN = Arr.take(MIGRATION_RECORDS, 13);
 
+/** The files deployed with the PDF review fixes, before Alchemy's migrations: what workspace-v14.sql ran. */
+const FOURTEEN = Arr.take(MIGRATION_RECORDS, 14);
+
 const recorded = (records: typeof MIGRATION_RECORDS) =>
   Arr.map(records, ({ name, hash }) => ({ name, hash, applied: true }));
 
@@ -235,6 +243,37 @@ describe("migrations", () => {
     const changes = changesOf(raw);
 
     open(raw, THIRTEEN);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on a later open");
+    assert.equal(changesOf(raw), changes, "no write on a later open");
+    assert.deepEqual(historyOf(raw), recorded(THIRTEEN));
+  });
+
+  it("upgrades a version 13 database to the review fixes: adopts 1 to 13 and runs only 14, once", () => {
+    const before = databaseOf("workspace-v13.sql");
+    const raw = databaseOf("workspace-v13.sql");
+
+    open(raw, FOURTEEN);
+
+    assert.deepEqual(historyOf(raw), recorded(FOURTEEN));
+    assert.deepEqual(versionsOf(raw), upTo(14));
+    assert.deepEqual(
+      Arr.filter(schemaOf(raw), ({ name }) => name !== "reviews_unseen_erasures"),
+      schemaOf(before),
+      "nothing of version 13's schema changed",
+    );
+    assert.equal(
+      schemaOf(raw).length,
+      schemaOf(before).length + 1,
+      "only migration 14's index is new",
+    );
+    assert.deepEqual(keptOf(raw, before), keptOf(before, before), "every row as it was");
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    // Running 14 again would fail: its index is there.
+    open(raw, FOURTEEN);
     open(raw);
 
     assert.equal(cookieOf(raw), cookie, "no DDL on a later open");
@@ -242,12 +281,39 @@ describe("migrations", () => {
     assert.deepEqual(historyOf(raw), RECORDED);
   });
 
-  it("brings a version 7, 9 or 13 database to the schema of a new space", () => {
+  it("adopts a version 14 database of the review fixes as it is: nothing runs, nothing is written twice", () => {
+    const raw = databaseOf("workspace-v14.sql");
+    const schema = schemaOf(raw);
+    const data = dataOf(raw);
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), recorded(FOURTEEN));
+    assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
+    assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
+    assert.deepEqual(versionsOf(raw), upTo(14));
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    open(raw);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on the second open");
+    assert.equal(changesOf(raw), changes, "no write on the second open");
+    assert.deepEqual(historyOf(raw), RECORDED);
+  });
+
+  it("brings a version 7, 9, 13 or 14 database to the schema of a new space", () => {
     const fresh = new DatabaseSync(":memory:");
 
     open(fresh);
 
-    for (const fixture of ["workspace-v7.sql", "workspace-v9.sql", "workspace-v13.sql"] as const) {
+    for (const fixture of [
+      "workspace-v7.sql",
+      "workspace-v9.sql",
+      "workspace-v13.sql",
+      "workspace-v14.sql",
+    ] as const) {
       const raw = databaseOf(fixture);
 
       open(raw);
