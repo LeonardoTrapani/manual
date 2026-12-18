@@ -131,9 +131,12 @@ which marks are handwriting, or what a mark means, ask one short question.
   their ink since the user's earlier review of the same version. When nothing
   else came, the answer lists them in `erasures`. Treat an erased mark as
   withdrawn. A local PDF's erasures never reach you: the user tells you.
-- If `remaining > 0`, call again (with `status: "pending"`, reading marks pages
-  seen; with `status: "unresolved"` or `"all"`, pass the previous answer's
-  `next` as `after` until `next` is absent).
+- If `remaining > 0`, call again. With `status: "pending"` the same call
+  gives the rest (reading marks pages seen). With `status: "unresolved"` or
+  `"all"`, notes and erasures page on their own: pass `next` as `after` until
+  `next` is absent, and pass `erasuresNext` as `after` (from the answer that
+  gave it) until `erasuresNext` is absent. No `next` does not mean no more
+  erasures.
 - For a note on a plan section, `target.sectionAtRevision` is the section as
   the user saw it. `stale: true` means the document changed since. `rect` is
   where on the page they drew.

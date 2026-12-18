@@ -868,6 +868,59 @@ describe("a review of a PDF", () => {
       }),
     ));
 
+  it("restores the order reviews were submitted in, even when their times are equal", () =>
+    run(
+      Effect.gen(function* () {
+        const pocket = {
+          source: "local",
+          title: "Order notes",
+          pageCount: 4,
+          fileSha256: Str.repeat(64)("b"),
+        } as const;
+
+        const begun = (clientId: string, page: number) =>
+          Effect.gen(function* () {
+            const { review: started } = yield* Effect.flatMap(
+              begin(announced(clientId, [page], pocket)),
+              (answer) => parsed(answer, ReviewAnswer),
+            );
+
+            yield* sendPage(started.id, page, `${clientId}-p${page}`);
+
+            return started.id;
+          });
+
+        const submitted = (id: string) =>
+          Effect.map(routes().submit(id), (answer) => {
+            assert.equal(answer.status, 200, new TextDecoder().decode(answer.bytes));
+          });
+
+        // A is begun first, B is submitted first, and both in the same millisecond.
+        const first = yield* begun("order-a-0001", 0);
+        const second = yield* begun("order-b-0001", 1);
+
+        yield* submitted(second);
+        yield* submitted(first);
+        h.app.db.run("UPDATE reviews SET submitted_at = 1765000000000 WHERE state = 'submitted'");
+
+        const orderOf = (on: Harness) =>
+          Arr.map(
+            on.app.db.all<{ readonly client_id: string }>(
+              "SELECT client_id FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+            ),
+            (row) => row.client_id,
+          );
+
+        assert.deepEqual(orderOf(h), ["order-b-0001", "order-a-0001"]);
+
+        const zip = yield* backupZip(h);
+        const { status, text, target } = yield* restoredInto(zip);
+
+        assert.equal(status, 200, text);
+        assert.deepEqual(orderOf(target), ["order-b-0001", "order-a-0001"]);
+      }),
+    ));
+
   it("backs up and restores PDF documents byte for byte, with their reviews", () =>
     run(
       Effect.gen(function* () {

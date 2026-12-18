@@ -340,6 +340,7 @@ describe("The gateway", () => {
       });
       Arr.forEach(texts, (text) => {
         assert.match(text, /This link has expired or was already used\./u);
+        assert.match(text, /<h1>Link unavailable<\/h1>/u);
       });
       assert.equal(texts[0], texts[1]);
 
