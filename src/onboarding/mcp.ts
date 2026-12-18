@@ -1,11 +1,11 @@
 // MCP tool for guided setup: manual_setup. Registered in src/mcp/tools.ts and src/mcp/server.ts
 // with a single line each.
 
-import { Clock, Context, Effect, Layer, Option } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Database, type SpaceSql } from "../core/sql.ts";
+import { Database } from "../core/sql.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { PLUGIN_RELEASE } from "../protocol/device.ts";
@@ -264,19 +264,6 @@ const NEEDS_PROJECT = {
     'This Manual has no project to file documents under. Ask the user to add one to "projects" in its config.json, for example {"key": "notes", "label": "Notes"}, and to restart Manual. Then call manual_setup again.',
 } as const;
 
-/**
- * A new code on every call: only digests are stored, so an earlier code can not be shown again. It
- * replaces the earlier ones (one active code per workspace, src/core/store.ts), so relay only the
- * newest. Expired rows go, so repeated calls do not pile up; in the transaction that issues the
- * code, so both happen or neither.
- */
-const issuePairing = (db: SpaceSql, store: Store, now: number) =>
-  db.transactionSync(() => {
-    db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", now);
-
-    return store.createPairingCode();
-  });
-
 const pairedTablets = (store: Store) => {
   const versions = store.pluginVersions();
 
@@ -348,8 +335,6 @@ export class SetupTools extends Context.Service<
     yield* Effect.sync(() => publishSampleOnce(db, store));
 
     const setup = Effect.fn("SetupTools.setup")(function* (requestOrigin: string) {
-      const now = yield* Clock.currentTimeMillis;
-
       const tabletOrigin = Option.flatMap(
         environment.tabletOrigin(requestOrigin),
         tabletReachableOrigin,
@@ -362,7 +347,10 @@ export class SetupTools extends Context.Service<
         tablets: pairedTablets(store),
         sample: findSample(db),
         documents: store.listDocuments().length,
-        issued: issuePairing(db, store, now),
+        // A new code on every call: only digests are stored, so an earlier code can not be shown
+        // again. It replaces the earlier ones (one active code per workspace), so relay only the
+        // newest.
+        issued: store.createPairingCode(),
       }));
 
       const pairing = { ...found.issued, code: environment.formatPairingCode(found.issued.code) };

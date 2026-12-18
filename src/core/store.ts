@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
+import { Clock, Context, DateTime, Effect, Layer, Option, Predicate } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { storedBlob, type BlobRow, type StagedBlob } from "./blobs.ts";
@@ -217,20 +217,27 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
 
   // ---------------------------------------------------------------- credentials
 
-  const createPairingCode = () => {
-    const code = newPairingCode();
-    const t = now();
+  /**
+   * A new code, the only active one: the earlier codes stop working, and expired rows go so repeated
+   * calls do not pile up. One transaction, for every caller (manual_setup and the operator): an
+   * insert that fails leaves the earlier code working.
+   */
+  const createPairingCode = () =>
+    db.transactionSync(() => {
+      const code = newPairingCode();
+      const t = now();
 
-    db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
-    db.sql.exec(
-      "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
-      sha256(normalizePairingCode(code)),
-      t + PAIRING_TTL_MS,
-      t,
-    );
+      db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", t);
+      db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
+      db.sql.exec(
+        "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
+        sha256(normalizePairingCode(code)),
+        t + PAIRING_TTL_MS,
+        t,
+      );
 
-    return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
-  };
+      return { code, expiresAt: DateTime.formatIso(DateTime.makeUnsafe(t + PAIRING_TTL_MS)) };
+    });
 
   const recentPairingFailures = (t: number) =>
     first(

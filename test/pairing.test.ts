@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Effect, Schema } from "effect";
+import { Effect, Exit, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { jsonText } from "../src/core/json.ts";
+import { Database } from "../src/core/sql.ts";
 import { Repository } from "../src/core/store.ts";
 import { PLUGIN_RELEASE } from "../src/protocol/device.ts";
 import { SetupResult } from "./fixtures/setup.ts";
@@ -50,6 +51,33 @@ describe("pairing", () => {
 
         assert.deepEqual(stale, [401, "invalid_pairing_code"]);
         assert.equal(fresh.status, 201);
+      }),
+    ));
+
+  it("keeps the earlier code working when a new one cannot be stored, from either entry point", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const store = yield* Repository;
+        const db = yield* Database;
+        const first = yield* setup(agent);
+
+        db.sql.exec(
+          "CREATE TRIGGER refuse_code BEFORE INSERT ON pairing_codes BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+
+        // The operator's path, then manual_setup's: neither stores a code, nor revokes the earlier one.
+        assert.throws(() => store.createPairingCode(), /refused/u);
+
+        const refused = yield* Effect.exit(setup(agent));
+
+        assert.ok(Exit.isFailure(refused));
+
+        db.sql.exec("DROP TRIGGER refuse_code");
+
+        const paired = yield* pairWith(first.pairingCode.code);
+
+        assert.equal(paired.status, 201);
       }),
     ));
 
