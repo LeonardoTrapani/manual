@@ -27,6 +27,10 @@ export interface SyntheticPdf {
   readonly count?: string;
   /** Written in the page tree root just before its `/Count` key: comments, strings, other keys. */
   readonly beforeCount?: string;
+  /** Written between objects, right after the page tree root: comments, stray text. */
+  readonly afterRoot?: string;
+  /** What the first page's text string says instead of naming the page. */
+  readonly firstPageText?: string;
 }
 
 const concat = (parts: ReadonlyArray<Uint8Array>) => {
@@ -87,13 +91,18 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
       " ",
     )}] ${options.beforeCount ?? ""}/Count ${options.count ?? String(pages)} >>`,
   );
+  add(encoder.encode(options.afterRoot ?? ""));
   object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 
   Arr.forEach(Arr.range(0, pages - 1), (index) => {
     const [width, height] = SIZES[index % SIZES.length] ?? SIZES[0];
 
     const text = encoder.encode(
-      `BT /F1 24 Tf 72 ${height - 96} Td (Synthetic page ${index + 1}) Tj ET`,
+      `BT /F1 24 Tf 72 ${height - 96} Td (${
+        index === 0 && options.firstPageText !== undefined
+          ? options.firstPageText
+          : `Synthetic page ${index + 1}`
+      }) Tj ET`,
     );
 
     object(

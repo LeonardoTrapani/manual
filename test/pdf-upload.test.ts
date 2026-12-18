@@ -10,7 +10,7 @@ import { releaseUnread, settle } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
-import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { type SyntheticPdf, syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -782,6 +782,67 @@ describe("PDF intake", () => {
     assert.equal(counted("1", "/Count 1 "), null);
     // A dictionary that does not end within what is read: uncertain.
     assert.equal(counted("1", "/Title (never closed "), null);
+  });
+
+  it("is not fooled by an object written in a comment or a string: the count is right or null", () => {
+    const counted = (options: Omit<SyntheticPdf, "pages">) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, ...options }), 4096)).pageCount,
+      );
+
+    const fake = "55 0 obj << /Type /Pages /Count 42 >> endobj";
+
+    // A comment between objects is read past whole: the count stays right.
+    assert.equal(counted({ afterRoot: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ afterRoot: `% ${fake}\n` }), 1);
+    // In the root's own dictionary, a comment or string that holds an `endobj`: null.
+    assert.equal(counted({ beforeCount: `% endobj ${fake}\n` }), null);
+    assert.equal(counted({ beforeCount: `/Title (endobj ${fake}) ` }), null);
+    // A page's text, in its content stream: read past with the stream.
+    assert.equal(counted({ firstPageText: fake }), 1);
+    // Even when the text says `endstream`, the stream's real end shows the scan was led astray.
+    assert.equal(counted({ firstPageText: `endstream endobj ${fake}` }), null);
+  });
+
+  it("does not take an escaped name for a plain one: a page tree with one is not counted", () => {
+    const encoder = new TextEncoder();
+
+    // Two pages under two child nodes, as PDF.js counts them.
+    const tree = (edit: (objects: ReadonlyArray<string>) => ReadonlyArray<string>) => {
+      const objects = edit([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Page /Parent 6 0 R /MediaBox [0 0 612 792] >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>",
+      ]);
+
+      const body = Arr.join(
+        Arr.map(objects, (object, index) => `${index + 1} 0 obj\n${object}\nendobj\n`),
+        "",
+      );
+
+      return Option.getOrNull(
+        Result.getOrThrow(
+          scanned(encoder.encode(`%PDF-1.7\n${body}trailer\n<< /Root 1 0 R >>\n%%EOF\n`), 4096),
+        ).pageCount,
+      );
+    };
+
+    const replaced =
+      (index: number, from: string, to: string) => (objects: ReadonlyArray<string>) =>
+        Arr.map(objects, (object, at) => (at === index ? Str.replace(from, to)(object) : object));
+
+    assert.equal(
+      tree((objects) => objects),
+      2,
+    );
+    // `/Par#65nt` is `/Parent`: the child is no root, and its count must not stand for the tree's.
+    assert.equal(tree(replaced(2, "/Parent", "/Par#65nt")), null);
+    assert.equal(tree(replaced(1, "/Type", "/Typ#65")), null);
+    assert.equal(tree(replaced(1, "/Pages", "/Pag#65s")), null);
+    assert.equal(tree(replaced(1, "/Count", "/C#6Funt")), null);
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
