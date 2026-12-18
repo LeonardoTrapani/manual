@@ -1,18 +1,32 @@
 /**
  * First use of Manual, as `manual_setup` leads it: pair a tablet with the returned code, then take
  * the sample document through one full round. The expired code has its own server, because only there
- * can the clock move past the code's ten minutes.
+ * can the clock move past the code's fifteen minutes.
  */
 
 import type { AddressInfo } from "node:net";
 
+import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
+import {
+  Console,
+  Context,
+  DateTime,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Schema,
+} from "effect";
 import * as Arr from "effect/Array";
+import { FetchHttpClient } from "effect/http";
 import * as Str from "effect/String";
 import { TestClock } from "effect/testing";
 
 import { call, mcpClient } from "../../../apps/cloud/test/fixtures/clients.ts";
+import { connectNewWorkspace } from "../../../apps/cloud/test/fixtures/oauthClient.ts";
+import { runningStack, stateDirectory } from "../../../apps/cloud/test/fixtures/stack.ts";
 import { ServiceLayer } from "../../../src/api/layer.ts";
 import { Blobs } from "../../../src/core/blobs.ts";
 import { ManualConfig } from "../../../src/core/config.ts";
@@ -24,14 +38,13 @@ import { WebhookEvents } from "../../../src/mcp/events.ts";
 import { SetupEnvironment } from "../../../src/onboarding/mcp.ts";
 import { FIGURE_ITEMS, SAMPLE_DOCUMENT } from "../../../src/onboarding/sample.ts";
 import { resvgRasterizerLayer } from "../../../test/fixtures/node/resvg.ts";
-import { SetupResult } from "../../../test/fixtures/setup.ts";
+import { SetupAnswer, SetupResult } from "../../../test/fixtures/setup.ts";
 import { SupernoteDevice } from "../src/device.ts";
-import { compareInk } from "../src/inkProof.ts";
 import { NetworkController } from "../src/network.ts";
-import { decodePng } from "../src/png.ts";
-import type { ProofRecorder } from "../src/proof.ts";
+import { ProofRecorder } from "../src/proof.ts";
 import type { StrokeInput } from "../src/types.ts";
-import { pressOpenSectionNote } from "./planNavigation.ts";
+import { renderUiPng } from "../src/uiCapture.ts";
+import { proveInkReceived } from "./inkProof.ts";
 
 /** Configuration only: nothing downloads it. */
 export const PLUGIN_URL = "https://downloads.example/Manual.snplg";
@@ -48,13 +61,21 @@ const failed = (cause: unknown) => OnboardingError.make({ message: String(cause)
 const check = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(OnboardingError.make({ message }));
 
-export const manualSetup = (agent: Client) =>
-  call(agent, "manual_setup", {}, SetupResult).pipe(
+export const manualSetup = (agent: Client, args: { readonly newCode?: boolean } = {}) =>
+  call(agent, "manual_setup", args, SetupAnswer).pipe(
     Effect.mapBoth({ onSuccess: ({ data }) => data, onFailure: failed }),
   );
 
+/** First use, explicit replacement and an expired code must all issue a usable code. */
+export const setupWithCode = (agent: Client, args: { readonly newCode?: boolean } = {}) =>
+  manualSetup(agent, args).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(SetupResult)),
+    Effect.mapError(failed),
+    Effect.tap((answer) => check(answer.pairingCode.new, "Expected a newly issued code")),
+  );
+
 /** Asks for setup and insists on where it stands. */
-const setupAt = (agent: Client, status: SetupResult["status"]) =>
+const setupAt = (agent: Client, status: SetupAnswer["status"]) =>
   Effect.tap(manualSetup(agent), (setup) =>
     check(setup.status === status, `Expected manual_setup to say ${status}, got ${setup.status}`),
   );
@@ -75,20 +96,40 @@ const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer
     yield* tablet.waitForText(answer);
   });
 
-const openSample = (tablet: SupernoteDevice, version: string) =>
+const describesHome = (answer: SetupAnswer, version: string) =>
+  Str.includes("Home")(answer.nextStep) &&
+  Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(answer.nextStep) &&
+  Str.includes("tap Open ›")(answer.nextStep) &&
+  !/Open (?:plan|v[0-9]+) PDF|tap Refresh/u.test(answer.nextStep);
+
+const openSample = (tablet: SupernoteDevice, recorder: ProofRecorder, version: "v1" | "v2") =>
   Effect.gen(function* () {
     const before = tablet.currentFile().filePath;
+    const label = `${SAMPLE_DOCUMENT.title} ${version} Open ›`;
 
-    yield* pressOpenSectionNote({
-      device: tablet,
-      planTitleMatch: SAMPLE_DOCUMENT.title,
-      versionLabel: version,
-      sectionTitleMatch: SAMPLE_DOCUMENT.sections[0].title,
+    yield* tablet.emitLifeState(2);
+    yield* tablet.tap("Manual");
+    yield* tablet.waitForText(label, 30_000);
+
+    if (version === "v2") yield* tablet.waitForText("Review of v1 answered", 30_000);
+
+    recorder.record({
+      id: `sample-home-${version}`,
+      title: `Home shows ${version}`,
+      actor: "tablet",
+      summary: "The latest document appears automatically on Home.",
+      imageFile: `home-${version}.png`,
+      pngBytes: renderUiPng(tablet.ui, { title: "Nomad · Home" }),
+      assertions: [label],
     });
 
+    yield* tablet.tap("Open ›");
     yield* tablet.waitFor(
-      () => !tablet.core.isPluginViewVisible() && tablet.currentFile().filePath !== before,
-      { label: `open the sample's ${version}` },
+      () =>
+        !tablet.core.isPluginViewVisible() &&
+        tablet.currentFile().filePath !== before &&
+        Str.endsWith(".pdf")(tablet.currentFile().filePath),
+      { label: `open the sample's ${version}`, timeoutMs: 60_000 },
     );
 
     return tablet.currentFile().filePath;
@@ -156,50 +197,73 @@ interface FirstUse {
   readonly recorder: ProofRecorder;
 }
 
-const pairTablet = ({ agent, first, origin, recorder, space, tablet }: FirstUse) =>
+const pairTablet = ({ agent, first, origin, recorder, space, tablet, network }: FirstUse) =>
   Effect.gen(function* () {
     yield* check(first.status === "needs_pairing", `Expected needs_pairing, got ${first.status}`);
     yield* check(first.plugin.downloadUrl === PLUGIN_URL, "Expected the configured plugin link");
 
     const second = yield* setupAt(agent, "needs_pairing");
+    const active = second.pairingCode;
 
     yield* check(
-      second.pairingCode.code !== first.pairingCode.code,
-      "Expected a second manual_setup to add a code",
+      !active.new &&
+        active.code === null &&
+        active.issuedAt === first.pairingCode.issuedAt &&
+        active.expiresAt === first.pairingCode.expiresAt &&
+        !Str.includes(first.pairingCode.code)(second.nextStep) &&
+        second.plugin.downloadUrl === PLUGIN_URL,
+      "A repeated setup call should preserve the active code and show only its dates",
+    );
+
+    const replacement = yield* setupWithCode(agent, { newCode: true });
+
+    yield* check(
+      replacement.status === "needs_pairing" &&
+        replacement.pairingCode.code !== first.pairingCode.code,
+      "An explicit replacement should issue a different code",
     );
 
     recorder.record({
       id: "manual-setup",
-      title: "Sign in with OAuth and ask manual_setup, twice",
+      title: "Keep one code until the user asks for a replacement",
       actor: "agent",
       summary:
-        "The agent signed in with Google and consent, then called manual_setup. A second call before pairing added another code.",
+        "After OAuth sign-in, checking setup again kept the original code active. Requesting a replacement issued a new one.",
       assertions: [
-        "Both answers say needs_pairing and carry the configured plugin link",
-        "Each answer has a code of its own",
+        "The second call returned the same issue and expiry times without exposing the code",
+        "Only the explicit newCode request replaced the active code",
       ],
     });
 
     yield* openSettings(tablet);
     yield* enterCode(tablet, origin, `${space}-AAAA-BBBB`, REFUSED);
-    yield* enterCode(tablet, origin, first.pairingCode.code, /Paired with/u);
+    yield* enterCode(tablet, origin, first.pairingCode.code, REFUSED);
+    yield* enterCode(tablet, origin, replacement.pairingCode.code, /Paired with/u);
+
+    const attempts = Arr.filter(network.getLog(), (r) => Str.endsWith("/v1/pair")(r.url));
+
+    yield* check(
+      attempts.length === 3 &&
+        attempts[0]?.status === 401 &&
+        attempts[1]?.status === 401 &&
+        attempts[2]?.status === 201,
+      "Expected two refused pairing attempts followed by a successful pairing",
+    );
 
     recorder.record({
       id: "pair-tablet-1",
-      title: "Refuse a wrong code, then pair with the first one",
+      title: "Pair the tablet with the replacement code",
       actor: "tablet",
-      summary:
-        "The plugin's own Settings screen refused a wrong code, then paired with the code of the first manual_setup call.",
+      summary: "Settings refused a wrong code and the replaced code, then accepted the new one.",
       assertions: [
-        "Wrong code: invalid, used or expired",
-        "The second manual_setup call left the first code working",
+        "The tablet rejected both invalid codes and paired with the latest code",
         `Registered toolbar & lasso buttons: ${tablet.registeredButtons().length}`,
       ],
     });
   });
 
 const isDelivered = (entry: { readonly url: string; readonly status?: number }) =>
-  Str.includes("/v1/device/prompts")(entry.url) && entry.status === 202;
+  Str.endsWith("/submit")(entry.url) && entry.status === 200;
 
 const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
   Effect.gen(function* () {
@@ -207,13 +271,24 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const sample = yield* Effect.mapError(Effect.fromNullishOr(paired.sampleDocument), failed);
 
     yield* check(
-      Str.includes(`tap Open plan PDF under "${sample.title}"`)(paired.nextStep) &&
+      paired.pairedTablets[0]?.pluginCurrent === true &&
+        paired.pairedTablets[0].pluginVersion === "0.1.0-alpha.3" &&
+        !paired.pairingCode.new &&
+        paired.pairingCode.code === null &&
+        paired.pairingCode.issuedAt === null &&
+        paired.pairingCode.expiresAt === null &&
+        describesHome(paired, "v1") &&
         Str.includes("Plugins > Send review")(paired.nextStep) &&
         !/Plugins > Send(?! review)/u.test(paired.nextStep),
-      `Expected needs_sample_note nextStep to name Open plan PDF and Plugins > Send review, got: ${paired.nextStep}`,
+      `Expected alpha.3 Home, Open › and Plugins > Send review after pairing, got: ${paired.nextStep}`,
     );
-    const firstNote = yield* openSample(tablet, "v1");
-    const blank = yield* tablet.renderPagePng(firstNote, 0, true);
+    yield* check(
+      Str.includes("Home shows Welcome to Manual v2. Tap Open ›")(SAMPLE_DOCUMENT.sections[0].body),
+      "The sample should lead back to Home for v2",
+    );
+
+    const firstPdf = yield* openSample(tablet, recorder, "v1");
+    const blank = yield* tablet.renderPagePng(firstPdf, 0, true);
 
     recorder.record({
       id: "open-sample-v1",
@@ -222,24 +297,24 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       summary: "The new workspace already had one document, and the tablet opened it.",
       imageFile: "00a-sample-v1.png",
       pngBytes: blank,
-      assertions: ["manual_setup says needs_sample_note", "Version 1 opened in its own .note"],
+      assertions: ["manual_setup says needs_sample_note", "Version 1 opened in its own PDF"],
     });
 
-    yield* tablet.writeOn(0, PEN_EDIT, firstNote);
+    yield* tablet.writeOn(0, PEN_EDIT, firstPdf);
 
-    const marked = yield* tablet.renderPagePng(firstNote, 0, true);
+    const marked = yield* tablet.renderPagePng(firstPdf, 0, true);
 
-    yield* tablet.tap("Send");
+    yield* tablet.pressToolbarButton("Send review");
+    yield* tablet.waitForText("Sent", 60_000);
+    yield* tablet.waitForText("Page 1 → My workspace");
     yield* tablet.waitFor(() => Arr.some(network.getLog(), isDelivered), {
       label: "deliver the note on the sample",
     });
     const waiting = yield* setupAt(agent, "sample_note_waiting");
 
     yield* check(
-      Str.includes('"resolves"')(waiting.nextStep) &&
-        Str.includes("Open v2 PDF")(waiting.nextStep) &&
-        Str.includes("Open plan PDF")(waiting.nextStep),
-      `Expected sample_note_waiting nextStep to name resolves, Open v2 PDF and Open plan PDF, got: ${waiting.nextStep}`,
+      Str.includes('"resolves"')(waiting.nextStep) && describesHome(waiting, "v2"),
+      `Expected sample_note_waiting to name resolves and Open › on Home for v2, got: ${waiting.nextStep}`,
     );
 
     recorder.record({
@@ -249,7 +324,7 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       summary: "The sample's own exercise, done by pen and sent from the toolbar.",
       imageFile: "00b-sample-v1-marked.png",
       pngBytes: marked,
-      assertions: ["The note was stored (HTTP 202)", "manual_setup says sample_note_waiting"],
+      assertions: ["The review was submitted (HTTP 200)", "manual_setup says sample_note_waiting"],
     });
 
     const notes = yield* call(
@@ -260,9 +335,13 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     ).pipe(Effect.mapError(failed));
 
     const received = yield* Effect.mapError(Effect.fromOption(Arr.head(notes.images)), failed);
-    const inkCheck = compareInk(received, decodePng(blank), decodePng(marked));
 
-    yield* check(inkCheck.reached, `Agent's sample page lacks the handwriting: ${inkCheck.detail}`);
+    const inkCheck = yield* proveInkReceived({
+      label: "Welcome to Manual",
+      received,
+      references: { blank, marked },
+      otherPages: [],
+    }).pipe(Effect.mapError(failed));
 
     const revised = yield* call(
       agent,
@@ -289,30 +368,30 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       pngBytes: received,
       assertions: [
         "One handwritten note, with its page image",
-        `Agent's page matches the marked page, not the blank one: ${inkCheck.detail}`,
+        `The agent saw the pen edit at its original position (${inkCheck.inkPixels} ink pixels). Blank and shifted pages failed the comparison.`,
         "Version 2 resolves the note",
       ],
     });
 
-    const secondNote = yield* openSample(tablet, "v2");
-    const kept = yield* tablet.renderPagePng(firstNote, 0, true);
+    const secondPdf = yield* openSample(tablet, recorder, "v2");
+    const kept = yield* tablet.renderPagePng(firstPdf, 0, true);
 
-    yield* check(secondNote !== firstNote, "Expected version 2 in a .note of its own");
+    yield* check(secondPdf !== firstPdf, "Expected version 2 in a PDF of its own");
     yield* check(Buffer.from(kept).equals(marked), "Expected the handwriting kept on version 1");
     const ready = yield* setupAt(agent, "ready");
 
     yield* check(
-      Str.includes("Open v2 PDF")(ready.nextStep) && Str.includes("Open plan PDF")(ready.nextStep),
-      `Expected ready nextStep to name Open v2 PDF and Open plan PDF, got: ${ready.nextStep}`,
+      describesHome(ready, "v2") && Str.includes("manual_upload_pdf")(ready.nextStep),
+      `Expected ready to name Open › on Home for v2 and manual_upload_pdf, got: ${ready.nextStep}`,
     );
 
     recorder.record({
       id: "open-sample-v2",
       title: "See the answer on the tablet",
       actor: "tablet",
-      summary: "After Refresh the tablet opened version 2, which says 5 days.",
+      summary: "The tablet opened version 2 from Home. The card now says 5 days.",
       imageFile: "00d-sample-v2.png",
-      pngBytes: yield* tablet.renderPagePng(secondNote, 0, true),
+      pngBytes: yield* tablet.renderPagePng(secondPdf, 0, true),
       assertions: ["Version 1 kept its handwriting", "manual_setup says ready"],
     });
   });
@@ -370,7 +449,7 @@ const clockedManual = (origin: string) =>
     const { token } = Context.get(services, Repository).createAgentToken("expiry");
     const agent = yield* mcpClient(url, token);
 
-    const later = Effect.provide(TestClock.adjust("11 minutes"), services);
+    const later = Effect.provide(TestClock.adjust("16 minutes"), services);
 
     return { url, agent, later };
   }).pipe(Effect.mapError(failed));
@@ -386,14 +465,19 @@ export const runExpiredCode = Effect.fn("Onboarding.expiredCode")(function* (
 
   network.mapOrigin(origin, url);
 
-  const expired = yield* setupAt(agent, "needs_pairing");
+  const expired = yield* setupWithCode(agent);
+  yield* check(expired.status === "needs_pairing", "Expected an unpaired tablet");
 
   yield* later;
   yield* tablet.start();
   yield* openSettings(tablet);
   yield* enterCode(tablet, origin, expired.pairingCode.code, REFUSED);
 
-  const fresh = yield* setupAt(agent, "needs_pairing");
+  const fresh = yield* setupWithCode(agent);
+  yield* check(
+    fresh.status === "needs_pairing" && fresh.pairingCode.code !== expired.pairingCode.code,
+    "Expected a replacement after expiry",
+  );
 
   yield* enterCode(tablet, origin, fresh.pairingCode.code, /Paired with/u);
 
@@ -402,10 +486,45 @@ export const runExpiredCode = Effect.fn("Onboarding.expiredCode")(function* (
     title: "Refuse an expired code, then pair with a new one",
     actor: "tablet",
     summary:
-      "On a self-hosted Manual the clock moved 11 minutes past manual_setup. The code was refused, and the next manual_setup call gave one that paired.",
+      "On a self-hosted Manual the clock moved 16 minutes past manual_setup. The code was refused, and the next manual_setup call gave one that paired.",
     assertions: [
       "Expired code: invalid, used or expired",
       "The code of a new manual_setup call paired the same tablet",
     ],
   });
 });
+
+/** Run the onboarding scenes on their own, without starting the rest of the simulation. */
+if (import.meta.main) {
+  const onboarding = Effect.gen(function* () {
+    const output = process.argv[2];
+
+    if (output === undefined || output === "")
+      return yield* failed("Usage: node onboarding.ts evidence-dir");
+
+    const directory = yield* stateDirectory;
+    const url = yield* runningStack(directory, { env: { MANUAL_PLUGIN_URL: PLUGIN_URL } });
+    const { client: agent, space } = yield* connectNewWorkspace(url, "Onboarding");
+    const first = yield* setupWithCode(agent);
+    const origin = "https://manual.sim.local";
+    const network = new NetworkController();
+    const recorder = new ProofRecorder();
+    const tablet = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4, network });
+
+    network.mapOrigin(origin, url);
+    yield* tablet.start();
+    yield* runFirstUse({ space, origin, first, agent, tablet, network, recorder });
+    yield* runExpiredCode(recorder);
+
+    const now = yield* DateTime.now;
+    const proof = yield* recorder.writeTo(output, DateTime.formatIso(now));
+
+    yield* Console.log(`Onboarding · ${proof.timeline.stepCount} steps · ${proof.timelinePath}`);
+  });
+
+  onboarding.pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),
+    NodeRuntime.runMain,
+  );
+}

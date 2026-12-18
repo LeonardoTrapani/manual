@@ -392,7 +392,13 @@ export const checkReceivedPage = (params: {
   readonly references: PageReferences;
   readonly otherPages: ReadonlyArray<PageReferences>;
   readonly label: string;
-}) => proveInkReceived(params).pipe(Effect.mapError(toScenarioError));
+}) =>
+  proveInkReceived(params).pipe(
+    Effect.mapError(toScenarioError),
+    // Each full-page comparison occupies the JS thread for seconds. Let the HTTP
+    // client process idle socket closures before the next page or MCP request.
+    Effect.tap(() => Effect.yieldNow),
+  );
 
 export interface MainPathResult {
   readonly documentId: string;
@@ -604,8 +610,11 @@ export const runMainPath = (params: {
       "no missing or unreadable pages",
     );
     yield* check(
-      Str.includes("Skipped because no ink remains · 1 page")(device.text()),
-      "receipt reports page 4 skipped",
+      Str.includes("Pages 2, 6, 11 → My workspace")(device.text()) &&
+        !Str.includes("Erased ·")(device.text()) &&
+        isDeepStrictEqual(review.received, MARKED_PAGES) &&
+        review.cleared.length === 0,
+      "The receipt and server omit page 4, erased before its first submission",
     );
 
     // The agent reads one complete set through MCP.

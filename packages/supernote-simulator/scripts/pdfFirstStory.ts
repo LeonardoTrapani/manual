@@ -25,7 +25,7 @@ import { markSidecarPathFor } from "../src/marks.ts";
 import { NetworkController, type RawHttpRequest } from "../src/network.ts";
 import { inspectPdfBytes } from "../src/pdf.ts";
 import { decodePng } from "../src/png.ts";
-import { manualSetup } from "./onboarding.ts";
+import { manualSetup, setupWithCode } from "./onboarding.ts";
 import { decodeJson, openPlanPdf, pairTablet } from "./pdfReview.ts";
 import {
   captureWhileHeld,
@@ -57,14 +57,21 @@ type Receipt = typeof Receipt.Type;
 const linkFor = (agent: Client, args: Readonly<Record<string, Schema.Json>>) =>
   Effect.map(call(agent, "manual_upload_pdf", args, Link), ({ data }) => data);
 
-/** Record only destinations, sizes and whether PDF bytes appeared. Never retain credentials. */
+/** Record destinations, version, sizes and whether PDF bytes appeared. Never retain credentials. */
 class StoryNetwork extends NetworkController {
-  readonly traffic: Array<{ method: string; path: string; bytes: number; pdf: boolean }> = [];
+  readonly traffic: Array<{
+    method: string;
+    path: string;
+    bytes: number;
+    pdf: boolean;
+    version: string;
+  }> = [];
 
   override send(req: RawHttpRequest) {
     this.traffic.push({
       method: req.method,
       path: new URL(req.url).pathname,
+      version: req.headers["X-Manual-Plugin-Version"] ?? "",
       bytes: req.body?.byteLength ?? 0,
       pdf: Buffer.from(req.body ?? []).includes("%PDF-"),
     });
@@ -87,7 +94,7 @@ const connect = (legacyUnsignedInk: boolean) =>
 
     const { url } = yield* Effect.tryPromise({ try: app.listen, catch: toScenarioError });
     const agent = yield* mcpClient(url, app.store.createAgentToken("Field guide proof").token);
-    const setup = yield* manualSetup(agent);
+    const setup = yield* setupWithCode(agent);
     const network = new StoryNetwork();
     const origin = "https://manual.sim.local";
 
@@ -102,7 +109,10 @@ const connect = (legacyUnsignedInk: boolean) =>
     const paired = yield* manualSetup(agent);
 
     yield* check(
-      paired.pairedTablets[0]?.pluginCurrent === true,
+      paired.pairedTablets[0]?.pluginCurrent === true &&
+        paired.pairedTablets[0].pluginVersion === "0.1.0-alpha.3" &&
+        paired.pairingCode.code === null &&
+        !paired.pairingCode.new,
       "paired Nomad reported the current plugin",
     );
 
@@ -587,12 +597,21 @@ const roundTrip = (evidence: ReviewEvidence, v1: Uint8Array, v2: Uint8Array, leg
       v1Preserved: before.pdf === after.pdf && before.mark === after.mark,
     };
 
-    if (legacy) return result;
+    const extra = legacy
+      ? {}
+      : {
+          local: yield* localReview(ws, evidence, v1),
+          browser: yield* picker(ws, evidence, v1),
+        };
 
-    const local = yield* localReview(ws, evidence, v1);
-    const browser = yield* picker(ws, evidence, v1);
+    yield* check(
+      Arr.some(ws.network.traffic, (r) => r.path === "/v1/pair") &&
+        Arr.some(ws.network.traffic, (r) => Str.startsWith("/v1/device/")(r.path)) &&
+        Arr.every(ws.network.traffic, (r) => r.version === "0.1.0-alpha.3"),
+      "pairing and every tablet request report the alpha.3 plugin version",
+    );
 
-    return { ...result, local, browser };
+    return { ...result, ...extra };
   }).pipe(Effect.scoped);
 
 const run = Effect.gen(function* () {
