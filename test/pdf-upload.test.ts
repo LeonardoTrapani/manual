@@ -486,6 +486,18 @@ describe("PDF documents handed over by link", () => {
 
         assert.deepEqual(unserved, [401, "unauthorized"]);
 
+        // A comma or a semicolon inside a quoted parameter splits nothing: no text/html range here
+        // but the one weighed 0.
+        const quoted = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some('text/plain;foo="x,text/html,y",text/html;q=0,application/json;q=0.5'),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(quoted, [401, "unauthorized"]);
+
         const served = yield* Effect.forEach(
           [
             'text/html;charset="UTF-8", application/json;q=0.5',
@@ -684,6 +696,96 @@ describe("PDF documents handed over by link", () => {
         );
 
         assert.equal(stored?.n, 0, "no expired link was spent");
+      }),
+    ));
+
+  it("answers the loser of two uploads on one link as a dead link, and tells it no revision", () =>
+    run(
+      Effect.gen(function* () {
+        const boundary = "racing-boundary";
+        const encoder = new TextEncoder();
+
+        /** A form whose PUT twin, on the same link, is sent and stored while the form is read. */
+        const raced = (accept: string) =>
+          Effect.gen(function* () {
+            const created = yield* Effect.flatMap(
+              linkFor({ title: "Raced", projectKey: "locus" }),
+              (link) =>
+                Effect.flatMap(put(link.upload.url, syntheticPdf({ pages: 1 })), (sent) =>
+                  decoded(Uploaded, sent),
+                ),
+            );
+
+            const next = yield* linkFor({ documentId: created.documentId, baseRevision: 1 });
+            const client = yield* HttpClient.HttpClient;
+            const winner = { status: 0 };
+
+            const form = Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+                ),
+              ),
+              Stream.range(1, 24).pipe(
+                Stream.tap((mib) =>
+                  mib === 20
+                    ? client
+                        .execute(
+                          HttpClientRequest.bodyUint8Array(
+                            HttpClientRequest.put(next.upload.url),
+                            syntheticPdf({ pages: 2, seed: 4 }),
+                            "application/pdf",
+                          ),
+                        )
+                        .pipe(
+                          Effect.flatMap((response) =>
+                            Effect.map(response.arrayBuffer, () => {
+                              winner.status = response.status;
+                            }),
+                          ),
+                          Effect.orDie,
+                        )
+                    : Effect.void,
+                ),
+                Stream.map(() => new Uint8Array(MIB).fill(97)),
+              ),
+            ).pipe(
+              Stream.concat(
+                Stream.make(
+                  encoder.encode(
+                    `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                  ),
+                  syntheticPdf({ pages: 3, seed: 5 }),
+                  encoder.encode(`\r\n--${boundary}--\r\n`),
+                ),
+              ),
+            );
+
+            const answer = yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(next.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                form,
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+
+            assert.equal(winner.status, 201, "the PUT on the same link was stored first");
+
+            return answer;
+          });
+
+        const page = yield* raced("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(page), /revision|Not sent/iu);
+
+        const agent = yield* raced("application/json");
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
       }),
     ));
 
@@ -895,13 +997,17 @@ describe("PDF intake", () => {
     // A comment between objects is read past whole: the count stays right.
     assert.equal(counted({ afterRoot: `% endobj ${fake}\n` }), 1);
     assert.equal(counted({ afterRoot: `% ${fake}\n` }), 1);
-    // In the root's own dictionary, a comment or string that holds an `endobj`: null.
-    assert.equal(counted({ beforeCount: `% endobj ${fake}\n` }), null);
-    assert.equal(counted({ beforeCount: `/Title (endobj ${fake}) ` }), null);
-    // A page's text, in its content stream: read past with the stream.
+    // In the root's own dictionary, a comment or a string that holds an `endobj` is read as one.
+    assert.equal(counted({ beforeCount: `% endobj ${fake}\n` }), 1);
+    assert.equal(counted({ beforeCount: `/Title (endobj ${fake}) ` }), 1);
+    // A page's text, in its content stream: skipped by the stream's own /Length.
     assert.equal(counted({ firstPageText: fake }), 1);
-    // Even when the text says `endstream`, the stream's real end shows the scan was led astray.
-    assert.equal(counted({ firstPageText: `endstream endobj ${fake}` }), null);
+    // Even when the text says `endstream`, and opens a stream of its own after the fake object.
+    assert.equal(counted({ firstPageText: `endstream endobj ${fake}` }), 1);
+    assert.equal(
+      counted({ firstPageText: "endstream endobj 55 0 obj << /Type /Pages /Count 42 >> stream" }),
+      1,
+    );
   });
 
   it("does not take an escaped name for a plain one: a page tree with one is not counted", () => {
@@ -925,7 +1031,10 @@ describe("PDF intake", () => {
 
       return Option.getOrNull(
         Result.getOrThrow(
-          scanned(encoder.encode(`%PDF-1.7\n${body}trailer\n<< /Root 1 0 R >>\n%%EOF\n`), 4096),
+          scanned(
+            encoder.encode(`%PDF-1.7\n${body}trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n`),
+            4096,
+          ),
         ).pageCount,
       );
     };
@@ -943,6 +1052,118 @@ describe("PDF intake", () => {
     assert.equal(tree(replaced(1, "/Type", "/Typ#65")), null);
     assert.equal(tree(replaced(1, "/Pages", "/Pag#65s")), null);
     assert.equal(tree(replaced(1, "/Count", "/C#6Funt")), null);
+  });
+
+  it("counts only a plain PDF: one revision, no object streams, direct stream lengths, one root", () => {
+    const encoder = new TextEncoder();
+    const end = "trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+
+    const pdf = (objects: ReadonlyArray<string>, tail = end) =>
+      encoder.encode(
+        `%PDF-1.7\n${Arr.join(
+          Arr.map(objects, (object, index) => `${index + 1} 0 obj\n${object}\nendobj\n`),
+          "",
+        )}${tail}`,
+      );
+
+    const content = "BT (endstream endobj) Tj ET";
+
+    const base = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+      `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    ];
+
+    const replaced = (index: number, object: string) =>
+      Arr.map(base, (current, at) => (at === index ? object : current));
+
+    // The same answer in pieces of any size.
+    const count = (bytes: Uint8Array) => {
+      const [first, ...others] = Arr.map([1, 3, 4096], (piece) =>
+        Option.getOrNull(Result.getOrThrow(scanned(bytes, piece)).pageCount),
+      );
+
+      Arr.forEach(others, (other) => {
+        assert.equal(other, first);
+      });
+
+      return first;
+    };
+
+    assert.equal(count(pdf(base)), 1);
+    // Comments are whitespace wherever they stand, and whitespace may follow the end marker.
+    assert.equal(
+      count(pdf(replaced(1, "<< /Type%a comment\n/Pages /Kids [3 0 R] /Count 1 >>"))),
+      1,
+    );
+    assert.equal(count(pdf(base, `${end}\r\n \n`)), 1);
+    // A stream's end of line may be CRLF, before its data and after it.
+    assert.equal(
+      count(pdf(replaced(3, `<< /Length ${content.length} >>\nstream\r\n${content}\r\nendstream`))),
+      1,
+    );
+
+    // An update that writes the root again, with a /Type that only a tokenizer reads, or in an
+    // object stream: PDF.js reads the update; a scan of a plain file does not try.
+    const updates = Arr.map(
+      [
+        "2 0 obj\n<< /Type%\n/Pages /Kids [3 0 R] /Count 42 >>\nendobj\n",
+        `9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 37 >>\nstream\n2 0 << /Type /Pages /Count 9 >>\nendstream\nendobj\n`,
+      ],
+      (update) => {
+        const first = syntheticPdf({ pages: 2 });
+
+        const tail = encoder.encode(
+          `${update}trailer\n<< /Root 1 0 R /Prev 9 >>\nstartxref\n0\n%%EOF\n`,
+        );
+
+        const joined = new Uint8Array(first.byteLength + tail.byteLength);
+
+        joined.set(first);
+        joined.set(tail, first.byteLength);
+
+        return joined;
+      },
+    );
+
+    const uncounted = [
+      ...updates,
+      // Not one revision: a second marker, a second startxref, or anything after the marker.
+      pdf(base, `${end}%%EOF\n`),
+      pdf(base, `${end}startxref\n0\n%%EOF\n`),
+      pdf(base, `${end}x\n`),
+      pdf(base, "trailer\n<< /Root 1 0 R >>\n%%EOF\n"),
+      // Object or cross-reference streams, under any spelling.
+      pdf([...base, "<< /Type /ObjStm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /Obj#53tm /N 0 /First 0 /Length 0 >>\nstream\n\nendstream"]),
+      pdf([...base, "<< /Type /XRef /Size 6 /W [1 1 1] /Length 0 >>\nstream\n\nendstream"]),
+      pdf(base, "trailer\n<< /Root 1 0 R /XRefStm 0 >>\nstartxref\n0\n%%EOF\n"),
+      // A stream without a direct /Length that ends it exactly.
+      pdf([
+        ...replaced(3, `<< /Length 5 0 R >>\nstream\n${content}\nendstream`),
+        String(content.length),
+      ]),
+      pdf(replaced(3, `<< >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length - 1} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length + 2} >>\nstream\n${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream\n${content}\n\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} >>\nstream ${content}\nendstream`)),
+      pdf(replaced(3, `<< /Length ${content.length} /Length 0 >>\nstream\n${content}\nendstream`)),
+      // Not exactly one root whose direct count its pages agree with.
+      pdf([...base, "<< /Type /Pages /Kids [] /Count 1 >>"]),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 2 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+      pdf([...base, "<< /Type /Page /Parent 2 0 R >>"]),
+      // Malformed: a dictionary that does not close, a stray `>`, a key without its value.
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count 1")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] > /Count 1 >>")),
+      pdf(replaced(1, "<< /Type /Pages /Kids [3 0 R] /Count >>")),
+    ];
+
+    Arr.forEach(uncounted, (bytes, index) => {
+      assert.equal(count(bytes), null, `case ${index}`);
+    });
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
@@ -975,14 +1196,19 @@ describe("PDF intake", () => {
     );
   });
 
-  it("counts pages through incremental updates and in pieces of any size", () => {
+  it("counts pages in pieces of any size, and leaves an incrementally updated PDF to the tablet", () => {
+    const plain = syntheticPdf({ pages: 5 });
     const updated = syntheticPdf({ pages: 5, dropLastPageInUpdate: true });
 
     Arr.forEach([1, 7, 64, 4096, updated.byteLength], (piece) => {
-      const result = scanned(updated, piece);
+      const result = scanned(plain, piece);
+      const update = scanned(updated, piece);
 
       assert.ok(Result.isSuccess(result));
-      assert.deepEqual(result.success.pageCount, Option.some(4));
+      assert.deepEqual(result.success.pageCount, Option.some(5));
+      // An update writes objects again: which of them hold is the reader's to tell, not a scan's.
+      assert.ok(Result.isSuccess(update));
+      assert.deepEqual(update.success.pageCount, Option.none());
     });
 
     // A page tree inside object streams cannot be counted without inflating them.
