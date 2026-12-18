@@ -8,6 +8,7 @@ import * as Str from "effect/String";
 import { ManualConfig } from "../src/core/config.ts";
 import { Database, first, type SpaceSql, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
 import { Repository } from "../src/core/store.ts";
+import { SetupEnvironment, SetupTools } from "../src/onboarding/mcp.ts";
 import { publishSampleOnce } from "../src/onboarding/sample.ts";
 import { memoryStorage, nodeDatabaseLayer, sqliteDatabaseLayer } from "./fixtures/sqlite.ts";
 
@@ -171,6 +172,75 @@ describe("transactions", () => {
         Repository.layer.pipe(
           Layer.provideMerge(sqliteDatabaseLayer(faulty)),
           Layer.provide(config),
+        ),
+      ),
+      Effect.runPromise,
+    );
+  });
+
+  it("issue a pairing code with the sweep of expired ones: a failed issue sweeps nothing", () => {
+    const storage = memoryStorage();
+    let failing = true;
+
+    // The new code cannot be written, after the expired ones were deleted.
+    const faulty: SpaceSql = {
+      transactionSync: storage.transactionSync,
+      sql: {
+        exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+          if (failing && Str.includes("INSERT INTO pairing_codes")(query)) {
+            throw new Error("synthetic storage failure");
+          }
+
+          return storage.sql.exec<T>(query, ...bindings);
+        },
+      },
+    };
+
+    const config = Layer.succeed(ManualConfig, {
+      publicBaseUrl: Option.none(),
+      projects: [{ key: "notes", label: "Notes" }],
+    });
+
+    const setup = Effect.gen(function* () {
+      const tools = yield* SetupTools;
+
+      const call = tools.dispatch("manual_setup", Option.none(), {
+        agentId: "agent",
+        baseUrl: "http://127.0.0.1",
+      });
+
+      return yield* Option.getOrElse(call, () => Effect.die("manual_setup is not answered"));
+    });
+
+    return Effect.gen(function* () {
+      storage.sql.exec(
+        "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES ('expired', 1, 1)",
+      );
+
+      const failed = yield* Effect.exit(setup);
+
+      assert.ok(Exit.isFailure(failed));
+      assert.deepEqual(
+        Arr.map(storage.sql.exec("SELECT code_hash FROM pairing_codes").toArray(), (row) =>
+          String(row.code_hash),
+        ),
+        ["expired"],
+      );
+
+      failing = false;
+      yield* setup;
+
+      assert.equal(count(storage, "pairing_codes WHERE code_hash = 'expired'"), 0);
+      assert.equal(count(storage, "pairing_codes"), 1);
+    }).pipe(
+      Effect.provide(
+        SetupTools.layer.pipe(
+          Layer.provideMerge(Repository.layer),
+          Layer.provideMerge(sqliteDatabaseLayer(faulty)),
+          Layer.provide(config),
+          Layer.provide(
+            SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
+          ),
         ),
       ),
       Effect.runPromise,

@@ -266,13 +266,14 @@ const NEEDS_PROJECT = {
 /**
  * A new code on every call, never a replacement: only digests are stored, so an earlier code can not
  * be shown again, and revoking it would break the one the user may be typing. Expired rows go, so
- * repeated calls do not pile up.
+ * repeated calls do not pile up; in the transaction that issues the code, so both happen or neither.
  */
-const issuePairing = (db: SpaceSql, store: Store, now: number) => {
-  db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", now);
+const issuePairing = (db: SpaceSql, store: Store, now: number) =>
+  db.transactionSync(() => {
+    db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", now);
 
-  return store.createPairingCode();
-};
+    return store.createPairingCode();
+  });
 
 const pairedTablets = (store: Store) =>
   Arr.map(
