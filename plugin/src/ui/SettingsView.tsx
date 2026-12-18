@@ -148,7 +148,7 @@ export function SettingsView({
 
         {snap.stateLoadFailed ? (
           <Text style={styles.errorText}>
-            Couldn’t load saved settings. Tap Refresh to try again.
+            Couldn’t load saved settings. Reopen Manual to try again.
           </Text>
         ) : null}
 
@@ -235,7 +235,7 @@ export function SettingsView({
           },
           {
             key: PERM_FILE_WRITE,
-            title: "Save plan PDFs and notes (FILE:WRITE)",
+            title: "Save PDFs and notes (FILE:WRITE)",
             status: permissions.fileWrite,
             rationale:
               "Needed to save plan PDFs and create notes you can write on without changing your originals.",

@@ -37,7 +37,8 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
     <View style={styles.review}>
       <View style={sharedStyles.rowBetween}>
         <Text style={sharedStyles.eyebrow}>
-          Review · v{review.revision} · {count} {count === 1 ? "page" : "pages"}
+          Review{review.source === "local" ? "" : " · v" + review.revision} · {count}{" "}
+          {count === 1 ? "page" : "pages"}
         </Text>
         {review.state === "needs_confirmation" ? (
           <Text style={sharedStyles.bodyText}>Awaiting confirmation</Text>
@@ -48,6 +49,11 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
         )}
       </View>
       <Text style={sharedStyles.sectionTitle}>{review.title}</Text>
+      {review.cleared?.length ? (
+        <Text style={sharedStyles.bodyText}>
+          Erased · {pageRanges(review.cleared.map((p) => p.page)).join(", ")}
+        </Text>
+      ) : null}
       {review.state === "needs_confirmation" ? (
         <Text style={sharedStyles.bodyText}>
           v{review.revision}

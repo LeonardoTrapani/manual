@@ -308,6 +308,8 @@ export interface ActiveReviewFile {
 export type ReviewProgressStep = "checking" | "capturing" | "saving" | "sending";
 
 export interface ReviewProgress {
+  pages?: number[];
+  clearedPages?: number[];
   step: ReviewProgressStep;
   done: number;
   total: number;
@@ -349,6 +351,7 @@ export interface HeldReviewDetail {
 }
 
 export interface ReviewNotice {
+  clearedPages?: number[];
   outcome: ReviewOutcome;
   message: string;
   pages: number[];

@@ -340,7 +340,7 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.waitForText("Local state is corrupted");
         yield* device.tap("Dismiss");
         yield* device.tap("Settings");
-        yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
+        yield* device.waitForText("Couldn’t load saved settings. Reopen Manual to try again.");
         assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
         yield* device.type("https://manual.example.com", "https://manual.sim.local");
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
@@ -377,7 +377,7 @@ describe("SupernoteDevice simulator core", () => {
           Arr.filter(device.ui.findPressables(), (button) => button.label === "Request").length;
 
         assert.equal(requests(), 1);
-        yield* device.tapWithin("Save plan PDFs and notes (FILE:WRITE)", "Request");
+        yield* device.tapWithin("Save PDFs and notes (FILE:WRITE)", "Request");
         yield* device.waitForText("Allowed this time");
         assert.equal(requests(), 0);
 

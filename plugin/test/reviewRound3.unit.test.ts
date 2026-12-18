@@ -550,7 +550,10 @@ describe("review round 3: Q3 plain wording, no internal codes, open held omitted
       assert.equal(resNoMsg.outcome, "error");
       assert.match(resNoMsg.message, /^Not sent: /);
       assert.doesNotMatch(resNoMsg.message, /plan_archived|Review rejected/);
-      assert.match(resNoMsg.message, /Refresh/i);
+      assert.equal(
+        resNoMsg.message,
+        "Not sent: the server refused this review. Reopen Manual and send again.",
+      );
       plan.controller.clearReviewRefusals();
 
       // 3. Queued refusal triggered via repeated Send review (already_queued path).

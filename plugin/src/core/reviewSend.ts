@@ -130,7 +130,7 @@ function formatRefusalMessage(error: ManualApiError): string {
   const detail = error.message.trim();
 
   if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
-    return "Not sent: the server refused this review. Tap Refresh and send again.";
+    return "Not sent: the server refused this review. Reopen Manual and send again.";
   }
 
   return `Not sent: ${detail}`;
@@ -237,6 +237,8 @@ export class ReviewSender {
   private queuedPromptSeq = 0;
   private queuedNoticeClientId: string | null = null;
   private running = false;
+  private sendingPages?: number[];
+  private clearingPages?: number[];
 
   constructor(private readonly deps: ReviewSenderDeps) {}
 
@@ -541,6 +543,7 @@ export class ReviewSender {
 
     const notice: ReviewNotice = {
       outcome: "sent",
+      clearedPages: item.cleared?.map((p) => p.page),
       title: item.title,
       revision: item.revision,
       message,
@@ -631,6 +634,8 @@ export class ReviewSender {
     }
 
     this.running = true;
+    this.sendingPages = undefined;
+    this.clearingPages = undefined;
     this.prompt = null;
     this.pending = null;
     this.notice = null;
@@ -662,7 +667,13 @@ export class ReviewSender {
   }
 
   private showProgress(step: ReviewProgress["step"], done: number, total: number): void {
-    this.progress = { step, done, total };
+    this.progress = {
+      step,
+      done,
+      total,
+      pages: this.sendingPages,
+      clearedPages: this.clearingPages,
+    };
     this.deps.emit();
   }
 
@@ -678,7 +689,7 @@ export class ReviewSender {
     this.queuedNoticeClientId =
       outcome === "queued_offline" && extras.outboxItem ? extras.outboxItem.clientId : null;
 
-    const notice: ReviewNotice = { outcome, message, pages };
+    const notice: ReviewNotice = { outcome, message, pages, clearedPages: this.clearingPages };
 
     if (title !== undefined) {
       notice.title = title;
@@ -1099,6 +1110,8 @@ export class ReviewSender {
     await this.deps.persist();
 
     const pages = item.pages.map((p) => p.page);
+    this.sendingPages = pages;
+    this.clearingPages = item.cleared?.map((p) => p.page);
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
@@ -1499,6 +1512,8 @@ export class ReviewSender {
     const { skippedPages } = scan;
     const clientId = generateClientId();
 
+    this.sendingPages = scan.readyPages.map((p) => p.page);
+    this.clearingPages = scan.clearedPages;
     this.showProgress("capturing", 0, scan.readyPages.length);
 
     const capture = await captureReviewPagesToOutbox({
@@ -1524,6 +1539,9 @@ export class ReviewSender {
       }
 
       return this.finish(capture.outcome, capture.message, {
+        title: binding.title,
+        revision: binding.revision,
+        pages: this.sendingPages,
         banner: capture.outcome === "file_changed" ? "warn" : "error",
       });
     }

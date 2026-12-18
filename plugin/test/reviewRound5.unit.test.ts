@@ -647,7 +647,7 @@ describe("review round 5: V6 Send page refusals use plain 'Not sent: ...' wordin
       assert.equal(resNoMsg.outcome, "error");
       assert.equal(
         resNoMsg.message,
-        "Not sent: the server refused this page. Tap Refresh and send again.",
+        "Not sent: the server refused this page. Reopen Manual and send again.",
       );
       assert.doesNotMatch(resNoMsg.message, /Send rejected|plan_archived/);
     });

@@ -498,7 +498,7 @@ function formatSendPageRefusalMessage(error: ManualApiError): string {
   const detail = error.message.trim();
 
   if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
-    return "Not sent: the server refused this page. Tap Refresh and send again.";
+    return "Not sent: the server refused this page. Reopen Manual and send again.";
   }
 
   return `Not sent: ${detail}`;
@@ -2736,7 +2736,7 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "INTERNET permission is required to sync updates and the outbox. Tap Refresh or enable it in Settings.",
+          "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
         );
 
         return;
@@ -2810,6 +2810,16 @@ export class ManualController {
     }
 
     try {
+      // Publish the newest file before polling individual prompts or caching notebook sections.
+      const docs = await this.api.listDocuments(auth);
+      this.documents = docs;
+      this.emit();
+
+      if (docs[0]) {
+        await this.refreshReviews(auth, docs[0].id);
+        this.emit();
+      }
+
       // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
       const pendingPrompts = Object.values(this.state.activePrompts).filter(
         (p) => p.status !== "resolved" && p.status !== "failed",
@@ -2826,10 +2836,6 @@ export class ManualController {
           // Transient per-prompt read failure: continue refreshing remaining state.
         }
       }
-
-      // 3. Refresh documents list.
-      const docs = await this.api.listDocuments(auth);
-      this.documents = docs;
 
       if (this.reviewFile) {
         const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
@@ -2878,7 +2884,7 @@ export class ManualController {
         (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
         existingActiveDoc;
 
-      if (targetDocId) {
+      if (targetDocId && docs.find((doc) => doc.id === targetDocId)?.kind !== "pdf") {
         await this.loadDocumentUnlocked(
           targetDocId,
           binding?.revision ?? this.reviewFile?.revision,
@@ -2973,7 +2979,7 @@ export class ManualController {
     }
 
     // Download & cache section PNGs for the latest revision (immutable by URL).
-    for (const section of latest.sections) {
+    for (const section of latest.sections ?? []) {
       try {
         await this.ensureSectionPngCachedUnlocked(
           documentId,
@@ -3014,7 +3020,7 @@ export class ManualController {
 
     // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
-      for (const prevSection of this.previousRevisionView.sections) {
+      for (const prevSection of this.previousRevisionView.sections ?? []) {
         try {
           await this.ensureSectionPngCachedUnlocked(
             documentId,
@@ -3029,6 +3035,15 @@ export class ManualController {
       }
     }
 
+    await this.refreshReviews(auth, documentId);
+
+    await this.persist();
+    this.emit();
+
+    return latest;
+  }
+
+  private async refreshReviews(auth: AuthState, documentId: string): Promise<void> {
     // Refresh reviews list for the active document and merge with other plans' recent reviews.
     try {
       const freshDocReviews = await this.api.listReviews(auth, documentId);
@@ -3064,11 +3079,6 @@ export class ManualController {
 
       // Unreachable or too old a server: keep what is known.
     }
-
-    await this.persist();
-    this.emit();
-
-    return latest;
   }
 
   async ensureSectionPngCached(
