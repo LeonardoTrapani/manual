@@ -2,8 +2,7 @@ import { Option } from "effect";
 import * as Arr from "effect/Array";
 
 import { sha256 } from "../../src/core/ids.ts";
-import type { R2BucketLike } from "../../src/cloudflare/blobStore.ts";
-import type { AlarmLike } from "../../src/cloudflare/r2Blobs.ts";
+import type { AlarmLike, R2BucketLike } from "../../src/cloudflare/r2Blobs.ts";
 
 interface MemoryObject {
   readonly bytes: Uint8Array;

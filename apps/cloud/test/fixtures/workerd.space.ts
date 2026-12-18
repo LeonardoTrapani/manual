@@ -27,7 +27,7 @@ const pngChunk = (type: string, data: Uint8Array) => {
 };
 
 /** A solid-white 8-bit grayscale PNG matching a render job's layout dimensions, without resvg. */
-const blankSectionPng = (job: RenderJob): Promise<Uint8Array> => {
+const blankSectionPng = (job: RenderJob) => {
   const width = job.width;
   const height = Arr.reduce(job.bands, 0, (sum, band) => sum + band.rows);
   const stride = width + 1;
@@ -37,21 +37,24 @@ const blankSectionPng = (job: RenderJob): Promise<Uint8Array> => {
 
   for (let y = 0; y < height; y += 1) raw[y * stride] = 0;
 
-  return compressBytes(raw, "deflate").then((idat) => {
-    const ihdr = new DataView(new ArrayBuffer(13));
+  return Effect.map(
+    Effect.promise(() => compressBytes(raw, "deflate")),
+    (idat) => {
+      const ihdr = new DataView(new ArrayBuffer(13));
 
-    ihdr.setUint32(0, width);
-    ihdr.setUint32(4, height);
-    ihdr.setUint8(8, 8);
-    ihdr.setUint8(9, 0);
+      ihdr.setUint32(0, width);
+      ihdr.setUint32(4, height);
+      ihdr.setUint8(8, 8);
+      ihdr.setUint8(9, 0);
 
-    return concatBytes([
-      PNG_SIGNATURE,
-      pngChunk("IHDR", new Uint8Array(ihdr.buffer)),
-      pngChunk("IDAT", idat),
-      pngChunk("IEND", new Uint8Array(0)),
-    ]);
-  });
+      return concatBytes([
+        PNG_SIGNATURE,
+        pngChunk("IHDR", new Uint8Array(ihdr.buffer)),
+        pngChunk("IDAT", idat),
+        pngChunk("IEND", new Uint8Array(0)),
+      ]);
+    },
+  );
 };
 
 interface Bindings {

@@ -32,7 +32,9 @@ export class RenderFailed extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("RenderFailed", { message: Schema.String, cause: Schema.Defect() }) {}
 
-export class Renderer extends Cloudflare.Worker<
-  Renderer,
-  { readonly render: (job: RenderJob) => Effect.Effect<Uint8Array, RenderFailed> }
->()("Renderer") {}
+/** Draws one section. Over a service binding it is an Effect RPC: the space calls it as it is. */
+export type Render = (job: RenderJob) => Effect.Effect<Uint8Array, RenderFailed>;
+
+export class Renderer extends Cloudflare.Worker<Renderer, { readonly render: Render }>()(
+  "Renderer",
+) {}

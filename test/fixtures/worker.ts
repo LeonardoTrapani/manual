@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { Effect, Layer, ManagedRuntime, Option, Schema } from "effect";
 import { ManualApi } from "../../src/api/handler.ts";
 import { ServiceLayer } from "../../src/api/layer.ts";
-import { BlobStore } from "../../src/cloudflare/blobStore.ts";
 import { durableObjectDatabaseLayer } from "../../src/cloudflare/durableObjectSql.ts";
 import { R2Blobs } from "../../src/cloudflare/r2Blobs.ts";
 import { ManualConfig, type ServiceConfig } from "../../src/core/config.ts";
@@ -67,10 +66,11 @@ const workerLayer = (host: WorkerHost) => {
     SetupEnvironment.localLayer(host.config),
   );
 
-  const blobs = R2Blobs.blobsLayer({ prefix: "spaces/TEST/blobs/", alarm: host.alarm }).pipe(
-    Layer.provide(BlobStore.layer(host.bucket.binding)),
-    Layer.provideMerge(durableObjectDatabaseLayer(host.storage)),
-  );
+  const blobs = R2Blobs.blobsLayer({
+    bucket: host.bucket.binding,
+    prefix: "spaces/TEST/blobs/",
+    alarm: host.alarm,
+  }).pipe(Layer.provideMerge(durableObjectDatabaseLayer(host.storage)));
 
   const events =
     host.events === undefined

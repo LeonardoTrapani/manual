@@ -68,7 +68,6 @@ describe("SpaceHost review-PDF measurement concurrency", () => {
               active -= 1;
             }),
           ),
-          Effect.runPromise,
         ),
     };
 

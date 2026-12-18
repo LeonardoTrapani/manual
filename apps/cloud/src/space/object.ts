@@ -2,8 +2,7 @@
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Config, Context, Effect, FiberSet, Layer, Option, Result, Scope } from "effect";
+import { Config, Context, Effect, Layer, Option, Result, Scope } from "effect";
 import * as Arr from "effect/Array";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppError } from "manual/src/core/errors.ts";
@@ -92,6 +91,9 @@ const bindings = Effect.all(
       Effect.provideContext(Cloudflare.R2.ReadWriteBucket(Images), binding),
     ),
     renderer: Cloudflare.Workers.bindWorker(Renderer),
+    // The renderer's stub finds its service binding in this record at each call, which its type
+    // does not say (Alchemy's bindWorker): its calls are given it, as Alchemy's bucket binding does.
+    env: Cloudflare.Workers.WorkerEnvironment,
     state: Cloudflare.DurableObjectState,
     origins: eventOrigins,
     pluginUrl: Effect.orDie(optionalConfig(PluginUrl, "MANUAL_PLUGIN_URL")),
@@ -101,9 +103,8 @@ const bindings = Effect.all(
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ images, origins, pluginUrl, publicOrigin, renderer, state }) =>
+  Effect.map(bindings, ({ env, images, origins, pluginUrl, publicOrigin, renderer, state }) =>
     Effect.gen(function* () {
-      const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
       const bucket = yield* images.raw;
       const scope = yield* Scope.make();
       const { storage } = state.raw;
@@ -112,7 +113,10 @@ export default Space.make(
         storage,
         alarm: storage,
         bucket,
-        render: (job: RenderJob) => runPromise(renderer.render(job)),
+        render: (job: RenderJob) =>
+          renderer
+            .render(job)
+            .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
         destroyStorage: (space) => destroyDurableStorage(storage, bucket, space),
         eventOrigins: origins,
         pluginUrl,

@@ -135,7 +135,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
         storage: wrappedStorage,
         alarm,
         bucket: bucket.binding,
-        render: () => Promise.reject(new Error("unused")),
+        render: () => Effect.die("unused"),
       };
 
       return Effect.gen(function* () {
@@ -206,7 +206,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
         storage,
         alarm,
         bucket: bucket.binding,
-        render: () => Promise.reject(new Error("unused")),
+        render: () => Effect.die("unused"),
       };
 
       return Effect.gen(function* () {

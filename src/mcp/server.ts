@@ -49,6 +49,14 @@ const Envelope = Schema.Struct({
 
 const WithId = Schema.Struct({ id: RpcId });
 
+const ImageRead = Schema.Struct({
+  method: Schema.Literal("tools/call"),
+  params: Schema.Struct({ name: Schema.Literal("manual_annotations") }),
+});
+
+/** A call whose answer may carry notes' images: megabytes, several times that once encoded. */
+export const readsImages = Schema.is(ImageRead);
+
 const InitializeParams = Schema.Struct({ protocolVersion: Schema.optionalKey(Schema.Unknown) });
 
 const CallParams = Schema.Struct({

@@ -13,7 +13,17 @@
 // scope closes they are held: the sweep leaves them, however old, and nothing else may stage the same
 // id. The hold lives in memory, so a restore that dies with the object leaves ordinary orphans.
 
-import { Clock, Context, Duration, Effect, Layer, MutableHashSet, Option } from "effect";
+import {
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  Layer,
+  MutableHashSet,
+  Option,
+  Predicate,
+  Schedule,
+} from "effect";
 import * as Arr from "effect/Array";
 
 import {
@@ -26,7 +36,37 @@ import {
 import { Database } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { canonicalJson } from "../core/ids.ts";
-import { BlobStore } from "./blobStore.ts";
+import { LIMITS } from "../protocol/device.ts";
+
+/** R2 reports a missing object (or a refused conditional put) as null. */
+type R2Missing = null;
+
+/**
+ * The part of a Worker's R2 bucket binding Manual uses: the Durable Object's own (Alchemy's
+ * `ReadWriteBucket(...).raw`), or the tests' buckets. Alchemy's Effect client is not used: each of
+ * its calls requires the `RuntimeContext` of the event running it, and the service calls these from
+ * closures built once per space, where no event's context flows.
+ */
+export interface R2BucketLike {
+  put: (
+    key: string,
+    value: Uint8Array,
+    options: {
+      readonly httpMetadata: { readonly contentType: string };
+      /** R2 refuses the object when its bytes do not have this digest. */
+      readonly sha256: string;
+    },
+  ) => Promise<{ readonly key: string } | R2Missing>;
+  get: (key: string) => Promise<R2ObjectLike | R2Missing>;
+  /** Whether the object is there, without its body. */
+  head: (key: string) => Promise<object | R2Missing>;
+  /** Deletes every key, those already gone included. */
+  delete: (keys: Array<string>) => Promise<void>;
+}
+
+interface R2ObjectLike {
+  arrayBuffer: () => Promise<ArrayBuffer>;
+}
 
 /** A Durable Object without a pending alarm says null. */
 type NoAlarm = null;
@@ -49,6 +89,7 @@ export const makeR2BlobsCoordination = (): R2BlobsCoordination => ({
 });
 
 export interface R2BlobsOptions {
+  readonly bucket: R2BucketLike;
   /** Everything this space stores is under it: no other space's keys can be named from here. */
   readonly prefix: string;
   readonly alarm: AlarmLike;
@@ -69,6 +110,37 @@ const SWEEP_BATCH = 500;
 export const ANSWER_BYTES = 10 * 1024 * 1024;
 
 const NO_BYTES = new Uint8Array(0);
+
+/**
+ * R2 fails now and then under load. Every call here is safe to repeat (one key, one value), so a
+ * short blip never reaches the tablet; a longer outage does, as a 503 it retries on its own.
+ */
+const RETRY = Schedule.exponential(Duration.millis(50), 3).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 2 }),
+);
+
+const tooLarge = (bytes: number) =>
+  new AppError({
+    status: 413,
+    code: "image_too_large",
+    message: `A blob of ${bytes} bytes exceeds ${LIMITS.imageBytes} bytes`,
+  });
+
+const unavailable = (cause: unknown) =>
+  new AppError({
+    status: 503,
+    code: "blob_store_unavailable",
+    message: "Blob store failed",
+    cause,
+  });
+
+const notStored = (key: string) =>
+  new AppError({
+    status: 503,
+    code: "blob_store_unavailable",
+    message: `Blob store did not write ${key}`,
+  });
 
 const alarmFailed = (cause: unknown) =>
   new AppError({ status: 503, code: "alarm_unavailable", message: "Alarm failed", cause });
@@ -95,11 +167,20 @@ export class R2Blobs extends Context.Service<
 >()("manual/cloudflare/r2Blobs") {
   static readonly make = Effect.fn("R2Blobs.make")(function* ({
     alarm,
+    bucket,
     coordination,
     prefix,
   }: R2BlobsOptions) {
     const db = yield* Database;
-    const objects = yield* BlobStore;
+
+    /** One call to the bucket: a 503 once R2 keeps failing. */
+    const r2 = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: unavailable });
+
+    const remove = (keys: ReadonlyArray<string>) =>
+      Effect.retry(
+        r2(() => bucket.delete([...keys])),
+        RETRY,
+      );
 
     yield* attempt(() =>
       db.exec(
@@ -127,8 +208,22 @@ export class R2Blobs extends Context.Service<
         ),
       );
 
+    /**
+     * Writes one object, which R2 checks against its digest. Its own function: a closure over
+     * `image` in `stageBlob` would share that scope with the release there, and keep the bytes.
+     */
+    const write = (key: string, image: UploadedImage, contentType: string) => {
+      const options = { httpMetadata: { contentType }, sha256: image.sha256 };
+
+      return r2(() => bucket.put(key, image.bytes, options)).pipe(
+        // R2 answers null when it did not write the object: never report that as stored.
+        Effect.filterOrFail(Predicate.isNotNull, () => notStored(key)),
+        Effect.retry(RETRY),
+      );
+    };
+
     const removeObjects = (ids: ReadonlyArray<string>) =>
-      Effect.andThen(objects.remove(Arr.map(ids, keyOf)), forget(ids));
+      Effect.andThen(remove(Arr.map(ids, keyOf)), forget(ids));
 
     /** Makes sure an alarm will look for orphans, without delaying an earlier alarm. */
     const armSweep = Effect.gen(function* () {
@@ -144,9 +239,7 @@ export class R2Blobs extends Context.Service<
 
     /** Runs when the request ends, however it ends. The record of an orphan stays for the sweep. */
     const settle = (id: string) =>
-      Effect.flatMap(isStored(id), (stored) =>
-        stored ? Effect.void : objects.remove([keyOf(id)]),
-      ).pipe(
+      Effect.flatMap(isStored(id), (stored) => (stored ? Effect.void : remove([keyOf(id)]))).pipe(
         Effect.catch((error) => Effect.logWarning("manual: orphan left for the sweep", error)),
       );
 
@@ -159,6 +252,10 @@ export class R2Blobs extends Context.Service<
       // would keep the bytes of every image a restore staged alive until then.
       const { id } = blob;
       const size = image.bytes.byteLength;
+      const key = keyOf(id);
+
+      // Refused before anything is recorded or sent.
+      if (size > LIMITS.imageBytes) return yield* tooLarge(size);
 
       yield* armSweep;
       yield* Effect.acquireRelease(
@@ -172,11 +269,7 @@ export class R2Blobs extends Context.Service<
         ),
         () => settle(id),
       );
-      yield* objects.put(keyOf(blob.id), {
-        bytes: image.bytes,
-        mime: blob.mime,
-        sha256: image.sha256,
-      });
+      yield* write(key, image, blob.mime);
 
       return blob;
     });
@@ -231,18 +324,29 @@ export class R2Blobs extends Context.Service<
         (id) =>
           MutableHashSet.has(deleting, id)
             ? Effect.succeed(true)
-            : Effect.map(objects.exists(keyOf(id)), (found) => !found),
+            : r2(() => bucket.head(keyOf(id))).pipe(
+                Effect.retry(RETRY),
+                Effect.map(Predicate.isNull),
+              ),
         {
           concurrency: 8,
         },
       ),
     );
 
+    const read = (key: string) =>
+      Effect.gen(function* () {
+        const object = yield* r2(() => bucket.get(key));
+
+        if (object === null) return Option.none<Uint8Array>();
+
+        const buffer = yield* r2(() => object.arrayBuffer());
+
+        return Option.some(new Uint8Array(buffer));
+      });
+
     const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>
-      Effect.map(
-        objects.get(keyOf(blob.id)),
-        Option.map((object) => object.bytes),
-      ),
+      Effect.retry(read(keyOf(blob.id)), RETRY),
     );
 
     const storedSize = (id: string) =>

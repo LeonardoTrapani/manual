@@ -15,11 +15,10 @@ import {
   Semaphore,
 } from "effect";
 import * as Arr from "effect/Array";
-import { AgentMcpApi, ManualApi } from "manual/src/api/handler.ts";
+import { AgentMcpApi, HeavyWork, ManualApi } from "manual/src/api/handler.ts";
 import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse, jsonResponse } from "manual/src/api/web.ts";
 import { armAlarm } from "manual/src/cloudflare/alarm.ts";
-import { BlobStore, type R2BucketLike } from "manual/src/cloudflare/blobStore.ts";
 import {
   durableObjectDatabaseLayer,
   type DurableObjectStorageLike,
@@ -29,6 +28,7 @@ import {
   R2Blobs,
   type AlarmLike,
   type R2BlobsCoordination,
+  type R2BucketLike,
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { Database, type Db } from "manual/src/core/db.ts";
@@ -47,7 +47,7 @@ import {
 } from "manual/src/onboarding/mcp.ts";
 
 import { imagePrefix } from "../images.ts";
-import type { RenderJob } from "../renderer/contract.ts";
+import type { Render } from "../renderer/contract.ts";
 import type { SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, type SpaceId } from "../spaceId.ts";
 import { INTERNAL_AGENT_HEADER, SpaceMissing, type SpaceOperations } from "./contract.ts";
@@ -64,7 +64,7 @@ export interface SpacePorts {
   readonly storage: DurableObjectStorageLike;
   readonly alarm: AlarmLike;
   readonly bucket: R2BucketLike;
-  readonly render: (job: RenderJob) => Promise<Uint8Array>;
+  readonly render: Render;
   readonly destroyStorage?: (space: SpaceId) => Effect.Effect<void, AppError>;
   readonly eventOrigins?: ReadonlySet<string>;
   readonly webhookFetch?: WebhookFetch;
@@ -74,12 +74,13 @@ export interface SpacePorts {
 }
 
 /**
- * Routes that hold an image, or several, in memory. One runs at a time: each may take tens of
- * megabytes of the isolate's 128. Everything else answers alongside. File links (`/v1/files/`) stay
+ * Device routes that hold an image, or several, in memory. They and MCP calls that read notes with
+ * their images (`HeavyWork`) run one at a time: each may take tens of megabytes of the isolate's
+ * 128. Everything else answers alongside, other MCP calls included. File links (`/v1/files/`) stay
  * out: their downloads follow the client's pace and hold about one entry, and their restores one
  * entry and one at a time, so a slow transfer must not hold this permit or meet its timeout.
  */
-const HEAVY = /^\/mcp$|^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review\.pdf)$|\.png$/u;
+const HEAVY = /^\/v1\/device\/prompts$|\/(?:image|page|pages\/\d+|review\.pdf)$|\.png$/u;
 
 const REVIEW_META = /\/revisions\/(?:\d+|latest)\/review$/u;
 
@@ -92,6 +93,8 @@ const REVIEW_META_TIMEOUT = Duration.seconds(120);
 interface SharedSpaceState {
   readonly restoreLease: RestoreLeaseState;
   readonly blobCoordination: R2BlobsCoordination;
+  /** Runs one heavy request at a time, within `HEAVY_TIMEOUT`. */
+  readonly heavy: (typeof HeavyWork)["Service"]["run"];
 }
 
 const serviceLayer = (
@@ -100,13 +103,11 @@ const serviceLayer = (
   shared: SharedSpaceState,
 ) => {
   const blobs = R2Blobs.blobsLayer({
+    bucket: ports.bucket,
     prefix: imagePrefix(id),
     alarm: ports.alarm,
     coordination: shared.blobCoordination,
-  }).pipe(
-    Layer.provide(BlobStore.layer(ports.bucket)),
-    Layer.provideMerge(durableObjectDatabaseLayer(ports.storage)),
-  );
+  }).pipe(Layer.provideMerge(durableObjectDatabaseLayer(ports.storage)));
 
   const config = {
     // No browser calls a space directly, so no page's origin is allowed.
@@ -128,6 +129,7 @@ const serviceLayer = (
   const platform = Layer.mergeAll(
     Layer.succeed(ManualConfig, config),
     Layer.succeed(RestoreLease, shared.restoreLease),
+    Layer.succeed(HeavyWork, { run: shared.heavy }),
     FileLinkRouter.layer((secret) => routedToken(secret, id)),
     SetupEnvironment.layer({
       workspaceName: Option.some(settings.label),
@@ -182,9 +184,20 @@ export class SpaceHost extends Context.Service<
   }
 >()("@manual/cloud/space/host/SpaceHost") {
   static readonly make = Effect.fn("SpaceHost.make")(function* (ports: SpacePorts) {
+    const permit = yield* Semaphore.make(1);
+
+    // The timeout starts once the permit is held: past it the caller gives up too, and the next
+    // one must not wait.
+    const heavy = <A, E, Req>(effect: Effect.Effect<A, E, Req>) =>
+      effect.pipe(
+        Effect.timeoutOrElse({ duration: HEAVY_TIMEOUT, orElse: () => Effect.fail(timedOut()) }),
+        permit.withPermits(1),
+      );
+
     const shared: SharedSpaceState = {
       restoreLease: makeRestoreLease(),
       blobCoordination: makeR2BlobsCoordination(),
+      heavy,
     };
 
     const open = (stored: StoredSpace) =>
@@ -198,7 +211,6 @@ export class SpaceHost extends Context.Service<
 
     const stored = yield* Effect.mapError(readSpace(ports.storage), toAppError);
     const running = yield* stored.pipe(start, ScopedRef.fromAcquire);
-    const heavy = yield* Semaphore.make(1);
 
     const serve = (handle: Handle, request: Request) => {
       const pathname = new URL(request.url).pathname;
@@ -215,11 +227,7 @@ export class SpaceHost extends Context.Service<
 
       return HEAVY.test(pathname)
         ? handle(request).pipe(
-            Effect.timeoutOrElse({
-              duration: HEAVY_TIMEOUT,
-              orElse: () => Effect.fail(timedOut()),
-            }),
-            heavy.withPermits(1),
+            heavy,
             Effect.catchCause((cause) => errorResponse(cause, request)),
           )
         : handle(request);

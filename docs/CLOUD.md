@@ -278,7 +278,9 @@ The T3 connector was removed in 0.1.0-alpha.2. `/v1/connector/*` and the operato
   official SDK) use Dynamic Client Registration (`POST /api/auth/oauth2/register`).
 - Every client uses PKCE `S256`, public (`token_endpoint_auth_method: "none"`, what MCP clients
   register) or not. The `client_credentials` grant is not offered: every token acts for a signed-in person.
-- One request with images runs at a time per space (60 s at most); the others wait. Cold review-PDF
+- One request with images runs at a time per space (60 s at most): an upload, an image or a drawn
+  section for the tablet, or an agent reading notes with `manual_annotations`. The others wait; every
+  other MCP call answers meanwhile. Cold review-PDF
   preparation (`/revisions/.../review`, up to 120 s) runs outside that lock, single-flight per
   `(document, revision)` and one plan at a time per space (both because measuring is CPU-bound on one
   thread and because of Cloudflare's 128 MB per-isolate memory limit); a second plan opened meanwhile

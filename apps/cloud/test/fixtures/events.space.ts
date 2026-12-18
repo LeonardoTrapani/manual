@@ -4,8 +4,7 @@
 // deployment flag.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Config, Context, Effect, FiberSet, Layer, Option, Result, Scope } from "effect";
+import { Config, Context, Effect, Layer, Option, Result, Scope } from "effect";
 import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Str from "effect/String";
 import type { DurableObjectStorageLike } from "manual/src/cloudflare/durableObjectSql.ts";
@@ -58,6 +57,9 @@ const bindings = Effect.all(
       Effect.provideContext(Cloudflare.R2.ReadWriteBucket(Images), binding),
     ),
     renderer: Cloudflare.Workers.bindWorker(Renderer),
+    // The renderer's stub finds its service binding in this record at each call, which its type
+    // does not say (Alchemy's bindWorker): its calls are given it, as Alchemy's bucket binding does.
+    env: Cloudflare.Workers.WorkerEnvironment,
     state: Cloudflare.DurableObjectState,
     origins: eventOrigins,
     receiverUrl: receiverBase,
@@ -67,9 +69,8 @@ const bindings = Effect.all(
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ fault, images, origins, receiverUrl, renderer, state }) =>
+  Effect.map(bindings, ({ env, fault, images, origins, receiverUrl, renderer, state }) =>
     Effect.gen(function* () {
-      const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
       const baseFetch = yield* FetchHttpClient.Fetch;
       const bucket = yield* images.raw;
       const scope = yield* Scope.make();
@@ -86,7 +87,10 @@ export default Space.make(
         storage: failingStorage(storage, fault),
         alarm: storage,
         bucket,
-        render: (job: RenderJob) => runPromise(renderer.render(job)),
+        render: (job: RenderJob) =>
+          renderer
+            .render(job)
+            .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
         eventOrigins: origins,
         webhookFetch: loopbackFetch,
       }).pipe(Layer.buildWithScope(scope), Effect.orDie);

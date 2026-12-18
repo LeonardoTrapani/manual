@@ -8,9 +8,8 @@ import { Effect, FileSystem, Layer, ManagedRuntime, Option, Path } from "effect"
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { BlobStore, type R2BucketLike } from "../../src/cloudflare/blobStore.ts";
 import { durableObjectDatabaseLayer } from "../../src/cloudflare/durableObjectSql.ts";
-import { R2Blobs } from "../../src/cloudflare/r2Blobs.ts";
+import { R2Blobs, type R2BucketLike } from "../../src/cloudflare/r2Blobs.ts";
 import { uploadedImage } from "../../src/core/blobs.ts";
 import { ManualConfig } from "../../src/core/config.ts";
 import { Database } from "../../src/core/db.ts";
@@ -208,8 +207,7 @@ const makeWorkspaceLayer = (bucketDir: string, spacePrefix: string) => {
   const alarm = memoryAlarm();
   const bucket = diskBucket(bucketDir);
 
-  const blobs = R2Blobs.blobsLayer({ prefix: spacePrefix, alarm }).pipe(
-    Layer.provide(BlobStore.layer(bucket)),
+  const blobs = R2Blobs.blobsLayer({ bucket, prefix: spacePrefix, alarm }).pipe(
     Layer.provideMerge(durableObjectDatabaseLayer(storage)),
   );
 
