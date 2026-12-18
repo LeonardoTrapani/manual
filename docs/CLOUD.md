@@ -288,9 +288,10 @@ The T3 connector was removed in 0.1.0-alpha.2. `/v1/connector/*` and the operato
   ones are refused, their download stays), and PDFium's memory bounded at 64 MiB (a page that needs more is
   named as not drawn, or incomplete, and the call's other pages still come). One PDF job at a time per
   renderer isolate; an instance that grew past 32 MiB is dropped after its job, which gives its memory back.
-  A call gives up after 30 s: the space then answers `render_timeout`, whatever the renderer is doing, and
-  the renderer Worker's CPU limit is set to the same 30 s (`limits.cpuMs`), since WebAssembly cannot be
-  interrupted from inside its isolate. Measured on local workerd: the 36-page, 5.2 MB synthetic field guide in nine
+  A call gives up after 30 s: the space then answers `render_timeout`, whatever the renderer is doing. The
+  renderer gives up by itself after 28 s, reading the PDF included: it cancels a transfer that stalls,
+  answers `render_timeout` and frees its job slot. Its CPU limit is the same 30 s (`limits.cpuMs`), since
+  WebAssembly cannot be interrupted from inside its isolate. Measured on local workerd: the 36-page, 5.2 MB synthetic field guide in nine
   calls of four pages, 1 to 2 s each cold; a cached page costs only its transfer. A workspace caches at
   most 200 drawn pages, the oldest leaving first with their blobs; a new engine build drops the older
   build's drawings when it caches its first.

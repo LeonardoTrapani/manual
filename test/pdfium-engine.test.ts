@@ -133,4 +133,45 @@ describe("the PDFium engine", () => {
         assert.equal(next.drawn.length, 1);
       }),
     ));
+
+  it("gives up on its own on a transfer that never ends: cancels it, answers render_timeout, draws next", () =>
+    run(
+      Effect.gen(function* () {
+        const wasm = yield* compiledPdfium;
+        // The renderer's own deadline, short here: in the Worker no caller can interrupt it.
+        const engine = nodePdfiumEngine(wasm, instantiateNative, { deadlineMillis: 300 });
+        const pdf = diagramPdf({ pages: 1 });
+        const transfer = { cancelled: false };
+
+        const stalled = {
+          pdf: Stream.toReadableStream(
+            Stream.never.pipe(
+              Stream.ensuring(
+                Effect.sync(() => {
+                  transfer.cancelled = true;
+                }),
+              ),
+            ),
+          ),
+          byteLength: pdf.byteLength,
+          pages: [0],
+          longSide: PDF_PAGE_RENDER.longSide,
+        };
+
+        const stopped = yield* engine.draw(stalled).pipe(
+          Effect.flip,
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die("the engine waited on the transfer for ever"),
+          }),
+        );
+
+        assert.equal(stopped.code, "render_timeout");
+        assert.ok(transfer.cancelled, "the stalled transfer is cancelled");
+
+        const next = yield* engine.draw(jobOf(pdf, [0]));
+
+        assert.equal(next.drawn.length, 1);
+      }),
+    ));
 });

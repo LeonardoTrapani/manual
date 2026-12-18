@@ -57,7 +57,11 @@ export const compiledPdfium = Effect.gen(function* () {
 });
 
 /** An engine over the compiled module, as the renderer Worker has one. */
-export const nodePdfiumEngine = (wasm: WasmModule, instantiate: Instantiate = instantiateNative) =>
+export const nodePdfiumEngine = (
+  wasm: WasmModule,
+  instantiate: Instantiate = instantiateNative,
+  options?: { readonly deadlineMillis: number },
+) =>
   pdfiumEngine(
     (imports) =>
       instantiate(wasm, imports).then((instance) => ({
@@ -65,6 +69,7 @@ export const nodePdfiumEngine = (wasm: WasmModule, instantiate: Instantiate = in
         memory: instance.exports.memory,
       })),
     pdfiumInit,
+    options,
   );
 
 /** Pages drawn by PDFium in this process, from the package's own .wasm file. */

@@ -8,7 +8,7 @@
 // which gives its memory back: WebAssembly memory only shrinks with the instance that owns it. One
 // job runs at a time per instance.
 
-import { Deferred, Effect, Option, Predicate, Result, Semaphore, Stream } from "effect";
+import { Deferred, Duration, Effect, Option, Predicate, Result, Semaphore, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { AppError } from "../core/errors.ts";
@@ -342,6 +342,7 @@ export const pdfiumEngine = <Instance, Imports extends EmscriptenImports = Emscr
   /** Instantiates the compiled PDFium module with these imports (WebAssembly.instantiate). */
   instantiateModule: (imports: Imports) => Promise<Instantiated<Instance>>,
   init: PdfiumInit<Instance, Imports>,
+  options: { readonly deadlineMillis: number } = { deadlineMillis: PDF_PAGE_LIMITS.engineMillis },
 ) => {
   let current = Option.none<Engine>();
   const one = Semaphore.makeUnsafe(1);
@@ -456,7 +457,21 @@ export const pdfiumEngine = <Instance, Imports extends EmscriptenImports = Emscr
             ),
           ),
         );
-      }),
+      }).pipe(
+        // No caller can interrupt the job where it runs (an RPC has no cancellation): it gives up
+        // by itself, cancels the transfer it still reads, and frees the engine for the next job.
+        Effect.timeoutOrElse({
+          duration: Duration.millis(options.deadlineMillis),
+          orElse: () =>
+            Effect.fail(
+              new AppError({
+                status: 504,
+                code: "render_timeout",
+                message: `The pages were not drawn within ${options.deadlineMillis / 1000} s: ask for fewer pages at a time`,
+              }),
+            ),
+        }),
+      ),
     );
 
   return { draw };

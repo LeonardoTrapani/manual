@@ -45,6 +45,12 @@ export const PDF_PAGE_LIMITS = {
   /** How long one call may take to draw, the PDF's transfer included. */
   callMillis: 30_000,
   /**
+   * How long the engine itself works on one job, reading the PDF included, before it gives up: a
+   * little less than callMillis, so that its render_timeout reaches the caller before the caller
+   * stops waiting, and its job slot is free again.
+   */
+  engineMillis: 28_000,
+  /**
    * Drawn pages a workspace keeps cached, the oldest leaving first: at about 400 KB a page, some
    * 80 MB. Drawings of an earlier engine build leave as soon as a new one is cached.
    */
