@@ -2,7 +2,7 @@ import { Schema } from "effect";
 
 const Nullable = Schema.NullOr(Schema.String);
 
-/** What `manual_setup` answers. */
+/** What `manual_setup` answers when it issues a new pairing code, as a first call does. */
 export const SetupResult = Schema.Struct({
   status: Schema.Literals([
     "needs_project",
@@ -34,7 +34,9 @@ export const SetupResult = Schema.Struct({
   ),
   pairingCode: Schema.Struct({
     code: Schema.String,
+    issuedAt: Schema.String,
     expiresAt: Schema.String,
+    new: Schema.Boolean,
     use: Schema.String,
   }),
   sampleDocument: Schema.NullOr(
@@ -49,3 +51,20 @@ export const SetupResult = Schema.Struct({
 });
 
 export type SetupResult = typeof SetupResult.Type;
+
+/**
+ * Any `manual_setup` answer. While a code is active, or once a tablet is paired, a repeated call
+ * gives no new code: `code` is null, and `issuedAt` and `expiresAt` describe the active one, if any.
+ */
+export const SetupAnswer = Schema.Struct({
+  ...SetupResult.fields,
+  pairingCode: Schema.Struct({
+    code: Nullable,
+    issuedAt: Nullable,
+    expiresAt: Nullable,
+    new: Schema.Boolean,
+    use: Schema.String,
+  }),
+});
+
+export type SetupAnswer = typeof SetupAnswer.Type;

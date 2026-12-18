@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
+import { Clock, Context, DateTime, Effect, Layer, Option, Predicate } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -184,8 +184,30 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       t,
     );
 
-    return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
+    return {
+      code,
+      issuedAt: DateTime.formatIso(DateTime.makeUnsafe(t)),
+      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(t + PAIRING_TTL_MS)),
+    };
   };
+
+  /**
+   * The workspace's one unused, unexpired pairing code, if any: when it was issued and when it
+   * expires. Only its digest is stored, so the code itself cannot be shown again.
+   */
+  const activePairingCode = () =>
+    Option.map(
+      Option.fromNullishOr(
+        db.get<{ created_at: number; expires_at: number }>(
+          "SELECT created_at, expires_at FROM pairing_codes WHERE used_at IS NULL AND expires_at >= ? ORDER BY created_at DESC LIMIT 1",
+          now(),
+        ),
+      ),
+      (row) => ({
+        issuedAt: DateTime.formatIso(DateTime.makeUnsafe(row.created_at)),
+        expiresAt: DateTime.formatIso(DateTime.makeUnsafe(row.expires_at)),
+      }),
+    );
 
   const recentPairingFailures = (t: number) =>
     db.get<{ n: number }>(
@@ -1595,6 +1617,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     listProjects,
     unreadCount,
     createPairingCode,
+    activePairingCode,
     pairingLocked,
     pairingFailed,
     notePluginVersion,

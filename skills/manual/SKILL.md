@@ -26,24 +26,34 @@ trigger: do not call Manual tools.
 1. Call `manual_setup` with `{}`.
 2. Do what `nextStep` says: relay it to the user, or act on it when it is for
    you. Give the pairing code and its expiry exactly as returned.
-3. When the user reports progress, call `manual_setup` again. Each call gives a
-   new code that **replaces** the earlier one: relay only the newest. Ten wrong
-   codes lock pairing for a few minutes.
+3. When the user reports progress, call `manual_setup` again. A workspace has
+   **one pairing code at a time**, valid 15 minutes. Repeated calls do not make
+   a new one: while it works, `pairingCode.code` is null and the answer says
+   when the code was issued and when it expires, so give the user the code
+   from your earlier answer again. Call `manual_setup` with
+   `{"newCode": true}` only when the user says the code expired, was lost or
+   was refused, or to pair another tablet: the new code replaces the old one.
+   Ten wrong codes lock pairing for a few minutes.
 
 - **Tablet**: Supernote Nomad or Manta with firmware 3.30.45 or later
   (3.32.46 or later recommended). A5 X and A6 X are not supported.
 - **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.3 (or the
   `plugin.downloadUrl` setup returns). `pairedTablets[].pluginVersion` is what
-  each tablet reported. When `pluginCurrent` is true, skip the download. When a
-  tablet reports an older version or none, ask for the update; pairing stays.
+  each tablet reported. When any paired tablet has `pluginCurrent: true`, never
+  ask for the download or install again, even if an older tablet is also
+  paired. Only when no paired tablet is current, ask for the update; pairing
+  stays, and setup's `nextStep` then describes that older plugin's screens.
   Never say the plugin is installed unless a tablet reported it. Never guess a
   download link.
 - Never ask the user to paste a password or sign-in code into chat.
 
-`sampleDocument` is the user's first review. In **Plans** they tap **Refresh**,
-tap **Open plan PDF** under the sample, write on it and tap
-**Plugins > Send review**. You read the notes and publish v2, so they can tap
-**Open v2 PDF** (or **Open plan PDF** if that is what its button says).
+`sampleDocument` is the user's first review. On the tablet they open any
+notebook or PDF and tap **Plugins > Manual**: **Home** shows the latest
+document as `<Title>  v1  Open ›`. They tap **Open ›**, write on it by hand and
+tap **Plugins > Send review**. Home then shows the truthful status: "Review of
+v1 sent", "queued on this device" with **Retry** while offline, and "answered"
+once you reply. You read the notes and answer with v2; Home then shows
+`<Title>  v2  Open ›`. The open panel checks for new versions by itself.
 
 ## Safety rules (always)
 
@@ -62,12 +72,17 @@ tap **Open plan PDF** under the sample, write on it and tap
 - Never invent annotation ids, revisions, section ids or project keys: read
   them with the tools.
 
-## Putting a PDF on the tablet
+## Putting a document on the tablet
 
-Only after an explicit request for Manual.
+Only after an explicit request for Manual. **A PDF is the default**, for
+documents you write too: a PDF the user has, or an ordinary PDF you make with
+your own tools (any PDF writer you have).
 
-1. Call `manual_list` with `{}`. Choose the allowlisted project by its
-   `key` and `label` (or answer a session with its `sessionId`).
+1. Call `manual_list` with `{}` for the allowlisted projects (or answer a
+   session with its `sessionId`). **When it returns exactly one project key**
+   (the default workspace), use that key without asking: never ask the user
+   to choose or create a project. Ask only when several keys exist and the
+   context does not decide.
 2. Call `manual_upload_pdf` with `title` and `projectKey` (or `sessionId`). It
    returns a one-time link, valid 10 minutes:
    - **With a file system**, send the file's bytes yourself:
@@ -79,12 +94,14 @@ Only after an explicit request for Manual.
 3. **Never** paste a PDF's bytes or base64 into a tool call, fetch a PDF from a
    URL, or clone a repository to get or build one. If you cannot reach the
    file, use the picker link. Encrypted PDFs and files over 50 MiB are refused.
-4. On the tablet the user taps **Refresh** in **Plans** and opens it.
+4. On the tablet the user taps **Plugins > Manual**: Home shows the new
+   document as `<Title>  v1  Open ›` (earlier ones are under **Documents**).
 
-To publish something you write yourself (a plan, a checklist, an answer with
-figures), use `manual_publish` with `projectKey` (or `sessionId`), `title` and
-`sections` (see *Section format*). Add `typeface: "serif"` for long prose. For
-`invalid_source` or `invalid_figure`, correct the document and retry.
+**Optional compatibility path.** Only when you cannot make a PDF, compose the
+document as sections: `manual_publish` with `projectKey` (or `sessionId`),
+`title` and `sections` (see *Section format*), then `manual_update` for its
+next versions. Add `typeface: "serif"` for long prose. For `invalid_source` or
+`invalid_figure`, correct the document and retry.
 
 ## Reading notes
 
@@ -95,8 +112,10 @@ a review or notes: `manual_list {}` shows the sessions with
 
 Call `manual_annotations` with `{"sessionId": "<id>", "includePageImages": true}`
 (reading marks notes as seen, so ask for page images right away). Look at
-every image: the drawing *is* the prompt. The user's ink is drawn over each
-page in red, as the legend says.
+every image: the drawing *is* the prompt. **Red marks are the user's
+handwriting**, which Manual draws over the page from the tablet's strokes. The
+page itself may also contain red (a chart, a highlight): when it is unclear
+which marks are handwriting, or what a mark means, ask one short question.
 
 - Pages sent together are one review (`rvw_…`). They come in page order, each
   with `review`, and `reviews` reports `unread` and `unreadable` pages. Pass
@@ -122,8 +141,8 @@ page in red, as the legend says.
 - **When a mark is ambiguous** (a circle around a number, a lone question mark
   with no request), ask the user **one short question** in your reply, such as
   "You circled "75% threshold" on page 2: raise it, lower it, or explain it?".
-  Leave the note open (do not resolve it) until the answer lands in the next
-  version.
+  Leave the note unresolved (keep its id out of `resolves`) until a next
+  version addresses it.
 - **When it is clear**, do the work, then answer with **one new version** that
   passes `resolves` (the review's `rvw_…` id, or the annotation ids you
   addressed) and a one-line `note`:

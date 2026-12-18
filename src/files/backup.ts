@@ -27,7 +27,7 @@ import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
-import { SAMPLE_DOCUMENT } from "../onboarding/sample.ts";
+import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../onboarding/sample.ts";
 import { LIMITS } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
@@ -296,8 +296,9 @@ const countOf = (db: Db, sql: string, ...params: ReadonlyArray<string | number>)
 
 const SAMPLE_AUTHOR = "sample";
 
-const SAMPLE_SOURCE_CANONICAL = canonicalJson(
-  normalizeSource(SAMPLE_DOCUMENT.title, SAMPLE_DOCUMENT.sections),
+/** The sample as this or an earlier release published it: an untouched one is still the sample. */
+const SAMPLE_SOURCE_CANONICALS = Arr.map(SAMPLE_SOURCES, (sample) =>
+  canonicalJson(normalizeSource(sample.title, sample.sections)),
 );
 
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -392,7 +393,7 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
 
   const revCanonical = canonicalizeJson(rev.source_json);
 
-  if (Option.isNone(revCanonical) || revCanonical.value !== SAMPLE_SOURCE_CANONICAL) {
+  if (Option.isNone(revCanonical) || !Arr.contains(SAMPLE_SOURCE_CANONICALS, revCanonical.value)) {
     return { kind: "non_empty" };
   }
 

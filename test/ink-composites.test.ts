@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Result, Schema, type Scope } from "effect";
+import { Effect, Option, Result, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Str from "effect/String";
@@ -201,7 +201,14 @@ describe("ink drawn for the agent", () => {
         assert.deepEqual(shown.annotations[2]?.ink, { omitted: true, bytes: longStroke().length });
         assert.ok(longStroke().length > 20_000);
 
-        assert.ok(Arr.some(lines, (line) => Str.includes("in red (#E00000)")(line)));
+        // The legend says which red is ink, and does not claim the page has none of its own.
+        const legend = Option.getOrThrow(
+          Arr.findFirst(lines, (line) => Str.includes("in red (#E00000)")(line)),
+        );
+
+        assert.ok(Str.includes("The page itself may also contain red")(legend));
+        assert.ok(Str.includes("ask the user one short question")(legend));
+        assert.ok(!Str.includes("never part of the page")(legend));
         assert.ok(
           Arr.some(lines, (line) =>
             Str.startsWith(

@@ -25,9 +25,9 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 ## Try it
 
 1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers signing in, the plugin and pairing.
-2. **On your computer**, ask your agent to publish a plan or wireframe with Manual.
-3. **On the Nomad**, open **Plans**, tap **Open plan PDF**, write on it by hand, and tap **Plugins → Send review**.
-4. **Back in chat**, ask the agent: "Read my notes and revise the plan." Then open **Plans**, tap **Refresh**, and tap **Open v2 PDF**. Your old ink stays on v1.
+2. **On your computer**, ask your agent to put a PDF on Manual: one you have, or one it writes for you.
+3. **On the Nomad**, tap **Plugins → Manual**. Home shows the document with **Open ›**: open it, write on it by hand, and tap **Plugins → Send review**. Home then says **Review of v1 sent**.
+4. **Back in chat**, ask the agent: "Read my notes and revise it." Home then shows **v2 Open ›**. Your old ink stays on v1.
 
 Any MCP client that can read images works, T3 Code included. After the one-time plugin copy, reviews need no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them.
 

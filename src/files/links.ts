@@ -100,6 +100,43 @@ const contentDisposition = (filename: string): string => {
 
 const invalidLink = failWith(401, "unauthorized", "A valid file link is required");
 
+/**
+ * What the picker page tells a person when Manual refuses: plain words by error code. The raw PUT
+ * still answers an agent in JSON with the code and the technical message.
+ */
+const PLAIN_REFUSALS = new Map([
+  ["not_a_pdf", "This file isn't a PDF. Choose a PDF and send it again."],
+  ["pdf_empty", "This file is empty. Choose a PDF and send it again."],
+  [
+    "pdf_incomplete",
+    "This PDF looks incomplete, perhaps cut short while it was saved or downloaded. Save it again, then send the new copy.",
+  ],
+  [
+    "pdf_encrypted",
+    "This PDF is protected by a password. Save a copy without the password, then send that copy.",
+  ],
+  [
+    "pdf_too_large",
+    `This PDF is too large. Manual takes files up to ${LIMITS.pdfBytes / 1024 / 1024} MB.`,
+  ],
+  ["pdf_missing", "No file was chosen. Choose a PDF, then tap Send."],
+  ["bad_form", "The file didn't arrive complete. Choose it again and send it."],
+  [
+    "revision_conflict",
+    "A newer version of this document arrived after this link was made. Ask your agent for a new link.",
+  ],
+  ["not_a_pdf_document", "This document can't take a PDF. Ask your agent for a new link."],
+  ["invalid_title", "This link's document title can't be used. Ask your agent for a new link."],
+]);
+
+/** Words for a person on the picker page: a known refusal in plain words, else no internals. */
+const plainRefusal = (error: AppError) =>
+  Option.getOrElse(Option.fromUndefinedOr(PLAIN_REFUSALS.get(error.code)), () =>
+    error.status >= 500
+      ? "Something went wrong on Manual's side. Nothing was sent: try again in a minute."
+      : "Manual can't take this file through this link. Ask your agent for a new link.",
+  );
+
 /** What a form may add around the PDF itself: its boundaries and part headers. */
 const FORM_OVERHEAD_BYTES = 64 * 1024;
 
@@ -396,7 +433,7 @@ export class FileLinks extends Context.Service<
           pageResponse(
             {
               kind: "refused",
-              message: error.message,
+              message: plainRefusal(error),
               retry: error.status !== 401 && error.status !== 409 && error.status < 500,
             },
             error.status,

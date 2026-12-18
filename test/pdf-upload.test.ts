@@ -371,6 +371,65 @@ describe("PDF documents handed over by link", () => {
         assert.match(textOf(again), /already used/u);
       }),
     ));
+
+  it("tells a person on the picker page in plain words why a file was refused; the PUT keeps the detail", () =>
+    run(
+      Effect.gen(function* () {
+        const link = yield* linkFor({ title: "Plain refusals", projectKey: "locus" });
+        const notPdf = new TextEncoder().encode(`<html>${Str.repeat(2000)("x")}</html>`);
+
+        const picked = (bytes: Option.Option<Uint8Array>) => {
+          const form = new FormData();
+
+          if (Option.isSome(bytes)) {
+            form.set(
+              "file",
+              new Blob([new Uint8Array(bytes.value)], { type: "application/pdf" }),
+              "x.pdf",
+            );
+          }
+
+          return send(
+            HttpClientRequest.bodyFormData(HttpClientRequest.post(link.picker.url), form),
+          );
+        };
+
+        const pages = yield* Effect.forEach(
+          [
+            Option.some(notPdf),
+            Option.some(syntheticPdf({ pages: 2, encrypted: true })),
+            Option.none<Uint8Array>(),
+          ],
+          (bytes) =>
+            Effect.map(picked(bytes), (answer) => [answer.status, textOf(answer)] as const),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          Arr.map(pages, ([status]) => status),
+          [415, 422, 422],
+        );
+        assert.match(pages[0]?.[1] ?? "", /This file isn(?:'|&#39;|&#x27;)t a PDF\./u);
+        assert.match(pages[1]?.[1] ?? "", /protected by a password/u);
+        assert.match(pages[2]?.[1] ?? "", /No file was chosen/u);
+
+        for (const [, html] of pages) {
+          assert.doesNotMatch(html, /%PDF-|%%EOF|1024 bytes|not_a_pdf|pdf_encrypted|pdf_missing/u);
+        }
+
+        // An agent's raw PUT still gets the machine code and the technical detail.
+        const raw = yield* put(link.upload.url, notPdf);
+
+        const said = yield* decoded(
+          Schema.Struct({ error: Schema.Struct({ code: Schema.String, message: Schema.String }) }),
+          raw,
+        );
+
+        assert.equal(raw.status, 415);
+        assert.equal(said.error.code, "not_a_pdf");
+        assert.match(said.error.message, /%PDF- header/u);
+      }),
+    ));
 });
 
 describe("PDF intake", () => {
