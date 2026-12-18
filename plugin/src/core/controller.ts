@@ -675,6 +675,7 @@ export class ManualController {
             ...prompt,
             reason: [...prompt.reason],
             readyPages: [...prompt.readyPages],
+            clearedPages: prompt.clearedPages?.slice(),
             skippedPages: [...prompt.skippedPages],
             unreadablePages: prompt.unreadablePages.map((u) => ({ ...u })),
           }
@@ -695,6 +696,7 @@ export class ManualController {
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
         pages: item.pages.map((p) => ({ ...p })),
+        cleared: item.cleared?.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
       })),
       reviews: [...this.reviews],
@@ -973,8 +975,8 @@ export class ManualController {
 
       const evictable = reviewFileEntries
         .filter(
-          ([sha, b]) =>
-            !protectedHashes.has(sha) &&
+          ([, b]) =>
+            !protectedHashes.has(b.sha256) &&
             b.localPath !== this.reviewFile?.path &&
             b.localPath !== this.activePage?.filePath,
         )
@@ -1888,7 +1890,7 @@ export class ManualController {
             sessionId: idRes.binding.sessionId,
             docTitle: idRes.binding.title,
             sectionTitle: pageEntry.sectionTitle,
-            pageCount: idRes.binding.pageCount,
+            pageCount: idRes.binding.pageCount ?? idRes.pages.length,
             fileSha256: idRes.sha256,
           };
         }
@@ -2706,6 +2708,8 @@ export class ManualController {
       return;
     }
 
+    if (this.reviewSender.prompt?.reason.includes("local")) return;
+
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
 
     if (currentNet > 0) {
@@ -3479,7 +3483,7 @@ export class ManualController {
       return doc.title;
     }
 
-    if (this.reviewFile?.documentId === documentId && this.reviewFile.title) {
+    if (this.reviewFile && this.reviewFile.documentId === documentId && this.reviewFile.title) {
       return this.reviewFile.title;
     }
 
@@ -3585,7 +3589,10 @@ export class ManualController {
 
         this.reviewFile = {
           path: result.path,
-          title: this.state.reviewFiles?.[result.sha256]?.title ?? "",
+          title:
+            Object.values(this.state.reviewFiles ?? {}).find(
+              (file) => file.localPath === result.path,
+            )?.title ?? "",
           documentId: result.documentId,
           revision: result.revision,
           latestRevision: result.latestRevision,

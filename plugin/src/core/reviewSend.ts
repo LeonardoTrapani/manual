@@ -29,7 +29,11 @@ import {
   type ReviewScanResult,
   type ScannedReviewPage,
 } from "./reviewCapture";
-import { identifyOpenReviewPdf, readReviewFingerprints } from "./reviewFile";
+import {
+  identifyOpenReviewPdf,
+  readReviewFingerprints,
+  reviewFingerprintsRelPath,
+} from "./reviewFile";
 import {
   collectActiveQueuedFingerprints,
   collectNonReplaceableDraftPagesWithNoInk,
@@ -81,7 +85,13 @@ interface ReviewTarget {
   filePath: string;
   initialPage: number;
   fileSha256: string;
-  binding: ReviewFileBinding;
+  binding: Pick<
+    ReviewFileBinding,
+    "title" | "documentId" | "revision" | "latestRevision" | "kind" | "fingerprintsRelPath"
+  > & {
+    pageCount: number;
+    source?: "local";
+  };
 }
 
 interface LivePendingConfirmation extends ReviewTarget {
@@ -89,6 +99,7 @@ interface LivePendingConfirmation extends ReviewTarget {
   origin: string;
   deviceId: string;
   latestRevision: number;
+  clearedPages: number[];
   readyPages: Array<{ page: number; fingerprint: string }>;
   unreadablePages: ReviewUnreadableDetail[];
 }
@@ -196,7 +207,7 @@ function sameUnreadablePages(a: ReviewUnreadableDetail[], b: ReviewUnreadableDet
 function confirmationMessage(prompt: ReviewPrompt): string {
   const unreadable = prompt.unreadablePages.length;
   const marked = `${unreadable} marked ${unreadable === 1 ? "page" : "pages"}`;
-  const ready = prompt.readyPages.length;
+  const ready = prompt.readyPages.length + (prompt.clearedPages?.length ?? 0);
 
   if (ready === 0) {
     return `${marked} cannot be read reliably, and no other page is ready to send. Select your notes with Lasso and tap Send.`;
@@ -461,6 +472,7 @@ export class ReviewSender {
       title: item.title,
       revision: item.revision,
       latestRevision,
+      clearedPages: item.cleared?.map((p) => p.page),
       readyPages: item.pages.map((p) => p.page),
       skippedPages: [],
       unreadablePages: item.unreadable.map((u) => ({
@@ -737,7 +749,7 @@ export class ReviewSender {
     const { auth } = access;
     const open = await this.deps.refreshOpenFile();
 
-    if (!open || open.fileKind !== "DOC") {
+    if (!open || open.fileKind !== "DOC" || !/\.pdf$/i.test(open.filePath)) {
       return this.finish(
         "not_a_plan",
         open
@@ -757,16 +769,50 @@ export class ReviewSender {
       persist: this.deps.persist,
       now: this.deps.now,
       allowServerLookup: true,
+      localFallback: true,
       refreshLatestFromServer: true,
     });
 
-    if (identity.status !== "identified") {
+    if (identity.status !== "identified" && identity.status !== "local") {
       const serious = identity.status === "auth_required" || identity.status === "error";
 
       return this.finish(identity.status, identity.message, { banner: serious ? "error" : "warn" });
     }
 
-    const { binding, sha256 } = identity;
+    const { sha256 } = identity;
+    const total = await this.deps.host.getCurrentTotalPages().catch(() => null);
+    const pageCount = total?.result;
+
+    if (
+      !total?.success ||
+      !pageCount ||
+      !Number.isSafeInteger(pageCount) ||
+      pageCount < 1 ||
+      (identity.status === "identified" &&
+        identity.binding.pageCount !== null &&
+        identity.binding.pageCount !== pageCount)
+    ) {
+      return this.finish("file_changed", "Could not verify the PDF page count. Nothing was sent.", {
+        banner: "warn",
+      });
+    }
+
+    // Local targets exist only for this gesture. Never register one as a Manual download.
+    const binding: ReviewTarget["binding"] =
+      identity.status === "local"
+        ? {
+            kind: "pdf",
+            source: "local",
+            title: Array.from(open.filePath.split("/").pop() || "Document.pdf")
+              .slice(0, 200)
+              .join(""),
+            documentId: "",
+            revision: 0,
+            latestRevision: 0,
+            pageCount,
+            fingerprintsRelPath: reviewFingerprintsRelPath(auth, "local_" + sha256),
+          }
+        : { ...identity.binding, pageCount };
 
     const latestRevision = Math.max(
       binding.latestRevision,
@@ -789,13 +835,16 @@ export class ReviewSender {
       binding,
     };
 
-    const reconciled = await this.deps.outbox.reconcileSubmitAttempted(
-      this.deps.getState(),
-      auth,
-      sha256,
-      this.deps.getPrivateRoot(),
-      this.deps.persist,
-    );
+    const reconciled =
+      binding.source === "local"
+        ? { reconciled: [], authRevoked: false }
+        : await this.deps.outbox.reconcileSubmitAttempted(
+            this.deps.getState(),
+            auth,
+            sha256,
+            this.deps.getPrivateRoot(),
+            this.deps.persist,
+          );
 
     for (const review of reconciled.reconciled) {
       this.deps.onReviewSent(review);
@@ -823,7 +872,11 @@ export class ReviewSender {
 
     const reason: ReviewPromptReason[] = [];
 
-    if (scan.readyPages.length > 0 && latestRevision > binding.revision) {
+    if (binding.source === "local" && scan.readyPages.length) {
+      reason.push("local");
+    }
+
+    if ((scan.readyPages.length || scan.clearedPages.length) && latestRevision > binding.revision) {
       reason.push("stale_revision");
     }
 
@@ -837,7 +890,7 @@ export class ReviewSender {
       return this.ask(auth, target, scan, reason, latestRevision);
     }
 
-    if (scan.readyPages.length === 0) {
+    if (scan.readyPages.length === 0 && !scan.clearedPages.length) {
       const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, target, noInkSet);
 
       const nonReplaceableErased = collectNonReplaceableDraftPagesWithNoInk(
@@ -934,6 +987,7 @@ export class ReviewSender {
 
     if (
       !sameReadyPages(pending.readyPages, scan.readyPages) ||
+      pending.clearedPages.join(",") !== scan.clearedPages.join(",") ||
       !sameUnreadablePages(pending.unreadablePages, scan.unreadablePages)
     ) {
       const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
@@ -962,7 +1016,7 @@ export class ReviewSender {
       });
     }
 
-    if (scan.readyPages.length === 0) {
+    if (scan.readyPages.length === 0 && !scan.clearedPages.length) {
       const reconciledDrafts = await this.reconcileReplaceableDrafts(auth, pending, noInkSet);
 
       return this.finish(
@@ -991,7 +1045,7 @@ export class ReviewSender {
   }
 
   private checkPageLimit(target: ReviewTarget, scan: ReviewScan): ReviewActionResult | null {
-    if (scan.readyPages.length > MAX_REVIEW_PAGES) {
+    if (scan.readyPages.length + scan.clearedPages.length > MAX_REVIEW_PAGES) {
       return this.finish(
         "error",
         `This review has ${scan.readyPages.length} marked pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send page for some pages, or send before marking more.`,
@@ -1132,6 +1186,8 @@ export class ReviewSender {
       filePath: target.filePath,
       initialPage: target.initialPage,
       pageCount: target.binding.pageCount,
+      kind: target.binding.kind,
+      local: target.binding.source === "local",
       sentFingerprints,
       queuedFingerprints: collectActiveQueuedFingerprints(
         this.deps.getState(),
@@ -1162,6 +1218,7 @@ export class ReviewSender {
       title: target.binding.title,
       revision: target.binding.revision,
       latestRevision,
+      clearedPages: scan.clearedPages,
       readyPages: scan.readyPages.map((p) => p.page),
       skippedPages: scan.skippedPages,
       unreadablePages: scan.unreadablePages,
@@ -1191,6 +1248,7 @@ export class ReviewSender {
       origin: auth.origin,
       deviceId: auth.deviceId,
       latestRevision,
+      clearedPages: scan.clearedPages,
       readyPages: scan.readyPages.map((p) => ({ page: p.page, fingerprint: p.fingerprint })),
       unreadablePages: scan.unreadablePages,
     };
@@ -1252,6 +1310,15 @@ export class ReviewSender {
 
     if (scan.alreadyQueuedPages.length > 0) {
       const pages = scan.alreadyQueuedPages;
+
+      if (binding.source === "local") {
+        return this.finish("already_queued", "Queued on this device", {
+          banner: "info",
+          title: binding.title,
+          pages,
+        });
+      }
+
       this.showProgress("sending", 0, pages.length);
       const flush = await this.flush();
       const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
@@ -1441,6 +1508,7 @@ export class ReviewSender {
       filePath: target.filePath,
       initialPage: target.initialPage,
       expectedSha256: fileSha256,
+      kind: binding.kind,
       reviewClientId: clientId,
       readyPages: scan.readyPages,
       onProgress: (done, total) => this.showProgress("capturing", done, total),
@@ -1473,6 +1541,10 @@ export class ReviewSender {
       fileSha256,
       sourcePath: normalizeDevicePath(target.filePath),
       submitAttempted: false,
+      kind: binding.kind,
+      source: binding.source,
+      fingerprintsRelPath: binding.fingerprintsRelPath,
+      cleared: scan.clearedPages.map((page) => ({ page })),
       pageCount: binding.pageCount,
       pages: capture.pages,
       unreadable: scan.unreadablePages.map(({ page, reason }) => ({ page, reason })),

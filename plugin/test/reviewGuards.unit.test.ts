@@ -128,12 +128,24 @@ describe("review: opening a plan", () => {
       const binding = Object.values(state.reviewFiles ?? {})[0];
       assert.ok(binding);
       const path = join(plan.storage.externalStorageDir, "Document", "Unknown.pdf");
-      writeFileSync(path, makeFakePdfBytes("some other document"));
+      const bytes = makeFakePdfBytes("some other document");
+      writeFileSync(path, bytes);
+      // A Manual download whose binding was evicted can still use hash lookup. A private
+      // local PDF would never send its hash without confirmation.
+      state.localWrittenPdfs = {
+        ...state.localWrittenPdfs,
+        [path]: {
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          updatedAt: binding.updatedAt,
+        },
+      };
+      writeFileSync(statePath(plan), JSON.stringify(state));
+      const restarted = await plan.restart();
       plan.host.currentFilePath = path;
       plan.draw(2);
       plan.server.lookupAnswersWith = PLAN_ID;
 
-      assert.equal((await plan.controller.sendReview()).outcome, "error");
+      assert.equal((await restarted.sendReview()).outcome, "error");
       assert.deepEqual(reviewPosts(plan), []);
       assert.deepEqual(Object.keys(readState(plan).reviewFiles ?? {}), [binding.sha256]);
     });

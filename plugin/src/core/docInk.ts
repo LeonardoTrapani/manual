@@ -472,6 +472,7 @@ export async function inspectDocPageInk(
   page: number,
   pageSize: { width: number; height: number } | null,
   expectedCount: number | null,
+  kind: "plan" | "pdf" = "plan",
 ): Promise<ReviewPageInkInspection> {
   let elements: SdkElement[] = [];
 
@@ -514,7 +515,7 @@ export async function inspectDocPageInk(
       };
     }
 
-    if (!isThreeByFourPage(pageSize.width, pageSize.height)) {
+    if (kind === "plan" && !isThreeByFourPage(pageSize.width, pageSize.height)) {
       return {
         status: "unreadable",
         reason: "page_aspect_mismatch",

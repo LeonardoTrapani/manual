@@ -643,7 +643,10 @@ function buildRequestHeaders(params: {
   readonly bearerToken: Option.Option<string>;
   readonly contentType: Option.Option<string>;
 }): Readonly<Record<string, string>> {
-  const entries: Array<readonly [string, string]> = [["Accept", params.accept]];
+  const entries: Array<readonly [string, string]> = [
+    ["Accept", params.accept],
+    ["X-Manual-Plugin-Version", "0.1.0-alpha.3"],
+  ];
 
   if (Option.isSome(params.bearerToken) && params.bearerToken.value.length > 0) {
     entries.push(["Authorization", `Bearer ${params.bearerToken.value}`]);
@@ -1019,8 +1022,8 @@ export const createManualNativeStorage = Effect.fn("NativeStorage.create")(funct
 
           const body = Buffer.from(res.body);
 
-          if (body.byteLength < PDF_MAGIC.byteLength || !body.subarray(0, 5).equals(PDF_MAGIC)) {
-            return yield* failNative("INVALID_PDF", "Downloaded file does not start with %PDF-");
+          if (!body.subarray(0, 1024).includes(PDF_MAGIC)) {
+            return yield* failNative("INVALID_PDF", "Missing PDF header");
           }
 
           if (body.byteLength !== expectedLength) {

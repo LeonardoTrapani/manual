@@ -365,6 +365,7 @@ export class ManualApiClient {
     try {
       const reqInit: FetchRequestInit = {
         ...init,
+        headers: { ...init.headers, "X-Manual-Plugin-Version": "0.1.0-alpha.3" },
         redirect: "manual",
         signal: controller?.signal,
       };
@@ -574,7 +575,9 @@ export class ManualApiClient {
   }
 
   async listDocuments(auth: AuthState, sessionId?: string): Promise<DocumentSummary[]> {
-    const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+    const query =
+      "?kinds=plan,pdf" + (sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : "");
+
     const url = resolvePinnedUrl(auth.origin, `/v1/device/documents${query}`, this.originOpts);
 
     const { data } = await this.requestJson<{ documents: DocumentSummary[] }>(
