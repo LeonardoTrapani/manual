@@ -513,3 +513,30 @@ it("shows Sending only while the matching queued item is sending", async (t) => 
   assert.ok(sending.label("Sending"));
   assert.equal(sending.label("Queued on this device"), undefined);
 });
+
+for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
+  it(`keeps Token revoked and a working re-pair action on ${tab} without an outbox`, async (t) => {
+    const ui = await mount(t, {
+      initialized: true,
+      auth: { origin: "https://manual.test", deviceId: "tablet", revoked: true },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewOutbox: [],
+      reviewRefusals: [],
+      reviewNotice:
+        tab === "PDF"
+          ? { outcome: "auth_required", pages: [1], title: "Field guide", revision: 1 }
+          : null,
+      banner: null,
+    });
+
+    if (tab !== "Home" && tab !== "PDF") {
+      await ui.press("⚙");
+
+      if (tab !== "Settings") await ui.press(tab);
+    }
+
+    assert.ok(ui.label("Token revoked"));
+    await ui.press("Token revokedPair again ›");
+    assert.ok(ui.label("Re-pair or switch server"));
+  });
+}

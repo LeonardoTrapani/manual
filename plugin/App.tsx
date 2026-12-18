@@ -300,6 +300,18 @@ function App(): React.JSX.Element {
           <Text style={styles.headerBtnText}>✕</Text>
         </Pressable>
       </View>
+      {authRevoked ? (
+        <Pressable
+          accessibilityRole="button"
+          style={[styles.banner, { minHeight: 52 }]}
+          onPress={settings}
+        >
+          <Text style={sharedStyles.sectionTitle} accessibilityLiveRegion="polite">
+            Token revoked
+          </Text>
+          <Text style={sharedStyles.secondaryBtnText}>Pair again ›</Text>
+        </Pressable>
+      ) : null}
       {tab === "settings" || tab === "outbox" || tab === "plans" || snap.reviewRefusals.length ? (
         <View style={styles.navBar}>
           <Pressable style={styles.navTab} onPress={() => navigate("home")}>
