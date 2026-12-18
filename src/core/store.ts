@@ -1,4 +1,4 @@
-import { Clock, Context, DateTime, Effect, Layer, Option, Predicate } from "effect";
+import { Clock, Context, DateTime, Effect, Layer, Option, Predicate, Schema } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -930,6 +930,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return Predicate.isNotNullish(section.figure) ? { ...shown, figure: section.figure } : shown;
   };
 
+  const storedInk = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json));
+
   const annotationView = (p: PromptRow) => {
     const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
     let target: Record<string, unknown> | null = null;
@@ -956,13 +958,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       };
     }
 
-    let ink: unknown = null;
-
-    if (p.ink_json !== null && p.ink_json !== "")
-      ink =
-        p.ink_json.length <= 20_000
-          ? JSON.parse(p.ink_json)
-          : { omitted: true, bytes: p.ink_json.length };
+    // Stored ink that is not JSON (written by a faulty tablet or damaged since) is named, not
+    // thrown: the note and the rest of the answer still reach the agent.
+    const ink: unknown = Option.match(
+      Option.filter(Option.fromNullOr(p.ink_json), (json) => json !== ""),
+      {
+        onNone: () => null,
+        onSome: (json) =>
+          json.length > 20_000
+            ? { omitted: true, bytes: json.length }
+            : Option.getOrElse(storedInk(json), () => ({ unreadable: true, bytes: json.length })),
+      },
+    );
 
     const view = {
       id: p.id,

@@ -337,6 +337,42 @@ describe("ink drawn for the agent", () => {
       }),
     ));
 
+  it("answers with every note when stored ink is not JSON: that page as sent, with a line why", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan;
+
+        const review = yield* reviewed(file, "ink-damaged-1", [
+          { clientId: "", image: printedPage(10), ink: strokeAt(100) },
+          { clientId: "", image: printedPage(30), ink: strokeAt(200) },
+        ]);
+
+        // Damaged after it was stored: written by a faulty tablet, or restored from a bad copy.
+        h.app.db.run(
+          "UPDATE prompts SET ink_json = ? WHERE review_id = ? AND review_page = 0",
+          '{"strokes":[',
+          review.id,
+        );
+
+        const { content, data } = yield* annotations({ reviewId: review.id });
+        const shown = yield* Schema.decodeUnknownEffect(Shown)(data);
+        const [damaged, intact] = labelled(content);
+
+        const stroke = yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown))(
+          strokeAt(200),
+        );
+
+        assert.deepEqual(
+          Arr.map(shown.annotations, (note) => note.ink),
+          [{ unreadable: true, bytes: 12 }, stroke],
+        );
+        assert.ok(damaged !== undefined && intact !== undefined);
+        assert.match(damaged.label, /the ink could not be drawn/u);
+        assert.equal(inkRedPixels(damaged.image), 0);
+        assert.ok(inkRedPixels(intact.image) > 0, "the other page still has its ink drawn");
+      }),
+    ));
+
   it("sends a page note's image as the tablet captured it: only review pages get the ink drawn", () =>
     run(
       Effect.gen(function* () {
