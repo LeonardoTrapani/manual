@@ -112,6 +112,7 @@ describe("Locus wireframe: two rounds", () => {
         "manual_publish",
         "manual_update",
         "manual_list",
+        "manual_upload_pdf",
         "manual_export",
         "manual_backup",
         "manual_restore",

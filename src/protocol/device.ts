@@ -15,6 +15,8 @@ export const LIMITS = {
   jsonBytes: 2 * MIB,
   /** A pairing request body. */
   pairBytes: 4096,
+  /** A PDF an agent hands over (src/files/pdfFiles.ts). */
+  pdfBytes: 50 * MIB,
 } as const;
 
 export const ProjectKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,39}$/u));
@@ -128,6 +130,8 @@ export const DeviceRoute = {
   revision: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)$/u,
   reviewFile: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)\/review$/u,
   reviewPdf: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/review\.pdf$/u,
+  /** The PDF of a pdf document's revision, as the agent uploaded it. */
+  originalPdf: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/original\.pdf$/u,
   reviewFileByHash: /^\/v1\/device\/review-files\/([\w-]+)$/u,
   reviews: /^\/v1\/device\/reviews$/u,
   review: /^\/v1\/device\/reviews\/([\w-]+)$/u,

@@ -24,6 +24,7 @@ import {
   normalizePairingCode,
   sha256,
 } from "./ids.ts";
+import { pdfTables } from "./pdfs.ts";
 import { reviewTables } from "./reviews.ts";
 
 const PAIRING_TTL_MS = 10 * 60_000;
@@ -119,10 +120,17 @@ export type PromptSummaryRow = Pick<
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
+/** A plan of sections the server renders, a PDF an agent handed over, or a tablet's own PDF. */
+export type DocumentKind = "plan" | "pdf" | "local";
+
+/** What a device or an agent lists unless it asks for other kinds. */
+export const LISTED_KINDS: ReadonlyArray<DocumentKind> = ["plan", "pdf"];
+
 interface DocumentRow {
   id: string;
   session_id: string;
   title: string;
+  kind: DocumentKind;
   latest_revision: number;
   created_at: number;
   updated_at: number;
@@ -607,13 +615,21 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const documentSummary = (d: DocumentRow) => ({
     id: d.id,
     sessionId: d.session_id,
+    kind: d.kind,
     title: d.title,
     latestRevision: d.latest_revision,
     createdAt: iso(d.created_at),
     updatedAt: iso(d.updated_at),
   });
 
-  const sessionView = (id: string) => {
+  /** `kind IN (…)` for these kinds, with one parameter each. */
+  const kindIn = (kinds: ReadonlyArray<DocumentKind>) =>
+    `kind IN (${Arr.join(
+      Arr.map(kinds, () => "?"),
+      ", ",
+    )})`;
+
+  const sessionView = (id: string, kinds: ReadonlyArray<DocumentKind> = LISTED_KINDS) => {
     const s = getSessionRow(id) ?? notFound("Session");
 
     const prompts = db.all<PromptRow>(
@@ -622,8 +638,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     );
 
     const docs = db.all<DocumentRow>(
-      "SELECT * FROM documents WHERE session_id = ? ORDER BY created_at",
+      `SELECT * FROM documents WHERE session_id = ? AND ${kindIn(kinds)} ORDER BY created_at`,
       id,
+      ...kinds,
     );
 
     return {
@@ -638,14 +655,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     };
   };
 
-  const listDocuments = (sessionId?: string) =>
+  const listDocuments = (sessionId?: string, kinds: ReadonlyArray<DocumentKind> = LISTED_KINDS) =>
     Arr.map(
       sessionId !== undefined && sessionId !== ""
         ? db.all<DocumentRow>(
-            "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
+            `SELECT * FROM documents WHERE session_id = ? AND ${kindIn(kinds)} ORDER BY updated_at DESC`,
             sessionId,
+            ...kinds,
           )
-        : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200"),
+        : db.all<DocumentRow>(
+            `SELECT * FROM documents WHERE ${kindIn(kinds)} ORDER BY updated_at DESC LIMIT 200`,
+            ...kinds,
+          ),
       documentSummary,
     );
 
@@ -988,6 +1009,45 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return getSessionRow(id) ?? notFound("Session");
   };
 
+  /** Refuses a session target a new document cannot go to: unknown, or not allowlisted. */
+  const checkSession = (sessionId: Option.Option<string>, projectKey: Option.Option<string>) => {
+    if (Option.isSome(sessionId)) {
+      getSessionRow(sessionId.value) ?? notFound("Session");
+
+      return;
+    }
+
+    if (Option.isNone(projectKey)) {
+      unprocessable(
+        "session_required",
+        "Pass sessionId, or projectKey to publish in an allowlisted project",
+      );
+
+      return;
+    }
+
+    if (project(projectKey.value) === undefined) {
+      forbidden("project_not_allowed", `Project ${projectKey.value} is not in the allowlist`);
+    }
+  };
+
+  const pdfs = pdfTables(db, now, {
+    putBlob,
+    checkSession,
+    sessionFor: (sessionId, projectKey, agentId) => {
+      checkSession(sessionId, projectKey);
+
+      return Option.match(sessionId, {
+        onSome: (id) => id,
+        onNone: () =>
+          bindAgentSession({ projectKey: Option.getOrElse(projectKey, () => ""), agentId }).id,
+      });
+    },
+    expandResolves: reviews.expandResolves,
+    applyResolves,
+    pendingIn,
+  });
+
   const publish = (input: {
     readonly sessionId?: string | undefined;
     readonly binding?: AgentBinding | undefined;
@@ -1091,6 +1151,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   }): UpdateResult =>
     db.tx(() => {
       const doc = getDocumentRow(input.documentId) ?? notFound("Document");
+
+      if (doc.kind !== "plan") {
+        unprocessable(
+          "pdf_document",
+          `Document ${doc.id} is a PDF: hand over its next revision with manual_upload_pdf (documentId and baseRevision)`,
+        );
+      }
+
       const baseRow = getRevisionRow(doc.id, input.baseRevision) ?? notFound("Base revision");
       const base = sourceOf(baseRow);
       const requestedTypeface = parseTypeface(input);
@@ -1247,17 +1315,32 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       resolvedRevision: p.resolved_revision,
     }));
 
-    return {
+    const shared = {
       documentId: doc.id,
       sessionId: doc.session_id,
+      kind: doc.kind,
       title: source.title,
-      typeface: typefaceOf(source),
       revision: row.revision,
       latestRevision: doc.latest_revision,
-      source,
       revisions: revisionList(doc.id),
       annotations: anns,
     };
+
+    if (doc.kind === "pdf") {
+      const file = pdfs.file(doc.id, row.revision);
+
+      return {
+        ...shared,
+        pdf: {
+          sha256: file.sha256,
+          byteLength: file.byteLength,
+          pageCount: file.pageCount,
+          filename: file.filename,
+        },
+      };
+    }
+
+    return { ...shared, typeface: typefaceOf(source), source };
   };
 
   // ---------------------------------------------------------------- device document views
@@ -1269,6 +1352,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return {
       documentId: doc.id,
       sessionId: doc.session_id,
+      kind: doc.kind,
       title: source.title,
       typeface: typefaceOf(source),
       revision: row.revision,
@@ -1355,6 +1439,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     putRender,
     annotationImage,
     reviews,
+    pdfs,
     agentAnnotations,
     markSeen,
     getBlob,

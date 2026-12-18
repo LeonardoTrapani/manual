@@ -8,6 +8,7 @@ import * as Str from "effect/String";
 import type { Blobs } from "../core/blobs.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import type { Store } from "../core/store.ts";
+import type { PdfFiles } from "../files/pdfFiles.ts";
 import type { ReviewPdf } from "../files/reviewPdf.ts";
 import type { WebhookEvents } from "../mcp/events.ts";
 import type { Inbox } from "../mcp/inbox.ts";
@@ -21,6 +22,7 @@ interface Services {
   readonly inbox: (typeof Inbox)["Service"];
   readonly events: (typeof WebhookEvents)["Service"];
   readonly reviewPdf: (typeof ReviewPdf)["Service"];
+  readonly pdfFiles: (typeof PdfFiles)["Service"];
 }
 
 /** Ends the reviews whose time is up, so that no route ever sees one as still uploading. */
@@ -88,6 +90,26 @@ const pdfResponse = (
       },
     });
   });
+
+/** A PDF document's revision exactly as the agent uploaded it: the file the tablet opens. */
+const originalResponse = ({ pdfFiles }: Services, documentId: string, revision: number) =>
+  Effect.map(
+    pdfFiles.stream(documentId, revision),
+    (original) =>
+      new Response(original.body, {
+        headers: {
+          ...NOSNIFF,
+          "Content-Type": "application/pdf",
+          "Content-Length": String(original.byteLength),
+          ETag: `"${original.sha256}"`,
+          "X-Manual-SHA256": original.sha256,
+          "Cache-Control": "private, no-cache",
+        },
+      }),
+  );
+
+const isPdfDocument = ({ store }: Services, documentId: string) =>
+  attempt(() => store.documentDetail(documentId).kind === "pdf");
 
 const begin = ({ store }: Services, request: Request, deviceId: string) =>
   Effect.gen(function* () {
@@ -157,24 +179,43 @@ const routes = (services: Services, request: Request, url: URL, deviceId: string
       "GET",
       DeviceRoute.reviewFile,
       ([documentId = "", revision = ""]: ReadonlyArray<string>) =>
-        latestOr(documentId, revision).pipe(
-          Effect.flatMap((number) =>
-            reviewFile(
-              services,
-              request.signal,
-              documentId,
-              number,
-              url.searchParams.get("refresh") === "1",
-            ),
+        Effect.all([latestOr(documentId, revision), isPdfDocument(services, documentId)], {
+          concurrency: 1,
+        }).pipe(
+          Effect.flatMap(([number, pdf]) =>
+            pdf
+              ? Effect.flatMap(
+                  attempt(() => services.store.pdfs.reviewFile(documentId, number)),
+                  (file) => jsonResponse({ reviewFile: file }),
+                )
+              : Effect.flatMap(
+                  reviewFile(
+                    services,
+                    request.signal,
+                    documentId,
+                    number,
+                    url.searchParams.get("refresh") === "1",
+                  ),
+                  (file) => jsonResponse({ reviewFile: { kind: "plan", ...file } }),
+                ),
           ),
-          Effect.flatMap((file) => jsonResponse({ reviewFile: file })),
         ),
     ],
     [
       "GET",
       DeviceRoute.reviewPdf,
       ([documentId = "", revision = ""]: ReadonlyArray<string>) =>
-        pdfResponse(services, request.signal, documentId, Number(revision)),
+        Effect.flatMap(isPdfDocument(services, documentId), (pdf) =>
+          pdf
+            ? originalResponse(services, documentId, Number(revision))
+            : pdfResponse(services, request.signal, documentId, Number(revision)),
+        ),
+    ],
+    [
+      "GET",
+      DeviceRoute.originalPdf,
+      ([documentId = "", revision = ""]: ReadonlyArray<string>) =>
+        originalResponse(services, documentId, Number(revision)),
     ],
     [
       "GET",
@@ -182,7 +223,7 @@ const routes = (services: Services, request: Request, url: URL, deviceId: string
       ([hash = ""]: ReadonlyArray<string>) =>
         Effect.flatMap(
           attempt(() => reviews.fileByHash(hash)),
-          (file) => jsonResponse({ reviewFile: file }),
+          (file) => jsonResponse({ reviewFile: { kind: "plan", ...file } }),
         ),
     ],
     ["POST", DeviceRoute.reviews, () => begin(services, request, deviceId)],

@@ -11,6 +11,7 @@ import { WorkspaceBackup } from "../files/backup.ts";
 import { DocumentExporter } from "../files/export.ts";
 import { FileLinks } from "../files/links.ts";
 import { FileTools } from "../files/mcp.ts";
+import { PdfFiles } from "../files/pdfFiles.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { InkComposites } from "../mcp/inkComposites.ts";
@@ -24,7 +25,7 @@ export const ServiceLayer = ManualApi.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(FileTools.layer, SetupTools.layer)),
   Layer.provideMerge(FileLinks.layer),
   Layer.provideMerge(
-    Layer.mergeAll(DocumentExporter.layer, WorkspaceBackup.layer, ReviewPdf.layer),
+    Layer.mergeAll(DocumentExporter.layer, WorkspaceBackup.layer, ReviewPdf.layer, PdfFiles.layer),
   ),
   Layer.provideMerge(Inbox.layer),
   Layer.provideMerge(Repository.layer),

@@ -10,8 +10,9 @@ import * as Str from "effect/String";
 import { Blobs, type StoredBlob, type UploadedImage } from "../core/blobs.ts";
 import { ManualConfig } from "../core/config.ts";
 import { AppError, attempt } from "../core/errors.ts";
-import { Repository, type Store } from "../core/store.ts";
+import { type DocumentKind, LISTED_KINDS, Repository, type Store } from "../core/store.ts";
 import { FileLinks, FILES_PATH } from "../files/links.ts";
+import { PdfFiles } from "../files/pdfFiles.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox } from "../mcp/inbox.ts";
@@ -66,6 +67,17 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
     return id.value;
   });
 
+/**
+ * The document kinds a device asked for with `kinds=plan,pdf` (any order). Without it, plans only:
+ * a plugin that predates PDF documents never sees one.
+ */
+const kindsOf = (url: URL): ReadonlyArray<DocumentKind> => {
+  const asked = Str.split(",")(url.searchParams.get("kinds") ?? "");
+  const kinds = Arr.filter(LISTED_KINDS, (kind) => Arr.contains(asked, kind));
+
+  return kinds.length === 0 ? ["plan"] : kinds;
+};
+
 interface Services {
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
@@ -76,6 +88,7 @@ interface Services {
   readonly config: (typeof ManualConfig)["Service"];
   readonly files: (typeof FileLinks)["Service"];
   readonly reviewPdf: (typeof ReviewPdf)["Service"];
+  readonly pdfFiles: (typeof PdfFiles)["Service"];
 }
 
 /** A note as it was uploaded. */
@@ -387,7 +400,7 @@ const deviceReads = (services: Services, url: URL) => {
       DeviceRoute.session,
       ([id = ""]: ReadonlyArray<string>) =>
         Effect.flatMap(
-          attempt(() => store.sessionView(id)),
+          attempt(() => store.sessionView(id, kindsOf(url))),
           (session) => jsonResponse({ session }),
         ),
     ],
@@ -421,6 +434,7 @@ const deviceReads = (services: Services, url: URL) => {
           attempt(() =>
             store.listDocuments(
               Option.getOrUndefined(Option.fromNullOr(url.searchParams.get("sessionId"))),
+              kindsOf(url),
             ),
           ),
           (documents) => jsonResponse({ documents }),
@@ -480,6 +494,7 @@ const makeServices = Effect.gen(function* () {
     config: yield* ManualConfig,
     files: yield* FileLinks,
     reviewPdf: yield* ReviewPdf,
+    pdfFiles: yield* PdfFiles,
   };
 
   return services;

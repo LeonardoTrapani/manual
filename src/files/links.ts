@@ -6,13 +6,19 @@
 import { Clock, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect";
 import * as Str from "effect/String";
 
-import { failWith, FILES_PATH, jsonResponse, NOSNIFF } from "../api/web.ts";
+import { failWith, FILES_PATH, jsonResponse, NOSNIFF, releaseUnread } from "../api/web.ts";
 import { Database, type Db, type SqlNull } from "../core/db.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { newToken, sha256 } from "../core/ids.ts";
 import { jsonText } from "../core/json.ts";
+import { pdfFilename, type PdfTarget } from "../core/pdfs.ts";
+import { Repository } from "../core/store.ts";
+import { LIMITS } from "../protocol/device.ts";
 import { DEFAULT_RESTORE_LIMITS, WorkspaceBackup } from "./backup.ts";
 import { DocumentExporter } from "./export.ts";
+import { PdfFiles } from "./pdfFiles.ts";
+import { multipartBoundary, pdfTooLarge } from "./pdfIntake.ts";
+import { pdfPickerPage, type PdfPickerView } from "./pdfPicker.ts";
 
 export { FILES_PATH };
 
@@ -24,12 +30,33 @@ const FILE_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 } as const;
 
+/** What a pdf-upload link was issued for (src/core/pdfs.ts), as its payload keeps it. */
+const PdfUploadTarget = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("new"),
+    title: Schema.String,
+    sessionId: Schema.NullOr(Schema.String),
+    projectKey: Schema.NullOr(Schema.String),
+    note: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("next"),
+    documentId: Schema.String,
+    baseRevision: Schema.Int,
+    resolves: Schema.Array(Schema.String),
+    note: Schema.NullOr(Schema.String),
+  }),
+]);
+
+export type PdfUploadTarget = typeof PdfUploadTarget.Type;
+
 const FileLinkPayload = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("pdf"),
     documentId: Schema.String,
     revision: Schema.Int,
-    variant: Schema.Literals(["clean", "annotated"]),
+    // `original`: a PDF document's revision as it was uploaded.
+    variant: Schema.Literals(["clean", "annotated", "original"]),
     filename: Schema.String,
   }),
   Schema.Struct({
@@ -45,12 +72,17 @@ const FileLinkPayload = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("restore"),
   }),
+  Schema.Struct({
+    kind: Schema.Literal("pdf-upload"),
+    target: PdfUploadTarget,
+  }),
 ]);
 
 export type FileLinkPayload = typeof FileLinkPayload.Type;
 
 interface FileLinkRow {
-  readonly kind: "pdf" | "archive" | "backup" | "restore";
+  readonly kind: FileLinkPayload["kind"];
+  readonly credential_id: string;
   readonly payload_json: string;
   readonly expires_at: number;
   readonly used_at: number | SqlNull;
@@ -66,6 +98,42 @@ const contentDisposition = (filename: string): string => {
 };
 
 const invalidLink = failWith(401, "unauthorized", "A valid file link is required");
+
+/** What a form may add around the PDF itself: its boundaries and part headers. */
+const FORM_OVERHEAD_BYTES = 64 * 1024;
+
+const targetOf = (target: PdfUploadTarget): PdfTarget =>
+  target.kind === "new"
+    ? {
+        ...target,
+        sessionId: Option.fromNullOr(target.sessionId),
+        projectKey: Option.fromNullOr(target.projectKey),
+      }
+    : target;
+
+const pageResponse = (view: PdfPickerView, status: number) => {
+  const page = pdfPickerPage(view);
+
+  return new Response(page.html, { status, headers: page.headers });
+};
+
+const notAllowed = (allow: string) =>
+  Effect.map(
+    jsonResponse({ error: { code: "method_not_allowed", message: `Use ${allow}` } }, 405),
+    (response) => {
+      response.headers.set("Allow", allow);
+      response.headers.set("Referrer-Policy", "no-referrer");
+
+      return response;
+    },
+  );
+
+/** The length a request says its body has, when it says one. */
+const declaredLength = (request: Request) =>
+  Option.fromNullOr(request.headers.get("content-length")).pipe(
+    Option.map(Number),
+    Option.filter((length) => Number.isSafeInteger(length) && length >= 0),
+  );
 
 /** Formats a raw file token for public URLs (Cloud appends `.<spaceId>`; the tests leave it as-is). */
 export class FileLinkRouter extends Context.Service<
@@ -85,7 +153,7 @@ const ensureLinksTable = (db: Db): void => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS file_links (
       token_hash TEXT PRIMARY KEY,
-      kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore')),
+      kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore', 'pdf-upload')),
       credential_id TEXT NOT NULL,
       payload_json TEXT NOT NULL,
       expires_at INTEGER NOT NULL,
@@ -98,7 +166,7 @@ const ensureLinksTable = (db: Db): void => {
 
 const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option<FileLinkRow> => {
   const row = db.get<FileLinkRow>(
-    `SELECT f.kind, f.payload_json, f.expires_at, f.used_at
+    `SELECT f.kind, f.credential_id, f.payload_json, f.expires_at, f.used_at
        FROM file_links f
       WHERE f.token_hash = ?
         AND f.expires_at > ?
@@ -122,11 +190,17 @@ const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option
   return Option.fromUndefinedOr(row);
 };
 
-const consumeRestoreLink = (db: Db, tokenHash: string, now: number): boolean =>
+/** Spends a one-time link of `kind`: false when it is no longer active, or was spent already. */
+const consumeLink = (
+  db: Db,
+  tokenHash: string,
+  now: number,
+  kind: "restore" | "pdf-upload",
+): boolean =>
   db.tx(() => {
     const row = lookupActiveLink(db, tokenHash, now);
 
-    if (Option.isNone(row) || row.value.kind !== "restore" || row.value.used_at !== null) {
+    if (Option.isNone(row) || row.value.kind !== kind || row.value.used_at !== null) {
       return false;
     }
 
@@ -163,6 +237,8 @@ export class FileLinks extends Context.Service<
     const exporter = yield* DocumentExporter;
     const backup = yield* WorkspaceBackup;
     const router = yield* FileLinkRouter;
+    const store = yield* Repository;
+    const pdfFiles = yield* PdfFiles;
 
     yield* attempt(() => ensureLinksTable(db));
 
@@ -201,14 +277,29 @@ export class FileLinks extends Context.Service<
       } satisfies IssuedLink;
     });
 
-    const handleDownload = (payload: Exclude<FileLinkPayload, { readonly kind: "restore" }>) =>
+    const handleDownload = (
+      payload: Exclude<FileLinkPayload, { readonly kind: "restore" | "pdf-upload" }>,
+    ) =>
       Effect.gen(function* () {
+        if (payload.kind === "pdf" && payload.variant === "original") {
+          const original = yield* pdfFiles.stream(payload.documentId, payload.revision);
+
+          return new Response(original.body, {
+            status: 200,
+            headers: {
+              ...FILE_SECURITY_HEADERS,
+              "Content-Type": "application/pdf",
+              "Content-Length": String(original.byteLength),
+              "Content-Disposition": contentDisposition(payload.filename),
+              ETag: `"${original.sha256}"`,
+              "X-Manual-SHA256": original.sha256,
+            },
+          });
+        }
+
         if (payload.kind === "pdf") {
-          const stream = yield* exporter.pdfStream(
-            payload.documentId,
-            payload.revision,
-            payload.variant,
-          );
+          const variant = payload.variant === "original" ? "clean" : payload.variant;
+          const stream = yield* exporter.pdfStream(payload.documentId, payload.revision, variant);
 
           return new Response(stream, {
             status: 200,
@@ -245,6 +336,143 @@ export class FileLinks extends Context.Service<
         });
       });
 
+    /** Reads the PDF and stores it as what the link was issued for, spending the link with it. */
+    const receivePdf = (
+      request: Request,
+      row: FileLinkRow,
+      target: PdfTarget,
+      boundary: Option.Option<string>,
+      tokenHash: string,
+    ) =>
+      Effect.gen(function* () {
+        const becomes = yield* attempt(() => store.pdfs.describe(target));
+        const limit = LIMITS.pdfBytes + (Option.isSome(boundary) ? FORM_OVERHEAD_BYTES : 0);
+
+        if (Option.exists(declaredLength(request), (length) => length > limit)) {
+          return yield* pdfTooLarge(LIMITS.pdfBytes);
+        }
+
+        const body = yield* Option.match(Option.fromNullOr(request.body), {
+          onNone: () => failWith(422, "pdf_empty", "The upload is empty: send the PDF's bytes"),
+          onSome: Effect.succeed,
+        });
+
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            const received = yield* pdfFiles.receive(body, boundary);
+            const now = yield* Clock.currentTimeMillis;
+
+            return yield* attempt(() =>
+              store.pdfs.commit({
+                target,
+                actorId: row.credential_id,
+                pdf: { ...received, filename: pdfFilename(becomes.title, becomes.revision) },
+                consume: () => consumeLink(db, tokenHash, now, "pdf-upload"),
+              }),
+            );
+          }),
+        );
+      });
+
+    /**
+     * A pdf-upload link: GET shows the picker, a form POST sends its file (both answered as pages),
+     * and a PUT (or a POST of the bytes themselves) sends the PDF and is answered in JSON.
+     */
+    const handlePdfUpload = (
+      request: Request,
+      row: FileLinkRow,
+      payload: PdfUploadTarget,
+      tokenHash: string,
+    ) =>
+      Effect.gen(function* () {
+        const target = targetOf(payload);
+        const contentType = request.headers.get("content-type") ?? "";
+        const form = request.method === "POST" && /^multipart\//iu.test(contentType);
+        const browser = request.method === "GET" || form;
+
+        const refusedPage = (error: AppError) =>
+          pageResponse(
+            {
+              kind: "refused",
+              message: error.message,
+              retry: error.status !== 401 && error.status !== 409 && error.status < 500,
+            },
+            error.status,
+          );
+
+        if (row.used_at !== null) {
+          yield* releaseUnread(request);
+
+          return browser
+            ? pageResponse(
+                {
+                  kind: "refused",
+                  message: "This link was already used: the PDF it was for is in your workspace.",
+                  retry: false,
+                },
+                401,
+              )
+            : yield* invalidLink;
+        }
+
+        if (request.method === "GET") {
+          return yield* attempt(() => store.pdfs.describe(target)).pipe(
+            Effect.map((becomes) =>
+              pageResponse(
+                {
+                  kind: "choose",
+                  title: becomes.title,
+                  revision: becomes.revision,
+                  maxBytes: LIMITS.pdfBytes,
+                  expiresAt: DateTime.formatIso(DateTime.makeUnsafe(row.expires_at)),
+                },
+                200,
+              ),
+            ),
+            Effect.catch((error) => Effect.succeed(error.pipe(refusedPage))),
+          );
+        }
+
+        if (request.method !== "PUT" && request.method !== "POST") {
+          yield* releaseUnread(request);
+
+          return yield* notAllowed("GET, PUT, POST");
+        }
+
+        const boundary = form ? multipartBoundary(contentType) : Option.none<string>();
+
+        const stored = (
+          form && Option.isNone(boundary)
+            ? failWith(400, "bad_form", "The form has no multipart boundary")
+            : receivePdf(request, row, target, boundary, tokenHash)
+        ).pipe(Effect.tapError(() => releaseUnread(request)));
+
+        if (!browser) {
+          const result = yield* stored;
+          const response = yield* jsonResponse(result, 201);
+
+          response.headers.set("Referrer-Policy", "no-referrer");
+
+          return response;
+        }
+
+        return yield* stored.pipe(
+          Effect.map((result) =>
+            pageResponse(
+              {
+                kind: "sent",
+                title: result.title,
+                revision: result.revision,
+                pageCount: Option.fromNullOr(result.pageCount),
+                byteLength: result.byteLength,
+              },
+              201,
+            ),
+          ),
+          Effect.catch((error) => Effect.succeed(error.pipe(refusedPage))),
+        );
+      });
+
     const handle = Effect.fn("FileLinks.handle")(function* (request: Request, token: string) {
       if (token.length === 0) return yield* invalidLink;
 
@@ -268,6 +496,10 @@ export class FileLinks extends Context.Service<
         ),
       );
 
+      if (payload.kind === "pdf-upload") {
+        return yield* handlePdfUpload(request, row, payload.target, tokenHash);
+      }
+
       if (payload.kind === "restore") {
         if (request.method !== "PUT" && request.method !== "POST") {
           const response = yield* jsonResponse(
@@ -281,7 +513,7 @@ export class FileLinks extends Context.Service<
           return response;
         }
 
-        const consumed = yield* attempt(() => consumeRestoreLink(db, tokenHash, now));
+        const consumed = yield* attempt(() => consumeLink(db, tokenHash, now, "restore"));
 
         if (!consumed) return yield* invalidLink;
 

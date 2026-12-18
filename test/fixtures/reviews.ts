@@ -24,6 +24,7 @@ const ReviewPage = Schema.Struct({
 });
 
 const ReviewFile = Schema.Struct({
+  kind: Schema.Literal("plan"),
   documentId: Schema.String,
   sessionId: Schema.String,
   title: Schema.String,
