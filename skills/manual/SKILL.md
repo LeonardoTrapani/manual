@@ -53,8 +53,8 @@ notebook or PDF and tap **Plugins > Manual**: **Home** shows the latest
 document as `<Title>  v1  Open ›`. They tap **Open ›**, write on it by hand and
 tap **Plugins > Send review**. Home then shows the truthful status: "Review of
 v1 sent", "queued on this device" with **Retry** while offline, and "answered"
-once you reply. You read the notes and answer with v2; Home then shows
-`<Title>  v2  Open ›`. The open panel checks for new versions by itself.
+once you reply. You read the notes and answer with v2; once Manual has
+synced, Home shows `<Title>  v2  Open ›`. Nothing downloads by itself.
 
 ## Safety rules (always)
 
@@ -156,7 +156,12 @@ which marks are handwriting, or what a mark means, ask one short question.
   addressed) and a one-line `note`:
   - **PDF**: make the revised PDF, then `manual_upload_pdf` with `documentId`,
     `baseRevision` (its latest revision), `resolves` and `note`, and PUT the
-    file as above. The tablet then has v2.
+    file as above. The tablet does not download v2 by itself: if it still
+    shows the older version, or a review you expected has not come, tell the
+    user to open **Plugins > Manual**, let it sync, and tap **Open** next to
+    v2 when it appears. A review still queued on the tablet may pause while
+    the plugin is not in the foreground: they check the network and reopen
+    Manual, tap **Retry** only if needed, and do not send it again.
   - **Local PDF**: Manual has no file to revise. Answer in the thread, or, if
     the user asks for it, upload the revised PDF as a new document in the
     review's own session: `manual_upload_pdf` with `title`, the review's
