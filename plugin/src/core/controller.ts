@@ -1,5 +1,6 @@
 import type {
   ActiveReviewFile,
+  Arrival,
   AuthState,
   DocumentDetail,
   DocumentSummary,
@@ -43,7 +44,8 @@ import { getErrorMessage, isErrorValue } from "./errors";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
-import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
+import { arrivals, openedRevisions, resumePage } from "./arrivals";
+import { identifyOpenReviewPdf, prepareReviewPdf, prepareRecordedReviewPdf } from "./reviewFile";
 import {
   assignReviewSequences,
   hydratePersistedRecentReview,
@@ -235,6 +237,7 @@ function emptyState(): PersistedState {
     cachedSectionPngs: {},
     cachedPromptImages: {},
     reviewFiles: {},
+    openedRevisions: {},
     reviewCreatedPaths: {},
     localWrittenPdfs: {},
     reviewOutbox: [],
@@ -1172,7 +1175,9 @@ export class ManualController {
       throw new Error("Local state exceeds the 4 MB limit and cannot be saved safely.");
     }
 
-    await this.storage.writePrivateText(this.privateRoot, STATE_REL_PATH, serialized);
+    if (!(await this.storage.writePrivateText(this.privateRoot, STATE_REL_PATH, serialized))) {
+      throw new Error("Could not save Manual state.");
+    }
   }
 
   async init(): Promise<void> {
@@ -1300,6 +1305,7 @@ export class ManualController {
             ? parsed.cachedPromptImages
             : {},
         reviewFiles: asRecordOrEmpty(parsed.reviewFiles),
+        openedRevisions: openedRevisions(parsed),
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
@@ -1402,6 +1408,7 @@ export class ManualController {
     this.state.cachedPromptImages = {};
     this.state.recentNotes = [];
     this.state.reviewFiles = {};
+    this.state.openedRevisions = {};
     this.state.reviewCreatedPaths = {};
     this.state.recentReviews = [];
 
@@ -3727,96 +3734,194 @@ export class ManualController {
     return hasRead && hasNet;
   }
 
-  async openPlanForReview(params: OpenPlanForReviewParams): Promise<OpenPlanForReviewResult> {
-    await this.init();
+  private opening = false;
 
-    return this.runSerialized(async () => {
-      const auth = this.state.auth;
+  private async withOpenLock<T>(work: (auth: AuthState) => Promise<T>): Promise<T> {
+    if (this.opening) throw new Error("Already opening a PDF.");
+    this.opening = true;
 
-      if (!auth || auth.revoked) {
-        throw new Error("Pair this device before opening a plan.");
+    try {
+      await this.init();
+
+      return await this.runSerialized(async () => {
+        const auth = this.state.auth;
+
+        if (!auth || auth.revoked) throw new Error("Pair this device before opening a plan.");
+
+        return work(auth);
+      });
+    } finally {
+      this.opening = false;
+    }
+  }
+
+  /** Only a toolbar gesture checks for arrivals. Polls never call this method. */
+  async openLatest(isCurrent: () => boolean = () => true): Promise<Arrival[]> {
+    if (this.opening) return [];
+
+    return this.withOpenLock(async (auth) => {
+      if (
+        !(await this.ensurePermission(PERM_INTERNET, "Manual checks for new PDFs and revisions."))
+      ) {
+        throw new Error("INTERNET permission is required to check for new documents.");
       }
-
-      const hasRead = await this.ensurePermission(
-        PERM_FILE_READ,
-        "Manual checks Document/Manual for an existing copy of this plan.",
-      );
-
-      const hasWrite = await this.ensurePermission(
-        PERM_FILE_WRITE,
-        "Manual saves the plan PDF in Document/Manual and never overwrites a file there.",
-      );
-
-      if (!hasRead || !hasWrite) {
-        throw new Error("FILE:READ and FILE:WRITE permissions are required to open the plan PDF.");
-      }
-
-      const hasNet = await this.ensurePermission(
-        PERM_INTERNET,
-        "Manual downloads the plan PDF over HTTPS.",
-      );
-
-      const releaseBusy = this.beginBusy(false);
-      this.setBanner("info", PREPARING_PLAN_PDF_MESSAGE);
 
       try {
-        const source = {
-          auth,
-          host: this.host,
-          storage: this.storage,
-          state: this.state,
-          documentId: params.documentId,
-          revision: params.revision ?? "latest",
-        } as const;
-
-        const result = hasNet
-          ? await openPlanForReviewFile({
-              ...source,
-              api: this.api,
-              privateRoot: this.privateRoot,
-              externalRoot: this.externalRoot,
-              persist: () => this.persist(),
-              now: this.now,
-            })
-          : await openRecordedReviewPdf(source);
-
-        if (!result) {
-          throw new Error("INTERNET permission is required to download the plan PDF.");
+        this.documents = await this.api.listDocuments(auth);
+      } catch (error) {
+        if (isErrorValue(error) && isManualApiError(error) && error.isAuthRevoked) {
+          auth.revoked = true;
+          await this.persist();
         }
 
-        this.reviewFile = {
-          path: result.path,
-          title:
-            Object.values(this.state.reviewFiles ?? {}).find(
-              (file) => file.localPath === result.path,
-            )?.title ?? "",
-          documentId: result.documentId,
-          revision: result.revision,
-          latestRevision: result.latestRevision,
-          pageCount: result.pageCount,
-        };
-
-        this.setBanner(
-          "ok",
-          result.offline
-            ? `Opened plan v${result.revision} from this device.`
-            : result.reusedExisting
-              ? `Reopened plan v${result.revision}.`
-              : `Downloaded and opened plan v${result.revision}.`,
-        );
-
-        return result;
-      } catch (err) {
-        if (this.banner?.text === PREPARING_PLAN_PDF_MESSAGE) {
-          this.banner = null;
-        }
-
-        throw err;
-      } finally {
-        releaseBusy(false);
-        this.emit();
+        throw error;
       }
+
+      this.emit();
+      const choices = arrivals(this.documents, this.state.openedRevisions ?? {}, auth);
+
+      if (choices.length !== 1 || !isCurrent()) return choices;
+
+      await this.openPdf(auth, choices[0], true, false, isCurrent);
+
+      return [];
     });
+  }
+
+  async openArrival(
+    choice: Arrival,
+    isCurrent: () => boolean = () => true,
+  ): Promise<OpenPlanForReviewResult> {
+    return this.withOpenLock(async (auth) => {
+      if (
+        !isSameOriginAndDevice(auth, choice) ||
+        (this.state.openedRevisions?.[choice.documentId] ?? 0) >= choice.revision
+      ) {
+        throw new Error("This list has changed. Tap Open latest again.");
+      }
+
+      return this.openPdf(auth, choice, true, true, isCurrent);
+    });
+  }
+
+  async openPlanForReview(
+    params: OpenPlanForReviewParams,
+    isCurrent: () => boolean = () => true,
+  ): Promise<OpenPlanForReviewResult> {
+    return this.withOpenLock((auth) => this.openPdf(auth, params, false, true, isCurrent));
+  }
+
+  private async openPdf(
+    auth: AuthState,
+    params: OpenPlanForReviewParams,
+    latest: boolean,
+    closePanel: boolean,
+    isCurrent: () => boolean,
+  ): Promise<OpenPlanForReviewResult> {
+    const hasRead = await this.ensurePermission(
+      PERM_FILE_READ,
+      "Manual checks Document/Manual for an existing copy of this plan.",
+    );
+
+    const hasWrite = await this.ensurePermission(
+      PERM_FILE_WRITE,
+      "Manual saves the plan PDF in Document/Manual and never overwrites a file there.",
+    );
+
+    if (!hasRead || !hasWrite) {
+      throw new Error("FILE:READ and FILE:WRITE permissions are required to open the plan PDF.");
+    }
+
+    const hasNet = await this.ensurePermission(
+      PERM_INTERNET,
+      "Manual downloads the plan PDF over HTTPS.",
+    );
+
+    const releaseBusy = this.beginBusy(false);
+    this.setBanner("info", PREPARING_PLAN_PDF_MESSAGE);
+
+    try {
+      const source = {
+        auth,
+        host: this.host,
+        storage: this.storage,
+        state: this.state,
+        documentId: params.documentId,
+        revision: params.revision ?? "latest",
+      } as const;
+
+      const result = hasNet
+        ? await prepareReviewPdf({
+            ...source,
+            api: this.api,
+            privateRoot: this.privateRoot,
+            externalRoot: this.externalRoot,
+            persist: () => this.persist(),
+            now: this.now,
+          })
+        : await prepareRecordedReviewPdf(source);
+
+      if (!result) {
+        throw new Error("INTERNET permission is required to download the plan PDF.");
+      }
+
+      const page = latest ? await resumePage(result, this.state, auth, this.host, this.storage) : 0;
+
+      if (!isCurrent()) throw new Error("Opening cancelled.");
+
+      const opened = await this.host.openFile(result.path, page);
+
+      if (!opened?.success || opened.result !== true) {
+        throw new Error(opened?.error?.message || "Could not open this PDF.");
+      }
+
+      const versions = (this.state.openedRevisions ??= {});
+      const previous = versions[result.documentId] ?? 0;
+
+      if (result.revision > previous) {
+        versions[result.documentId] = result.revision;
+
+        try {
+          await this.persist();
+        } catch (error) {
+          versions[result.documentId] = previous;
+          throw error;
+        }
+      }
+
+      if (closePanel && isCurrent()) await this.host.closePluginView().catch(() => {});
+
+      this.reviewFile = {
+        path: result.path,
+        title:
+          Object.values(this.state.reviewFiles ?? {}).find((file) => file.localPath === result.path)
+            ?.title ?? "",
+        documentId: result.documentId,
+        revision: result.revision,
+        latestRevision: result.latestRevision,
+        pageCount: result.pageCount,
+      };
+
+      this.setBanner(
+        "ok",
+        result.offline
+          ? `Opened plan v${result.revision} from this device.`
+          : result.reusedExisting
+            ? `Reopened plan v${result.revision}.`
+            : `Downloaded and opened plan v${result.revision}.`,
+      );
+
+      return result;
+    } catch (err) {
+      if (this.banner?.text === PREPARING_PLAN_PDF_MESSAGE) {
+        this.banner = null;
+      }
+
+      throw err;
+    } finally {
+      releaseBusy(false);
+      this.emit();
+    }
   }
 
   /** Send review gesture. A second call during capture starts nothing. */

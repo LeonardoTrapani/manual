@@ -661,7 +661,20 @@ export class ManualApiClient {
       timeoutMs: this.reviewFileTimeoutMs,
     });
 
-    return data.reviewFile;
+    const file = data.reviewFile;
+    const prefix = `/v1/device/documents/${encodeURIComponent(documentId)}/revisions/${file.revision}/`;
+
+    if (
+      file.documentId !== documentId ||
+      !Number.isSafeInteger(file.revision) ||
+      file.revision < 1 ||
+      (revision !== "latest" && file.revision !== revision) ||
+      (file.pdf !== prefix + "review.pdf" && file.pdf !== prefix + "original.pdf")
+    ) {
+      throw new Error("The server returned a different document or version.");
+    }
+
+    return file;
   }
 
   async lookupReviewFileByHash(auth: AuthState, sha256: string): Promise<ReviewFile | null> {
