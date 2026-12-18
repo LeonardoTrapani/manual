@@ -4,7 +4,7 @@
 
 import { Context, Effect, Layer, Option, type Scope, Stream } from "effect";
 
-import { unreadable } from "../api/web.ts";
+import { settle, unreadable } from "../api/web.ts";
 import { Blobs, type StagedBlob } from "../core/blobs.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { sha256 } from "../core/ids.ts";
@@ -115,10 +115,8 @@ export class PdfFiles extends Context.Service<
       const reader = yield* Effect.acquireRelease(
         Effect.sync(() => body.getReader()),
         (opened) =>
-          Effect.tryPromise({ try: () => opened.cancel(), catch: unreadable }).pipe(
-            Effect.ignore,
-            Effect.ensuring(Effect.sync(() => opened.releaseLock())),
-          ),
+          // A refused upload's rest is drained a little, so that its sender reads the refusal.
+          settle(opened).pipe(Effect.ensuring(Effect.sync(() => opened.releaseLock()))),
       );
 
       const keep = (piece: Uint8Array) =>

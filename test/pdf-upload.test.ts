@@ -6,7 +6,9 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
+import { releaseUnread } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
+import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
 import { syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
@@ -708,6 +710,85 @@ describe("PDF intake", () => {
     empty.push(encoder.encode(`--${boundary}--\r\n`));
     assert.ok(empty.finish().pipe(Result.isFailure));
   });
+});
+
+describe("a refused upload's rest", () => {
+  /** A PDF body of `total` bytes, in 1 MiB reads: how much was read, and whether it was cut. */
+  const streamed = (total: number) => {
+    const chunk = new Uint8Array(MIB);
+    const seen = { pulled: 0, cancelled: false };
+
+    chunk.set(new TextEncoder().encode("%PDF-1.7\n"));
+
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        const size = Math.min(MIB, total - seen.pulled);
+
+        if (size <= 0) {
+          controller.close();
+
+          return;
+        }
+
+        seen.pulled += size;
+        controller.enqueue(chunk.subarray(0, size));
+      },
+      cancel: () => {
+        seen.cancelled = true;
+      },
+    });
+
+    return { body, seen, total };
+  };
+
+  const oversized = (over: number) => streamed(LIMITS.pdfBytes + over);
+
+  it("is read to its end when it is a little over, so the sender reads the 413", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const near = oversized(3 * MIB);
+
+        const refused = yield* files
+          .receive(near.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        // Cancelled mid-upload, workerd reset the connection before the sender read the answer.
+        assert.equal(refused.code, "pdf_too_large");
+        assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+      }),
+    ));
+
+  it("is drained too when the request is refused before its body is read (a used link's 401)", () =>
+    Effect.gen(function* () {
+      const near = streamed(5 * MIB);
+
+      const request = new Request("http://manual.test/v1/files/x", {
+        method: "PUT",
+        body: near.body,
+        duplex: "half",
+      });
+
+      yield* releaseUnread(request);
+
+      assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+    }).pipe(Effect.runPromise));
+
+  it("is cut after a bounded read when it is far over", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const far = oversized(40 * MIB);
+
+        const refused = yield* files
+          .receive(far.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        assert.equal(refused.code, "pdf_too_large");
+        assert.equal(far.seen.cancelled, true);
+        assert.ok(far.seen.pulled < far.total, "not read to its end");
+      }),
+    ));
 });
 
 describe("PDF bytes received in tiny reads", () => {

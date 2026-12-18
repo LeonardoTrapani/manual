@@ -38,15 +38,55 @@ const tooLarge = (limit: number) =>
 export const unreadable = (cause: unknown) =>
   new AppError({ status: 400, code: "bad_body", message: "Body could not be read", cause });
 
-/** Stops reading a body: what is left is drained or dropped by the platform. */
-const release = (source: { readonly cancel: () => Promise<void> }) =>
-  Effect.tryPromise({ try: () => source.cancel(), catch: unreadable }).pipe(Effect.ignore);
+/**
+ * What is read and dropped of a body's rest before an early answer goes. A body cancelled while its
+ * sender is still writing makes workerd reset the connection, and the sender then sees the reset
+ * instead of the answer. Past these bounds the body is cancelled anyway: it is not worth reading.
+ */
+const DRAIN_BYTES = 16 * 1024 * 1024;
+
+const DRAIN_TIME = "5 seconds";
+
+/** Reads and drops what is left of a body, up to `budget` bytes. */
+const drained = (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  budget: number,
+): Effect.Effect<void, AppError> =>
+  Effect.tryPromise({ try: () => reader.read(), catch: unreadable }).pipe(
+    Effect.flatMap((read) =>
+      read.done || read.value.byteLength >= budget
+        ? Effect.void
+        : drained(reader, budget - read.value.byteLength),
+    ),
+  );
+
+/** Stops reading a body: a bounded rest is drained first, then it is cancelled. */
+export const settle = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
+  drained(reader, DRAIN_BYTES).pipe(
+    Effect.timeout(DRAIN_TIME),
+    Effect.ignore,
+    Effect.andThen(
+      Effect.tryPromise({ try: () => reader.cancel(), catch: unreadable }).pipe(Effect.ignore),
+    ),
+  );
+
+/** Stops reading a body no one has a reader of, judged when it runs: by then one may have taken it. */
+const release = (body: ReadableStream<Uint8Array>) =>
+  Effect.suspend(() => {
+    if (body.locked) return Effect.void;
+
+    const reader = body.getReader();
+
+    return settle(reader).pipe(Effect.ensuring(Effect.sync(() => reader.releaseLock())));
+  });
 
 /** Releases a body no one read, as when the request was refused before needing it. */
 export const releaseUnread = (request: Request) =>
-  Option.fromNullOr(request.body).pipe(
-    Option.filter(() => !request.bodyUsed),
-    Option.match({ onNone: () => Effect.void, onSome: release }),
+  Effect.suspend(() =>
+    Option.fromNullOr(request.body).pipe(
+      Option.filter(() => !request.bodyUsed),
+      Option.match({ onNone: () => Effect.void, onSome: release }),
+    ),
   );
 
 /** What was read so far: the first `size` bytes of `buffer`, which may have room to spare. */
@@ -90,7 +130,7 @@ const collect = (
       if (next.done) return Effect.succeed(sofar.buffer.subarray(0, sofar.size));
 
       if (sofar.size + next.value.byteLength > limit) {
-        return Effect.andThen(release(reader), Effect.fail(tooLarge(limit)));
+        return Effect.andThen(settle(reader), Effect.fail(tooLarge(limit)));
       }
 
       return collect(reader, limit, extend(sofar, next.value, limit));
