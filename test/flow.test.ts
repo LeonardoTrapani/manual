@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { Option } from "effect";
+import { Effect, Option, Schema } from "effect";
+import * as Arr from "effect/Array";
+import { jsonText } from "../src/core/json.ts";
 import { pngInfo } from "../src/render/png.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
@@ -325,4 +327,64 @@ describe("Locus wireframe: two rounds", () => {
       "Total 24.70, pinned at the top above the list.",
     );
   });
+});
+
+const Inks = Schema.Struct({ annotations: Schema.Array(Schema.Struct({ ink: Schema.Unknown })) });
+
+describe("ink in an agent's view of a note", () => {
+  let h: Harness;
+
+  before(() =>
+    startHarness().then((started) => {
+      h = started;
+    }),
+  );
+  after(() => h.close());
+
+  it("gives ink up to 20,000 characters as it is, and only the length of longer ink", () =>
+    Effect.gen(function* () {
+      const short = { strokes: [[[1, 2]]] };
+      const long = { strokes: [Arr.makeBy(2500, (i) => [i, i])] };
+      const longText = yield* jsonText(long);
+
+      assert.ok(longText.length > 20_000);
+
+      const sent = yield* Effect.forEach(
+        [
+          ["ink-short", short],
+          ["ink-long", long],
+        ] as const,
+        ([clientId, ink]) =>
+          Effect.promise(() =>
+            sendPrompt(
+              h,
+              {
+                clientId,
+                kind: "page",
+                target: { pageKey: `pk_${clientId}`, projectKey: "locus" },
+                page: { fileKind: "NOTE", page: 0 },
+              },
+              locusWireframePng(),
+              { ink },
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(
+        Arr.map(sent, ({ status }) => status),
+        [202, 202],
+      );
+
+      const { data } = yield* Effect.promise(() =>
+        tool(h, "manual_annotations", { status: "all", includeImages: false }),
+      );
+
+      const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+
+      assert.deepEqual(
+        Arr.map(annotations, ({ ink }) => ink),
+        [short, { omitted: true, bytes: longText.length }],
+      );
+    }).pipe(Effect.runPromise));
 });

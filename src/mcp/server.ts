@@ -64,6 +64,10 @@ const ImageFreeRead = Schema.Struct({
   params: Schema.Struct({ arguments: Schema.Struct({ includeImages: Schema.Literal(false) }) }),
 });
 
+/** A note's ink, from its JSON text. */
+const decodeInk = (text: string) =>
+  Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(text).pipe(Effect.mapError(toAppError));
+
 /** A call whose answer may carry notes' images: megabytes, several times that once encoded. */
 export const readsImages: Predicate.Predicate<unknown> = Predicate.and(
   Schema.is(ImageRead),
@@ -591,10 +595,20 @@ const makeTools = (
         ? Arr.last(read.rows).pipe(Option.map((row) => row.id))
         : Option.none();
 
+    // Ink the store gave as text: JSON the device protocol checked before the note was stored.
+    const annotations = yield* Effect.forEach(
+      read.annotations,
+      (annotation) =>
+        Predicate.isString(annotation.ink)
+          ? Effect.map(decodeInk(annotation.ink), (ink) => ({ ...annotation, ink }))
+          : Effect.succeed(annotation),
+      { concurrency: 1 },
+    );
+
     const summary = Option.match(nextCursor, {
-      onNone: () => ({ annotations: read.annotations, reviews, remaining: read.remaining }),
+      onNone: () => ({ annotations, reviews, remaining: read.remaining }),
       onSome: (next) => ({
-        annotations: read.annotations,
+        annotations,
         reviews,
         remaining: read.remaining,
         next,

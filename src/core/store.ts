@@ -116,6 +116,25 @@ export type PromptSummaryRow = Pick<
   | "created_at"
 >;
 
+/** The columns of a `PromptSummaryRow`. */
+const PROMPT_SUMMARY = `id, client_id, kind, status, session_id, document_id, revision, section_id,
+  resolved_revision, created_at`;
+
+/** Longer ink is left out of an annotation's view: only its length is read. */
+const INK_SHOWN = 20_000;
+
+/** A note as an agent reads it: its ink only when shown, with its length in either case. */
+type AnnotationRow = Omit<PromptRow, "device_id" | "client_id" | "request_hash" | "ink_json"> & {
+  readonly shown_ink: string | SqlNull;
+  readonly ink_length: number | SqlNull;
+};
+
+/** The columns of an `AnnotationRow`. */
+const ANNOTATION = `id, session_id, kind, document_id, revision, section_id, meta_json, image_blob_id,
+  page_blob_id, status, resolved_revision, device_created_at, created_at, review_id, review_page,
+  CASE WHEN length(ink_json) <= ${INK_SHOWN} THEN ink_json END AS shown_ink,
+  length(ink_json) AS ink_length`;
+
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
@@ -607,8 +626,8 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     const s = getSessionRow(id) ?? notFound("Session");
 
     const prompts = db.sql
-      .exec<PromptRow>(
-        "SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50",
+      .exec<PromptSummaryRow>(
+        `SELECT ${PROMPT_SUMMARY} FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50`,
         id,
       )
       .toArray();
@@ -669,10 +688,11 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     return { ...documentSummary(doc), revisions: revisionList(documentId) };
   };
 
+  /** The notes on a document, without their ink or meta: a view of each, never their payloads. */
   const sectionAnnotations = (documentId: string) =>
     db.sql
-      .exec<PromptRow>(
-        "SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at",
+      .exec<PromptSummaryRow>(
+        `SELECT ${PROMPT_SUMMARY} FROM prompts WHERE document_id = ? ORDER BY created_at`,
         documentId,
       )
       .toArray();
@@ -693,7 +713,7 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     return Predicate.isNotNullish(section.figure) ? { ...shown, figure: section.figure } : shown;
   };
 
-  const annotationView = (p: PromptRow) => {
+  const annotationView = (p: AnnotationRow) => {
     const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
     let target: Record<string, unknown> | null = null;
 
@@ -719,13 +739,14 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
       };
     }
 
-    let ink: unknown = null;
-
-    if (p.ink_json !== null && p.ink_json !== "")
-      ink =
-        p.ink_json.length <= 20_000
-          ? JSON.parse(p.ink_json)
-          : { omitted: true, bytes: p.ink_json.length };
+    // Shown ink stays JSON text here; the MCP answer parses it (mcp/server.ts).
+    const ink =
+      p.ink_length === null || p.ink_length === 0
+        ? null
+        : Option.match(Option.fromNullOr(p.shown_ink), {
+            onNone: () => ({ omitted: true, bytes: p.ink_length }),
+            onSome: (text) => text,
+          });
 
     const view = {
       id: p.id,
@@ -868,9 +889,9 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
       const clause = where.length > 0 ? `WHERE ${Arr.join(where, " AND ")}` : "";
 
       const found = db.sql
-        .exec<PromptRow>(
+        .exec<AnnotationRow>(
           // The pages of a review have one time: they stay together, in page order.
-          `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
+          `SELECT ${ANNOTATION} FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
           ...params,
           q.limit,
         )
@@ -890,7 +911,14 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     db.transactionSync(() => {
       const unread = Arr.flatMap(ids, (id) =>
         Arr.filter(
-          Arr.fromNullishOr(getPromptRow(id)),
+          Arr.fromNullishOr(
+            first(
+              db.sql.exec<Pick<PromptRow, "id" | "status">>(
+                "SELECT id, status FROM prompts WHERE id = ?",
+                id,
+              ),
+            ),
+          ),
           (row) => row.status === "received" || row.status === "delivered",
         ),
       );
