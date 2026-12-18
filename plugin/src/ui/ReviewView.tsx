@@ -13,6 +13,7 @@ import { EINK, sharedStyles } from "./theme";
 export interface ReviewActions {
   onSendReview: () => void;
   onRetryReview: () => void;
+  onBackToPdf: () => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onConfirmReview: () => void;
   onCancelReview: () => void;
@@ -24,9 +25,9 @@ interface ReviewProps extends ReviewActions {
 }
 
 const progressLabels = {
-  checking: "Checking the PDF",
-  capturing: "Collecting pages with ink",
-  saving: "Saving the review on this device",
+  checking: "Checking…",
+  capturing: "Collecting…",
+  saving: "Saving…",
   sending: "Sending",
 };
 
@@ -64,8 +65,12 @@ function Destination({
 function Progress({ step, pages, clearedPages }: ReviewProgress): React.JSX.Element {
   return (
     <>
-      <Destination pages={pages} clearedPages={clearedPages} />
-      <Text style={styles.detail}>{progressLabels[step]}</Text>
+      {pages?.length || clearedPages?.length ? (
+        <Destination pages={pages} clearedPages={clearedPages} />
+      ) : (
+        <Text style={styles.detail}>My workspace</Text>
+      )}
+      <Text style={styles.status}>{progressLabels[step]}</Text>
     </>
   );
 }
@@ -227,11 +232,14 @@ function Confirmation({
   );
 }
 
-interface ResultProps extends Pick<ReviewActions, "onFinishReview" | "onRetryReview"> {
+interface ResultProps extends Pick<
+  ReviewActions,
+  "onFinishReview" | "onRetryReview" | "onBackToPdf"
+> {
   notice: ReviewNotice;
   revoked: boolean;
   busy: boolean;
-  sending: boolean;
+  sending?: string;
   retry?: () => void;
   openCopy?: () => void;
 }
@@ -241,6 +249,7 @@ function Result({
   revoked,
   busy,
   sending,
+  onBackToPdf,
   onFinishReview,
   onRetryReview,
   retry,
@@ -259,7 +268,7 @@ function Result({
   function statusLabel() {
     if (outcome === "sent") return "Sent";
 
-    if (queued) return sending ? "Sending" : "Queued on this device";
+    if (queued) return "Queued on this device";
 
     if (failed) return "Not sent: " + reason;
 
@@ -268,6 +277,21 @@ function Result({
     }
 
     return message;
+  }
+
+  if (outcome === "saved" || (queued && sending)) {
+    return (
+      <>
+        <Destination pages={notice.pages} clearedPages={notice.clearedPages} />
+        {sending ? <Text style={styles.status}>{sending}</Text> : null}
+        <Text style={styles.detail}>Saved on this device.</Text>
+        <View style={sharedStyles.row}>
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onBackToPdf}>
+            <Text style={sharedStyles.secondaryBtnText}>Back to PDF</Text>
+          </Pressable>
+        </View>
+      </>
+    );
   }
 
   const status = statusLabel();
@@ -305,8 +329,11 @@ function Result({
             </Text>
           </Pressable>
         ) : null}
-        <Pressable style={sharedStyles.secondaryBtn} onPress={() => onFinishReview("sheet")}>
-          <Text style={sharedStyles.secondaryBtnText}>Done</Text>
+        <Pressable
+          style={sharedStyles.secondaryBtn}
+          onPress={queued ? onBackToPdf : () => onFinishReview("sheet")}
+        >
+          <Text style={sharedStyles.secondaryBtnText}>{queued ? "Back to PDF" : "Done"}</Text>
         </Pressable>
       </View>
     </>
@@ -321,9 +348,11 @@ export function ReviewView({
   onConfirmReview,
   onCancelReview,
   onFinishReview,
+  onBackToPdf,
 }: ReviewProps): React.JSX.Element {
   const { reviewProgress, reviewPrompt, reviewNotice, reviewFile } = snap;
 
+  const identifying = reviewProgress?.step === "checking" && !reviewProgress.total;
   let content = null;
 
   if (reviewProgress) {
@@ -347,12 +376,24 @@ export function ReviewView({
         ? snap.localPlans.find((plan) => plan.path === snap.activePage?.filePath)
         : undefined;
 
+    const sending = snap.reviewOutbox.find(
+      (item) => item.clientId === reviewNotice.clientId && item.state === "sending",
+    );
+
+    const total = sending?.pages.length ?? 0;
+    const uploaded = sending?.pages.filter((page) => page.uploaded).length ?? 0;
+
     content = (
       <Result
         notice={reviewNotice}
-        sending={snap.reviewOutbox.some(
-          (item) => item.clientId === reviewNotice.clientId && item.state === "sending",
-        )}
+        onBackToPdf={onBackToPdf}
+        sending={
+          !sending
+            ? undefined
+            : total > 1 && uploaded < total
+              ? "Sending page " + (uploaded + 1) + " of " + total
+              : "Sending"
+        }
         revoked={Boolean(snap.auth?.revoked)}
         busy={snap.busy}
         onRetryReview={onRetryReview}
@@ -387,7 +428,7 @@ export function ReviewView({
           <Text style={styles.heading}>
             {reviewNotice?.title
               ? reviewNotice.title + (reviewNotice.revision ? " · v" + reviewNotice.revision : "")
-              : reviewFile && !reviewNotice
+              : reviewFile && !reviewNotice && !identifying
                 ? reviewFile.title + (reviewFile.revision ? " · v" + reviewFile.revision : "")
                 : "Review"}
           </Text>
@@ -420,6 +461,7 @@ const styles = StyleSheet.create({
   scroll: { padding: 24, paddingBottom: 32 },
   review: { gap: 16 },
   detail: { color: EINK.fg, fontSize: 20, lineHeight: 30 },
+  status: { color: EINK.fg, fontSize: 22, fontWeight: "700" },
   flex: { flex: 1 },
   row: { flexDirection: "row", alignItems: "center", gap: 12 },
   route: { borderBottomWidth: 1.5, borderBottomColor: EINK.fg, paddingBottom: 18 },

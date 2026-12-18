@@ -48,7 +48,7 @@ function loadView(name, controller) {
         { get: (obj, prop) => obj[prop] ?? prop },
       );
 
-    if (id === "sn-plugin-lib") return {};
+    if (id === "sn-plugin-lib") return { PluginManager: controller.panel };
 
     if (key === "controller")
       return {
@@ -103,6 +103,7 @@ async function mount(t, extra, overrides = () => ({})) {
   };
 
   let emit;
+  const actions = [];
   let dispatch;
 
   const update = (patch) => {
@@ -126,6 +127,8 @@ async function mount(t, extra, overrides = () => ({})) {
       return () => {};
     },
     init: async () => {},
+    panel: { closePluginView: async () => actions.push("close") },
+    openPlanForReview: async () => actions.push("open"),
     checkPermissions: async () => ({}),
     refreshActivePage: async () => {},
     pollOnce: async () => {},
@@ -148,7 +151,23 @@ async function mount(t, extra, overrides = () => ({})) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
-    life: (state) => React.act(async () => dispatch({ type: "life_state", state })),
+    hostAction: (type) => React.act(async () => dispatch({ type })),
+    inForeground: () => controller.inForeground,
+    life: async (state) => {
+      await React.act(async () => dispatch({ type: "life_state", state }));
+
+      return controller.reviewDeliveryActive;
+    },
+    remount: async () => {
+      await React.act(async () => tree.unmount());
+      assert.equal(controller.reviewDeliveryActive, false);
+
+      await React.act(async () => {
+        tree = renderer.create(React.createElement(App));
+      });
+
+      return controller.reviewDeliveryActive;
+    },
     text: () => text(tree.root),
     label: (value) => tree.root.findAllByType("Text").find((node) => text(node) === value),
     press: async (label) =>
@@ -158,6 +177,7 @@ async function mount(t, extra, overrides = () => ({})) {
         await button.props.onPress();
       }),
     snapshot: () => snap,
+    actions,
   };
 }
 
@@ -526,10 +546,164 @@ it("shows Sending only while the matching queued item is sending", async (t) => 
   assert.equal(sending.label("Queued on this device"), undefined);
 });
 
+it("offers Back to PDF only after saving, and closes without reopening the document", async (t) => {
+  for (const [step, text] of [
+    ["checking", "Checking…"],
+    ["capturing", "Collecting…"],
+    ["saving", "Saving…"],
+  ]) {
+    const ui = await mount(t, {
+      reviewRefusals: [],
+      reviewProgress: { step, pages: step === "checking" ? undefined : [1], done: 0, total: 1 },
+    });
+
+    assert.ok(ui.label(text));
+    assert.match(ui.text(), /My workspace/);
+    assert.equal(ui.label("Back to PDF"), undefined);
+    assert.equal(ui.label("Sent"), undefined);
+  }
+
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: {
+      outcome: "saved",
+      clientId: "review",
+      title: "Guide",
+      revision: 1,
+      pages: [1, 3, 5],
+    },
+    reviewOutbox: [
+      {
+        clientId: "review",
+        state: "sending",
+        pages: [{ uploaded: true }, { uploaded: false }, { uploaded: false }],
+      },
+    ],
+  });
+
+  assert.match(
+    ui.text(),
+    /Guide · v1Pages 2, 4, 6 → My workspaceSending page 2 of 3Saved on this device\./,
+  );
+  assert.equal(ui.label("Sent"), undefined);
+  assert.equal(ui.label("Retry"), undefined);
+  await ui.press("Back to PDF");
+  assert.deepEqual(ui.actions, ["close"]);
+  assert.equal(ui.snapshot().reviewNotice, null);
+  assert.equal(ui.snapshot().reviewOutbox.length, 1);
+});
+
+it("keeps Retry and Back to PDF available while delivery is paused", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: { outcome: "queued_offline", clientId: "review", title: "Guide", pages: [0] },
+    reviewOutbox: [{ clientId: "review", state: "pending", pages: [{}] }],
+  });
+
+  assert.ok(ui.label("Queued on this device"));
+  assert.ok(ui.label("Retry"));
+  assert.ok(ui.label("Back to PDF"));
+  assert.equal(ui.label("Sending"), undefined);
+});
+
+it("resumes delivery when the panel remounts with the same controller", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.remount(), true);
+});
+
+it("keeps the active delivery alive on host Stop only until Unmount or Destroy", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.life(3), true);
+  assert.equal(await ui.life(4), false);
+  assert.equal(await ui.life(2), true);
+  assert.equal(await ui.life(5), false);
+});
+
+it("shows the small Home sync status with the document and an enabled Open button", async (t) => {
+  const ui = await mount(t, {
+    auth: { deviceId: "test" },
+    documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+    reviewRefusals: [],
+    reviewOutbox: [],
+    homeSync: "Syncing…",
+  });
+
+  assert.match(ui.text(), /ManualSyncing…⚙✕Field guidev1Open ›/);
+  await ui.press("⚙");
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+  await ui.press("Home");
+  await ui.press("Open ›");
+  assert.deepEqual(ui.actions, ["open"]);
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+});
+
+async function mountPollingPanel(t, overrides = {}) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let polls = 0;
+
+  const ui = await mount(
+    t,
+    {
+      auth: { deviceId: "tablet", origin: "https://manual.test", token: "synthetic" },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewRefusals: [],
+      reviewOutbox: [],
+    },
+    () => ({
+      pollOnce: async (opts) => {
+        if (!opts) polls++;
+      },
+      sendGesture: async () => ({ outcome: "sent" }),
+      ...overrides,
+    }),
+  );
+
+  return {
+    ui,
+    tick: () => {
+      const before = polls;
+      t.mock.timers.tick(6_000);
+
+      return polls - before;
+    },
+  };
+}
+
+for (const type of ["send_page", "send_lasso", "open_settings"]) {
+  it(`restarts polling for ${type} after Open without Stop`, async (t) => {
+    const { ui, tick } = await mountPollingPanel(t);
+    assert.equal(tick(), 1);
+    await ui.press("Open ›");
+    assert.equal(ui.inForeground(), false);
+    assert.equal(tick(), 0);
+    await ui.hostAction(type);
+    assert.equal(ui.inForeground(), true);
+    assert.equal(tick(), 1);
+  });
+}
+
+it("keeps polling for a Send that arrived during a pending Open", async (t) => {
+  const opening = Promise.withResolvers();
+  const sendReview = t.mock.fn(async () => ({ outcome: "saved" }));
+
+  const { ui, tick } = await mountPollingPanel(t, {
+    openPlanForReview: () => opening.promise,
+    sendReview,
+  });
+
+  await ui.press("Open ›");
+  await ui.hostAction("send_review");
+  assert.equal(sendReview.mock.callCount(), 1);
+  await React.act(async () => opening.resolve());
+  assert.equal(tick(), 1);
+  assert.equal(ui.inForeground(), true);
+});
+
 for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
   it(`keeps Token revoked and a working re-pair action on ${tab} without an outbox`, async (t) => {
     const ui = await mount(t, {
       initialized: true,
+      homeSync: "Syncing…",
       auth: { origin: "https://manual.test", deviceId: "tablet", revoked: true },
       documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
       reviewOutbox: [],
@@ -548,6 +722,7 @@ for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
     }
 
     assert.ok(ui.label("Token revoked"));
+    assert.doesNotMatch(ui.text(), /Syncing…/);
     await ui.press("Token revokedPair again ›");
     assert.ok(ui.label("Re-pair or switch server"));
   });

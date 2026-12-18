@@ -1259,7 +1259,11 @@ describe("review: audit regression guards", () => {
     });
   });
 
-  for (const damaged of [null, { fingerprint: "old", sequence: "x" }]) {
+  for (const damaged of [
+    null,
+    { fingerprint: "old", sequence: "x" },
+    { fingerprint: "old", sequence: Number.MAX_SAFE_INTEGER },
+  ]) {
     it(`seeds from the valid receipt beside a damaged entry (${JSON.stringify(damaged)})`, async () => {
       await withPlan(async (plan) => {
         plan.draw(1);
@@ -1327,6 +1331,33 @@ describe("review: audit regression guards", () => {
       plan.server.offline = false;
       await restarted.flushOutbox(true);
       assert.equal((await restarted.sendReview()).outcome, "already_sent");
+    });
+  });
+
+  it("renumbers only the damaged revision in saved order above its last receipt", async () => {
+    await withPlan(async (plan) => {
+      plan.server.offline = true;
+      plan.draw(1);
+      assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+      const state = readState(plan);
+      const original = state.reviewOutbox?.[0];
+      assert.ok(original?.fingerprintsRelPath);
+      const unrelated = { ...original, revision: 2, sequence: 14, clientId: "other" };
+      const damaged = { ...original, sequence: Number.MAX_SAFE_INTEGER, clientId: "later" };
+      state.reviewOutbox = [original, unrelated, damaged];
+      await plan.storage.writePrivateText(
+        plan.storage.privateRoot,
+        original.fingerprintsRelPath,
+        JSON.stringify({ 0: { fingerprint: "", sequence: 4 } }),
+      );
+      writeFileSync(statePath(plan), JSON.stringify(state));
+
+      const restarted = await plan.restart();
+      assert.deepEqual(restarted.getSnapshot().reviewOutbox, [
+        { ...original, sequence: 5 },
+        unrelated,
+        { ...damaged, sequence: 6 },
+      ]);
     });
   });
 

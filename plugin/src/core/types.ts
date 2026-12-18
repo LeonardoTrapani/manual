@@ -283,6 +283,7 @@ export interface ReviewPageUploadMeta {
 }
 
 export type ReviewOutcome =
+  | "saved"
   | "sent"
   | "queued_offline"
   | "needs_confirmation"
@@ -364,6 +365,8 @@ export interface ReviewNotice {
   unreadablePages?: number[];
   /** Every refused queued review from this flush or still undismissed, kept even alongside a success or confirmation. */
   refused?: RefusedReviewDetail[];
+  /** A flush refused this specific review after its saved notice appeared. */
+  refusedAfterSave?: boolean;
   /** Every queued review held for stale-revision confirmation in this flush. */
   held?: HeldReviewDetail[];
 }
