@@ -81,21 +81,25 @@ const LEGEND =
 const invalid = (message: string) =>
   new AppError({ status: 400, code: "invalid_arguments", message });
 
-/** The cache key of a page's drawing: what it is made of, the engine's build included. */
-const drawingKey = (pdfSha256: string, page: number) =>
+/** Every cached drawing of a PDF page: its key starts so. */
+const DRAWING_FAMILY = "pdf-page:";
+
+/** The engine's build and drawing size: drawings of another generation are not reused. */
+const DRAWING_GENERATION = `${Str.slice(
+  0,
+  16,
+)(
   sha256(
     Arr.join(
-      [
-        "pdf-page",
-        PDF_PAGE_RENDER.engine,
-        String(PDF_PAGE_RENDER.version),
-        pdfSha256,
-        String(page),
-        String(PDF_PAGE_RENDER.longSide),
-      ],
+      [PDF_PAGE_RENDER.engine, String(PDF_PAGE_RENDER.version), String(PDF_PAGE_RENDER.longSide)],
       "\n",
     ),
-  );
+  ),
+)}:`;
+
+/** The cache key of a page's drawing: its generation, then the file and the page. */
+const drawingKey = (pdfSha256: string, page: number) =>
+  `${DRAWING_FAMILY}${DRAWING_GENERATION}${sha256(`${pdfSha256}\n${page}`)}`;
 
 const timedOut = () =>
   new AppError({
@@ -224,7 +228,13 @@ export class PdfPageReader extends Context.Service<
           onSome: (bytes) =>
             blobs.stage(uploadedImage({ bytes, width: answer.width, height: answer.height })).pipe(
               Effect.flatMap((staged) =>
-                attempt(() => store.putInkComposite(drawingKey(pdfSha256, answer.page), staged)),
+                attempt(() =>
+                  store.putCappedComposite(drawingKey(pdfSha256, answer.page), staged, {
+                    family: DRAWING_FAMILY,
+                    generation: DRAWING_GENERATION,
+                    keep: PDF_PAGE_LIMITS.cachedPages,
+                  }),
+                ),
               ),
               Effect.scoped,
               Effect.catch((error) => Effect.logWarning("manual: page drawing not cached", error)),

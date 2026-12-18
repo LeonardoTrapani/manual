@@ -289,7 +289,9 @@ The T3 connector was removed in 0.1.0-alpha.2. `/v1/connector/*` and the operato
   named as not drawn, or incomplete, and the call's other pages still come). One PDF job at a time per
   renderer isolate; an instance that grew past 32 MiB is dropped after its job, which gives its memory back.
   A call gives up after 30 s. Measured on local workerd: the 36-page, 5.2 MB synthetic field guide in nine
-  calls of four pages, 1 to 2 s each cold; a cached page costs only its transfer.
+  calls of four pages, 1 to 2 s each cold; a cached page costs only its transfer. A workspace caches at
+  most 200 drawn pages, the oldest leaving first with their blobs; a new engine build drops the older
+  build's drawings when it caches its first.
 - A section embeds at most 12 MiB of images and 8 million source pixels: one image at the protocol's
   limit, or three full pages.
 - One answer to an agent carries at most 10 MiB of images, or one note whatever its size. `remaining`

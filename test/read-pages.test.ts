@@ -70,6 +70,9 @@ type Json = Readonly<Record<string, Schema.Json>>;
 
 const lenient = { onExcessProperty: "ignore" } as const;
 
+/** The cached drawings of PDF pages. */
+const DRAWINGS = "SELECT key FROM ink_composites WHERE key LIKE 'pdf-page:%'";
+
 /** The page's point (x, y from the top-left corner) in an image of it. */
 const at = (image: GrayImage, index: number, x: number, y: number) => {
   const size = pageSizeOf(index);
@@ -197,7 +200,7 @@ describe("manual_read_pages", () => {
         yield* reviewPage(fileOf(uploaded), 1);
 
         const unreadBefore = h.app.db.all("SELECT id FROM prompts WHERE status = 'pending'");
-        const drawingsBefore = h.app.db.all("SELECT key FROM ink_composites").length;
+        const drawingsBefore = h.app.db.all(DRAWINGS).length;
         const of = { documentId: uploaded.documentId, revision: 1 };
         const first = yield* readPages({ ...of, pages: [1, 4, 6] });
 
@@ -278,20 +281,66 @@ describe("manual_read_pages", () => {
         assert.equal(revisions.length, 1);
 
         // Each page was drawn once: a second read sends the same images from the cache.
-        const drawings = h.app.db.all("SELECT key FROM ink_composites").length;
+        const drawings = h.app.db.all(DRAWINGS).length;
 
         assert.equal(drawings, drawingsBefore + 3);
 
         const second = yield* readPages({ ...of, pages: [6, 1] });
         const firstImages = imagesOf(first.content);
 
-        assert.equal(h.app.db.all("SELECT key FROM ink_composites").length, drawings);
+        assert.equal(h.app.db.all(DRAWINGS).length, drawings);
         assert.deepEqual(
           Arr.map(imagesOf(second.content), (item) => item.data),
           [firstImages[2]?.data, firstImages[0]?.data],
         );
       }),
     ));
+
+  it("keeps a bounded cache of drawings: the oldest leave first, and an older engine's at once", () => {
+    const store = h.app.store;
+    const cap = { family: "pdf-page:", keep: 2 };
+    const blobCount = () => h.app.db.all("SELECT id FROM blobs WHERE id LIKE 'blb_cache%'").length;
+
+    const keys = () =>
+      Arr.map(
+        h.app.db.all<{ readonly key: string }>(
+          "SELECT key FROM ink_composites WHERE key LIKE 'pdf-page:%' ORDER BY key",
+        ),
+        (row) => row.key,
+      );
+
+    const blob = (id: string) => ({
+      id: `blb_cache${id}`,
+      mime: "image/png",
+      sha256: Str.repeat(64)("a"),
+      width: 1,
+      height: 1,
+      inline: new Uint8Array([1]),
+    });
+
+    const put = (generation: string, page: string) =>
+      store.putCappedComposite(`pdf-page:${generation}${page}`, blob(`${generation}${page}`), {
+        ...cap,
+        generation,
+      });
+
+    store.putInkComposite("ink-composite", blob("ink"));
+    put("g1:", "a");
+    put("g1:", "b");
+    put("g1:", "c");
+
+    // Two kept, the oldest gone with its blob; an ink composite is no drawing and stays.
+    assert.deepEqual(keys(), ["pdf-page:g1:b", "pdf-page:g1:c"]);
+    assert.equal(blobCount(), 3);
+    assert.ok(store.inkComposite("ink-composite") !== undefined);
+
+    // A new engine build: its first drawing takes every one of the older build with it.
+    put("g2:", "a");
+
+    assert.deepEqual(keys(), ["pdf-page:g2:a"]);
+    assert.equal(blobCount(), 2);
+    assert.ok(store.inkComposite("ink-composite") !== undefined);
+  });
 
   it("refuses what it cannot read with clear codes", () =>
     run(

@@ -44,6 +44,11 @@ export const PDF_PAGE_LIMITS = {
   heapBytes: 64 * 1024 * 1024,
   /** How long one call may take to draw, the PDF's transfer included. */
   callMillis: 30_000,
+  /**
+   * Drawn pages a workspace keeps cached, the oldest leaving first: at about 400 KB a page, some
+   * 80 MB. Drawings of an earlier engine build leave as soon as a new one is cached.
+   */
+  cachedPages: 200,
 } as const;
 
 /** One drawn page: a PNG of the page as uploaded, no ink over it. */
