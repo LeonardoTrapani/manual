@@ -1,7 +1,5 @@
-// The page a pdf-upload link shows in a browser: one file input and a Send button that posts the PDF
-// back to the same link. A placeholder until the designed page replaces it: no script at all, a
-// stylesheet allowed by its hash only, nothing loaded from anywhere, and no referrer that could carry
-// the link's secret elsewhere.
+// A single-use link is a secret. Post to the current URL without copying it into the page,
+// load nothing, and allow only this stylesheet by its hash.
 
 import { Option, pipe } from "effect";
 import * as Arr from "effect/Array";
@@ -34,15 +32,26 @@ export type PdfPickerView =
     };
 
 const CSS = Str.trim(`
-:root { color-scheme: light dark; }
-body { margin: 0; padding: 3rem 1.25rem; font: 1rem/1.5 system-ui, sans-serif; }
-main { max-width: 28rem; margin: auto; }
-h1 { font: 500 1.75rem/1.15 Georgia, serif; margin: 0 0 .75rem; }
+body { margin: 0; padding: clamp(2rem, 9vw, 5rem) 1.25rem; font: 1rem/1.5 system-ui, sans-serif; color: #181818; background: white; }
+main { max-width: 27rem; margin: auto; overflow-wrap: anywhere; }
+h1 { margin: 0 0 .5rem; font-size: clamp(1.5rem, 5vw, 2rem); line-height: 1.2; letter-spacing: -.03em; }
 p { margin: 0 0 1rem; }
-form { display: grid; gap: 1rem; }
-input, button { font: inherit; }
-button { padding: .75rem 1rem; font-weight: 600; cursor: pointer; }
-.quiet { opacity: .75; font-size: .9375rem; }
+.quiet { color: #505050; font-size: .9375rem; }
+time { display: inline-block; }
+form { margin: 1.75rem 0 1rem; }
+.file { display: flex; align-items: center; gap: .75rem; margin-bottom: .5rem; }
+input, label, button { cursor: pointer; font: inherit; }
+input { min-width: 0; flex: 1; text-overflow: ellipsis; }
+input::file-selector-button { display: none; }
+label, button { border: 2px solid #181818; border-radius: .4rem; padding: .65rem 1rem; font-weight: 650; }
+label:hover { background: #eee; }
+button { width: 100%; background: #181818; color: white; }
+button:hover { background: #383838; }
+.file:focus-within, button:focus-visible { outline: 3px solid #165ac4; outline-offset: 4px; }
+@media (max-width: 21rem) {
+  .file { flex-direction: column; align-items: stretch; text-align: center; }
+  input { flex: auto; width: 100%; }
+}
 `);
 
 const STYLE_HASH = createSha256().update(CSS).digest("base64");
@@ -74,26 +83,33 @@ const bodyOf = (view: PdfPickerView) => {
   switch (view.kind) {
     case "choose":
       return `<h1>Send a PDF to Manual</h1>
-<p>It becomes <strong>${escapeHtml(view.title)}</strong> v${view.revision} in your private workspace.</p>
+<p>To <strong>My workspace</strong> (private)</p>
+<p><strong>${escapeHtml(view.title)}</strong> v${view.revision}</p>
 <form method="post" enctype="multipart/form-data">
-<input type="file" name="file" accept="application/pdf,.pdf" required>
+<div class="file">
+<label for="pdf">Choose PDF</label>
+<input id="pdf" type="file" name="file" accept="application/pdf,.pdf" aria-describedby="limit expiry" required>
+</div>
+<p class="quiet" id="limit">One PDF up to ${megabytes(view.maxBytes)}.</p>
 <button type="submit">Send</button>
 </form>
-<p class="quiet">One PDF up to ${megabytes(view.maxBytes)}. This link works once, until ${escapeHtml(view.expiresAt)}.</p>`;
+<p class="quiet" id="expiry">One use. Link expires at <time datetime="${escapeHtml(view.expiresAt)}">${escapeHtml(Str.slice(11, 19)(view.expiresAt))} UTC on ${escapeHtml(Str.slice(0, 10)(view.expiresAt))}</time>.</p>`;
     case "sent": {
       const pages = Option.match(view.pageCount, {
         onNone: () => "",
-        onSome: (count) => `, ${count} pages`,
+        onSome: (count) => `, ${count} ${count === 1 ? "page" : "pages"}`,
       });
 
       return `<h1>Sent</h1>
-<p><strong>${escapeHtml(view.title)}</strong> v${view.revision} is in your workspace (${megabytes(view.byteLength)}${pages}). You can close this page.</p>`;
+<p><strong>${escapeHtml(view.title)}</strong> v${view.revision} is in My workspace (private).</p>
+<p class="quiet">${megabytes(view.byteLength)}${pages}</p>
+<p>You can close this page.</p>`;
     }
 
     case "refused":
       return `<h1>Not sent</h1>
 <p>${escapeHtml(view.message)}</p>
-<p class="quiet">${view.retry ? "Go back and choose another file: this link still works until it expires." : "Ask your agent for a new link."}</p>`;
+<p class="quiet">${view.retry ? "Go back and choose another PDF before the link expires." : "Ask your agent for a new link."}</p>`;
   }
 };
 
