@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Predicate, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { pngInfo } from "../src/render/png.ts";
@@ -420,6 +420,11 @@ describe("ink in an agent's view of a note", () => {
         fitting: (rows) => rows.length,
       });
 
+      // SQLite gives the ink only within 20,000 UTF-16 units, else their number alone.
+      assert.deepEqual(
+        Arr.map(stored.rows, ({ ink }) => (Predicate.isNumber(ink) ? ink : "the ink")),
+        ["the ink", "the ink", 20_001, 30_000, 40_000, "the ink"],
+      );
       assert.deepEqual(
         Arr.map(stored.annotations, ({ ink }) => ink),
         Arr.map(inks, (text) => (text.length <= 20_000 ? text : omitted(text))),

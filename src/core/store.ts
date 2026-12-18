@@ -1,5 +1,6 @@
 import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { storedBlob, type BlobRow, type StagedBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
 import { Database, first, type SpaceSql, type SqlNull } from "./sql.ts";
@@ -139,20 +140,26 @@ export const utf16Length = (column: string) => {
   return `(length(${column}) + length(CAST(${column} AS BLOB)) - length(CAST(${stripped} AS BLOB)))`;
 };
 
-/** A note as an agent reads it: its ink when it may be shown, and its length in UTF-16 units. */
+/**
+ * A note as an agent reads it. `ink` is its ink when that is within the limit, else only the
+ * ink's length in UTF-16 units: ink over the limit never leaves SQLite.
+ */
 type AnnotationRow = Omit<PromptRow, "device_id" | "client_id" | "request_hash" | "ink_json"> & {
-  readonly shown_ink: string | SqlNull;
-  readonly ink_length: number | SqlNull;
+  readonly ink: string | number | SqlNull;
 };
 
 /**
- * The columns of an `AnnotationRow`. No more characters than units, so ink over the limit in
- * characters is over it in units and never read; the view checks the units of the rest.
+ * Ink within the limit, or its length in UTF-16 units. A text has no more characters than units:
+ * ink over the limit in characters is over it in units, without counting them to know it.
  */
+const shownInk = (units: string) =>
+  `CASE WHEN length(ink_json) > ${INK_SHOWN} OR ${units} > ${INK_SHOWN} THEN ${units}
+   ELSE ink_json END`;
+
+/** The columns of an `AnnotationRow`. */
 const ANNOTATION = `id, session_id, kind, document_id, revision, section_id, meta_json, image_blob_id,
   page_blob_id, status, resolved_revision, device_created_at, created_at, review_id, review_page,
-  CASE WHEN length(ink_json) <= ${INK_SHOWN} THEN ink_json END AS shown_ink,
-  ${utf16Length("ink_json")} AS ink_length`;
+  ${shownInk(utf16Length("ink_json"))} AS ink`;
 
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
@@ -760,18 +767,9 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
 
     // Shown ink stays JSON text here; the MCP answer parses it (mcp/server.ts). `bytes` is its
     // length in UTF-16 units, as it always was.
-    const inkLength = p.ink_length ?? 0;
-
-    const ink =
-      inkLength === 0
-        ? null
-        : Option.match(
-            Option.filter(Option.fromNullOr(p.shown_ink), () => inkLength <= INK_SHOWN),
-            {
-              onNone: () => ({ omitted: true, bytes: inkLength }),
-              onSome: (text) => text,
-            },
-          );
+    const ink = Predicate.isNumber(p.ink)
+      ? { omitted: true, bytes: p.ink }
+      : Option.getOrNull(Option.filter(Option.fromNullOr(p.ink), Str.isNonEmpty));
 
     const view = {
       id: p.id,
