@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { Effect, Schema } from "effect";
+import * as Arr from "effect/Array";
+import { MIGRATION_RECORDS } from "manual/test/fixtures/sqlite.ts";
+
+import { decoded, request } from "./fixtures/clients.ts";
+import { run } from "./fixtures/stack.ts";
+import { workerdSql } from "./fixtures/workerd.ts";
+
+/**
+ * What a space's migrations rely on in a real Durable Object (workerd.sql.ts): a transaction inside
+ * another is a savepoint, and Alchemy's applier runs synchronously inside the transaction a space
+ * opens with, so adopting the history of before and applying the files commit together or not at all.
+ */
+
+const Values = Schema.Array(Schema.Struct({ v: Schema.String }));
+
+const Nested = Schema.Struct({ caught: Values, thrown: Values });
+
+const History = Schema.Array(Schema.Tuple([Schema.String, Schema.String]));
+
+const Versions = Schema.Array(Schema.Int);
+
+const Fresh = Schema.Struct({ history: History, versions: Versions });
+
+const V9 = Schema.Struct({
+  history: History,
+  schemaKept: Schema.Boolean,
+  again: History,
+  versions: Versions,
+});
+
+const V7 = Schema.Struct({
+  failed: Schema.NullOr(Schema.String),
+  schemaKept: Schema.Boolean,
+  tables: Schema.Array(Schema.String),
+  history: History,
+  versions: Versions,
+});
+
+const RECORDED = Arr.map(MIGRATION_RECORDS, ({ name, hash }) => [name, hash]);
+
+const ALL = Arr.range(1, MIGRATION_RECORDS.length);
+
+describe("Durable Object SQLite", () => {
+  it("nests transactions as savepoints, and opens spaces atomically with Alchemy's applier", () =>
+    run(
+      Effect.gen(function* () {
+        const url = yield* workerdSql;
+
+        const scenario = <S extends Schema.Top & Schema.Decoder<unknown>>(
+          path: string,
+          schema: S,
+        ) => Effect.flatMap(request(`${url}${path}`), (answer) => decoded(answer, schema));
+
+        const nested = yield* scenario("/nested", Nested);
+
+        assert.deepEqual(nested.caught, [{ v: "outer" }], "the failed inner one alone undone");
+        assert.deepEqual(nested.thrown, [], "a committed inner one undone with its outer one");
+
+        const fresh = yield* scenario("/fresh", Fresh);
+
+        assert.deepEqual(fresh.history, RECORDED);
+        assert.deepEqual(fresh.versions, ALL);
+
+        const v9 = yield* scenario("/v9", V9);
+
+        assert.deepEqual(v9.history, RECORDED);
+        assert.ok(v9.schemaKept, "no migration ran on a version 9 database");
+        assert.deepEqual(v9.again, RECORDED);
+        assert.deepEqual(v9.versions, ALL);
+
+        const v7 = yield* scenario("/v7", V7);
+
+        assert.match(v7.failed ?? "", /Failed to apply SQL migration/u);
+        assert.ok(v7.schemaKept, "the failed upgrade left the schema as it was");
+        assert.deepEqual(v7.tables, [], "neither history nor migration 8 was left behind");
+        assert.deepEqual(v7.history, RECORDED);
+        assert.deepEqual(v7.versions, ALL);
+      }),
+    ));
+});

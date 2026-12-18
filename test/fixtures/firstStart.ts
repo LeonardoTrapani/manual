@@ -4,7 +4,7 @@ import { Effect, Layer, Option } from "effect";
 
 import { ManualConfig } from "../../src/core/config.ts";
 import { Repository } from "../../src/core/store.ts";
-import { nodeDatabaseLayer } from "./node/db.ts";
+import { nodeDatabaseLayer } from "./sqlite.ts";
 import { SetupEnvironment, SetupTools } from "../../src/onboarding/mcp.ts";
 
 const [dataDir = "", startAt = "0"] = process.argv.slice(2);

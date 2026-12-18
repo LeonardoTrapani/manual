@@ -7,7 +7,7 @@ import { Clock, Context, DateTime, Duration, Effect, Layer, Option, Schema } fro
 import * as Str from "effect/String";
 
 import { failWith, FILES_PATH, jsonResponse, NOSNIFF } from "../api/web.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "../core/sql.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { newToken, sha256 } from "../core/ids.ts";
 import { jsonText } from "../core/json.ts";
@@ -49,12 +49,12 @@ const FileLinkPayload = Schema.Union([
 
 export type FileLinkPayload = typeof FileLinkPayload.Type;
 
-interface FileLinkRow {
+type FileLinkRow = {
   readonly kind: "pdf" | "archive" | "backup" | "restore";
   readonly payload_json: string;
   readonly expires_at: number;
   readonly used_at: number | SqlNull;
-}
+};
 
 const decodePayload = Schema.decodeEffect(Schema.fromJsonString(FileLinkPayload));
 
@@ -81,8 +81,8 @@ export class FileLinkRouter extends Context.Service<
   static readonly localLayer = this.layer((secret) => secret);
 }
 
-const ensureLinksTable = (db: Db): void => {
-  db.exec(`
+const ensureLinksTable = (db: SpaceSql): void => {
+  db.sql.exec(`
     CREATE TABLE IF NOT EXISTS file_links (
       token_hash TEXT PRIMARY KEY,
       kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore')),
@@ -96,9 +96,14 @@ const ensureLinksTable = (db: Db): void => {
   `);
 };
 
-const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option<FileLinkRow> => {
-  const row = db.get<FileLinkRow>(
-    `SELECT f.kind, f.payload_json, f.expires_at, f.used_at
+const lookupActiveLink = (
+  db: SpaceSql,
+  tokenHash: string,
+  now: number,
+): Option.Option<FileLinkRow> => {
+  const row = first(
+    db.sql.exec<FileLinkRow>(
+      `SELECT f.kind, f.payload_json, f.expires_at, f.used_at
        FROM file_links f
       WHERE f.token_hash = ?
         AND f.expires_at > ?
@@ -115,29 +120,30 @@ const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option
                AND g.revoked_at IS NULL
           )
         )`,
-    tokenHash,
-    now,
+      tokenHash,
+      now,
+    ),
   );
 
   return Option.fromUndefinedOr(row);
 };
 
-const consumeRestoreLink = (db: Db, tokenHash: string, now: number): boolean =>
-  db.tx(() => {
+const consumeRestoreLink = (db: SpaceSql, tokenHash: string, now: number): boolean =>
+  db.transactionSync(() => {
     const row = lookupActiveLink(db, tokenHash, now);
 
     if (Option.isNone(row) || row.value.kind !== "restore" || row.value.used_at !== null) {
       return false;
     }
 
-    const updated = db.run(
+    const updated = db.sql.exec(
       "UPDATE file_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
       now,
       tokenHash,
       now,
     );
 
-    return Number(updated.changes) > 0;
+    return updated.rowsWritten > 0;
   });
 
 export interface IssuedLink {
@@ -178,9 +184,9 @@ export class FileLinks extends Context.Service<
       const payloadJson = yield* jsonText(payload);
 
       yield* attempt(() =>
-        db.tx(() => {
-          db.run("DELETE FROM file_links WHERE expires_at <= ?", now);
-          db.run(
+        db.transactionSync(() => {
+          db.sql.exec("DELETE FROM file_links WHERE expires_at <= ?", now);
+          db.sql.exec(
             `INSERT INTO file_links (token_hash, kind, credential_id, payload_json, expires_at, created_at)
              VALUES (?, ?, ?, ?, ?, ?)`,
             tokenHash,

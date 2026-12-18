@@ -1,7 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
-import type { DurableObjectStorageLike } from "manual/src/cloudflare/durableObjectSql.ts";
 import { attempt } from "manual/src/core/errors.ts";
+import type { SpaceSql } from "manual/src/core/sql.ts";
 
 import { SpaceSettings } from "../settings.ts";
 import { SpaceId } from "../spaceId.ts";
@@ -14,7 +14,7 @@ export type StoredSpace = typeof StoredSpace.Type;
  * Who this Durable Object is, if an operator ever created it. Reading writes nothing, so a made-up
  * space id leaves no storage behind.
  */
-export const readSpace = (storage: DurableObjectStorageLike) =>
+export const readSpace = (storage: SpaceSql) =>
   Effect.gen(function* () {
     const tables = yield* attempt(() =>
       storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'space'").toArray(),
@@ -33,17 +33,14 @@ export const readSpace = (storage: DurableObjectStorageLike) =>
 
 const encodeSpace = Schema.encodeEffect(StoredSpace);
 
-const putSpace = (
-  { sql }: DurableObjectStorageLike,
-  { id, settings }: typeof StoredSpace.Encoded,
-) => {
+const putSpace = ({ sql }: SpaceSql, { id, settings }: typeof StoredSpace.Encoded) => {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS space (one INTEGER PRIMARY KEY CHECK (one = 1), id TEXT NOT NULL, settings TEXT NOT NULL)",
   );
   sql.exec("INSERT OR REPLACE INTO space (one, id, settings) VALUES (1, ?, ?)", id, settings);
 };
 
-export const writeSpace = (storage: DurableObjectStorageLike, space: StoredSpace) =>
+export const writeSpace = (storage: SpaceSql, space: StoredSpace) =>
   Effect.flatMap(encodeSpace(space), (row) =>
     attempt(() => storage.transactionSync(() => putSpace(storage, row))),
   );

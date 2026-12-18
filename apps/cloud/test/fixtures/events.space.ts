@@ -7,14 +7,15 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import { Config, Context, Effect, Layer, Option, Result, Scope } from "effect";
 import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Str from "effect/String";
-import type { DurableObjectStorageLike } from "manual/src/cloudflare/durableObjectSql.ts";
 import { AppError } from "manual/src/core/errors.ts";
+import type { SpaceSql, SqlBinding, SqlRow } from "manual/src/core/sql.ts";
 import { parseAllowedOrigins, type WebhookFetch } from "manual/src/mcp/eventEgress.ts";
 
 import { Images } from "../../src/images.ts";
 import { Renderer, type RenderJob } from "../../src/renderer/contract.ts";
 import { Space } from "../../src/space/contract.ts";
 import { SpaceHost } from "../../src/space/host.ts";
+import { applied, spaceMigrations } from "../../src/space/migrations.ts";
 
 const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
   Config.withDefault(""),
@@ -35,17 +36,14 @@ const receiverBase = Config.String("TEST_RECEIVER_URL").pipe(Effect.orDie);
 /** Every statement containing it fails. Unset, storage is the Durable Object's own. */
 const storageFault = Config.String("TEST_STORAGE_FAULT").pipe(Config.option, Effect.orDie);
 
-const failingStorage = (
-  storage: DurableObjectStorageLike,
-  fault: Option.Option<string>,
-): DurableObjectStorageLike => ({
+const failingStorage = (storage: SpaceSql, fault: Option.Option<string>): SpaceSql => ({
   sql: {
-    exec: (query, ...params) => {
+    exec: <T extends SqlRow>(query: string, ...params: ReadonlyArray<SqlBinding>) => {
       if (Option.exists(fault, (text) => Str.includes(text)(query))) {
         throw new Error("synthetic storage failure");
       }
 
-      return storage.sql.exec(query, ...params);
+      return storage.sql.exec<T>(query, ...params);
     },
   },
   transactionSync: (closure) => storage.transactionSync(closure),
@@ -61,6 +59,7 @@ const bindings = Effect.all(
     // does not say (Alchemy's bindWorker): its calls are given it, as Alchemy's bucket binding does.
     env: Cloudflare.Workers.WorkerEnvironment,
     state: Cloudflare.DurableObjectState,
+    migrations: spaceMigrations,
     origins: eventOrigins,
     receiverUrl: receiverBase,
     fault: storageFault,
@@ -69,8 +68,9 @@ const bindings = Effect.all(
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ env, fault, images, origins, receiverUrl, renderer, state }) =>
+  Effect.map(bindings, (bound) =>
     Effect.gen(function* () {
+      const { env, fault, images, migrations, origins, receiverUrl, renderer, state } = bound;
       const baseFetch = yield* FetchHttpClient.Fetch;
       const bucket = yield* images.raw;
       const scope = yield* Scope.make();
@@ -85,6 +85,7 @@ export default Space.make(
 
       const services = yield* SpaceHost.layer({
         storage: failingStorage(storage, fault),
+        migrations: yield* applied(migrations),
         alarm: storage,
         bucket,
         render: (job: RenderJob) =>

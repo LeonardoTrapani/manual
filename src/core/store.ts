@@ -1,8 +1,8 @@
 import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
 import * as Arr from "effect/Array";
-import type { StagedBlob, StoredBlob } from "./blobs.ts";
+import { storedBlob, type BlobRow, type StagedBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
-import { Database, type Db, type SqlNull } from "./db.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "./sql.ts";
 import {
   merge3,
   normalizeSource,
@@ -70,15 +70,15 @@ interface PromptUpload {
   readonly page: Option.Option<Pick<StagedBlob, "sha256">>;
 }
 
-interface SessionRow {
+type SessionRow = {
   id: string;
   project_key: string;
   title: string;
   created_at: number;
   updated_at: number;
-}
+};
 
-export interface PromptRow {
+export type PromptRow = {
   id: string;
   device_id: string;
   client_id: string;
@@ -99,7 +99,7 @@ export interface PromptRow {
   /** The whole-plan review this is a page of, and the page's index in the PDF. */
   review_id: string | SqlNull;
   review_page: number | SqlNull;
-}
+};
 
 /** Metadata of a prompt without its ink JSON or meta JSON payloads. */
 export type PromptSummaryRow = Pick<
@@ -119,16 +119,16 @@ export type PromptSummaryRow = Pick<
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
-interface DocumentRow {
+type DocumentRow = {
   id: string;
   session_id: string;
   title: string;
   latest_revision: number;
   created_at: number;
   updated_at: number;
-}
+};
 
-interface RevisionRow {
+type RevisionRow = {
   document_id: string;
   revision: number;
   base_revision: number | null;
@@ -138,12 +138,12 @@ interface RevisionRow {
   merged: number;
   created_at: number;
   request_hash: string | SqlNull;
-}
+};
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
 /** `now` is the service's clock (Effect's Clock in the running service, so tests can move it). */
-const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
+const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
   const project = (key: string): ProjectConfig | undefined =>
     Option.getOrUndefined(Arr.findFirst(config.projects, (p) => p.key === key));
 
@@ -152,7 +152,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const createPairingCode = () => {
     const code = newPairingCode();
     const t = now();
-    db.run(
+    db.sql.exec(
       "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
       sha256(normalizePairingCode(code)),
       t + PAIRING_TTL_MS,
@@ -164,16 +164,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   /** Invalidates every outstanding pairing code (used after too many failed attempts). */
   const revokePairingCodes = () =>
-    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
+    db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
 
   const redeemPairingCode = (code: string, deviceName: string) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const t = now();
       const hash = sha256(normalizePairingCode(code));
 
-      const row = db.get<{ expires_at: number; used_at: number | null }>(
-        "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
-        hash,
+      const row = first(
+        db.sql.exec<{ expires_at: number; used_at: number | SqlNull }>(
+          "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
+          hash,
+        ),
       );
 
       if (row === undefined || row.used_at !== null || row.expires_at < t) {
@@ -184,10 +186,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         });
       }
 
-      db.run("UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?", t, hash);
+      db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?", t, hash);
       const id = newId("dev");
       const token = newToken("dev");
-      db.run(
+      db.sql.exec(
         "INSERT INTO credentials (id, kind, name, token_hash, created_at) VALUES (?, 'device', ?, ?, ?)",
         id,
         deviceName,
@@ -196,8 +198,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       );
 
       const pairedDeviceCount =
-        db.get<{ n: number }>(
-          "SELECT count(*) AS n FROM credentials WHERE kind = 'device' AND revoked_at IS NULL",
+        first(
+          db.sql.exec<{ n: number }>(
+            "SELECT count(*) AS n FROM credentials WHERE kind = 'device' AND revoked_at IS NULL",
+          ),
         )?.n ?? 1;
 
       recordEvent(db, t, {
@@ -213,7 +217,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const createAgentToken = (name: string) => {
     const id = newId("agt");
     const token = newToken("agt");
-    db.run(
+    db.sql.exec(
       "INSERT INTO credentials (id, kind, name, token_hash, created_at) VALUES (?, 'agent', ?, ?, ?)",
       id,
       name,
@@ -229,32 +233,36 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     const hash = sha256(token);
     const t = now();
 
-    const row = db.get<{ id: string; kind: string }>(
-      "SELECT id, kind FROM credentials WHERE token_hash = ? AND revoked_at IS NULL",
-      hash,
+    const row = first(
+      db.sql.exec<{ id: string; kind: string }>(
+        "SELECT id, kind FROM credentials WHERE token_hash = ? AND revoked_at IS NULL",
+        hash,
+      ),
     );
 
     // Only static credentials: tokens of the retired OAuth server stay in `oauth_access_tokens`
     // and open nothing.
     if (row?.kind !== kind) return null;
 
-    db.run("UPDATE credentials SET last_used_at = ? WHERE id = ?", t, row.id);
+    db.sql.exec("UPDATE credentials SET last_used_at = ? WHERE id = ?", t, row.id);
 
     return row.id;
   };
 
   const listCredentials = () => {
     const staticCreds = Arr.map(
-      db.all<{
-        id: string;
-        kind: string;
-        name: string;
-        created_at: number;
-        last_used_at: number | SqlNull;
-        revoked_at: number | SqlNull;
-      }>(
-        "SELECT id, kind, name, created_at, last_used_at, revoked_at FROM credentials ORDER BY created_at",
-      ),
+      db.sql
+        .exec<{
+          id: string;
+          kind: string;
+          name: string;
+          created_at: number;
+          last_used_at: number | SqlNull;
+          revoked_at: number | SqlNull;
+        }>(
+          "SELECT id, kind, name, created_at, last_used_at, revoked_at FROM credentials ORDER BY created_at",
+        )
+        .toArray(),
       (r) => ({
         id: r.id,
         kind: r.kind,
@@ -266,15 +274,17 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     );
 
     const oauthGrants = Arr.map(
-      db.all<{
-        id: string;
-        client_name: string;
-        created_at: number;
-        last_used_at: number | SqlNull;
-        revoked_at: number | SqlNull;
-      }>(
-        "SELECT id, client_name, created_at, last_used_at, revoked_at FROM oauth_grants ORDER BY created_at",
-      ),
+      db.sql
+        .exec<{
+          id: string;
+          client_name: string;
+          created_at: number;
+          last_used_at: number | SqlNull;
+          revoked_at: number | SqlNull;
+        }>(
+          "SELECT id, client_name, created_at, last_used_at, revoked_at FROM oauth_grants ORDER BY created_at",
+        )
+        .toArray(),
       (r) => ({
         id: r.id,
         kind: "oauth",
@@ -289,19 +299,19 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   };
 
   const revokeCredential = (id: string) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const t = now();
 
-      const r = db.run(
+      const r = db.sql.exec(
         "UPDATE credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
         t,
         id,
       );
 
       const g =
-        Number(r.changes) > 0
-          ? { changes: 0 }
-          : db.run(
+        r.rowsWritten > 0
+          ? { rowsWritten: 0 }
+          : db.sql.exec(
               "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
               t,
               id,
@@ -309,13 +319,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       purgePrincipalSubscriptions(db, id);
 
-      return Number(r.changes) > 0 || Number(g.changes) > 0;
+      return r.rowsWritten > 0 || g.rowsWritten > 0;
     });
 
   // ---------------------------------------------------------------- blobs
 
   const putBlob = (blob: StagedBlob) => {
-    db.run(
+    db.sql.exec(
       "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       blob.id,
       blob.mime,
@@ -329,19 +339,26 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return blob.id;
   };
 
-  const getBlob = (id: string) =>
-    db.get<StoredBlob>("SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?", id);
+  const getBlob = (id: string) => {
+    const row = first(
+      db.sql.exec<BlobRow>("SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?", id),
+    );
+
+    return row === undefined ? undefined : storedBlob(row);
+  };
 
   // ---------------------------------------------------------------- documents (read)
 
   const getDocumentRow = (id: string) =>
-    db.get<DocumentRow>("SELECT * FROM documents WHERE id = ?", id);
+    first(db.sql.exec<DocumentRow>("SELECT * FROM documents WHERE id = ?", id));
 
   const getRevisionRow = (documentId: string, revision: number) =>
-    db.get<RevisionRow>(
-      "SELECT * FROM revisions WHERE document_id = ? AND revision = ?",
-      documentId,
-      revision,
+    first(
+      db.sql.exec<RevisionRow>(
+        "SELECT * FROM revisions WHERE document_id = ? AND revision = ?",
+        documentId,
+        revision,
+      ),
     );
 
   // SAFETY: source_json is written only from a normalized source (publish and revise here), and a
@@ -360,7 +377,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   // ---------------------------------------------------------------- sessions
 
   const getSessionRow = (id: string) =>
-    db.get<SessionRow>("SELECT * FROM sessions WHERE id = ?", id);
+    first(db.sql.exec<SessionRow>("SELECT * FROM sessions WHERE id = ?", id));
 
   // ---------------------------------------------------------------- prompts (device)
 
@@ -408,10 +425,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       };
     }
 
-    const bound = db.get<{ session_id: string }>(
-      "SELECT session_id FROM page_bindings WHERE device_id = ? AND page_key = ?",
-      deviceId,
-      t.pageKey,
+    const bound = first(
+      db.sql.exec<{ session_id: string }>(
+        "SELECT session_id FROM page_bindings WHERE device_id = ? AND page_key = ?",
+        deviceId,
+        t.pageKey,
+      ),
     );
 
     if (bound !== undefined) {
@@ -444,7 +463,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
     const id = newId("ses");
     const ts = now();
-    db.run(
+    db.sql.exec(
       "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
       id,
       p.key,
@@ -475,10 +494,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
    * another note. Lets a caller answer a retry before it stores any bytes again.
    */
   const replayedPrompt = (upload: PromptUpload) => {
-    const existing = db.get<PromptRow>(
-      "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
-      upload.deviceId,
-      upload.meta.clientId,
+    const existing = first(
+      db.sql.exec<PromptRow>(
+        "SELECT * FROM prompts WHERE device_id = ? AND client_id = ?",
+        upload.deviceId,
+        upload.meta.clientId,
+      ),
     );
 
     if (existing === undefined) return undefined;
@@ -500,7 +521,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       readonly page: Option.Option<StagedBlob>;
     },
   ) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const { deviceId, meta } = input;
       const replayed = replayedPrompt(input);
 
@@ -508,7 +529,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       const target = resolveTarget(deviceId, meta);
       const ts = now();
-      db.run(
+      db.sql.exec(
         "INSERT OR IGNORE INTO page_bindings (device_id, page_key, session_id, created_at) VALUES (?, ?, ?, ?)",
         deviceId,
         meta.target.pageKey,
@@ -516,7 +537,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         ts,
       );
       const id = newId("ann");
-      db.run(
+      db.sql.exec(
         `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
            meta_json, ink_json, image_blob_id, page_blob_id, status, device_created_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)`,
@@ -536,7 +557,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         meta.createdAt ?? null,
         ts,
       );
-      db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
+      db.sql.exec("UPDATE sessions SET updated_at = ? WHERE id = ?", ts, target.sessionId);
 
       recordEvent(db, ts, {
         name: "annotation.created",
@@ -554,12 +575,15 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         },
       });
 
-      const row = db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id) ?? notFound("Prompt");
+      const row =
+        first(db.sql.exec<PromptRow>("SELECT * FROM prompts WHERE id = ?", id)) ??
+        notFound("Prompt");
 
       return { prompt: promptView(row), replayed: false };
     });
 
-  const getPromptRow = (id: string) => db.get<PromptRow>("SELECT * FROM prompts WHERE id = ?", id);
+  const getPromptRow = (id: string) =>
+    first(db.sql.exec<PromptRow>("SELECT * FROM prompts WHERE id = ?", id));
 
   const getPrompt = (id: string) => promptView(getPromptRow(id) ?? notFound("Prompt"));
 
@@ -582,15 +606,16 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const sessionView = (id: string) => {
     const s = getSessionRow(id) ?? notFound("Session");
 
-    const prompts = db.all<PromptRow>(
-      "SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50",
-      id,
-    );
+    const prompts = db.sql
+      .exec<PromptRow>(
+        "SELECT * FROM prompts WHERE session_id = ? ORDER BY created_at DESC LIMIT 50",
+        id,
+      )
+      .toArray();
 
-    const docs = db.all<DocumentRow>(
-      "SELECT * FROM documents WHERE session_id = ? ORDER BY created_at",
-      id,
-    );
+    const docs = db.sql
+      .exec<DocumentRow>("SELECT * FROM documents WHERE session_id = ? ORDER BY created_at", id)
+      .toArray();
 
     return {
       id: s.id,
@@ -607,21 +632,26 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const listDocuments = (sessionId?: string) =>
     Arr.map(
       sessionId !== undefined && sessionId !== ""
-        ? db.all<DocumentRow>(
-            "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
-            sessionId,
-          )
-        : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200"),
+        ? db.sql
+            .exec<DocumentRow>(
+              "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
+              sessionId,
+            )
+            .toArray()
+        : db.sql
+            .exec<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200")
+            .toArray(),
       documentSummary,
     );
 
   const revisionList = (documentId: string) =>
-    db
-      .all<Omit<RevisionRow, "source_json">>(
+    db.sql
+      .exec<Omit<RevisionRow, "source_json">>(
         `SELECT document_id, revision, base_revision, note, resolves_json, merged, created_at
            FROM revisions WHERE document_id = ? ORDER BY revision`,
         documentId,
       )
+      .toArray()
       .map((r) => ({
         revision: r.revision,
         baseRevision: r.base_revision,
@@ -640,10 +670,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   };
 
   const sectionAnnotations = (documentId: string) =>
-    db.all<PromptRow>(
-      "SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at",
-      documentId,
-    );
+    db.sql
+      .exec<PromptRow>(
+        "SELECT * FROM prompts WHERE document_id = ? ORDER BY created_at",
+        documentId,
+      )
+      .toArray();
 
   const reviews = reviewTables(db, now, {
     requireRevision,
@@ -732,7 +764,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     /** How many of the rows found fit in one answer, counted from the first. */
     readonly fitting: (rows: ReadonlyArray<AnnotationImages>) => number;
   }) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const where: string[] = [];
       const params: (string | number)[] = [];
       const sessionId = Option.fromUndefinedOr(q.sessionId);
@@ -754,12 +786,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       if (Option.isSome(reviewId)) {
         const review =
-          db.get<{
-            readonly session_id: string;
-            readonly document_id: string;
-            readonly state: string;
-          }>("SELECT session_id, document_id, state FROM reviews WHERE id = ?", reviewId.value) ??
-          notFound("Review");
+          first(
+            db.sql.exec<{
+              readonly session_id: string;
+              readonly document_id: string;
+              readonly state: string;
+            }>("SELECT session_id, document_id, state FROM reviews WHERE id = ?", reviewId.value),
+          ) ?? notFound("Review");
 
         if (review.state !== "submitted") notFound("Review");
 
@@ -783,16 +816,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
       if (Option.isSome(after)) {
         const cursor =
-          db.get<{
-            readonly rowid: number;
-            readonly created_at: number;
-            readonly review_id: string | SqlNull;
-            readonly review_page: number | SqlNull;
-            readonly session_id: string;
-            readonly document_id: string | SqlNull;
-          }>(
-            "SELECT rowid, created_at, review_id, review_page, session_id, document_id FROM prompts WHERE id = ?",
-            after.value,
+          first(
+            db.sql.exec<{
+              readonly rowid: number;
+              readonly created_at: number;
+              readonly review_id: string | SqlNull;
+              readonly review_page: number | SqlNull;
+              readonly session_id: string;
+              readonly document_id: string | SqlNull;
+            }>(
+              "SELECT rowid, created_at, review_id, review_page, session_id, document_id FROM prompts WHERE id = ?",
+              after.value,
+            ),
           ) ?? notFound("Annotation");
 
         if (Option.isSome(sessionId) && cursor.session_id !== sessionId.value) {
@@ -832,15 +867,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       if (q.status === "unresolved") where.push("status IN ('received', 'delivered', 'seen')");
       const clause = where.length > 0 ? `WHERE ${Arr.join(where, " AND ")}` : "";
 
-      const found = db.all<PromptRow>(
-        // The pages of a review have one time: they stay together, in page order.
-        `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
-        ...params,
-        q.limit,
-      );
+      const found = db.sql
+        .exec<PromptRow>(
+          // The pages of a review have one time: they stay together, in page order.
+          `SELECT * FROM prompts ${clause} ORDER BY created_at, coalesce(review_id, ''), coalesce(review_page, -1), rowid LIMIT ?`,
+          ...params,
+          q.limit,
+        )
+        .toArray();
 
       const total =
-        db.get<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params)?.n ?? 0;
+        first(db.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM prompts ${clause}`, ...params))
+          ?.n ?? 0;
 
       const rows = found.slice(0, q.fitting(found));
 
@@ -849,7 +887,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   /** Marks the unread ones of these annotations seen. */
   const markSeen = (ids: ReadonlyArray<string>) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const unread = Arr.flatMap(ids, (id) =>
         Arr.filter(
           Arr.fromNullishOr(getPromptRow(id)),
@@ -860,15 +898,17 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       const t = now();
 
       for (const r of unread)
-        db.run("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
+        db.sql.exec("UPDATE prompts SET status = 'seen', seen_at = ? WHERE id = ?", t, r.id);
     });
 
   const pendingIn = (sessionId: string) =>
     Arr.map(
-      db.all<{ id: string }>(
-        "SELECT id FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered') ORDER BY created_at",
-        sessionId,
-      ),
+      db.sql
+        .exec<{ id: string }>(
+          "SELECT id FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered') ORDER BY created_at",
+          sessionId,
+        )
+        .toArray(),
       (r) => r.id,
     );
 
@@ -879,9 +919,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     revision: number,
   ) => {
     for (const id of ids) {
-      const p = db.get<{ readonly session_id: string }>(
-        "SELECT session_id FROM prompts WHERE id = ?",
-        id,
+      const p = first(
+        db.sql.exec<{ readonly session_id: string }>(
+          "SELECT session_id FROM prompts WHERE id = ?",
+          id,
+        ),
       );
 
       if (p === undefined || p.session_id !== sessionId) {
@@ -895,7 +937,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     const t = now();
 
     for (const id of ids) {
-      db.run(
+      db.sql.exec(
         "UPDATE prompts SET status = 'resolved', resolved_revision = ?, resolved_at = ?, document_id = coalesce(document_id, ?) WHERE id = ?",
         revision,
         t,
@@ -917,7 +959,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       requestHash: Option.Option<string>;
     },
   ) =>
-    db.run(
+    db.sql.exec(
       "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       documentId,
       revision,
@@ -941,7 +983,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
     const id = newId("ses");
     const ts = now();
-    db.run(
+    db.sql.exec(
       "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
       id,
       p.key,
@@ -954,7 +996,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return getSessionRow(id) ?? notFound("Session");
   };
 
-  const publish = (input: {
+  type PublishInput = {
     readonly sessionId?: string | undefined;
     readonly binding?: AgentBinding | undefined;
     readonly actorId?: string;
@@ -963,68 +1005,69 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     readonly typeface?: unknown;
     readonly resolves: readonly string[];
     readonly note: string | null;
-  }) =>
-    db.tx(() => {
-      const source = withTypeface(
-        normalizeSource(input.title, input.sections),
-        parseTypeface(input),
-      );
+  };
 
-      const session =
-        input.sessionId !== undefined && input.sessionId !== ""
-          ? (getSessionRow(input.sessionId) ?? notFound("Session"))
-          : input.binding !== undefined
-            ? bindAgentSession(input.binding)
-            : unprocessable(
-                "session_required",
-                "Pass sessionId, or projectKey to publish in an allowlisted project",
-              );
+  /** The rows of a new document, inside the caller's transaction. */
+  const publishRows = (input: PublishInput) => {
+    const source = withTypeface(normalizeSource(input.title, input.sections), parseTypeface(input));
 
-      const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
-      const id = newId("doc");
-      const t = now();
-      db.run(
-        "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
-        id,
-        session.id,
-        source.title,
-        t,
-        t,
-      );
-      insertRevision(id, 1, source, {
-        base: null,
-        note: input.note,
-        resolves,
-        merged: false,
-        requestHash: Option.none(),
-      });
-      applyResolves(session.id, resolves, id, 1);
+    const session =
+      input.sessionId !== undefined && input.sessionId !== ""
+        ? (getSessionRow(input.sessionId) ?? notFound("Session"))
+        : input.binding !== undefined
+          ? bindAgentSession(input.binding)
+          : unprocessable(
+              "session_required",
+              "Pass sessionId, or projectKey to publish in an allowlisted project",
+            );
 
-      recordEvent(db, t, {
-        name: "document.updated",
-        sessionId: Option.some(session.id),
-        documentId: Option.some(id),
-        data: {
-          documentId: id,
-          sessionId: session.id,
-          revision: 1,
-          sectionCount: source.sections.length,
-          resolvedCount: resolves.length,
-          merged: false,
-          updatedByCredentialId: input.actorId ?? input.binding?.agentId ?? null,
-        },
-      });
-
-      return {
-        sessionId: session.id,
-        documentId: id,
-        revision: 1,
-        typeface: typefaceOf(source),
-        sections: Arr.map(source.sections, (s) => ({ id: s.id, title: s.title })),
-        viewPath: viewPath(id, 1),
-        pendingAnnotations: pendingIn(session.id),
-      };
+    const resolves = reviews.expandResolves(session.id, Option.none(), input.resolves);
+    const id = newId("doc");
+    const t = now();
+    db.sql.exec(
+      "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+      id,
+      session.id,
+      source.title,
+      t,
+      t,
+    );
+    insertRevision(id, 1, source, {
+      base: null,
+      note: input.note,
+      resolves,
+      merged: false,
+      requestHash: Option.none(),
     });
+    applyResolves(session.id, resolves, id, 1);
+
+    recordEvent(db, t, {
+      name: "document.updated",
+      sessionId: Option.some(session.id),
+      documentId: Option.some(id),
+      data: {
+        documentId: id,
+        sessionId: session.id,
+        revision: 1,
+        sectionCount: source.sections.length,
+        resolvedCount: resolves.length,
+        merged: false,
+        updatedByCredentialId: input.actorId ?? input.binding?.agentId ?? null,
+      },
+    });
+
+    return {
+      sessionId: session.id,
+      documentId: id,
+      revision: 1,
+      typeface: typefaceOf(source),
+      sections: Arr.map(source.sections, (s) => ({ id: s.id, title: s.title })),
+      viewPath: viewPath(id, 1),
+      pendingAnnotations: pendingIn(session.id),
+    };
+  };
+
+  const publish = (input: PublishInput) => db.transactionSync(() => publishRows(input));
 
   type UpdateResult =
     | {
@@ -1055,7 +1098,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     readonly resolves: readonly string[];
     readonly note: string | null;
   }): UpdateResult =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const doc = getDocumentRow(input.documentId) ?? notFound("Document");
       const baseRow = getRevisionRow(doc.id, input.baseRevision) ?? notFound("Base revision");
       const base = sourceOf(baseRow);
@@ -1081,10 +1124,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         }),
       );
 
-      const replayed = db.get<RevisionRow>(
-        "SELECT * FROM revisions WHERE document_id = ? AND request_hash = ?",
-        doc.id,
-        requestHash,
+      const replayed = first(
+        db.sql.exec<RevisionRow>(
+          "SELECT * FROM revisions WHERE document_id = ? AND request_hash = ?",
+          doc.id,
+          requestHash,
+        ),
       );
 
       if (replayed !== undefined) {
@@ -1142,7 +1187,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         merged,
         requestHash: Option.some(requestHash),
       });
-      db.run(
+      db.sql.exec(
         "UPDATE documents SET latest_revision = ?, title = ?, updated_at = ? WHERE id = ?",
         revision,
         next.title,
@@ -1180,12 +1225,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   const listSessions = () =>
     Arr.map(
-      db.all<SessionRow & { pending: number; seen: number }>(
-        `SELECT s.*,
+      db.sql
+        .exec<SessionRow & { pending: number; seen: number }>(
+          `SELECT s.*,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status = 'seen') AS seen
          FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
-      ),
+        )
+        .toArray(),
       (s) => ({
         sessionId: s.id,
         project: s.project_key,
@@ -1255,11 +1302,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   };
 
   const getRender = (documentId: string, revision: number, sectionId: string) => {
-    const r = db.get<{ blob_id: string }>(
-      "SELECT blob_id FROM renders WHERE document_id = ? AND revision = ? AND section_id = ?",
-      documentId,
-      revision,
-      sectionId,
+    const r = first(
+      db.sql.exec<{ blob_id: string }>(
+        "SELECT blob_id FROM renders WHERE document_id = ? AND revision = ? AND section_id = ?",
+        documentId,
+        revision,
+        sectionId,
+      ),
     );
 
     return r === undefined ? undefined : getBlob(r.blob_id);
@@ -1267,9 +1316,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   /** Caches a render, in place of one whose bytes were lost. */
   const putRender = (documentId: string, revision: number, sectionId: string, blob: StagedBlob) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const previous = getRender(documentId, revision, sectionId);
-      db.run(
+      db.sql.exec(
         "INSERT OR REPLACE INTO renders (document_id, revision, section_id, blob_id) VALUES (?, ?, ?, ?)",
         documentId,
         revision,
@@ -1277,7 +1326,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         putBlob(blob),
       );
 
-      if (previous !== undefined) db.run("DELETE FROM blobs WHERE id = ?", previous.id);
+      if (previous !== undefined) db.sql.exec("DELETE FROM blobs WHERE id = ?", previous.id);
     });
 
   /** Image of an annotation of the same session, for `![](annotation:<id>)` blocks in documents. */
@@ -1288,9 +1337,11 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   };
 
   const unreadCount = (sessionId: string) =>
-    db.get<{ n: number }>(
-      "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
-      sessionId,
+    first(
+      db.sql.exec<{ n: number }>(
+        "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
+        sessionId,
+      ),
     )?.n ?? 0;
 
   /** Allowlisted projects as agents and devices may see them: key and label, never the configured path. */
@@ -1325,6 +1376,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     markSeen,
     getBlob,
     publish,
+    publishRows,
     update,
     listSessions,
     agentDocument,

@@ -7,6 +7,7 @@ import * as Arr from "effect/Array";
 import { jsonText } from "manual/src/core/json.ts";
 import { compressBytes, concatBytes, crc32, utf8Bytes } from "manual/src/files/bytes.ts";
 import { ProjectKey } from "manual/src/protocol/device.ts";
+import { alchemyMigrations } from "manual/test/fixtures/alchemyMigrations.ts";
 import { memoryBucket } from "manual/test/fixtures/r2.ts";
 
 import type { RenderJob } from "../../src/renderer/contract.ts";
@@ -60,6 +61,8 @@ const blankSectionPng = (job: RenderJob) => {
 interface Bindings {
   readonly SPACE: DurableObjectNamespace;
   readonly EVENT_ORIGIN: string;
+  /** The space's migration files, read as Alchemy reads them (workerd.ts). */
+  readonly MIGRATIONS: Parameters<typeof alchemyMigrations>[1];
 }
 
 const settings = {
@@ -83,10 +86,11 @@ const provision = Effect.gen(function* () {
 export class WorkerdSpace {
   readonly #runtime;
 
-  constructor({ storage }: DurableObjectState, { EVENT_ORIGIN }: Bindings) {
+  constructor({ storage }: DurableObjectState, { EVENT_ORIGIN, MIGRATIONS }: Bindings) {
     this.#runtime = ManagedRuntime.make(
       SpaceHost.layer({
         storage,
+        migrations: alchemyMigrations(storage, MIGRATIONS),
         alarm: storage,
         bucket: memoryBucket().binding,
         render: blankSectionPng,

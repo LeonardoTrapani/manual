@@ -14,6 +14,7 @@ import { Renderer, type RenderJob } from "../renderer/contract.ts";
 import type { SpaceId } from "../spaceId.ts";
 import { Space } from "./contract.ts";
 import { SpaceHost } from "./host.ts";
+import { applied, spaceMigrations } from "./migrations.ts";
 
 const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
   Config.withDefault(""),
@@ -95,6 +96,7 @@ const bindings = Effect.all(
     // does not say (Alchemy's bindWorker): its calls are given it, as Alchemy's bucket binding does.
     env: Cloudflare.Workers.WorkerEnvironment,
     state: Cloudflare.DurableObjectState,
+    migrations: spaceMigrations,
     origins: eventOrigins,
     pluginUrl: Effect.orDie(optionalConfig(PluginUrl, "MANUAL_PLUGIN_URL")),
     publicOrigin: Effect.orDie(optionalConfig(DevPublicUrl, "MANUAL_PUBLIC_URL")),
@@ -103,14 +105,16 @@ const bindings = Effect.all(
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ env, images, origins, pluginUrl, publicOrigin, renderer, state }) =>
+  Effect.map(bindings, (bound) =>
     Effect.gen(function* () {
+      const { env, images, migrations, origins, pluginUrl, publicOrigin, renderer, state } = bound;
       const bucket = yield* images.raw;
       const scope = yield* Scope.make();
       const { storage } = state.raw;
 
       const services = yield* SpaceHost.layer({
         storage,
+        migrations: yield* applied(migrations),
         alarm: storage,
         bucket,
         render: (job: RenderJob) =>

@@ -33,7 +33,7 @@ import {
   type StoredBlob,
   type UploadedImage,
 } from "../core/blobs.ts";
-import { Database } from "../core/db.ts";
+import { Database, first } from "../core/sql.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { canonicalJson } from "../core/ids.ts";
 import { LIMITS } from "../protocol/device.ts";
@@ -183,7 +183,7 @@ export class R2Blobs extends Context.Service<
       );
 
     yield* attempt(() =>
-      db.exec(
+      db.sql.exec(
         "CREATE TABLE IF NOT EXISTS r2_objects (id TEXT PRIMARY KEY, size INTEGER NOT NULL, created_at INTEGER NOT NULL)",
       ),
     );
@@ -194,13 +194,13 @@ export class R2Blobs extends Context.Service<
     const { deleting, held } = coordination ?? makeR2BlobsCoordination();
 
     const isStoredSync = (id: string) =>
-      db.get("SELECT 1 AS found FROM blobs WHERE id = ?", id) !== undefined;
+      first(db.sql.exec("SELECT 1 AS found FROM blobs WHERE id = ?", id)) !== undefined;
 
     const forget = (ids: ReadonlyArray<string>) =>
       attempt(() =>
-        db.tx(() =>
+        db.transactionSync(() =>
           Arr.forEach(ids, (id) =>
-            db.run(
+            db.sql.exec(
               "DELETE FROM r2_objects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.id = r2_objects.id)",
               id,
             ),
@@ -260,7 +260,7 @@ export class R2Blobs extends Context.Service<
       yield* armSweep;
       yield* Effect.acquireRelease(
         attempt(() =>
-          db.run(
+          db.sql.exec(
             "INSERT OR REPLACE INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
             id,
             size,
@@ -351,7 +351,7 @@ export class R2Blobs extends Context.Service<
 
     const storedSize = (id: string) =>
       Option.fromUndefinedOr(
-        db.get<{ size: number }>("SELECT size FROM r2_objects WHERE id = ?", id)?.size,
+        first(db.sql.exec<{ size: number }>("SELECT size FROM r2_objects WHERE id = ?", id))?.size,
       );
 
     const sizeOf = (id: string) => Option.getOrElse(storedSize(id), () => 0);
@@ -370,13 +370,15 @@ export class R2Blobs extends Context.Service<
             ...Arr.fromIterable(deleting),
           ]);
 
-          const candidates = db.all<{ id: string }>(
-            `SELECT id ${ORPHANS} AND created_at <= ?
+          const candidates = db.sql
+            .exec<{ id: string }>(
+              `SELECT id ${ORPHANS} AND created_at <= ?
                AND id NOT IN (SELECT value FROM json_each(?)) LIMIT ?`,
-            before,
-            excluded,
-            SWEEP_BATCH,
-          );
+              before,
+              excluded,
+              SWEEP_BATCH,
+            )
+            .toArray();
 
           const reserved = Arr.filter(
             Arr.map(candidates, (object) => object.id),
@@ -418,7 +420,7 @@ export class R2Blobs extends Context.Service<
         }),
       );
 
-      const left = yield* attempt(() => db.all(`SELECT id ${ORPHANS} LIMIT 1`));
+      const left = yield* attempt(() => db.sql.exec(`SELECT id ${ORPHANS} LIMIT 1`).toArray());
 
       if (left.length > 0) yield* armSweep;
     }).pipe(Effect.withSpan("R2Blobs.sweep"));

@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, FileSystem } from "effect";
+import * as Arr from "effect/Array";
+import { sha256 } from "../src/core/ids.ts";
+import { migrate } from "../src/core/migrations.ts";
+import { alchemyMigrations } from "./fixtures/alchemyMigrations.ts";
+import { MIGRATION_RECORDS, migrationsOf, sqliteStorage } from "./fixtures/sqlite.ts";
+
+/**
+ * The migrations of a space: Alchemy's history, adopted from `schema_version` in a database the
+ * code before wrote (test/fixtures/workspace-v*.sql, dumped by that code), never running one twice.
+ */
+
+const FIXTURES = `${import.meta.dirname}/fixtures`;
+
+/**
+ * SHA-256 of each migration as the code before Alchemy's migrations held it (1aea2e7,
+ * src/core/db.ts `MIGRATIONS`): deployed spaces ran exactly these, so the files never change.
+ */
+const DEPLOYED: ReadonlyArray<readonly [string, string]> = [
+  ["0001_core.sql", "256760e6ce9365a1d62c0da47aa226bf44b382affc2dc6d5af6635e509eeca31"],
+  ["0002_delivery_reads.sql", "1a9e2a877ca4ac8514e0f7bc6f54a368d894058dca3dd2179a8108de5b79b8b3"],
+  [
+    "0003_wake_request_keys.sql",
+    "67436e72235a789015ad62e934371672f129ed8c80623e81fb12cba33a60c56a",
+  ],
+  ["0004_launch_blocked.sql", "a659479fa9bfb5b2a37ddf64c3d3cb5cdf2491f51f8652a2574ac49cf97fb8fe"],
+  ["0005_connectors.sql", "32236174bffb9a0b37b7096334fd48cbca98d270eded90a36a454ffc8eb14e6b"],
+  ["0006_passkeys_oauth.sql", "49ed4abeee0f61b69d08d5c4052a6c5e3ea1db06ad0bb47aaded9c27b7461ef0"],
+  ["0007_events.sql", "278e4e2e3955a9e9e466a3e8b9004ca62bf3c4553d487fceecad5d41bf86bb52"],
+  ["0008_reviews.sql", "1352017041ee8f851875d7726e4a37d0188ea6aced05653f8dcbf2269c4f5cca"],
+  [
+    "0009_revoke_retired_oauth_grants.sql",
+    "a2222c14380c40af843a232c8ced591d7621ff6a0aec65c9d36a523565672ab7",
+  ],
+];
+
+const HISTORY = "__alchemy_migrations";
+
+/** Dumps of databases as the code before Alchemy's migrations left them. */
+const DUMPS = await Effect.runPromise(
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+
+    return {
+      "workspace-v7.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`),
+      "workspace-v9.sql": yield* fs.readFileString(`${FIXTURES}/workspace-v9.sql`),
+    };
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+/** A database as the code before left it, from a dump of it. */
+const databaseOf = (fixture: keyof typeof DUMPS) => {
+  const raw = new DatabaseSync(":memory:");
+
+  raw.exec(DUMPS[fixture]);
+
+  return raw;
+};
+
+/** Tables a space creates as it runs, not with a migration (links.ts, r2Blobs.ts, backup.ts). */
+const AT_RUNTIME =
+  "tbl_name NOT IN ('file_links', 'r2_objects') AND tbl_name NOT LIKE 'restore!_staged!_%' ESCAPE '!'";
+
+/** The schema, Alchemy's history aside. */
+const schemaOf = (raw: DatabaseSync) =>
+  raw
+    .prepare(
+      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name <> '${HISTORY}' ORDER BY type, name`,
+    )
+    .all();
+
+/** The schema the migrations make. */
+const migratedSchemaOf = (raw: DatabaseSync) =>
+  raw
+    .prepare(
+      `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name <> '${HISTORY}' AND ${AT_RUNTIME} ORDER BY type, name`,
+    )
+    .all();
+
+/** Every row of every table, Alchemy's history aside. */
+const dataOf = (raw: DatabaseSync) =>
+  Arr.map(
+    raw
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND name <> '${HISTORY}' ORDER BY name`,
+      )
+      .all(),
+    ({ name }) => [name, raw.prepare(`SELECT * FROM "${String(name)}" ORDER BY rowid`).all()],
+  );
+
+/** SQLite's schema cookie: it changes with any change to the schema. */
+const cookieOf = (raw: DatabaseSync) => raw.prepare("PRAGMA schema_version").get()?.schema_version;
+
+const changesOf = (raw: DatabaseSync) => raw.prepare("SELECT total_changes() AS n").get()?.n;
+
+const historyOf = (raw: DatabaseSync) =>
+  Arr.map(
+    raw.prepare(`SELECT name, hash, applied_at FROM "${HISTORY}" ORDER BY id`).all(),
+    ({ name, hash, applied_at }) => ({ name, hash, applied: applied_at !== null }),
+  );
+
+const versionsOf = (raw: DatabaseSync) =>
+  Arr.map(
+    raw.prepare("SELECT version FROM schema_version ORDER BY version").all(),
+    ({ version }) => version,
+  );
+
+const RECORDED = Arr.map(MIGRATION_RECORDS, ({ name, hash }) => ({ name, hash, applied: true }));
+
+/** Opens the database as a space does. */
+const open = (raw: DatabaseSync, records = MIGRATION_RECORDS) => {
+  const storage = sqliteStorage(raw);
+
+  migrate(storage, alchemyMigrations(storage, records));
+};
+
+describe("migrations", () => {
+  it("adopts a version 9 database as it is: no migration runs, and opening it again writes nothing", () => {
+    const raw = databaseOf("workspace-v9.sql");
+    const schema = schemaOf(raw);
+    const data = dataOf(raw);
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
+    assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
+    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    const cookie = cookieOf(raw);
+    const changes = changesOf(raw);
+
+    open(raw);
+
+    assert.equal(cookieOf(raw), cookie, "no DDL on the second open");
+    assert.equal(changesOf(raw), changes, "no write on the second open");
+    assert.deepEqual(historyOf(raw), RECORDED);
+  });
+
+  it("upgrades a version 7 database: adopts 1 to 7, runs 8 and 9 once, and lists them in schema_version", () => {
+    const raw = databaseOf("workspace-v7.sql");
+    const notes = raw.prepare("SELECT id, status FROM prompts ORDER BY id").all();
+
+    open(raw);
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(raw.prepare("SELECT id, status FROM prompts ORDER BY id").all(), notes);
+
+    const fresh = new DatabaseSync(":memory:");
+
+    open(fresh);
+
+    assert.deepEqual(migratedSchemaOf(raw), migratedSchemaOf(fresh), "a new space's schema");
+    assert.deepEqual(historyOf(fresh), RECORDED);
+    assert.deepEqual(versionsOf(fresh), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it("leaves a database as it was when a migration fails, and upgrades it on the next open", () => {
+    const raw = databaseOf("workspace-v7.sql");
+    const schema = schemaOf(raw);
+    const data = dataOf(raw);
+    const cookie = cookieOf(raw);
+
+    // Migration 8 fails after its own DDL ran.
+    const failing = Arr.map(MIGRATION_RECORDS, (record) =>
+      record.name === "0008_reviews.sql"
+        ? { ...record, statements: [...record.statements, "INSERT INTO no_such_table VALUES (1)"] }
+        : record,
+    );
+
+    assert.throws(() => open(raw, failing), /Failed to apply SQL migration/u);
+
+    assert.deepEqual(schemaOf(raw), schema);
+    assert.deepEqual(dataOf(raw), data);
+    assert.equal(cookieOf(raw), cookie);
+    assert.equal(
+      raw.prepare(`SELECT 1 FROM sqlite_master WHERE name = '${HISTORY}'`).get(),
+      undefined,
+      "no history adopted",
+    );
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it("adopts a version newer code ran once its file is here, and never runs it", () => {
+    const raw = new DatabaseSync(":memory:");
+
+    open(raw);
+
+    // Newer code ran a migration 10 that this code has no file for.
+    raw.exec("CREATE TABLE later (id TEXT); INSERT INTO schema_version (version) VALUES (10)");
+
+    open(raw);
+
+    assert.deepEqual(historyOf(raw), RECORDED);
+
+    const sql = "CREATE TABLE later (id TEXT);";
+
+    const tenth = {
+      name: "0010_later.sql",
+      hash: sha256(sql),
+      createdAtMillis: undefined,
+      sql,
+      statements: [sql],
+    };
+
+    // Running it again would fail: the table is there.
+    open(raw, [...MIGRATION_RECORDS, tenth]);
+
+    assert.deepEqual(historyOf(raw), [
+      ...RECORDED,
+      { name: tenth.name, hash: tenth.hash, applied: true },
+    ]);
+    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+
+  it("refuses to adopt files that are not numbered 1, 2, 3…", () => {
+    const raw = databaseOf("workspace-v7.sql");
+    const [one, two, ...rest] = MIGRATION_RECORDS;
+
+    assert.ok(one !== undefined && two !== undefined);
+    assert.throws(() => open(raw, [two, one, ...rest]), RangeError);
+    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it("numbers its files 1, 2, 3… once each, and keeps every deployed one as it was", () => {
+    const names = Arr.map(MIGRATION_RECORDS, ({ name }) => name);
+
+    assert.ok(
+      Arr.every(names, (name) => /^\d{4}_[a-z0-9_]+\.sql$/u.test(name)),
+      Arr.join(names, ", "),
+    );
+    assert.deepEqual(
+      Arr.map(names, (name) => Number.parseInt(name, 10)),
+      Arr.range(1, names.length),
+      "unique and contiguous",
+    );
+    assert.deepEqual(
+      Arr.map(Arr.take(MIGRATION_RECORDS, DEPLOYED.length), ({ name, hash }) => [name, hash]),
+      DEPLOYED,
+    );
+  });
+
+  it("applies the files of a new space with Alchemy's applier, inside the transaction that opens it", () => {
+    const raw = new DatabaseSync(":memory:");
+    const storage = sqliteStorage(raw);
+    const migrations = migrationsOf(storage);
+    const inTransaction: Array<boolean> = [];
+
+    migrate(storage, {
+      records: migrations.records,
+      apply: () => {
+        inTransaction.push(raw.isTransaction);
+        migrations.apply();
+      },
+    });
+
+    assert.deepEqual(inTransaction, [true]);
+    assert.deepEqual(historyOf(raw), RECORDED);
+  });
+});

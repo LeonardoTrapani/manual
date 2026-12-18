@@ -3,6 +3,7 @@ import { after, before, describe, it } from "node:test";
 import { toAppError } from "../src/core/errors.ts";
 import { locusWireframePng } from "./fixtures/synth.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
+import { first } from "../src/core/sql.ts";
 
 const meta = (
   clientId: string,
@@ -90,19 +91,22 @@ describe("security and validation", () => {
     assert.equal((await pair(h, code.toLowerCase())).status, 201, "case-insensitive");
     assert.equal((await pair(h, code)).status, 401, "single use");
     const { code: old } = h.app.store.createPairingCode();
-    h.app.db.run("UPDATE pairing_codes SET expires_at = 0 WHERE used_at IS NULL");
+    h.app.db.sql.exec("UPDATE pairing_codes SET expires_at = 0 WHERE used_at IS NULL");
     assert.equal((await pair(h, old)).status, 401, "expired");
   });
 
   it("a bound page never takes a note for another project (409, nothing stored)", async () => {
-    const first = await sendPrompt(
+    const initial = await sendPrompt(
       h,
       meta("c-p1-0001", { pageKey: "pk_p1", projectKey: "locus" }),
       locusWireframePng(),
     );
 
-    assert.equal(first.status, 202);
-    const count = () => h.app.db.get<{ n: number }>("SELECT count(*) AS n FROM prompts")!.n;
+    assert.equal(initial.status, 202);
+
+    const count = () =>
+      first(h.app.db.sql.exec<{ n: number }>("SELECT count(*) AS n FROM prompts"))?.n;
+
     const before = count();
 
     const other = await sendPrompt(
@@ -123,8 +127,8 @@ describe("security and validation", () => {
 
     const none = await sendPrompt(h, meta("c-p1-0004", { pageKey: "pk_p1" }), locusWireframePng());
     assert.deepEqual([same.status, none.status], [202, 202]);
-    assert.equal(same.body.prompt.sessionId, first.body.prompt.sessionId);
-    assert.equal(none.body.prompt.sessionId, first.body.prompt.sessionId);
+    assert.equal(same.body.prompt.sessionId, initial.body.prompt.sessionId);
+    assert.equal(none.body.prompt.sessionId, initial.body.prompt.sessionId);
   });
 
   it("a pairing body that is not an object is a 422, not a crash", async () => {
@@ -151,11 +155,13 @@ describe("security and validation", () => {
     assert.equal(last, 429);
     assert.equal((await pair(h, code)).status, 429);
 
-    const row = h.app.db.get<{ n: number }>(
-      "SELECT count(*) AS n FROM pairing_codes WHERE used_at IS NULL",
-    )!;
+    const row = first(
+      h.app.db.sql.exec<{ n: number }>(
+        "SELECT count(*) AS n FROM pairing_codes WHERE used_at IS NULL",
+      ),
+    );
 
-    assert.equal(row.n, 0, "valid code was revoked");
+    assert.equal(row?.n, 0, "valid code was revoked");
   });
 
   it("only allowlisted projects can start threads", async () => {

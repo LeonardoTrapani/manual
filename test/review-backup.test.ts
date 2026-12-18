@@ -22,6 +22,7 @@ import {
 import { Canvas } from "./fixtures/synth.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
+import { first } from "../src/core/sql.ts";
 
 /**
  * Reviews across versions of Manual: a database from before them, a backup with them, and a backup
@@ -110,14 +111,16 @@ const called = <S extends Schema.Top & Schema.Decoder<unknown>>(
 
 const reviewColumns = (h: Harness) =>
   Schema.decodeUnknownEffect(ReviewColumns)(
-    h.app.db.all("SELECT id, review_id, review_page FROM prompts ORDER BY id"),
+    h.app.db.sql.exec("SELECT id, review_id, review_page FROM prompts ORDER BY id").toArray(),
   );
 
 const tableNames = (h: Harness) =>
   Arr.map(
-    h.app.db.all<{ readonly name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'review%' ORDER BY name",
-    ),
+    h.app.db.sql
+      .exec<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'review%' ORDER BY name",
+      )
+      .toArray(),
     ({ name }) => name,
   );
 
@@ -273,8 +276,8 @@ describe("reviews across versions of Manual", () => {
       Effect.gen(function* () {
         const h = yield* started({ seed: versionSevenDatabase });
 
-        const version = h.app.db.get<{ readonly v: number }>(
-          "SELECT max(version) AS v FROM schema_version",
+        const version = first(
+          h.app.db.sql.exec<{ readonly v: number }>("SELECT max(version) AS v FROM schema_version"),
         );
 
         assert.equal(version?.v, 9);
@@ -323,10 +326,12 @@ describe("reviews across versions of Manual", () => {
 
         assert.equal(status, 200);
         assert.deepEqual(
-          Arr.map(target.app.db.all("SELECT id, state FROM reviews"), (row) => ({ ...row })),
+          Arr.map(target.app.db.sql.exec("SELECT id, state FROM reviews").toArray(), (row) => ({
+            ...row,
+          })),
           [{ id: review.id, state: "submitted" }],
         );
-        assert.equal(target.app.db.all("SELECT * FROM review_pages").length, 0);
+        assert.equal(target.app.db.sql.exec("SELECT * FROM review_pages").toArray().length, 0);
 
         const restored = yield* reviewColumns(target);
         assert.deepEqual(
@@ -383,7 +388,7 @@ describe("reviews across versions of Manual", () => {
           columns,
           Arr.map(V7_NOTES, (id) => ({ id, review_id: null, review_page: null })),
         );
-        assert.equal(h.app.db.all("SELECT * FROM reviews").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT * FROM reviews").toArray().length, 0);
 
         const notes = yield* called(h, "manual_annotations", {}, Noted);
 
@@ -430,9 +435,9 @@ describe("reviews across versions of Manual", () => {
         assert.equal(status, 200);
         assert.deepEqual(
           Arr.map(
-            target.app.db.all(
-              "SELECT thread_id, wake_pending, wake_owner, agent_state FROM sessions",
-            ),
+            target.app.db.sql
+              .exec("SELECT thread_id, wake_pending, wake_owner, agent_state FROM sessions")
+              .toArray(),
             (row) => ({ ...row }),
           ),
           Arr.map(sessions, () => ({

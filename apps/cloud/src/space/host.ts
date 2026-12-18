@@ -20,10 +20,6 @@ import { ServiceLayer } from "manual/src/api/layer.ts";
 import { errorResponse, jsonResponse } from "manual/src/api/web.ts";
 import { armAlarm } from "manual/src/cloudflare/alarm.ts";
 import {
-  durableObjectDatabaseLayer,
-  type DurableObjectStorageLike,
-} from "manual/src/cloudflare/durableObjectSql.ts";
-import {
   makeR2BlobsCoordination,
   R2Blobs,
   type AlarmLike,
@@ -31,8 +27,9 @@ import {
   type R2BucketLike,
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
-import { Database, type Db } from "manual/src/core/db.ts";
+import { Database, type SpaceSql } from "manual/src/core/sql.ts";
 import { AppError, attempt, toAppError } from "manual/src/core/errors.ts";
+import type { Migrations } from "manual/src/core/migrations.ts";
 import { Repository, type Store } from "manual/src/core/store.ts";
 import { makeRestoreLease, RestoreLease, type RestoreLeaseState } from "manual/src/files/backup.ts";
 import { FileLinkRouter } from "manual/src/files/links.ts";
@@ -61,7 +58,9 @@ import { refuse } from "./refusal.ts";
 import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
 
 export interface SpacePorts {
-  readonly storage: DurableObjectStorageLike;
+  readonly storage: SpaceSql;
+  /** The space's migration files, applied when it opens (`Database.layer`). */
+  readonly migrations: Migrations;
   readonly alarm: AlarmLike;
   readonly bucket: R2BucketLike;
   readonly render: Render;
@@ -107,7 +106,7 @@ const serviceLayer = (
     prefix: imagePrefix(id),
     alarm: ports.alarm,
     coordination: shared.blobCoordination,
-  }).pipe(Layer.provideMerge(durableObjectDatabaseLayer(ports.storage)));
+  }).pipe(Layer.provideMerge(Database.layer(ports.storage, ports.migrations)));
 
   const config = {
     // No browser calls a space directly, so no page's origin is allowed.
@@ -289,7 +288,7 @@ export class SpaceHost extends Context.Service<
         attempt(() => use(Context.get(services, Repository))),
       );
 
-    const withDb = <A>(use: (db: Db, now: number, space: StoredSpace) => A) =>
+    const withDb = <A>(use: (db: SpaceSql, now: number, space: StoredSpace) => A) =>
       Effect.gen(function* () {
         const current = yield* active;
         const now = yield* Clock.currentTimeMillis;

@@ -5,7 +5,7 @@ import { Clock, Context, Effect, Layer, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Database, type Db } from "../core/db.ts";
+import { Database, type SpaceSql } from "../core/sql.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
@@ -268,8 +268,8 @@ const NEEDS_PROJECT = {
  * be shown again, and revoking it would break the one the user may be typing. Expired rows go, so
  * repeated calls do not pile up.
  */
-const issuePairing = (db: Db, store: Store, now: number) => {
-  db.run("DELETE FROM pairing_codes WHERE expires_at < ?", now);
+const issuePairing = (db: SpaceSql, store: Store, now: number) => {
+  db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", now);
 
   return store.createPairingCode();
 };

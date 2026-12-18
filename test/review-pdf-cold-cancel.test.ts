@@ -12,7 +12,7 @@ import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
+import { nodeDatabaseLayer } from "./fixtures/sqlite.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
 import { ReviewPdf, ReviewPdfOptions } from "../src/files/reviewPdf.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
@@ -572,11 +572,13 @@ describe("review.pdf single-flight measurement and streaming cancellation", () =
       assert.equal(resB.body.reviewFile.pageCount, PLAN_SECTIONS);
 
       // With maxConcurrentMeasurements = 1, one plan renders all of its sections before the other starts.
-      const renderOrder = app.db.all<{ readonly document_id: string }>(
-        "SELECT document_id FROM renders WHERE document_id IN (?, ?) ORDER BY rowid",
-        planA.documentId,
-        planB.documentId,
-      );
+      const renderOrder = app.db.sql
+        .exec<{ readonly document_id: string }>(
+          "SELECT document_id FROM renders WHERE document_id IN (?, ?) ORDER BY rowid",
+          planA.documentId,
+          planB.documentId,
+        )
+        .toArray();
 
       assert.equal(renderOrder.length, PLAN_SECTIONS * 2);
 

@@ -7,7 +7,7 @@ import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
 import { Blobs, uploadedImage } from "../src/core/blobs.ts";
-import { Database } from "../src/core/db.ts";
+import { Database, first } from "../src/core/sql.ts";
 import { sha256 } from "../src/core/ids.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { pngInfo } from "../src/render/png.ts";
@@ -195,7 +195,11 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
         );
 
         const db = yield* Database;
-        const rows = db.all<{ token_hash: string }>("SELECT token_hash FROM credentials");
+
+        const rows = db.sql
+          .exec<{ token_hash: string }>("SELECT token_hash FROM credentials")
+          .toArray();
+
         const hashes = Arr.map(rows, (row) => row.token_hash);
 
         assert.equal(hashes.length, 2);
@@ -207,28 +211,33 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
     inWorker(
       Effect.gen(function* () {
         const db = yield* Database;
-        const count = () => db.get<{ n: number }>("SELECT count(*) AS n FROM pairing_codes")?.n;
+
+        const count = () =>
+          first(db.sql.exec<{ n: number }>("SELECT count(*) AS n FROM pairing_codes"))?.n;
 
         const insert = (hash: string) =>
-          db.run(
+          db.sql.exec(
             "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, 1, 1)",
             hash,
           );
 
-        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 9);
+        assert.equal(
+          first(db.sql.exec<{ v: number }>("SELECT max(version) AS v FROM schema_version"))?.v,
+          9,
+        );
 
         assert.throws(() =>
-          db.tx(() => {
+          db.transactionSync(() => {
             insert("outer");
 
-            db.tx(() => insert("inner"));
+            db.transactionSync(() => insert("inner"));
             throw new Error("abort");
           }),
         );
 
         assert.equal(count(), 0);
 
-        db.tx(() => db.tx(() => insert("kept")));
+        db.transactionSync(() => db.transactionSync(() => insert("kept")));
         assert.equal(count(), 1);
       }),
     ));
@@ -239,7 +248,9 @@ const imageOfSize = (size: number) =>
 
 /** How many rows each table has. */
 const rows = (...tables: ReadonlyArray<"blobs" | "r2_objects">) =>
-  Effect.map(Database, (db) => Arr.map(tables, (table) => db.all(`SELECT * FROM ${table}`).length));
+  Effect.map(Database, (db) =>
+    Arr.map(tables, (table) => db.sql.exec(`SELECT * FROM ${table}`).toArray().length),
+  );
 
 describe("R2 object store", () => {
   it("keeps a 10 MiB image with its type, refuses a larger one before R2, and reports a miss", () => {

@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { Effect, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
 import type { Section } from "../src/core/document.ts";
-import { Database } from "../src/core/db.ts";
+import { Database } from "../src/core/sql.ts";
 import { jsonText } from "../src/core/json.ts";
 import { layoutSection } from "../src/render/render.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
@@ -80,12 +80,12 @@ describe("a section restored with a null figure", () => {
         const db = yield* Database;
 
         // What a restore of a backup carrying `"figure": null` leaves in the store.
-        db.run(
+        db.sql.exec(
           `UPDATE revisions SET source_json = json_set(source_json, '$.sections[0].figure', json('null'))
             WHERE document_id = ?`,
           documentId,
         );
-        db.run("DELETE FROM renders WHERE document_id = ?", documentId);
+        db.sql.exec("DELETE FROM renders WHERE document_id = ?", documentId);
 
         const png = yield* send(
           `/v1/device/documents/${documentId}/revisions/1/sections/${RESTORED.id}.png`,

@@ -266,7 +266,7 @@ describe("a generic MCP client (official SDK)", () => {
       const h = yield* harness({});
       const client = yield* sdkClient(h);
 
-      h.app.db.exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON documents
+      h.app.db.sql.exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON documents
         BEGIN SELECT RAISE(ABORT, 'private-storage-diagnostic'); END;`);
 
       const result = yield* call(

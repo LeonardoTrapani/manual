@@ -5,10 +5,12 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { TestClock } from "effect/testing";
 import { R2Blobs } from "../src/cloudflare/r2Blobs.ts";
-import { Database } from "../src/core/db.ts";
+import { storedBlob, type BlobRow } from "../src/core/blobs.ts";
+import { Database, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
 import type { AppError } from "../src/core/errors.ts";
 import { WorkspaceBackup } from "../src/files/backup.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
+import { cursor as rowsCursor } from "./fixtures/sqlite.ts";
 import { bodyOf, credentials, inWorker, rpc, send, upload, workerHost } from "./fixtures/worker.ts";
 
 /**
@@ -87,18 +89,20 @@ const missingImages = Effect.gen(function* () {
   const db = yield* Database;
   const r2 = yield* R2Blobs;
 
-  const rows = db.all<{ id: string; mime: string; inline: Uint8Array }>(
-    "SELECT id, mime, bytes AS inline FROM blobs",
-  );
+  const rows = db.sql.exec<BlobRow>("SELECT id, mime, bytes AS inline FROM blobs").toArray();
 
-  const loaded = yield* Effect.forEach(rows, (row) => r2.blobs.load(row), { concurrency: 1 });
+  const loaded = yield* Effect.forEach(rows, (row) => r2.blobs.load(storedBlob(row)), {
+    concurrency: 1,
+  });
 
   return { rows: rows.length, missing: Arr.filter(loaded, Option.isNone).length };
 });
 
 /** Sixteen minutes pass for every staged object. */
 const age = Effect.flatMap(Database, (db) =>
-  Effect.sync(() => db.run("UPDATE r2_objects SET created_at = created_at - ?", SIXTEEN_MINUTES)),
+  Effect.sync(() =>
+    db.sql.exec("UPDATE r2_objects SET created_at = created_at - ?", SIXTEEN_MINUTES),
+  ),
 );
 
 const makeTextBackup = () =>
@@ -195,7 +199,7 @@ describe("untouched sample exemption", () => {
           assert.equal(putRes.status, 409);
 
           const titles = Arr.map(
-            db.all<{ title: string }>("SELECT title FROM documents ORDER BY title"),
+            db.sql.exec<{ title: string }>("SELECT title FROM documents ORDER BY title").toArray(),
             (row) => row.title,
           );
 
@@ -218,8 +222,8 @@ describe("untouched sample exemption", () => {
             .structuredContent;
 
           // Replace the seed document with a different v1 document in the same sample session.
-          db.run("DELETE FROM revisions WHERE document_id = ?", sampleDocument.documentId);
-          db.run("DELETE FROM documents WHERE id = ?", sampleDocument.documentId);
+          db.sql.exec("DELETE FROM revisions WHERE document_id = ?", sampleDocument.documentId);
+          db.sql.exec("DELETE FROM documents WHERE id = ?", sampleDocument.documentId);
           yield* rpc(agent, "manual_publish", {
             sessionId: sampleDocument.sessionId,
             title: "My real plan",
@@ -235,7 +239,10 @@ describe("untouched sample exemption", () => {
 
           assert.equal(codeOf(exit), "workspace_not_empty");
           assert.deepEqual(
-            Arr.map(db.all<{ title: string }>("SELECT title FROM documents"), (row) => row.title),
+            Arr.map(
+              db.sql.exec<{ title: string }>("SELECT title FROM documents").toArray(),
+              (row) => row.title,
+            ),
             ["My real plan"],
           );
         }),
@@ -257,13 +264,13 @@ describe("untouched sample exemption", () => {
             .structuredContent;
 
           // Record a cached render for revision 1 of the sample document.
-          db.run(
+          db.sql.exec(
             "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES ('blob_sample_render', 'image/png', ?, 1404, 1872, ?, ?)",
             Str.repeat(64)("0"),
             pngOfSize(64),
             now,
           );
-          db.run(
+          db.sql.exec(
             "INSERT INTO renders (document_id, revision, section_id, blob_id) VALUES (?, 1, 'try-it', 'blob_sample_render')",
             sampleDocument.documentId,
           );
@@ -373,7 +380,7 @@ describe("restore while other work runs", () => {
           const dead = yield* service.restore(body).pipe(Effect.exit, Effect.forkChild);
 
           yield* eventually(() => host.bucket.objects.size === NOTES);
-          db.run(
+          db.sql.exec(
             "INSERT INTO restore_staged_ink (restore_id, prompt_id, ink_json) VALUES ('rst_dead', 'prm_dead', '[]')",
           );
 
@@ -383,7 +390,7 @@ describe("restore while other work runs", () => {
               Effect.gen(function* () {
                 const next = yield* Database;
                 const r2 = yield* R2Blobs;
-                const staged = next.all("SELECT * FROM restore_staged_ink");
+                const staged = next.sql.exec("SELECT * FROM restore_staged_ink").toArray();
 
                 assert.deepEqual(staged, [], "staged rows of the dead restore are gone at start");
 
@@ -391,7 +398,10 @@ describe("restore while other work runs", () => {
                 yield* r2.sweep;
 
                 assert.deepEqual(
-                  [host.bucket.objects.size, next.all("SELECT * FROM r2_objects").length],
+                  [
+                    host.bucket.objects.size,
+                    next.sql.exec("SELECT * FROM r2_objects").toArray().length,
+                  ],
                   [0, 0],
                   "the sweep removed the dead restore's images",
                 );
@@ -487,13 +497,8 @@ describe("restore while other work runs", () => {
       storage: {
         transactionSync: baseHost.storage.transactionSync,
         sql: {
-          exec: (
-            query: string,
-            ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
-              ? R
-              : never
-          ) => {
-            const result = baseHost.storage.sql.exec(query, ...bindings);
+          exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+            const result = baseHost.storage.sql.exec<T>(query, ...bindings);
 
             if (Str.includes("INSERT INTO restore_staged_rows")(query)) {
               insertedRows += 1;
@@ -521,7 +526,7 @@ describe("restore while other work runs", () => {
           yield* Deferred.await(staged);
 
           // Clear staged metadata rows (inline blobs and ink are already 0 for a text-only backup).
-          db.run("DELETE FROM restore_staged_rows");
+          db.sql.exec("DELETE FROM restore_staged_rows");
 
           yield* Deferred.succeed(gate, "finish");
           const exit = yield* Fiber.join(running);
@@ -529,7 +534,7 @@ describe("restore while other work runs", () => {
           assert.equal(codeOf(exit), "restore_interrupted");
 
           const titles = Arr.map(
-            db.all<{ title: string }>("SELECT title FROM documents"),
+            db.sql.exec<{ title: string }>("SELECT title FROM documents").toArray(),
             (row) => row.title,
           );
 
@@ -559,7 +564,7 @@ describe("restore while other work runs", () => {
               const outcome = yield* Effect.exit(service.restore(truncated));
 
               assert.notEqual(codeOf(outcome), "restored");
-              assert.equal(db.all("SELECT id FROM r2_objects").length, NOTES);
+              assert.equal(db.sql.exec("SELECT id FROM r2_objects").toArray().length, NOTES);
               yield* age;
             }),
             host,
@@ -594,7 +599,7 @@ describe("restore while other work runs", () => {
               const duringSweep = yield* Effect.exit(service.restore(firstBody));
 
               assert.equal(codeOf(duringSweep), "blob_deleting");
-              assert.equal(db.all("SELECT id FROM blobs").length, 0);
+              assert.equal(db.sql.exec("SELECT id FROM blobs").toArray().length, 0);
 
               // Let the sweep finish deleting the old orphans.
               resumeDelete.resolve();
@@ -602,7 +607,7 @@ describe("restore while other work runs", () => {
               host.bucket.binding.delete = originalDelete;
 
               assert.equal(host.bucket.objects.size, 0);
-              assert.equal(db.all("SELECT id FROM r2_objects").length, 0);
+              assert.equal(db.sql.exec("SELECT id FROM r2_objects").toArray().length, 0);
 
               // Retrying now commits cleanly with every blob intact in R2 and SQLite.
               const retryBody = yield* whole(zip);
@@ -610,7 +615,7 @@ describe("restore while other work runs", () => {
 
               assert.equal(codeOf(afterSweep), "restored");
               assert.equal(host.bucket.objects.size, NOTES);
-              assert.equal(db.all("SELECT id FROM r2_objects").length, NOTES);
+              assert.equal(db.sql.exec("SELECT id FROM r2_objects").toArray().length, NOTES);
 
               const images = yield* missingImages;
 
@@ -636,13 +641,8 @@ describe("restore while other work runs", () => {
       storage: {
         transactionSync: baseHost.storage.transactionSync,
         sql: {
-          exec: (
-            query: string,
-            ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
-              ? R
-              : never
-          ) => {
-            const res = baseHost.storage.sql.exec(query, ...bindings);
+          exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+            const res = baseHost.storage.sql.exec<T>(query, ...bindings);
 
             if (intercept && !inserted && query === "SELECT 1 AS found FROM blobs WHERE id = ?") {
               inserted = true;
@@ -673,7 +673,7 @@ describe("restore while other work runs", () => {
 
         // Seed an aged orphan in R2 and r2_objects.
         host.bucket.objects.set(key, { bytes, contentType: "image/png" });
-        db.run(
+        db.sql.exec(
           "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
           id,
           bytes.byteLength,
@@ -686,7 +686,7 @@ describe("restore while other work runs", () => {
 
         assert.equal(host.bucket.calls.delete, 0, "re-check must skip R2 delete for stored blob");
         assert.equal(host.bucket.objects.has(key), true, "stored blob must not be deleted from R2");
-        assert.equal(db.all("SELECT id FROM r2_objects WHERE id = ?", id).length, 1);
+        assert.equal(db.sql.exec("SELECT id FROM r2_objects WHERE id = ?", id).toArray().length, 1);
       }),
       host,
     );
@@ -753,13 +753,8 @@ describe("restore while other work runs", () => {
         storage: {
           transactionSync: baseHost.storage.transactionSync,
           sql: {
-            exec: (
-              query: string,
-              ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
-                ? R
-                : never
-            ) => {
-              const cursor = baseHost.storage.sql.exec(query, ...bindings);
+            exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+              const cursor = baseHost.storage.sql.exec<T>(query, ...bindings);
 
               if (
                 Str.includes("FROM restore_staged_rows")(query) &&
@@ -770,7 +765,7 @@ describe("restore while other work runs", () => {
 
                 revisionBatches.push(rows.length);
 
-                return { ...cursor, toArray: () => rows };
+                return rowsCursor(rows, cursor.rowsWritten, () => undefined);
               }
 
               return cursor;
@@ -804,10 +799,12 @@ describe("restore while other work runs", () => {
           );
 
           const restoredRevs = Arr.map(
-            db.all<{ readonly revision: number }>(
-              "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
-              docId,
-            ),
+            db.sql
+              .exec<{ readonly revision: number }>(
+                "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
+                docId,
+              )
+              .toArray(),
             (row) => row.revision,
           );
 

@@ -8,15 +8,14 @@ import { Effect, FileSystem, Layer, ManagedRuntime, Option, Path } from "effect"
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { durableObjectDatabaseLayer } from "../../src/cloudflare/durableObjectSql.ts";
 import { R2Blobs, type R2BucketLike } from "../../src/cloudflare/r2Blobs.ts";
-import { uploadedImage } from "../../src/core/blobs.ts";
+import { storedBlob, uploadedImage, type BlobRow } from "../../src/core/blobs.ts";
 import { ManualConfig } from "../../src/core/config.ts";
-import { Database } from "../../src/core/db.ts";
+import { Database, first } from "../../src/core/sql.ts";
 import { canonicalJson, sha256 } from "../../src/core/ids.ts";
 import { Repository } from "../../src/core/store.ts";
 import { WorkspaceBackup } from "../../src/files/backup.ts";
-import { durableObjectStorage } from "./memory.ts";
+import { memoryStorage, sqliteDatabaseLayer } from "./sqlite.ts";
 import { memoryAlarm } from "./r2.ts";
 
 /** Deterministic PRNG (xorshift32) so PNGs are incompressible without importing node:crypto. */
@@ -203,12 +202,12 @@ const diskBucket = (dir: string): R2BucketLike => {
 };
 
 const makeWorkspaceLayer = (bucketDir: string, spacePrefix: string) => {
-  const storage = durableObjectStorage();
+  const storage = memoryStorage();
   const alarm = memoryAlarm();
   const bucket = diskBucket(bucketDir);
 
   const blobs = R2Blobs.blobsLayer({ bucket, prefix: spacePrefix, alarm }).pipe(
-    Layer.provideMerge(durableObjectDatabaseLayer(storage)),
+    Layer.provideMerge(sqliteDatabaseLayer(storage)),
   );
 
   const config = Layer.succeed(ManualConfig, {
@@ -360,21 +359,25 @@ try {
           expectedDigests,
           ([promptId, expectedSha, expectedSize], i) =>
             Effect.gen(function* () {
-              const row = db.get<{ image_blob_id: string; ink_json: string }>(
-                "SELECT image_blob_id, ink_json FROM prompts WHERE id = ?",
-                promptId,
+              const row = first(
+                db.sql.exec<{ image_blob_id: string; ink_json: string }>(
+                  "SELECT image_blob_id, ink_json FROM prompts WHERE id = ?",
+                  promptId,
+                ),
               );
 
               assert.ok(row !== undefined, `missing prompt ${promptId}`);
               assert.equal(row.ink_json, `{"stroke":${i},"raw":   [1, 2, 3]}`);
 
-              const blob = db.get<{ id: string; mime: string; inline: Uint8Array }>(
-                "SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?",
-                row.image_blob_id,
+              const blob = first(
+                db.sql.exec<BlobRow>(
+                  "SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?",
+                  row.image_blob_id,
+                ),
               );
 
               assert.ok(blob !== undefined);
-              const loaded = yield* r2.blobs.load(blob);
+              const loaded = yield* r2.blobs.load(storedBlob(blob));
               const bytes = Option.getOrThrow(loaded);
 
               assert.equal(bytes.byteLength, expectedSize);

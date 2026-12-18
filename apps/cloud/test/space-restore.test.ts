@@ -4,8 +4,10 @@ import { Deferred, Effect, Exit, Fiber, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { jsonText } from "manual/src/core/json.ts";
+import type { SqlBinding, SqlRow } from "manual/src/core/sql.ts";
 import { WorkspaceBackup } from "manual/src/files/backup.ts";
 import { pngOfSize } from "manual/test/fixtures/memory.ts";
+import { migrationsOf } from "manual/test/fixtures/sqlite.ts";
 import { credentials, inWorker, rpc, upload, workerHost } from "manual/test/fixtures/worker.ts";
 
 import { defaultSpaceSettings } from "../src/settings.ts";
@@ -116,8 +118,8 @@ describe("SpaceHost reconfigure mid-restore", () => {
       const wrappedStorage: SpacePorts["storage"] = {
         transactionSync: storage.transactionSync,
         sql: {
-          exec: (query, ...bindings) => {
-            const result = originalExec(query, ...bindings);
+          exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+            const result = originalExec<T>(query, ...bindings);
 
             if (Str.includes("INSERT INTO restore_staged_rows")(query)) {
               insertedRows += 1;
@@ -133,6 +135,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
 
       const ports: SpacePorts = {
         storage: wrappedStorage,
+        migrations: migrationsOf(storage),
         alarm,
         bucket: bucket.binding,
         render: () => Effect.die("unused"),
@@ -204,6 +207,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
 
       const ports: SpacePorts = {
         storage,
+        migrations: migrationsOf(storage),
         alarm,
         bucket: bucket.binding,
         render: () => Effect.die("unused"),

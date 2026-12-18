@@ -5,7 +5,7 @@ import { NodeServices } from "@effect/platform-node";
 import { Effect, FileSystem, Schema, type Scope } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
-import type { SqlNull } from "../src/core/db.ts";
+import { first, type SqlNull } from "../src/core/sql.ts";
 import {
   announcement,
   FileAnswer,
@@ -391,9 +391,11 @@ describe("S2: manual_update canonical request_hash replay", () => {
         // 3. Upgrade a v7 SQLite database through migration 8 and verify request_hash column works.
         const upgraded = yield* started({ seed: versionSevenDatabase });
 
-        const oldRow = upgraded.app.db.get<{ readonly request_hash: string | SqlNull }>(
-          "SELECT request_hash FROM revisions WHERE document_id = ? AND revision = 1",
-          "doc_3qCBrrRFan3G",
+        const oldRow = first(
+          upgraded.app.db.sql.exec<{ readonly request_hash: string | SqlNull }>(
+            "SELECT request_hash FROM revisions WHERE document_id = ? AND revision = 1",
+            "doc_3qCBrrRFan3G",
+          ),
         );
 
         assert.equal(oldRow?.request_hash, null);
@@ -411,10 +413,12 @@ describe("S2: manual_update canonical request_hash replay", () => {
         assert.equal(upRev2.revision, 2);
         assert.deepEqual(upRev2Replay, upRev2);
 
-        const hashes = upgraded.app.db.all<{ readonly request_hash: string | SqlNull }>(
-          "SELECT request_hash FROM revisions WHERE document_id = ? ORDER BY revision",
-          "doc_3qCBrrRFan3G",
-        );
+        const hashes = upgraded.app.db.sql
+          .exec<{ readonly request_hash: string | SqlNull }>(
+            "SELECT request_hash FROM revisions WHERE document_id = ? ORDER BY revision",
+            "doc_3qCBrrRFan3G",
+          )
+          .toArray();
 
         assert.equal(hashes[0]?.request_hash, null);
         assert.equal(hashes[1]?.request_hash?.length, 64);

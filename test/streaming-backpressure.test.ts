@@ -9,11 +9,11 @@ import { ManualApi } from "../src/api/handler.ts";
 import { ServiceLayer } from "../src/api/layer.ts";
 import { Blobs, uploadedImage } from "../src/core/blobs.ts";
 import { ManualConfig } from "../src/core/config.ts";
-import { Database } from "../src/core/db.ts";
+import { Database, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
 import { canonicalJson } from "../src/core/ids.ts";
 import { jsonText } from "../src/core/json.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
+import { cursor, nodeDatabaseLayer } from "./fixtures/sqlite.ts";
 import { DocumentExporter } from "../src/files/export.ts";
 import { FileLinkRouter } from "../src/files/links.ts";
 import { streamPdf, type PdfPageSpec } from "../src/files/pdf.ts";
@@ -146,45 +146,46 @@ describe("downloads follow the reader", () => {
     ));
 
   it("reads archive revision sources lazily instead of loading whole histories upfront", () => {
-    const host = workerHost();
+    const base = workerHost();
     const REVISIONS = 48;
     let sourceRowsRead = 0;
 
-    const rawExec = host.storage.sql.exec.bind(host.storage.sql);
-
-    const countedExec: typeof host.storage.sql.exec = (query, ...bindings) => {
-      const cursor = rawExec(query, ...bindings);
+    const countedExec = <T extends SqlRow>(
+      query: string,
+      ...bindings: ReadonlyArray<SqlBinding>
+    ) => {
+      const read = base.storage.sql.exec<T>(query, ...bindings);
 
       if (
         Str.includes("FROM revisions")(query) &&
         (Str.includes("SELECT *")(query) || Str.includes("source_json")(query))
       ) {
-        const rows = cursor.toArray();
+        const rows = read.toArray();
 
         sourceRowsRead += rows.length;
 
-        return {
-          ...cursor,
-          toArray: () => rows,
-        };
+        return cursor(rows, read.rowsWritten, () => undefined);
       }
 
-      return cursor;
+      return read;
     };
 
-    host.storage.sql.exec = countedExec;
+    const host = {
+      ...base,
+      storage: { transactionSync: base.storage.transactionSync, sql: { exec: countedExec } },
+    };
 
     return inWorker(
       Effect.gen(function* () {
         const db = yield* Database;
         const now = yield* Clock.currentTimeMillis;
 
-        db.run(
+        db.sql.exec(
           "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_hist', 'locus', 'History', 'agent', ?, ?)",
           now,
           now,
         );
-        db.run(
+        db.sql.exec(
           "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES ('doc_hist', 'ses_hist', 'History', ?, ?, ?)",
           REVISIONS,
           now,
@@ -199,7 +200,7 @@ describe("downloads follow the reader", () => {
             ],
           });
 
-          db.run(
+          db.sql.exec(
             `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
              VALUES ('doc_hist', ?, NULL, ?, NULL, '[]', 0, ?)`,
             rev,

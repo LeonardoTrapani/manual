@@ -5,7 +5,7 @@
 import { Effect, Schema } from "effect";
 import * as Arr from "effect/Array";
 
-import type { Db, SqlNull } from "../core/db.ts";
+import type { SpaceSql, SqlNull } from "../core/sql.ts";
 import { AppError } from "../core/errors.ts";
 import { ReviewPageSchema } from "../protocol/device.ts";
 
@@ -55,13 +55,14 @@ interface ReviewedPrompt extends Schema.Schema.Type<typeof ReviewOfPrompt> {
 
 /** One bounded batch of the records to back up, always in the same order. */
 export const reviewRecords = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<ReviewRecord> =>
-  db.all<ReviewRecord>(
-    `WITH page AS (
+  db.sql
+    .exec<ReviewRecord>(
+      `WITH page AS (
        SELECT rowid, created_at, id,
               length(CAST(pages_map_json AS BLOB))
                 + length(CAST(expected_json AS BLOB))
@@ -87,10 +88,11 @@ export const reviewRecords = (
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?
       ORDER BY s.rn`,
-    limit,
-    offset,
-    maxBytes,
-  );
+      limit,
+      offset,
+      maxBytes,
+    )
+    .toArray();
 
 const invalid = (message: string, cause?: unknown) =>
   new AppError({ status: 422, code: "invalid_backup", message, cause });

@@ -17,7 +17,7 @@ import { ServiceLayer } from "../../../src/api/layer.ts";
 import { Blobs } from "../../../src/core/blobs.ts";
 import { ManualConfig } from "../../../src/core/config.ts";
 import { Repository } from "../../../src/core/store.ts";
-import { nodeDatabaseLayer } from "../../../test/fixtures/node/db.ts";
+import { nodeDatabaseLayer } from "../../../test/fixtures/sqlite.ts";
 import { FileLinkRouter } from "../../../src/files/links.ts";
 import { nodeServer, NodeRequests } from "../../../test/fixtures/node/http.ts";
 import { WebhookEvents } from "../../../src/mcp/events.ts";

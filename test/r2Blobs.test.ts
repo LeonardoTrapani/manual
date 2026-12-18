@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { Effect, Order, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { ANSWER_BYTES, R2Blobs } from "../src/cloudflare/r2Blobs.ts";
-import { Database } from "../src/core/db.ts";
+import { Database } from "../src/core/sql.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
 import {
   bearer,
@@ -52,7 +52,9 @@ const images = (content: ReadonlyArray<{ readonly type: string }>) =>
 
 /** How many rows each table has. */
 const counts = (...tables: ReadonlyArray<"prompts" | "sessions" | "blobs" | "r2_objects">) =>
-  Effect.map(Database, (db) => Arr.map(tables, (table) => db.all(`SELECT * FROM ${table}`).length));
+  Effect.map(Database, (db) =>
+    Arr.map(tables, (table) => db.sql.exec(`SELECT * FROM ${table}`).toArray().length),
+  );
 
 const failureOf = (response: Response) =>
   Effect.map(bodyOf(response, Failure), ({ error }) => [response.status, error.code] as const);
@@ -201,7 +203,7 @@ describe("images in R2", () => {
 
         const db = yield* Database;
 
-        db.run("UPDATE r2_objects SET created_at = 0");
+        db.sql.exec("UPDATE r2_objects SET created_at = 0");
         yield* sweep;
 
         assert.equal(kept.status, 202);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
 import { jsonText } from "manual/src/core/json.ts";
-import { durableObjectStorage } from "manual/test/fixtures/memory.ts";
+import { memorySpace } from "manual/test/fixtures/sqlite.ts";
 import { memoryAlarm, memoryBucket } from "manual/test/fixtures/r2.ts";
 import { Canvas } from "manual/test/fixtures/synth.ts";
 
@@ -89,7 +89,7 @@ const run = <A, E>(render: Render, program: Effect.Effect<A, E, SpaceHost>) =>
   program.pipe(
     Effect.provide(
       SpaceHost.layer({
-        storage: durableObjectStorage(),
+        ...memorySpace(),
         alarm: memoryAlarm(),
         bucket: memoryBucket().binding,
         render,

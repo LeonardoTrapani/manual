@@ -38,6 +38,15 @@ export interface StoredBlob {
   readonly inline: Uint8Array;
 }
 
+/** An image's row as SQLite returns it, its BLOB an ArrayBuffer. */
+export type BlobRow = { readonly id: string; readonly mime: string; readonly inline: ArrayBuffer };
+
+export const storedBlob = ({ id, mime, inline }: BlobRow): StoredBlob => ({
+  id,
+  mime,
+  inline: new Uint8Array(inline),
+});
+
 const PNG = "image/png";
 
 export const uploadedImage = (image: Omit<UploadedImage, "sha256">): UploadedImage => ({

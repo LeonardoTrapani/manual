@@ -6,9 +6,10 @@ import { Clock, Effect, Result, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
-import { Database } from "../src/core/db.ts";
+import { Database, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
 import { canonicalJson } from "../src/core/ids.ts";
 import { WorkspaceBackup } from "../src/files/backup.ts";
+import { cursor } from "./fixtures/sqlite.ts";
 import { inWorker, workerHost } from "./fixtures/worker.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 
@@ -36,12 +37,12 @@ const seed = Effect.gen(function* () {
   const db = yield* Database;
   const now = yield* Clock.currentTimeMillis;
 
-  db.run(
+  db.sql.exec(
     "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_long', 'locus', 'Long', 'agent', ?, ?)",
     now,
     now,
   );
-  db.run(
+  db.sql.exec(
     "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES ('doc_long', 'ses_long', 'Long', ?, ?, ?)",
     REVISIONS,
     now,
@@ -49,7 +50,7 @@ const seed = Effect.gen(function* () {
   );
 
   Arr.forEach(Arr.range(1, REVISIONS), (revision) =>
-    db.run(
+    db.sql.exec(
       `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
        VALUES ('doc_long', ?, NULL, ?, NULL, '[]', 0, ?)`,
       revision,
@@ -60,9 +61,11 @@ const seed = Effect.gen(function* () {
 });
 
 const revisionsOf = Effect.map(Database, (db) =>
-  db.all<{ revision: number; source_json: string }>(
-    "SELECT revision, source_json FROM revisions WHERE document_id = 'doc_long' ORDER BY revision",
-  ),
+  db.sql
+    .exec<{ revision: number; source_json: string }>(
+      "SELECT revision, source_json FROM revisions WHERE document_id = 'doc_long' ORDER BY revision",
+    )
+    .toArray(),
 );
 
 describe("a workspace with a lot of text", () => {
@@ -124,13 +127,8 @@ describe("a workspace with a lot of text", () => {
       storage: {
         transactionSync: baseHost.storage.transactionSync,
         sql: {
-          exec: (
-            query: string,
-            ...bindings: Parameters<typeof baseHost.storage.sql.exec> extends [string, ...infer R]
-              ? R
-              : never
-          ) => {
-            const result = baseHost.storage.sql.exec(query, ...bindings);
+          exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+            const result = baseHost.storage.sql.exec<T>(query, ...bindings);
 
             if (
               observe &&
@@ -141,10 +139,7 @@ describe("a workspace with a lot of text", () => {
 
               revisionRowCounts.push(rows.length);
 
-              return {
-                toArray: () => rows,
-                rowsWritten: result.rowsWritten,
-              };
+              return cursor(rows, result.rowsWritten, () => undefined);
             }
 
             return result;
@@ -160,12 +155,12 @@ describe("a workspace with a lot of text", () => {
             const db = yield* Database;
             const now = yield* Clock.currentTimeMillis;
 
-            db.run(
+            db.sql.exec(
               "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_many', 'locus', 'Many', 'agent', ?, ?)",
               now,
               now,
             );
-            db.run(
+            db.sql.exec(
               "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES ('doc_many', 'ses_many', 'Many', ?, ?, ?)",
               LARGE_REVISIONS,
               now,
@@ -173,7 +168,7 @@ describe("a workspace with a lot of text", () => {
             );
 
             Arr.forEach(Arr.range(1, LARGE_REVISIONS), (revision) =>
-              db.run(
+              db.sql.exec(
                 `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
                  VALUES ('doc_many', ?, NULL, ?, NULL, '[]', 0, ?)`,
                 revision,
@@ -190,7 +185,7 @@ describe("a workspace with a lot of text", () => {
             // Let microtasks settle without sleeping so any eager ReadableStream pull runs.
             yield* Effect.promise(() => Promise.resolve().then(() => Promise.resolve()));
 
-            const totalRevisions = db.all("SELECT 1 FROM revisions").length;
+            const totalRevisions = db.sql.exec("SELECT 1 FROM revisions").toArray().length;
             const queriesBeforeRead = revisionRowCounts.length;
             const rowsBeforeRead = Arr.reduce(revisionRowCounts, 0, (sum, n) => sum + n);
             const maxRowsPerQuery = Arr.reduce(revisionRowCounts, 0, (max, n) => Math.max(max, n));

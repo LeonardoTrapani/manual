@@ -1,0 +1,178 @@
+// Test-only Worker for plain workerd: a Durable Object's own SQLite, its transactions and Alchemy's
+// migration applier, as a space opens with them (manual/src/core/migrations.ts), and nothing in
+// between. Each path is a Durable Object of its own, so each starts empty.
+
+import * as Arr from "effect/Array";
+import { migrate } from "manual/src/core/migrations.ts";
+import { alchemyMigrations } from "manual/test/fixtures/alchemyMigrations.ts";
+
+interface Bindings {
+  readonly SPACE: DurableObjectNamespace;
+  /** The space's migration files, read as Alchemy reads them (workerd.ts). */
+  readonly MIGRATIONS: Parameters<typeof alchemyMigrations>[1];
+  /** Databases the code before Alchemy's migrations wrote (manual/test/fixtures). */
+  readonly V7: string;
+  readonly V9: string;
+}
+
+const HISTORY = "__alchemy_migrations";
+
+export class WorkerdSql {
+  readonly #storage: DurableObjectStorage;
+  readonly #env: Bindings;
+
+  constructor({ storage }: DurableObjectState, env: Bindings) {
+    this.#storage = storage;
+    this.#env = env;
+  }
+
+  #rows(query: string) {
+    return this.#storage.sql.exec(query).toArray();
+  }
+
+  #insert(value: string) {
+    this.#storage.sql.exec("INSERT INTO t (v) VALUES (?)", value);
+  }
+
+  /** The schema as one text, every object but the history table, in a stable order. */
+  #schema() {
+    return this.#storage.sql
+      .exec<{ readonly text: string }>(
+        `SELECT group_concat(type || ' ' || name || ' ' || ifnull(sql, ''), char(10)) AS text
+         FROM (SELECT type, name, sql FROM sqlite_master WHERE name <> '${HISTORY}'
+               ORDER BY type, name)`,
+      )
+      .one().text;
+  }
+
+  #history() {
+    return Arr.map(this.#rows(`SELECT name, hash FROM "${HISTORY}" ORDER BY id`), (row) => [
+      row.name,
+      row.hash,
+    ]);
+  }
+
+  #versions() {
+    return Arr.map(this.#rows("SELECT version FROM schema_version ORDER BY version"), (row) =>
+      Number(row.version),
+    );
+  }
+
+  #migrate(records = this.#env.MIGRATIONS) {
+    migrate(this.#storage, alchemyMigrations(this.#storage, records));
+  }
+
+  /** An inner transaction that fails, caught by the outer one; then an outer one that fails. */
+  #nested() {
+    const storage = this.#storage;
+
+    storage.sql.exec("CREATE TABLE t (v TEXT)");
+
+    storage.transactionSync(() => {
+      this.#insert("outer");
+
+      try {
+        storage.transactionSync(() => {
+          this.#insert("inner");
+          throw new Error("inner fails");
+        });
+      } catch {
+        // The outer transaction goes on without the inner one's writes.
+      }
+    });
+
+    const caught = this.#rows("SELECT v FROM t ORDER BY v");
+
+    try {
+      storage.transactionSync(() => {
+        storage.transactionSync(() => this.#insert("committed inner"));
+        this.#insert("outer");
+        throw new Error("outer fails");
+      });
+    } catch {
+      // Both are gone.
+    }
+
+    return { caught, thrown: this.#rows("SELECT v FROM t WHERE v <> 'outer' ORDER BY v") };
+  }
+
+  /** A new space's migrations, applied inside the transaction that opens it. */
+  #fresh() {
+    this.#migrate();
+
+    return { history: this.#history(), versions: this.#versions() };
+  }
+
+  /** A version 9 database, opened twice. */
+  #v9() {
+    this.#storage.sql.exec(this.#env.V9);
+
+    const schema = this.#schema();
+
+    this.#migrate();
+
+    const opened = { history: this.#history(), schemaKept: this.#schema() === schema };
+
+    this.#migrate();
+
+    return { ...opened, again: this.#history(), versions: this.#versions() };
+  }
+
+  /** A version 7 database whose migration 8 fails, then opened as it is. */
+  #v7() {
+    this.#storage.sql.exec(this.#env.V7);
+
+    const schema = this.#schema();
+
+    const failing = Arr.map(this.#env.MIGRATIONS, (record) =>
+      record.name === "0008_reviews.sql"
+        ? { ...record, statements: [...record.statements, "INSERT INTO no_such_table VALUES (1)"] }
+        : record,
+    );
+
+    const failed = attempt(() => this.#migrate(failing));
+    const left = { failed, schemaKept: this.#schema() === schema, tables: this.#tables() };
+
+    this.#migrate();
+
+    return { ...left, history: this.#history(), versions: this.#versions() };
+  }
+
+  #tables() {
+    return Arr.map(
+      this.#rows(`SELECT name FROM sqlite_master WHERE name IN ('${HISTORY}', 'reviews')`),
+      (row) => row.name,
+    );
+  }
+
+  fetch(request: Request) {
+    switch (new URL(request.url).pathname) {
+      case "/nested":
+        return Response.json(this.#nested());
+      case "/fresh":
+        return Response.json(this.#fresh());
+      case "/v9":
+        return Response.json(this.#v9());
+      case "/v7":
+        return Response.json(this.#v7());
+      default:
+        return new Response("not found", { status: 404 });
+    }
+  }
+}
+
+/** The message of what `run` threw; none when it did not throw. */
+const attempt = (run: () => void) => {
+  try {
+    run();
+
+    return null;
+  } catch (cause) {
+    return String(cause);
+  }
+};
+
+export default {
+  fetch: (request: Request, { SPACE }: Bindings) =>
+    SPACE.get(SPACE.idFromName(new URL(request.url).pathname)).fetch(request),
+};

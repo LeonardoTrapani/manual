@@ -7,7 +7,7 @@ import * as Arr from "effect/Array";
 import * as Rec from "effect/Record";
 import * as Str from "effect/String";
 
-import type { Db, SqlNull } from "./db.ts";
+import { first, type SpaceSql, type SqlNull } from "./sql.ts";
 import { canonicalJson, newId, sha256 } from "./ids.ts";
 
 export const EventName = Schema.Literals([
@@ -91,7 +91,7 @@ export type RecordedEvent =
       readonly data: DocumentUpdatedData;
     };
 
-export interface EventRow {
+export type EventRow = {
   readonly seq: number;
   readonly id: string;
   readonly name: EventName;
@@ -99,7 +99,7 @@ export interface EventRow {
   readonly document_id: string | SqlNull;
   readonly data_json: string;
   readonly created_at: number;
-}
+};
 
 const SESSION_DOCUMENT_INPUT_SCHEMA = {
   type: "object",
@@ -327,93 +327,102 @@ export const subscriptionIdFor = (parts: {
   return `sub_${Str.slice(0, 24)(digest)}`;
 };
 
-interface SeqRow {
+type SeqRow = {
   readonly seq: number | SqlNull;
-}
+};
 
-interface CountRow {
+type CountRow = {
   readonly n: number;
-}
+};
 
-interface SubscriptionMatchRow {
+type SubscriptionMatchRow = {
   readonly id: string;
   readonly arguments_json: string;
-}
+};
 
 /** Reads the highest event seq ever pruned by retention, or 0 if nothing was pruned. */
-export const prunedThroughSeq = (db: Db): number =>
-  db.get<{ readonly pruned_through_seq: number }>(
-    "SELECT pruned_through_seq FROM event_state WHERE one = 1",
+export const prunedThroughSeq = (db: SpaceSql): number =>
+  first(
+    db.sql.exec<{ readonly pruned_through_seq: number }>(
+      "SELECT pruned_through_seq FROM event_state WHERE one = 1",
+    ),
   )?.pruned_through_seq ?? 0;
 
 /** Reads the highest event seq currently stored or previously pruned. */
-export const latestEventSeq = (db: Db): number => {
-  const latest = db.get<SeqRow>("SELECT max(seq) AS seq FROM events")?.seq;
+export const latestEventSeq = (db: SpaceSql): number => {
+  const latest = first(db.sql.exec<SeqRow>("SELECT max(seq) AS seq FROM events"))?.seq;
 
   return Math.max(latest ?? 0, prunedThroughSeq(db));
 };
 
 /** Deletes events past retention (by age or count) and advances `pruned_through_seq`. */
 export const pruneEvents = (
-  db: Db,
+  db: SpaceSql,
   now: number,
   limits: EventRetentionLimits = DEFAULT_EVENT_RETENTION,
 ): void => {
   const ageCutoff =
-    db.get<SeqRow>(
-      "SELECT max(seq) AS seq FROM events WHERE created_at < ?",
-      now - limits.retentionMs,
+    first(
+      db.sql.exec<SeqRow>(
+        "SELECT max(seq) AS seq FROM events WHERE created_at < ?",
+        now - limits.retentionMs,
+      ),
     )?.seq ?? 0;
 
   const countCutoff =
-    db.get<SeqRow>(
-      "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?",
-      limits.maxRetainedEvents,
+    first(
+      db.sql.exec<SeqRow>(
+        "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?",
+        limits.maxRetainedEvents,
+      ),
     )?.seq ?? 0;
 
   const cutoff = Math.max(ageCutoff, countCutoff);
 
   if (cutoff <= 0) return;
 
-  db.run("DELETE FROM events WHERE seq <= ?", cutoff);
-  db.run(
+  db.sql.exec("DELETE FROM events WHERE seq <= ?", cutoff);
+  db.sql.exec(
     "UPDATE event_state SET pruned_through_seq = max(pruned_through_seq, ?) WHERE one = 1",
     cutoff,
   );
-  db.run(
+  db.sql.exec(
     "DELETE FROM event_deliveries WHERE state IN ('delivered', 'failed') AND event_seq <= ?",
     cutoff,
   );
 };
 
 /** Removes expired subscriptions (and their secrets), expired previous secrets and stale verifications. */
-export const purgeExpiredSubscriptions = (db: Db, now: number): void => {
-  db.run(
+export const purgeExpiredSubscriptions = (db: SpaceSql, now: number): void => {
+  db.sql.exec(
     `DELETE FROM event_deliveries
      WHERE subscription_id IN (
        SELECT id FROM event_subscriptions WHERE expires_at IS NOT NULL AND expires_at <= ?
      )`,
     now,
   );
-  db.run("DELETE FROM event_subscriptions WHERE expires_at IS NOT NULL AND expires_at <= ?", now);
-  db.run(
+  db.sql.exec(
+    "DELETE FROM event_subscriptions WHERE expires_at IS NOT NULL AND expires_at <= ?",
+    now,
+  );
+  db.sql.exec(
     `UPDATE event_subscriptions
      SET previous_secret = NULL, previous_secret_until = NULL
      WHERE previous_secret_until IS NOT NULL AND previous_secret_until < ?`,
     now,
   );
-  db.run("DELETE FROM event_verifications WHERE expires_at <= ?", now);
+  db.sql.exec("DELETE FROM event_verifications WHERE expires_at <= ?", now);
 };
 
 /** Removes all subscriptions, queued deliveries and cached verifications of a revoked principal. */
-export const purgePrincipalSubscriptions = (db: Db, principalId: string): void => {
-  db.run(
+export const purgePrincipalSubscriptions = (db: SpaceSql, principalId: string): void => {
+  db.sql.exec(
     `DELETE FROM event_deliveries
      WHERE subscription_id IN (SELECT id FROM event_subscriptions WHERE principal_id = ?)`,
     principalId,
   );
-  db.run("DELETE FROM event_subscriptions WHERE principal_id = ?", principalId);
-  db.run("DELETE FROM event_verifications WHERE principal_id = ?", principalId);
+  db.sql.exec("DELETE FROM event_subscriptions WHERE principal_id = ?", principalId);
+  db.sql.exec("DELETE FROM event_verifications WHERE principal_id = ?", principalId);
 };
 
 const FiltersStored = Schema.Struct({
@@ -424,16 +433,20 @@ const FiltersStored = Schema.Struct({
 const parseStoredFilters = (json: string): EventFilters =>
   Option.getOrElse(Schema.decodeOption(Schema.fromJsonString(FiltersStored))(json), () => ({}));
 
-const pendingCount = (db: Db, subscriptionId: Option.Option<string>): number =>
+const pendingCount = (db: SpaceSql, subscriptionId: Option.Option<string>): number =>
   Option.match(subscriptionId, {
     onNone: () =>
-      db.get<CountRow>(
-        "SELECT count(*) AS n FROM event_deliveries WHERE state IN ('pending', 'delivering')",
+      first(
+        db.sql.exec<CountRow>(
+          "SELECT count(*) AS n FROM event_deliveries WHERE state IN ('pending', 'delivering')",
+        ),
       )?.n ?? 0,
     onSome: (id) =>
-      db.get<CountRow>(
-        "SELECT count(*) AS n FROM event_deliveries WHERE subscription_id = ? AND state IN ('pending', 'delivering')",
-        id,
+      first(
+        db.sql.exec<CountRow>(
+          "SELECT count(*) AS n FROM event_deliveries WHERE subscription_id = ? AND state IN ('pending', 'delivering')",
+          id,
+        ),
       )?.n ?? 0,
   });
 
@@ -456,7 +469,7 @@ export const UNDELIVERED = `(state IN ('pending', 'delivering') OR (state = 'fai
   ", ",
 )})))`;
 
-const hasRoom = (db: Db, subscriptionId: string, limits: EventQueueLimits): boolean =>
+const hasRoom = (db: SpaceSql, subscriptionId: string, limits: EventQueueLimits): boolean =>
   pendingCount(db, Option.none()) < limits.maxPendingPerWorkspace &&
   pendingCount(db, Option.some(subscriptionId)) < limits.maxPendingPerSubscription;
 
@@ -468,8 +481,8 @@ interface DeliveryEntry {
 }
 
 /** A delivery the queue had no room for: failed, so the cursor stays before it and replay resends it. */
-const recordDropped = (db: Db, entry: DeliveryEntry): void => {
-  db.run(
+const recordDropped = (db: SpaceSql, entry: DeliveryEntry): void => {
+  db.sql.exec(
     `INSERT OR IGNORE INTO event_deliveries
        (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, last_error, created_at, updated_at)
      VALUES (?, ?, ?, 'failed', 0, ?, 'queue_full', ?, ?)`,
@@ -487,7 +500,7 @@ const recordDropped = (db: Db, entry: DeliveryEntry): void => {
  * Without room it records the delivery as failed (`queue_full`) and answers false.
  */
 const enqueueDeliveryIfRoom = (
-  db: Db,
+  db: SpaceSql,
   entry: DeliveryEntry,
   limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
 ): boolean => {
@@ -497,7 +510,7 @@ const enqueueDeliveryIfRoom = (
     return false;
   }
 
-  const inserted = db.run(
+  const inserted = db.sql.exec(
     `INSERT OR IGNORE INTO event_deliveries
        (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, created_at, updated_at)
      VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
@@ -509,7 +522,7 @@ const enqueueDeliveryIfRoom = (
     entry.now,
   );
 
-  return Number(inserted.changes) > 0;
+  return inserted.rowsWritten > 0;
 };
 
 /**
@@ -518,18 +531,20 @@ const enqueueDeliveryIfRoom = (
  * "full" when a cap refused it: it stays failed for a later replay.
  */
 export const requeueDelivery = (
-  db: Db,
+  db: SpaceSql,
   entry: DeliveryEntry,
   limits: EventQueueLimits = DEFAULT_EVENT_QUEUE_LIMITS,
 ): "queued" | "kept" | "full" => {
-  const existing = db.get<{
-    readonly state: string;
-    readonly last_status: number | SqlNull;
-    readonly last_error: string | SqlNull;
-  }>(
-    "SELECT state, last_status, last_error FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
-    entry.subscriptionId,
-    entry.eventSeq,
+  const existing = first(
+    db.sql.exec<{
+      readonly state: string;
+      readonly last_status: number | SqlNull;
+      readonly last_error: string | SqlNull;
+    }>(
+      "SELECT state, last_status, last_error FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
+      entry.subscriptionId,
+      entry.eventSeq,
+    ),
   );
 
   if (
@@ -545,7 +560,7 @@ export const requeueDelivery = (
 
   if (!hasRoom(db, entry.subscriptionId, limits)) return "full";
 
-  db.run(
+  db.sql.exec(
     `UPDATE event_deliveries
      SET state = 'pending', attempts = 0, next_attempt_at = ?, last_status = NULL, last_error = NULL, updated_at = ?
      WHERE subscription_id = ? AND event_seq = ?`,
@@ -568,7 +583,7 @@ export interface RecordEventOptions {
  * every active, matching subscription whose credential is not revoked. Never throws on queue caps.
  */
 export const recordEvent = (
-  db: Db,
+  db: SpaceSql,
   now: number,
   entry: RecordedEvent,
   options: RecordEventOptions = {},
@@ -579,7 +594,7 @@ export const recordEvent = (
 
   const eventId = newId("evt");
 
-  db.run(
+  db.sql.exec(
     `INSERT INTO events (id, name, session_id, document_id, data_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
     eventId,
@@ -590,12 +605,15 @@ export const recordEvent = (
     now,
   );
 
-  const inserted = db.get<{ readonly seq: number }>("SELECT seq FROM events WHERE id = ?", eventId);
+  const inserted = first(
+    db.sql.exec<{ readonly seq: number }>("SELECT seq FROM events WHERE id = ?", eventId),
+  );
 
   if (inserted === undefined) return;
 
-  const active = db.all<SubscriptionMatchRow>(
-    `SELECT s.id, s.arguments_json
+  const active = db.sql
+    .exec<SubscriptionMatchRow>(
+      `SELECT s.id, s.arguments_json
      FROM event_subscriptions s
      WHERE s.name = ?
        AND (s.expires_at IS NULL OR s.expires_at > ?)
@@ -604,9 +622,10 @@ export const recordEvent = (
          OR EXISTS (SELECT 1 FROM oauth_grants g WHERE g.id = s.principal_id AND g.revoked_at IS NULL)
        )
      ORDER BY s.created_at, s.id`,
-    entry.name,
-    now,
-  );
+      entry.name,
+      now,
+    )
+    .toArray();
 
   Arr.forEach(active, (sub) => {
     const filters = parseStoredFilters(sub.arguments_json);
