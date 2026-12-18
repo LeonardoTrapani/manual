@@ -15,7 +15,7 @@ import serifRegular from "manual/src/render/fonts/source-serif-4/SourceSerif4-Re
 
 import { RenderFailed, type RenderImage, type RenderJob } from "./contract.ts";
 import { FONT_FAMILY } from "./limits.ts";
-import { encodePng, pngRows } from "./png.ts";
+import { encodePng, pngRows } from "manual/src/render/pngStream.ts";
 
 const MONO_FONTS = [new Uint8Array(regular), new Uint8Array(bold)];
 

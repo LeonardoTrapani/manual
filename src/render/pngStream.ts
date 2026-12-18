@@ -1,4 +1,5 @@
-// A PNG written as its rows arrive. resvg can encode one too, but only from a whole page in memory.
+// A PNG written as its rows arrive: the renderer Worker's pages (resvg, PDFium). resvg can encode one
+// too, but only from a whole page in memory.
 
 import { crc32 } from "node:zlib";
 import { Effect, Stream } from "effect";

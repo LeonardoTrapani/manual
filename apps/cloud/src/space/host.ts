@@ -47,7 +47,9 @@ import {
 } from "manual/src/onboarding/mcp.ts";
 
 import { imagePrefix } from "../images.ts";
-import type { RenderJob } from "../renderer/contract.ts";
+import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
+
+import type { PdfPagesAnswer, RenderJob } from "../renderer/contract.ts";
 import type { SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, type SpaceId } from "../spaceId.ts";
 import { INTERNAL_AGENT_HEADER, SpaceMissing, type SpaceOperations } from "./contract.ts";
@@ -56,6 +58,7 @@ import {
   touchActiveExternalOAuthGrant,
   type ExternalOAuthGrantInput,
 } from "./externalGrants.ts";
+import { remotePdfPagesLayer } from "./pdfPages.ts";
 import { remoteRasterizerLayer } from "./rasterizer.ts";
 import { refuse } from "./refusal.ts";
 import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
@@ -65,6 +68,8 @@ export interface SpacePorts {
   readonly alarm: AlarmLike;
   readonly bucket: R2BucketLike;
   readonly render: (job: RenderJob) => Promise<Uint8Array>;
+  /** The renderer's PDF engine; without it manual_read_pages answers render_unavailable. */
+  readonly drawPdfPages?: (job: PdfPagesJob) => Promise<PdfPagesAnswer>;
   readonly destroyStorage?: (space: SpaceId) => Effect.Effect<void, AppError>;
   readonly eventOrigins?: ReadonlySet<string>;
   readonly webhookFetch?: WebhookFetch;
@@ -140,6 +145,7 @@ const serviceLayer = (
       formatPairingCode: (code) => routedPairingCode(code, id),
     }),
     remoteRasterizerLayer(ports.render),
+    ports.drawPdfPages === undefined ? Layer.empty : remotePdfPagesLayer(ports.drawPdfPages),
     blobs,
     events,
     keepAlive,

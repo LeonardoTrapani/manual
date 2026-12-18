@@ -18,7 +18,7 @@ import type { StagedBlob } from "./blobs.ts";
 import type { Db, SqlNull } from "./db.ts";
 import type { DocSource } from "./document.ts";
 import { AppError, conflict, notFound, unprocessable } from "./errors.ts";
-import { recordEvent } from "./eventLog.ts";
+import { CHANGED_PAGES_IN_EVENT, recordEvent } from "./eventLog.ts";
 import { canonicalJson, newId, sha256 } from "./ids.ts";
 import type { PromptRow, PromptSummaryRow } from "./store.ts";
 
@@ -143,6 +143,27 @@ const clearedPagesOf = (review: Pick<ReviewRow, "cleared_json">) =>
 const unreadablePagesOf = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ page: Schema.Int, reason: Schema.String }))),
 );
+
+/**
+ * The pages a review changed, 1-based and ascending: those it marked, those it left out as
+ * unreadable, and those it says were erased. Numbers only, for its event.
+ */
+const changedPagesOf = (
+  review: Pick<ReviewRow, "expected_json" | "unreadable_json" | "cleared_json">,
+) =>
+  Arr.sort(
+    Arr.dedupe(
+      Arr.map(
+        [
+          ...Arr.map(stored(expectedPagesOf(review.expected_json)), ({ page }) => page),
+          ...Arr.map(stored(unreadablePagesOf(review.unreadable_json)), ({ page }) => page),
+          ...clearedPagesOf(review),
+        ],
+        (page) => page + 1,
+      ),
+    ),
+    Order.Number,
+  );
 
 /** The value of a JSON column this module wrote itself. */
 const stored = <A>(value: Option.Option<A>): A =>
@@ -841,7 +862,8 @@ export const reviewTables = <PromptView>(
 
       // One event for the review: it names the first page, and its reader gets all of them. A review
       // that only says which pages were erased has no page to name: its event names the review.
-      // No field says which, because the published schema allows none that subscribers do not know.
+      // Optional fields, added to the published schema later, name the review and every page it
+      // changed (1-based, erasures included): numbers only, and only here, once, on acceptance.
       const named = Option.orElse(
         Option.map(Arr.head(prompts), (first) => ({ id: first.id, sectionId: first.sectionId })),
         () =>
@@ -849,6 +871,8 @@ export const reviewTables = <PromptView>(
             Option.filter(() => clearedPagesOf(review).length > 0),
           ),
       );
+
+      const changed = changedPagesOf(review);
 
       for (const first of Option.toArray(named)) {
         recordEvent(db, t, {
@@ -864,6 +888,9 @@ export const reviewTables = <PromptView>(
             revision: review.revision,
             sectionId: first.sectionId,
             pendingAnnotations: ports.unreadCount(review.session_id),
+            reviewId: review.id,
+            changedPages: Arr.take(changed, CHANGED_PAGES_IN_EVENT),
+            changedPageCount: changed.length,
           },
         });
       }

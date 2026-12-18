@@ -109,6 +109,7 @@ describe("Locus wireframe: two rounds", () => {
       list.body.result.tools.map((t: { name: string }) => t.name),
       [
         "manual_annotations",
+        "manual_read_pages",
         "manual_publish",
         "manual_update",
         "manual_list",
