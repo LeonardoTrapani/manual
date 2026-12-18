@@ -289,6 +289,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
       method: "GET",
       redirect: "manual",
       headers: {
+        "X-Manual-Plugin-Version": "0.1.0-alpha.3",
         Authorization: `Bearer ${params.bearerToken}`,
         Accept: "application/pdf",
       },
@@ -308,7 +309,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
     );
 
     const hash = createHash("sha256");
-    const header = Buffer.alloc(5);
+    const header = Buffer.alloc(1024);
     let headerFilled = 0;
     let totalBytes = 0;
 
@@ -334,8 +335,8 @@ export class NodeNativeStorage implements NativeStorageBridge {
               throw makeCodedError("PAYLOAD_TOO_LARGE", "PDF exceeds 64 MiB download limit");
             }
 
-            if (headerFilled < 5) {
-              const toCopy = Math.min(5 - headerFilled, chunk.byteLength);
+            if (headerFilled < header.length) {
+              const toCopy = Math.min(header.length - headerFilled, chunk.byteLength);
               chunk.copy(header, headerFilled, 0, toCopy);
               headerFilled += toCopy;
             }
@@ -354,7 +355,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
             throw makeCodedError("PAYLOAD_TOO_LARGE", "PDF exceeds 64 MiB download limit");
           }
 
-          headerFilled = Math.min(5, chunk.byteLength);
+          headerFilled = Math.min(header.length, chunk.byteLength);
           chunk.copy(header, 0, 0, headerFilled);
           hash.update(chunk);
 
@@ -366,8 +367,8 @@ export class NodeNativeStorage implements NativeStorageBridge {
         await new Promise<void>((resEnd) => ws.end(() => resEnd()));
       }
 
-      if (headerFilled < 5 || header.toString("ascii") !== "%PDF-") {
-        throw makeCodedError("INVALID_PDF", "Downloaded file does not start with %PDF-");
+      if (!header.includes("%PDF-")) {
+        throw makeCodedError("INVALID_PDF", "Missing PDF header");
       }
 
       if (totalBytes !== params.expectedByteLength) {
@@ -513,6 +514,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
       method: "GET",
       redirect: "manual",
       headers: {
+        "X-Manual-Plugin-Version": "0.1.0-alpha.3",
         Authorization: `Bearer ${bearerToken}`,
         Accept: "image/png",
       },

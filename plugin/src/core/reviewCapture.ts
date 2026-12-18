@@ -25,6 +25,7 @@ export type ReviewScanResult =
       readyPages: ScannedReviewPage[];
       skippedPages: number[];
       conclusivelyNoInkPages: number[];
+      clearedPages: number[];
       unreadablePages: ReviewUnreadableDetail[];
       alreadySentPages: number[];
       alreadyQueuedPages: number[];
@@ -126,6 +127,8 @@ export async function scanReviewPages(params: {
   initialPage: number;
   pageCount: number;
   sentFingerprints: SentPages;
+  kind?: "plan" | "pdf";
+  local?: boolean;
   queuedFingerprints: Map<number, QueuedPageFingerprint>;
   replaceableQueuedPages?: Set<number>;
   carryOverReplaceablePages?: Set<number>;
@@ -185,6 +188,7 @@ export async function scanReviewPages(params: {
       page,
       pageSize,
       elemCount,
+      params.kind,
     );
 
     if (inspection.status === "empty") {
@@ -275,8 +279,26 @@ export async function scanReviewPages(params: {
 
   const carryOverSet = params.carryOverReplaceablePages;
 
+  const clearedPages: number[] = [];
+  const queuedClears: number[] = [];
+
+  for (const page of conclusivelyNoInkPages) {
+    const sent = params.sentFingerprints[String(page)];
+
+    if (!sent?.fingerprint || params.local) continue;
+
+    const queued = params.queuedFingerprints.get(page);
+
+    if (queued?.fingerprint === "" && queued.createdAt >= sent.reviewedAt) {
+      if (queued.replaceable) queuedClears.push(page);
+      alreadyQueuedPages.push(page);
+    } else {
+      clearedPages.push(page);
+    }
+  }
+
   const carriedPages =
-    readyPages.length > 0 || hasErasedReplaceablePage
+    readyPages.length > 0 || hasErasedReplaceablePage || clearedPages.length > 0
       ? replaceableUnsentPages
       : carryOverSet
         ? replaceableUnsentPages.filter((p) => carryOverSet.has(p.page))
@@ -292,11 +314,17 @@ export async function scanReviewPages(params: {
     alreadyQueuedPages.push(...remainingQueued);
   }
 
+  if (readyPages.length || clearedPages.length) {
+    clearedPages.push(...queuedClears);
+    clearedPages.sort((a, b) => a - b);
+  }
+
   return {
     status: "ok",
     readyPages,
     skippedPages,
     conclusivelyNoInkPages,
+    clearedPages,
     unreadablePages,
     alreadySentPages,
     alreadyQueuedPages,
@@ -332,6 +360,7 @@ export async function captureReviewPagesToOutbox(params: {
   filePath: string;
   initialPage: number;
   expectedSha256: string;
+  kind?: "plan" | "pdf";
   reviewClientId: string;
   readyPages: ScannedReviewPage[];
   onProgress?: (done: number, total: number) => void;
@@ -367,8 +396,9 @@ export async function captureReviewPagesToOutbox(params: {
       const imageRelPath = `outbox/rvw_${params.reviewClientId}_p${entry.page}.png`;
       const inkRelPath = `outbox/rvw_${params.reviewClientId}_p${entry.page}_ink.json`;
 
-      const renderWidth = Math.min(5120, Math.max(1, Math.round(entry.pageWidth)));
-      const renderHeight = Math.min(5120, Math.max(1, Math.round(entry.pageHeight)));
+      const scale = Math.min(1, 5120 / Math.max(entry.pageWidth, entry.pageHeight));
+      const renderWidth = Math.max(1, Math.round(entry.pageWidth * scale));
+      const renderHeight = Math.max(1, Math.round(entry.pageHeight * scale));
 
       let compositedWidth = renderWidth;
       let compositedHeight = renderHeight;
@@ -405,7 +435,7 @@ export async function captureReviewPagesToOutbox(params: {
           imageRelPath,
         );
 
-        if (!isThreeByFourPage(composited.width, composited.height)) {
+        if (params.kind !== "pdf" && !isThreeByFourPage(composited.width, composited.height)) {
           await cleanupReviewFiles(params.storage, params.privateRoot, createdRelPaths);
 
           return {

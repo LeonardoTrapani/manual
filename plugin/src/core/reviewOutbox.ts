@@ -128,6 +128,11 @@ export function isReplaceableQueuedReview(
   return normalizeDevicePath(item.sourcePath) === normalizeDevicePath(filePath);
 }
 
+// Empty fingerprint is a tombstone. It keeps older late receipts from restoring erased ink.
+function reviewFingerprints(item: ReviewOutboxItem) {
+  return [...item.pages, ...(item.cleared ?? []).map(({ page }) => ({ page, fingerprint: "" }))];
+}
+
 export function collectActiveQueuedFingerprints(
   state: PersistedState,
   auth: AuthState,
@@ -153,7 +158,7 @@ export function collectActiveQueuedFingerprints(
 
     const replaceable = isReplaceableQueuedReview(item, auth, fileSha256, filePath);
 
-    for (const p of item.pages) {
+    for (const p of reviewFingerprints(item)) {
       const existing = out.get(p.page);
 
       if (!existing || existing.createdAt <= item.createdAt) {
@@ -303,7 +308,7 @@ export async function reconcileReplaceableDraftsWithNoInk(params: {
     relPathsToDelete.push(...collectReviewOutboxFileRelPaths(erasedPages));
     affectedClientIds.push(item.clientId);
 
-    if (keptPages.length === 0) {
+    if (keptPages.length === 0 && !item.cleared?.length) {
       removedDrafts.push(item);
     } else {
       const updated: ReviewOutboxItem = {
@@ -408,6 +413,7 @@ export function toPersistedRecentReview(
 
   const summary: PersistedRecentReview = {
     id: review.id,
+    source: review.source,
     documentId: review.documentId,
     revision: review.revision,
     pages,
@@ -453,7 +459,12 @@ function toIntegerPages(value: number[] | undefined): number[] {
 export function normalizePersistedRecentReview(
   raw: PersistedRecentReviewInput | null | undefined,
 ): { summary: PersistedRecentReview; legacyPrompts: PromptRecord[] } | null {
-  if (!raw || !raw.id || !raw.documentId || !Number.isInteger(raw.revision)) {
+  if (
+    !raw ||
+    !raw.id ||
+    (!raw.documentId && raw.source !== "local") ||
+    !Number.isInteger(raw.revision)
+  ) {
     return null;
   }
 
@@ -483,6 +494,7 @@ export function normalizePersistedRecentReview(
 
   const summary: PersistedRecentReview = {
     id: raw.id,
+    source: raw.source,
     documentId: raw.documentId,
     revision: raw.revision,
     pages,
@@ -539,6 +551,8 @@ export function hydratePersistedRecentReview(
 
   return {
     id: summary.id,
+    source: summary.source,
+    title: summary.title,
     clientId: "",
     state: summary.state,
     documentId: summary.documentId,
@@ -606,8 +620,10 @@ function matchesReviewIdentity(
   return (
     review.clientId === item.clientId &&
     review.fileSha256 === item.fileSha256 &&
-    review.documentId === item.documentId &&
-    review.revision === item.revision
+    (item.source === "local"
+      ? (review.source === "local" || (review.documentId == null && review.revision == null)) &&
+        review.pageCount === item.pageCount
+      : review.documentId === item.documentId && review.revision === item.revision)
   );
 }
 
@@ -632,7 +648,11 @@ function isVerifiedSubmittedReview(
 
   return (
     sameSortedPages(review.expected, expectedPages) &&
-    sameSortedPages(review.received, expectedPages)
+    sameSortedPages(review.received, expectedPages) &&
+    sameSortedPages(
+      (review.cleared ?? []).map((p) => p.page),
+      (item.cleared ?? []).map((p) => p.page),
+    )
   );
 }
 
@@ -655,14 +675,30 @@ function syncUploadedFlagsFromServer(item: ReviewOutboxItem, review: Review): vo
 }
 
 function buildCreateReviewBody(item: ReviewOutboxItem): CreateReviewRequest {
-  const body: CreateReviewRequest = {
+  const common = {
     clientId: item.clientId,
     createdAt: item.createdAt,
-    documentId: item.documentId,
-    revision: item.revision,
     fileSha256: item.fileSha256,
     pages: item.pages.map((p) => ({ page: p.page, clientId: p.clientId })),
   };
+
+  if (item.source === "local") {
+    return { ...common, source: item.source, title: item.title, pageCount: item.pageCount };
+  }
+
+  const body: CreateReviewRequest = {
+    ...common,
+    documentId: item.documentId,
+    revision: item.revision,
+  };
+
+  if (item.kind === "pdf") {
+    body.pageCount = item.pageCount;
+  }
+
+  if (item.cleared?.length) {
+    body.cleared = item.cleared;
+  }
 
   if (item.unreadable.length > 0) {
     body.unreadable = item.unreadable;
@@ -897,10 +933,17 @@ export class ReviewOutboxManager {
     auth: AuthState,
     item: ReviewOutboxItem,
   ): Promise<number | null> {
-    const fresh = await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+    if (item.source === "local") return null;
+
+    const fresh =
+      item.kind === "pdf"
+        ? await this.api.getReviewFile(auth, item.documentId, item.revision)
+        : await this.api.lookupReviewFileByHash(auth, item.fileSha256);
 
     if (fresh && fresh.sha256 === item.fileSha256) {
-      const localBinding = state.reviewFiles?.[item.fileSha256];
+      const localBinding = Object.values(state.reviewFiles ?? {}).find(
+        (file) => file.documentId === item.documentId && file.revision === item.revision,
+      );
 
       if (localBinding && fresh.latestRevision > localBinding.latestRevision) {
         localBinding.latestRevision = fresh.latestRevision;
@@ -1110,13 +1153,23 @@ export class ReviewOutboxManager {
       params.state.auth !== null && isSameOriginAndDevice(params.item, params.state.auth);
 
     if (sameAccountNow) {
+      if (params.item.source === "local") {
+        // Local responses have no document or revision. Use the same private history key
+        // as the outbox and never include it in the serialized request.
+        params.review.source = "local";
+        params.review.title = params.item.title;
+        params.review.documentId = params.item.documentId;
+        params.review.revision = params.item.revision;
+      }
+
       const fpRel =
+        params.item.fingerprintsRelPath ??
         params.state.reviewFiles?.[params.item.fileSha256]?.fingerprintsRelPath ??
         reviewFingerprintsRelPath(params.item, params.item.fileSha256);
 
       const sentPages = await readReviewFingerprints(this.storage, params.privateRoot, fpRel);
 
-      for (const p of params.item.pages) {
+      for (const p of reviewFingerprints(params.item)) {
         const known = sentPages[String(p.page)];
 
         // An older review can arrive after a newer one; it must not hide what was sent last.

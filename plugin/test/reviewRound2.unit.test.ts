@@ -204,14 +204,14 @@ describe("review round 2: P1 queued review lifecycle", () => {
 
   it("R2-02: never replaces or drops queued pages from another copy of the identical PDF", async () => {
     await withPlan(async (plan) => {
+      const copyBPath = await plan.downloadSecondCopy();
+
       // Queue page 0 offline on copy A.
       plan.server.offline = true;
       plan.draw(0, 200);
       assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
 
       // Open another copy B of the identical PDF with independent ink on page 1.
-      const copyBPath = join(plan.storage.externalStorageDir, "Document", "Copy B.pdf");
-      writeFileSync(copyBPath, plan.pdf);
       plan.host.currentFilePath = copyBPath;
       plan.clearPage(0);
       plan.draw(1, 340);

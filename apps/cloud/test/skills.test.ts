@@ -10,6 +10,11 @@ import {
   RpcEnvelope,
   SKILL_URI,
 } from "manual/test/fixtures/skill.ts";
+import {
+  assertModernNeedsCredential,
+  assertServesModern,
+  modernPost,
+} from "manual/test/fixtures/modern.ts";
 
 import { mcpClient, provisioned } from "./fixtures/clients.ts";
 import { run, runningStack, stateDirectory } from "./fixtures/stack.ts";
@@ -58,6 +63,18 @@ describe("The manual skill on workerd", () => {
         assert.deepEqual(read.contents, [
           { uri: SKILL_URI, mimeType: "text/markdown", text: repo.text },
         ]);
+      }),
+    ));
+
+  it("serves a modern (2026-07-28) client statelessly through the gateway, as a local Manual", () =>
+    run(
+      Effect.gen(function* () {
+        const directory = yield* stateDirectory;
+        const url = yield* runningStack(directory);
+        const space = yield* provisioned(url, "Modern");
+
+        yield* assertServesModern(modernPost(url, space.agent));
+        yield* assertModernNeedsCredential(url);
       }),
     ));
 });

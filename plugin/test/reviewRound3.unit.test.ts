@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
@@ -349,12 +349,11 @@ describe("review round 3: Q1 erased ink must never leave the tablet", () => {
 
     // 3. Other-path draft (Copy A queued [0], open empty Copy B -> Copy A's draft stays in Outbox and is not mentioned)
     await withPlan(async (plan) => {
+      const copyB = await plan.downloadSecondCopy();
       plan.server.offline = true;
       plan.draw(0, 200);
       assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
 
-      const copyB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(plan.path, copyB);
       plan.host.currentFilePath = copyB;
       plan.host.currentPage = 0;
       plan.host.docElementsByPage = {};
@@ -372,8 +371,7 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
   it("Astra R3-02: copy B captures shared page 0 independently so editing copy A never loses page 0", async () => {
     await withPlan(async (plan) => {
       const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       // 1. Offline: queue Copy A with page 0.
       plan.server.offline = true;
@@ -425,9 +423,7 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
 
   it("Q2: dismissing copy A's draft never loses copy B's shared page 0", async () => {
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       plan.server.offline = true;
       plan.draw(0, 200);
@@ -466,9 +462,7 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
   it("Q2/V1: queued drafts across copies are sent as captured; capture-time sent-ink matching stays shared by PDF hash", async () => {
     // Part 1: A has [0], B has [0, 1] both queued offline -> both drafts are sent as captured (no flush-time pruning).
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       plan.server.offline = true;
       plan.draw(0, 200);
@@ -494,9 +488,7 @@ describe("review round 3: Q2 a copy must never depend on another copy's draft", 
 
     // Part 2: A delivers [0] first -> capture-time sent-ink matching by PDF hash recognizes identical [0] on B as already_sent.
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       plan.draw(0, 200);
       const sharedPage0 = plan.host.docElementsByPage[0];
@@ -550,7 +542,10 @@ describe("review round 3: Q3 plain wording, no internal codes, open held omitted
       assert.equal(resNoMsg.outcome, "error");
       assert.match(resNoMsg.message, /^Not sent: /);
       assert.doesNotMatch(resNoMsg.message, /plan_archived|Review rejected/);
-      assert.match(resNoMsg.message, /Refresh/i);
+      assert.equal(
+        resNoMsg.message,
+        "Not sent: the server refused this review. Reopen Manual and send again.",
+      );
       plan.controller.clearReviewRefusals();
 
       // 3. Queued refusal triggered via repeated Send review (already_queued path).

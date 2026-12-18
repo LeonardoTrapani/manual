@@ -67,13 +67,29 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
 }
 
 export function reviewStatus(snap: ControllerSnapshot, documentId: string): string | null {
+  const waiting = snap.reviewOutbox.find(
+    (item) => item.documentId === documentId && item.state !== "blocked_origin_mismatch",
+  );
+
+  if (waiting) {
+    const name = "Review of v" + waiting.revision;
+
+    if (waiting.state === "needs_confirmation") return name + " needs confirmation";
+
+    if (waiting.state === "auth_required") return "Not sent: pair this device again";
+
+    if (waiting.state === "sending") return name + " sending";
+
+    return name + " queued on this device";
+  }
+
   const review = snap.reviews.find((r) => r.documentId === documentId && r.state === "submitted");
 
   if (!review) return null;
 
-  return review.resolvedRevision === null
-    ? `Review of v${review.revision} sent. Ask your agent, “Read my notes and revise the plan.”`
-    : `Your agent answered your review of v${review.revision} in v${review.resolvedRevision}.`;
+  return (
+    "Review of v" + review.revision + (review.resolvedRevision == null ? " sent" : " answered")
+  );
 }
 
 interface SectionProps extends Pick<PlansViewProps, "snap" | "onOpenSectionNote"> {
@@ -134,22 +150,7 @@ export function PlansView({
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
-      {plans.length === 0 ? (
-        <View style={sharedStyles.card}>
-          <Text style={sharedStyles.sectionTitle}>No plans yet</Text>
-          <Text style={sharedStyles.bodyText}>
-            Ask your agent to publish a plan, then tap Refresh.
-          </Text>
-        </View>
-      ) : (
-        <View style={styles.intro}>
-          <Text style={sharedStyles.sectionTitle}>Review a plan</Text>
-          <Text style={sharedStyles.bodyText}>
-            Write on any pages in the PDF. Tap Plugins › Send review when you’re done.
-          </Text>
-        </View>
-      )}
-
+      {plans.length === 0 ? <Text style={sharedStyles.bodyText}>No documents yet</Text> : null}
       {plans.map(({ documentId, revision, title, saved }) => {
         const current = rev?.documentId === documentId && rev.revision === revision;
         const visible = expanded === documentId && current;
@@ -172,24 +173,24 @@ export function PlansView({
                 disabled={snap.busy}
                 onPress={() => onOpenPlan({ documentId, revision })}
               >
-                <Text style={sharedStyles.primaryBtnText}>
-                  {earlier.length ? `Open v${revision} PDF` : "Open plan PDF"}
-                </Text>
+                <Text style={sharedStyles.primaryBtnText}>Open ›</Text>
               </Pressable>
-              <Pressable
-                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
-                disabled={snap.busy}
-                accessibilityState={{ expanded: visible }}
-                onPress={() => {
-                  setExpanded(visible ? null : documentId);
+              {snap.documents.find((doc) => doc.id === documentId)?.kind !== "pdf" ? (
+                <Pressable
+                  style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
+                  disabled={snap.busy}
+                  accessibilityState={{ expanded: visible }}
+                  onPress={() => {
+                    setExpanded(visible ? null : documentId);
 
-                  if (!current) onSelectDocument(documentId);
-                }}
-              >
-                <Text style={sharedStyles.secondaryBtnText}>
-                  {visible ? "Hide sections" : "Sections"}
-                </Text>
-              </Pressable>
+                    if (!current) onSelectDocument(documentId);
+                  }}
+                >
+                  <Text style={sharedStyles.secondaryBtnText}>
+                    {visible ? "Hide sections" : "Sections"}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
             {earlier.length > 0 ? (
               <View style={sharedStyles.row}>
@@ -218,7 +219,7 @@ export function PlansView({
 
 const styles = StyleSheet.create({
   scroll: { padding: 16, paddingBottom: 32 },
-  intro: { marginBottom: 16 },
+
   plan: { gap: 10 },
   flex1: { flex: 1 },
 });

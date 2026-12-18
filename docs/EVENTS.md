@@ -55,11 +55,11 @@ When `MANUAL_EVENT_ORIGINS` is non-empty, `initialize` (over MCP Streamable HTTP
 | `events/subscribe`   | Validates arguments/secret/origin, verifies the callback with a signed challenge, and stores or refreshes the subscription. |
 | `events/unsubscribe` | Idempotently removes the caller's matching subscription and deletes its signing secrets.                                    |
 
-`server/discover` (MCP 2.0 protocol `2026-07-28`) is **not** implemented: Manual speaks MCP
-Streamable HTTP (`2025-03-26`/`2025-06-18`/`2025-11-25`) via `initialize`, and the events page does
-not specify the rest of MCP 2.0, so advertising `supportedVersions: ["2026-07-28"]` would not be
-honest. Polling, streaming event modes, and the draft specification's `gap`/`terminated` control
-notifications are also omitted.
+Events are for clients that `initialize` (MCP Streamable HTTP `2025-03-26`/`2025-06-18`/`2025-11-25`).
+A client speaking protocol `2026-07-28` gets the tools and the `manual` skill statelessly
+([OVERVIEW.md](OVERVIEW.md#mcp-tools-agent-side)), with no `events` capability, no `events/*` methods
+and no inbox. Polling, streaming event modes, and the draft specification's `gap`/`terminated`
+control notifications are also omitted.
 
 ### Event catalog
 

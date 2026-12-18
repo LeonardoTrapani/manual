@@ -129,6 +129,10 @@ public final class ManualHttpClient {
         }
     }
 
+    static void reportVersion(HttpURLConnection conn) {
+        conn.setRequestProperty("X-Manual-Plugin-Version", "0.1.0-alpha.3");
+    }
+
     private ManualHttpClient() {}
 
     public static HttpResult requestJson(
@@ -191,6 +195,7 @@ public final class ManualHttpClient {
             conn.setConnectTimeout(Math.min(15_000, clampedTimeout));
             conn.setReadTimeout(clampedTimeout);
             conn.setRequestMethod(normalizedMethod);
+            reportVersion(conn);
             conn.setRequestProperty("Accept", "application/json");
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
@@ -351,6 +356,7 @@ public final class ManualHttpClient {
             conn.setConnectTimeout(Math.min(15_000, clampedTimeout));
             conn.setReadTimeout(clampedTimeout);
             conn.setRequestMethod("POST");
+            reportVersion(conn);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
             if (bearerToken != null && !bearerToken.isEmpty()) {
@@ -483,6 +489,7 @@ public final class ManualHttpClient {
             conn.setConnectTimeout(Math.min(15_000, clampedTimeout));
             conn.setReadTimeout(clampedTimeout);
             conn.setRequestMethod("GET");
+            reportVersion(conn);
             conn.setRequestProperty("Accept", "application/pdf");
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
@@ -517,7 +524,7 @@ public final class ManualHttpClient {
             fos = new FileOutputStream(tmp);
 
             byte[] buf = new byte[8192];
-            byte[] header = new byte[5];
+            byte[] header = new byte[1024];
             int headerFilled = 0;
             long totalBytes = 0L;
             int n;
@@ -549,8 +556,8 @@ public final class ManualHttpClient {
             in.close();
             in = null;
 
-            if (headerFilled < header.length || !OriginGuard.isPdfHeader(header)) {
-                throw new InvalidPdfException("INVALID_PDF", "Downloaded file does not start with %PDF-");
+            if (!OriginGuard.isPdfHeader(header)) {
+                throw new InvalidPdfException("INVALID_PDF", "Missing PDF header");
             }
             if (totalBytes != expectedByteLength) {
                 throw new InvalidPdfException(

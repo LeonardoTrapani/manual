@@ -24,7 +24,7 @@ function recentNoteLabel(snap: ControllerSnapshot, note: RecentNoteEntry): strin
       ? snap.reviewFile
       : snap.localPlans.find((local) => local.path === note.notePath);
 
-  if (plan?.path !== note.notePath || !plan.title?.trim()) return note.label;
+  if (plan?.path !== note.notePath || !plan.title?.trim() || !plan.revision) return note.label;
 
   const filename = basenameOf(note.notePath);
   const suffix = note.label.startsWith(filename) ? note.label.slice(filename.length) : "";
@@ -62,7 +62,7 @@ function OpenPlan({
 
   if (!file) return null;
 
-  const status = reviewStatus(snap, file.documentId);
+  const status = file.documentId ? reviewStatus(snap, file.documentId) : null;
 
   const latest = Math.max(
     file.latestRevision,
@@ -74,8 +74,10 @@ function OpenPlan({
   return (
     <View style={sharedStyles.card}>
       <Text style={sharedStyles.eyebrow}>
-        Plan PDF · v{file.revision}
-        {snap.activePage ? ` · Page ${snap.activePage.page + 1} of ${file.pageCount}` : ""}
+        PDF{file.revision ? " · v" + file.revision : ""}
+        {snap.activePage
+          ? ` · Page ${snap.activePage.page + 1}${file.pageCount ? " of " + file.pageCount : ""}`
+          : ""}
       </Text>
       <Text style={sharedStyles.sectionTitle}>{file.title}</Text>
       {status ? <Text style={sharedStyles.bodyText}>{status}</Text> : null}
@@ -96,9 +98,7 @@ function OpenPlan({
           <View style={sharedStyles.divider} />
         </View>
       ) : null}
-      <Text style={sharedStyles.bodyText}>
-        Send all pages with new ink in v{file.revision}, or just this page.
-      </Text>
+      <Text style={sharedStyles.bodyText}>Send all pages with new ink, or just this page.</Text>
       <View style={styles.spacer} />
       <View style={sharedStyles.row}>
         <Pressable
@@ -128,6 +128,7 @@ function OpenPlan({
 export function SheetView({
   snap,
   onConfirmReview,
+  onRetryReview,
   onCancelReview,
   onFinishReview,
   onOpenPlan,
@@ -198,6 +199,7 @@ export function SheetView({
         snap={snap}
         onOpenPlan={onOpenPlan}
         onSendReview={onSendReview}
+        onRetryReview={onRetryReview}
         onConfirmReview={onConfirmReview}
         onCancelReview={onCancelReview}
         onFinishReview={onFinishReview}

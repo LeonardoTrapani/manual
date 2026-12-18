@@ -126,15 +126,7 @@ export async function readAllAccessorItems<T>(
   return out;
 }
 
-function mapPenStyle(
-  penColor: number,
-  penType: number,
-  thickness: number,
-): {
-  color: number;
-  alpha: number;
-  width: number;
-} {
+function mapPenStyle(penColor: number, penType: number, thickness: number) {
   // Supernote penColor constants: 0x00=black, 0x9D=dark gray, 0xC9=light gray, 0xFE=white
   let color = 0xff000000;
 
@@ -156,7 +148,8 @@ function mapPenStyle(
     ? Math.max(8, Math.min(36, baseThickness >= 10 ? baseThickness * 0.45 : baseThickness * 3))
     : Math.max(2, Math.min(18, baseThickness >= 20 ? baseThickness * 0.16 : baseThickness));
 
-  return { color, alpha, width };
+  // ReadableNativeMap.getInt saturates unsigned ARGB above Integer.MAX_VALUE.
+  return { color: color | 0, alpha, width };
 }
 
 function isPointWithinPage(pt: SdkPoint, width: number, height: number): boolean {
@@ -219,7 +212,7 @@ function describeUnsupportedElementType(elementType: number): string {
 
 function computeStrokesFingerprint(strokes: DrawableStrokePayload[]): string {
   const canonical = strokes.map((s) => ({
-    c: s.color,
+    c: s.color >>> 0, // Keep the original unsigned fingerprint encoding.
     a: s.alpha,
     w: Math.round(s.width * 10),
     s: s.segments.map((seg) => seg.map(([x, y]) => [Math.round(x), Math.round(y)])),
@@ -479,6 +472,7 @@ export async function inspectDocPageInk(
   page: number,
   pageSize: { width: number; height: number } | null,
   expectedCount: number | null,
+  kind: "plan" | "pdf" = "plan",
 ): Promise<ReviewPageInkInspection> {
   let elements: SdkElement[] = [];
 
@@ -521,7 +515,7 @@ export async function inspectDocPageInk(
       };
     }
 
-    if (!isThreeByFourPage(pageSize.width, pageSize.height)) {
+    if (kind === "plan" && !isThreeByFourPage(pageSize.width, pageSize.height)) {
       return {
         status: "unreadable",
         reason: "page_aspect_mismatch",

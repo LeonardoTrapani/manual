@@ -162,7 +162,7 @@ it("keeps every refusal and hold alongside the reviewed plan's receipt", async (
   await ui.press("Dismiss refusals");
   assert.equal(ui.snapshot().reviewRefusals.length, 0);
   assert.doesNotMatch(ui.text(), /Plan A/);
-  assert.match(ui.text(), /Review sent/);
+  assert.match(ui.text(), /Page 2 → My workspaceSent/);
 });
 
 it("shows refusals during confirmation for another plan", async (t) => {
@@ -232,6 +232,7 @@ it("labels recent sends with each review's own plan", async (t) => {
   }));
 
   const ui = await mount(t, { documents, activePrompts, reviews, reviewRefusals: [] });
+  await ui.press("⚙");
   await ui.press("Outbox (2)");
   assert.match(ui.text(), /Review · Plan A v1 · 1 page.*Review · Plan B v2 · 1 page/);
 });
@@ -388,4 +389,55 @@ it("renders core messages for erased waiting reviews, outbox notices, refusals, 
   assert.equal(refusedUi.snapshot().banner, null);
   await refusedUi.press("Dismiss refusals");
   assert.doesNotMatch(refusedUi.text(), /Not sent: Plan archived\./);
+});
+
+it("opens on the latest document and reports an answer only after resolution", async (t) => {
+  const snapshot = {
+    auth: { token: "fake" },
+    reviewRefusals: [],
+    reviewOutbox: [],
+    documents: [
+      { id: "doc1", title: "Field guide", latestRevision: 2, kind: "pdf" },
+      { id: "doc2", title: "Older plan", latestRevision: 3 },
+    ],
+    reviews: [{ documentId: "doc1", revision: 1, state: "submitted", resolvedRevision: 2 }],
+  };
+
+  const home = await mount(t, snapshot);
+  assert.match(home.text(), /Field guidev2Open ›Review of v1 answered/);
+  assert.doesNotMatch(home.text(), /Older plan|Plans|Refresh|Sections|Outbox|Project/);
+  await home.press("⚙");
+  assert.ok(home.label("Documents"));
+
+  const queued = await mount(t, {
+    ...snapshot,
+    reviewOutbox: [{ documentId: "doc1", revision: 2, pages: [], state: "pending" }],
+  });
+
+  assert.match(queued.text(), /Review of v2 queued on this deviceRetry/);
+  assert.doesNotMatch(queued.text(), /answered/);
+  await queued.press("Retry");
+  assert.equal(queued.snapshot().reviewOutbox.length, 0);
+});
+
+it("shows every local page and the private recipient before the send action", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewOutbox: [],
+    reviewPrompt: {
+      title: "My notes.pdf",
+      reason: ["local"],
+      readyPages: Array.from({ length: 14 }, (_, i) => i * 2),
+      unreadablePages: [],
+      skippedPages: [],
+    },
+  });
+
+  assert.ok(
+    ui.label("Pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27 → My workspace (private)"),
+  );
+  assert.match(ui.text(), /file name, SHA-256 digest, page count, and listed page images with ink/);
+  assert.match(ui.text(), /The original PDF stays on this device.*Send reviewCancel/);
+  assert.match(ui.text(), /Erasing local ink does not update earlier reviews/);
+  assert.doesNotMatch(ui.text(), /v0|Sent/);
 });

@@ -16,6 +16,7 @@ import { PdfFiles } from "../files/pdfFiles.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox } from "../mcp/inbox.ts";
+import { Era, eraOf, statusOf } from "../mcp/modern.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
@@ -257,6 +258,29 @@ const SESSION_HEADER = "mcp-session-id";
 
 const Initialize = Schema.Struct({ method: Schema.Literal("initialize") });
 
+/**
+ * The answer to a modern (2026-07-28) request, stateless whatever Manual-Events or Mcp-Session-Id it
+ * carries (src/mcp/modern.ts); none for a legacy one, which is served as before.
+ */
+const modernMcp = (services: Services, request: Request, agentId: string, body: Schema.Json) => {
+  const baseUrl = new URL(request.url).origin;
+
+  return Era.$match(eraOf(request.headers, body), {
+    Legacy: () => Option.none(),
+    Refused: ({ answer, status }) => Option.some(jsonResponse(answer, status)),
+    Modern: () =>
+      Option.some(
+        Effect.flatMap(
+          services.mcp.handleModern({ agentId, body, baseUrl }),
+          Option.match({
+            onNone: () => Effect.succeed(emptyResponse(202)),
+            onSome: (answer) => jsonResponse(answer, statusOf(answer)),
+          }),
+        ),
+      ),
+  });
+};
+
 /** What an SSE stream resumes from: the id of the last event received, when it is one of ours. */
 const lastEvent = (request: Request) =>
   Option.fromNullOr(request.headers.get("last-event-id")).pipe(
@@ -295,6 +319,10 @@ const eventfulMcp = (
 
     const rpc = Effect.gen(function* () {
       const body = yield* readJson(request, LIMITS.jsonBytes);
+      const modern = modernMcp(services, request, agentId, body);
+
+      if (Option.isSome(modern)) return yield* modern.value;
+
       const starting = Schema.is(Initialize)(body);
       const id = yield* starting ? inbox.start(agentId) : session;
       const baseUrl = new URL(request.url).origin;
@@ -358,6 +386,10 @@ const mcp = (
     const agentId = yield* admittedAgent(services, request, preAuthenticatedAgent);
 
     const body = yield* readJson(request, LIMITS.jsonBytes);
+    const modern = modernMcp(services, request, agentId, body);
+
+    if (Option.isSome(modern)) return yield* modern.value;
+
     const baseUrl = new URL(request.url).origin;
     const response = yield* services.mcp.handle({ agentId, body, baseUrl });
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
@@ -39,9 +39,7 @@ function submittedPageSets(plan: OpenPlan): number[][] {
 describe("review round 5: V1 remove cross-copy trimming at flush time", () => {
   it("Astra R4-01: lost begin reply on overlapping copies never loses B's unique page or triggers idempotency_conflict", async () => {
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       // 1. Queue A [0] offline.
       plan.server.offline = true;
@@ -88,9 +86,7 @@ describe("review round 5: V1 remove cross-copy trimming at flush time", () => {
 
   it("Astra R4-02: lost submit reply on overlapping copies delivers both drafts without loss or refusal", async () => {
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       // Queue A [0] and B [0, 1] offline with identical page 0.
       plan.server.offline = true;
@@ -134,9 +130,7 @@ describe("review round 5: V1 remove cross-copy trimming at flush time", () => {
 
   it("sends queued drafts exactly as captured across overlapping copies without flush-time pruning", async () => {
     await withPlan(async (plan) => {
-      const pathA = plan.path;
-      const pathB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(pathA, pathB);
+      const pathB = await plan.downloadSecondCopy();
 
       plan.server.offline = true;
       plan.draw(0, 200);
@@ -287,12 +281,11 @@ describe("review round 5: V2 truthful wording for non-replaceable drafts", () =>
 
   it("does not mention a draft belonging to another copy (other path)", async () => {
     await withPlan(async (plan) => {
+      const copyB = await plan.downloadSecondCopy();
       plan.server.offline = true;
       plan.draw(0, 200);
       assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
 
-      const copyB = join(plan.storage.externalStorageDir, "Document", "Manual", "Plan Copy B.pdf");
-      copyFileSync(plan.path, copyB);
       plan.host.currentFilePath = copyB;
       plan.host.currentPage = 0;
       plan.host.docElementsByPage = {};
@@ -647,7 +640,7 @@ describe("review round 5: V6 Send page refusals use plain 'Not sent: ...' wordin
       assert.equal(resNoMsg.outcome, "error");
       assert.equal(
         resNoMsg.message,
-        "Not sent: the server refused this page. Tap Refresh and send again.",
+        "Not sent: the server refused this page. Reopen Manual and send again.",
       );
       assert.doesNotMatch(resNoMsg.message, /Send rejected|plan_archived/);
     });
