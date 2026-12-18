@@ -231,29 +231,31 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
 
   /**
    * A new code, the only active one: the earlier codes stop working, and expired rows go so repeated
-   * calls do not pile up. One transaction, for every caller (manual_setup and the operator): an
-   * insert that fails leaves the earlier code working.
+   * calls do not pile up. It joins the caller's transaction, which an insert that fails undoes whole:
+   * the earlier code keeps working.
    */
-  const createPairingCode = () =>
-    db.transactionSync(() => {
-      const code = newPairingCode();
-      const t = now();
+  const issuePairingCode = () => {
+    const code = newPairingCode();
+    const t = now();
 
-      db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", t);
-      db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
-      db.sql.exec(
-        "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
-        sha256(normalizePairingCode(code)),
-        t + PAIRING_TTL_MS,
-        t,
-      );
+    db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", t);
+    db.sql.exec("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
+    db.sql.exec(
+      "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
+      sha256(normalizePairingCode(code)),
+      t + PAIRING_TTL_MS,
+      t,
+    );
 
-      return {
-        code,
-        issuedAt: DateTime.formatIso(DateTime.makeUnsafe(t)),
-        expiresAt: DateTime.formatIso(DateTime.makeUnsafe(t + PAIRING_TTL_MS)),
-      };
-    });
+    return {
+      code,
+      issuedAt: DateTime.formatIso(DateTime.makeUnsafe(t)),
+      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(t + PAIRING_TTL_MS)),
+    };
+  };
+
+  /** A new code in a transaction of its own, for a caller with none (the operator). */
+  const createPairingCode = () => db.transactionSync(issuePairingCode);
 
   /**
    * The workspace's one unused, unexpired pairing code, if any: when it was issued and when it
@@ -1801,6 +1803,7 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     listProjects,
     unreadCount,
     createPairingCode,
+    issuePairingCode,
     activePairingCode,
     pairingLocked,
     pairingLockedUntil,

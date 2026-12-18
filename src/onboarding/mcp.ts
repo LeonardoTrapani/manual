@@ -1,7 +1,7 @@
 // MCP tool for guided setup: manual_setup. Registered in src/mcp/tools.ts and src/mcp/server.ts
 // with a single line each.
 
-import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -329,19 +329,16 @@ const NEEDS_PROJECT = {
 /**
  * The pairing code of this answer. A workspace has one active code (src/core/store.ts). While it
  * works, repeated calls give no new one (only its digest is stored, so it is described, not shown):
- * a new code comes only when none is active and no tablet is paired yet, or when asked for. Expired
- * rows go, so they do not pile up. One transaction: the sweep and a new code happen together, or
- * neither does and the code before stays active.
+ * a new code comes only when none is active and no tablet is paired yet, or when asked for. One
+ * transaction: the lock and the active code are read as the new code replaces them, and a new code
+ * that fails leaves the code before active.
  */
 const issuePairing = (
   db: SpaceSql,
   store: Store,
-  now: number,
   wanted: { readonly newCode: boolean; readonly tabletsPaired: boolean },
 ): Pairing =>
   db.transactionSync((): Pairing => {
-    db.sql.exec("DELETE FROM pairing_codes WHERE expires_at < ?", now);
-
     const lockedUntil = store.pairingLockedUntil();
 
     // Locked, every code was revoked, and a new one could not pair before the lock ends.
@@ -354,7 +351,7 @@ const issuePairing = (
       return { code: Option.none(), active, lockedUntil };
     }
 
-    const { code, issuedAt, expiresAt } = store.createPairingCode();
+    const { code, issuedAt, expiresAt } = store.issuePairingCode();
 
     return {
       code: Option.some(code),
@@ -481,8 +478,6 @@ export class SetupTools extends Context.Service<
       requestOrigin: string,
       rawArgs: Option.Option<unknown>,
     ) {
-      const now = yield* Clock.currentTimeMillis;
-
       const args = yield* decodeArgs(SetupArgs, rawArgs);
 
       const tabletOrigin = Option.flatMap(
@@ -500,7 +495,7 @@ export class SetupTools extends Context.Service<
           tablets,
           sample: findSample(db),
           documents: store.listDocuments().length,
-          issued: issuePairing(db, store, now, {
+          issued: issuePairing(db, store, {
             newCode: args.newCode === true,
             tabletsPaired: tablets.length > 0,
           }),
