@@ -100,7 +100,7 @@ const run = <A, E>(render: Render, program: Effect.Effect<A, E, SpaceHost>) =>
   );
 
 describe("the space's permit for requests with images", () => {
-  it("answers MCP calls without images while a section is drawn; notes with images wait", () => {
+  it("answers MCP calls without images while a section is drawn; notes with images and PDF pages wait", () => {
     const drawing = Deferred.makeUnsafe<void>();
     const release = Deferred.makeUnsafe<void>();
 
@@ -143,17 +143,27 @@ describe("the space's permit for requests with images", () => {
           mcp(agent, "manual_annotations", { status: "all", includeImages: true }),
         );
 
+        // PDF pages are always drawn images: heavy whatever the call asks.
+        const pages = yield* Effect.forkChild(
+          mcp(agent, "manual_read_pages", { documentId: "doc_none", revision: 1, pages: [1] }),
+        );
+
         yield* Effect.sleep("200 millis");
         assert.equal(notes.pollUnsafe(), undefined, "reading images waited for the permit");
         assert.equal(withImages.pollUnsafe(), undefined, "asking for images waited for it too");
+        assert.equal(pages.pollUnsafe(), undefined, "reading PDF pages waited for it too");
 
         yield* Deferred.succeed(release, undefined);
 
         const drawn = yield* Fiber.join(section);
         const read = yield* Fiber.join(notes);
         const readWithImages = yield* Fiber.join(withImages);
+        const readPages = yield* Fiber.join(pages);
 
-        assert.deepEqual([drawn.status, read.status, readWithImages.status], [200, 200, 200]);
+        assert.deepEqual(
+          [drawn.status, read.status, readWithImages.status, readPages.status],
+          [200, 200, 200, 200],
+        );
       }),
     );
   });

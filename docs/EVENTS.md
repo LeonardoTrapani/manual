@@ -55,6 +55,13 @@ When `MANUAL_EVENT_ORIGINS` is non-empty, `initialize` (over MCP Streamable HTTP
 | `events/subscribe`   | Validates arguments/secret/origin, verifies the callback with a signed challenge, and stores or refreshes the subscription. |
 | `events/unsubscribe` | Idempotently removes the caller's matching subscription and deletes its signing secrets.                                    |
 
+**Payload changes.** A payload only ever gains optional fields, each added at the same time to the
+`payloadSchema` that `events/list` returns; no field is removed, renamed or made required. A consumer
+that validates payloads strictly (`additionalProperties: false`) should validate against the schema
+`events/list` returns now, not a copy saved earlier. `annotation.created` gained `reviewId`,
+`changedPages` and `changedPageCount` this way: a consumer holding the older schema rejects a review's
+event until it lists the events again.
+
 Events are for clients that `initialize` (MCP Streamable HTTP `2025-03-26`/`2025-06-18`/`2025-11-25`).
 A client speaking protocol `2026-07-28` gets the tools and the `manual` skill statelessly
 ([OVERVIEW.md](OVERVIEW.md#mcp-tools-agent-side)), with no `events` capability, no `events/*` methods
@@ -68,16 +75,23 @@ event exists only after durable storage and never after a rolled-back write or c
 carry IDs and counts only — never note text, handwriting ink, images, document titles or document
 body text.
 
-| Event                | Filters (`inputSchema`)     | Payload (`payloadSchema`)                                                                                                        |
-| -------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `device.paired`      | `{}` (none)                 | `deviceId`, `pairedDeviceCount`                                                                                                  |
-| `annotation.created` | `sessionId?`, `documentId?` | `annotationId`, `sessionId`, `deviceId`, `kind` (`page` \| `lasso`), `documentId`, `revision`, `sectionId`, `pendingAnnotations` |
-| `document.updated`   | `sessionId?`, `documentId?` | `documentId`, `sessionId`, `revision`, `sectionCount`, `resolvedCount`, `merged`, `updatedByCredentialId`                        |
+| Event                | Filters (`inputSchema`)     | Payload (`payloadSchema`)                                                                                                                                                                             |
+| -------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `device.paired`      | `{}` (none)                 | `deviceId`, `pairedDeviceCount`                                                                                                                                                                       |
+| `annotation.created` | `sessionId?`, `documentId?` | `annotationId`, `sessionId`, `deviceId`, `kind` (`page` \| `lasso`), `documentId`, `revision`, `sectionId`, `pendingAnnotations`; for a review also `reviewId?`, `changedPages?`, `changedPageCount?` |
+| `document.updated`   | `sessionId?`, `documentId?` | `documentId`, `sessionId`, `revision`, `sectionCount`, `resolvedCount`, `merged`, `updatedByCredentialId`                                                                                             |
 
 - `annotation.created` comes once per review the tablet submits, naming its first page's
   annotation. A review that only says which pages the user erased has no annotation: its
   `annotationId` is the review's id (`rvw_…`). Either way, `manual_annotations` reads it, and
   `pendingAnnotations` counts it until then.
+- A review's `annotation.created` also carries `reviewId` (`rvw_…`), `changedPages` and
+  `changedPageCount`, next to its `documentId` and `revision`. `changedPages` lists the pages the
+  review changed, 1-based and ascending: those marked, those left out as unreadable, and those
+  erased. It lists at most 64; `changedPageCount` counts them all. They are numbers only. The event
+  is written in the transaction that accepts the review, so a submit the tablet repeats writes
+  none. These fields are optional in `payloadSchema`: an event for a single note, and events
+  written before them, have none, and subscribers that do not know them can ignore them.
 - `document.updated`'s `sectionCount` is `0` for a PDF document, which has pages, not sections.
   A PDF sent through an upload link is delivered as soon as the upload commits.
 

@@ -5,6 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { type Effect, Schema } from "effect";
 import type { Typeface } from "manual/src/core/document.ts";
+import type { DrawnPdfPages, PdfPagesJob } from "manual/src/render/pdfPages.ts";
 
 /** An image the drawing refers to by `href`, never fetched. */
 export interface RenderImage {
@@ -35,6 +36,23 @@ export class RenderFailed extends Schema.TaggedError<
 /** Draws one section. Over a service binding it is an Effect RPC: the space calls it as it is. */
 export type Render = (job: RenderJob) => Effect.Effect<Uint8Array, RenderFailed>;
 
-export class Renderer extends Cloudflare.Worker<Renderer, { readonly render: Render }>()(
-  "Renderer",
-) {}
+/**
+ * The pages PDFium drew, or why it drew none: a refusal the agent should read (an unreadable PDF, one
+ * too large for the engine's memory) crosses as an answer, as only a broken renderer is a failure.
+ */
+export type PdfPagesAnswer =
+  | { readonly drawn: true; readonly pages: DrawnPdfPages }
+  | {
+      readonly drawn: false;
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+    };
+
+/** Pages of a PDF the job streams, drawn by PDFium (manual/src/render/pdfium.ts), as an Effect RPC. */
+export type DrawPdfPages = (job: PdfPagesJob) => Effect.Effect<PdfPagesAnswer, RenderFailed>;
+
+export class Renderer extends Cloudflare.Worker<
+  Renderer,
+  { readonly render: Render; readonly drawPdfPages: DrawPdfPages }
+>()("Renderer") {}

@@ -44,7 +44,7 @@ import {
 } from "manual/src/onboarding/mcp.ts";
 
 import { imagePrefix } from "../images.ts";
-import type { Render } from "../renderer/contract.ts";
+import type { DrawPdfPages, Render } from "../renderer/contract.ts";
 import type { SpaceSettings } from "../settings.ts";
 import { routedPairingCode, routedToken, type SpaceId } from "../spaceId.ts";
 import { INTERNAL_AGENT_HEADER, SpaceMissing, type SpaceOperations } from "./contract.ts";
@@ -53,6 +53,7 @@ import {
   touchActiveExternalOAuthGrant,
   type ExternalOAuthGrantInput,
 } from "./externalGrants.ts";
+import { remotePdfPagesLayer } from "./pdfPages.ts";
 import { remoteRasterizerLayer } from "./rasterizer.ts";
 import { refuse } from "./refusal.ts";
 import { readSpace, writeSpace, type StoredSpace } from "./settingsTable.ts";
@@ -65,6 +66,8 @@ export interface SpacePorts {
   readonly bucket: R2BlobsOptions["bucket"];
   readonly runtime: R2BlobsOptions["runtime"];
   readonly render: Render;
+  /** The renderer's PDF engine; without it manual_read_pages answers render_unavailable. */
+  readonly drawPdfPages?: DrawPdfPages;
   readonly destroyStorage?: (space: SpaceId) => Effect.Effect<void, AppError>;
   readonly eventOrigins?: ReadonlySet<string>;
   readonly webhookFetch?: WebhookFetch;
@@ -75,7 +78,7 @@ export interface SpacePorts {
 
 /**
  * Device routes that hold an image, or several, in memory. They and MCP calls that read notes with
- * their images (`HeavyWork`) run one at a time: each may take tens of megabytes of the isolate's
+ * their images or draw PDF pages (`HeavyWork`) run one at a time: each may take tens of megabytes of the isolate's
  * 128. Everything else answers alongside, other MCP calls included. File links (`/v1/files/`) stay
  * out: their downloads follow the client's pace and hold about one entry, and their restores one
  * entry and one at a time, so a slow transfer must not hold this permit or meet its timeout.
@@ -143,6 +146,7 @@ const serviceLayer = (
       formatPairingCode: (code) => routedPairingCode(code, id),
     }),
     remoteRasterizerLayer(ports.render),
+    ports.drawPdfPages === undefined ? Layer.empty : remotePdfPagesLayer(ports.drawPdfPages),
     blobs,
     events,
     keepAlive,

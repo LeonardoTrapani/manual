@@ -11,6 +11,7 @@ import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
 
 import { DevPublicUrl, optionalConfig, PluginUrl } from "../config.ts";
 import { Images } from "../images.ts";
+import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
 import { Renderer, type RenderJob } from "../renderer/contract.ts";
 import type { SpaceId } from "../spaceId.ts";
 import { Space } from "./contract.ts";
@@ -122,6 +123,10 @@ export default Space.make(
         render: (job: RenderJob) =>
           renderer
             .render(job)
+            .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
+        drawPdfPages: (job: PdfPagesJob) =>
+          renderer
+            .drawPdfPages(job)
             .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
         destroyStorage: (space) => destroyDurableStorage(storage, images, runtime, space),
         eventOrigins: origins,

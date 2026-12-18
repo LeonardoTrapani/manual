@@ -20,6 +20,9 @@ catalog:
   "@better-auth/oauth-provider": 1.7.30
   "@cloudflare/workers-types": 5.20261210.1
   "@effect/platform-node": 4.2.1
+  # PDFium (BSD-3-Clause / Apache-2.0) compiled to WebAssembly, MIT wrapper: draws uploaded PDF pages
+  # for manual_read_pages, in the renderer Worker and in the tests' Node composition (apps/cloud/LICENSES.md).
+  "@embedpdf/pdfium": 2.15.1
   "@effect/tsgo": 0.73.7
   "@enfect/oxlint": 0.10.0
   # 0.2+ drops the `./testing` export the vendored anti-slop wrapper loads.
