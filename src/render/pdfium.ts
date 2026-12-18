@@ -8,7 +8,17 @@
 // which gives its memory back: WebAssembly memory only shrinks with the instance that owns it. One
 // job runs at a time per instance.
 
-import { Deferred, Duration, Effect, Option, Predicate, Result, Semaphore, Stream } from "effect";
+import {
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Option,
+  Predicate,
+  Result,
+  Semaphore,
+  Stream,
+} from "effect";
 import * as Arr from "effect/Array";
 
 import { AppError } from "../core/errors.ts";
@@ -266,24 +276,50 @@ const drawPage = (
     return { index, png, ...size, complete } satisfies DrawnPdfPage;
   });
 
-/** Reads the job's bytes into PDFium's memory, at `pointer`: exactly `byteLength` of them. */
+/**
+ * Reads the job's bytes into PDFium's memory, at `pointer`: exactly `byteLength` of them. A read
+ * that ends early (the engine's deadline) cancels the transfer without waiting for the cancel to
+ * be answered: a peer that never answers keeps nothing here.
+ */
 const readInto = (instance: Engine, pointer: number, job: PdfPagesJob) =>
-  Stream.fromReadableStream({ evaluate: () => job.pdf, onError: unavailable }).pipe(
-    Stream.runFoldEffect(
-      () => 0,
-      (offset, chunk) =>
-        offset + chunk.byteLength > job.byteLength
-          ? Effect.fail(unreadable("The stored PDF is longer than its record says"))
-          : Effect.sync(() => {
-              instance.heap().set(chunk, pointer + offset);
+  Effect.acquireUseRelease(
+    Effect.sync(() => job.pdf.getReader()),
+    (reader) => {
+      const from = (offset: number): Effect.Effect<number, AppError> =>
+        Effect.flatMap(
+          Effect.tryPromise({ try: () => reader.read(), catch: unavailable }),
+          (next) => {
+            if (next.done) return Effect.succeed(offset);
 
-              return offset + chunk.byteLength;
-            }),
-    ),
-    Effect.filterOrFail(
-      (read) => read === job.byteLength,
-      () => unreadable("The stored PDF is shorter than its record says"),
-    ),
+            const end = offset + next.value.byteLength;
+
+            if (end > job.byteLength) {
+              return Effect.fail(unreadable("The stored PDF is longer than its record says"));
+            }
+
+            instance.heap().set(next.value, pointer + offset);
+
+            return from(end);
+          },
+        );
+
+      return from(0).pipe(
+        Effect.filterOrFail(
+          (read) => read === job.byteLength,
+          () => unreadable("The stored PDF is shorter than its record says"),
+        ),
+      );
+    },
+    (reader, exit) =>
+      Effect.sync(() => {
+        if (Exit.isSuccess(exit)) {
+          reader.releaseLock();
+
+          return;
+        }
+
+        reader.cancel().catch(() => undefined);
+      }),
   );
 
 /** Opens the PDF the job streams, draws its pages, and closes it. */

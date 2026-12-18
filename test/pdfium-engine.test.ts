@@ -139,7 +139,7 @@ describe("the PDFium engine", () => {
       Effect.gen(function* () {
         const wasm = yield* compiledPdfium;
         // The renderer's own deadline, short here: in the Worker no caller can interrupt it.
-        const engine = nodePdfiumEngine(wasm, instantiateNative, { deadlineMillis: 300 });
+        const engine = nodePdfiumEngine(wasm, instantiateNative, { deadlineMillis: 2000 });
         const pdf = diagramPdf({ pages: 1 });
         const transfer = { cancelled: false };
 
@@ -170,6 +170,50 @@ describe("the PDFium engine", () => {
         assert.ok(transfer.cancelled, "the stalled transfer is cancelled");
 
         const next = yield* engine.draw(jobOf(pdf, [0]));
+
+        assert.equal(next.drawn.length, 1);
+      }),
+    ));
+
+  it("frees its job slot at the deadline even when cancelling the transfer never settles", () =>
+    run(
+      Effect.gen(function* () {
+        const wasm = yield* compiledPdfium;
+        const engine = nodePdfiumEngine(wasm, instantiateNative, { deadlineMillis: 2000 });
+        const pdf = diagramPdf({ pages: 1 });
+        const transfer = { cancelAsked: false };
+        const context = yield* Effect.context<never>();
+        const runHere = Effect.runPromiseWith(context);
+
+        // Nothing ever comes, and a cancel is never answered.
+        const stuck = new ReadableStream<Uint8Array>({
+          pull: () => runHere(Effect.never),
+          cancel: () => {
+            transfer.cancelAsked = true;
+
+            return runHere(Effect.never);
+          },
+        });
+
+        const stopped = yield* engine
+          .draw({ pdf: stuck, byteLength: pdf.byteLength, pages: [0], longSide: 1568 })
+          .pipe(
+            Effect.flip,
+            Effect.timeoutOrElse({
+              duration: "10 seconds",
+              orElse: () => Effect.die("the engine waited for the cancel for ever"),
+            }),
+          );
+
+        assert.equal(stopped.code, "render_timeout");
+        assert.ok(transfer.cancelAsked, "the transfer was asked to cancel");
+
+        const next = yield* engine.draw(jobOf(pdf, [0])).pipe(
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die("the unanswered cancel kept the engine"),
+          }),
+        );
 
         assert.equal(next.drawn.length, 1);
       }),

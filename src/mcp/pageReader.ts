@@ -5,7 +5,7 @@
 // digest of what it is made of (the PDF's digest, the page, how it is drawn and the engine's build),
 // in the same table as the ink composites (src/mcp/inkComposites.ts), so a second read draws nothing.
 
-import { Context, Duration, Effect, Layer, Option, Schema } from "effect";
+import { Clock, Context, Duration, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import * as Str from "effect/String";
@@ -82,10 +82,10 @@ const invalid = (message: string) =>
   new AppError({ status: 400, code: "invalid_arguments", message });
 
 /** Every cached drawing of a PDF page: its key starts so. */
-const DRAWING_FAMILY = "pdf-page:";
+export const DRAWING_FAMILY = "pdf-page:";
 
 /** The engine's build and drawing size: drawings of another generation are not reused. */
-const DRAWING_GENERATION = `${Str.slice(
+export const DRAWING_GENERATION = `${Str.slice(
   0,
   16,
 )(
@@ -98,15 +98,33 @@ const DRAWING_GENERATION = `${Str.slice(
 )}:`;
 
 /** The cache key of a page's drawing: its generation, then the file and the page. */
-const drawingKey = (pdfSha256: string, page: number) =>
+export const drawingKey = (pdfSha256: string, page: number) =>
   `${DRAWING_FAMILY}${DRAWING_GENERATION}${sha256(`${pdfSha256}\n${page}`)}`;
 
-const timedOut = () =>
+/** How long one call may spend drawing, its page count included. Tests shorten it. */
+export const PdfReadDeadline = Context.Reference<number>("manual/mcp/pageReader/PdfReadDeadline", {
+  defaultValue: () => PDF_PAGE_LIMITS.callMillis,
+});
+
+const timedOut = (millis: number) =>
   new AppError({
     status: 504,
     code: "render_timeout",
-    message: `The pages were not drawn within ${PDF_PAGE_LIMITS.callMillis / 1000} s: ask for fewer pages at a time`,
+    message: `The pages were not drawn within ${millis / 1000} s: ask for fewer pages at a time`,
   });
+
+/** Runs `effect` until the call's `deadline` (epoch milliseconds), then `late`. */
+const until = <A>(
+  deadline: number,
+  effect: Effect.Effect<A, AppError>,
+  late: () => Effect.Effect<A, AppError>,
+) =>
+  Effect.flatMap(Clock.currentTimeMillis, (now) =>
+    Effect.timeoutOrElse(effect, {
+      duration: Duration.millis(Math.max(0, deadline - now)),
+      orElse: late,
+    }),
+  );
 
 export class PdfPageReader extends Context.Service<
   PdfPageReader,
@@ -127,6 +145,7 @@ export class PdfPageReader extends Context.Service<
     // Optional: a composition without a PDF engine still serves every other tool, and this one
     // answers that it cannot draw.
     const renderer = yield* Effect.serviceOption(PdfPageRenderer);
+    const callMillis = yield* PdfReadDeadline;
 
     /** The PDF revision to read: refused when there is none, with what the id is instead. */
     const pdfRevision = Effect.fn("PdfPageReader.revision")(function* (
@@ -314,10 +333,6 @@ export class PdfPageReader extends Context.Service<
               ),
             ),
         ),
-        Effect.timeoutOrElse({
-          duration: Duration.millis(PDF_PAGE_LIMITS.callMillis),
-          orElse: () => Effect.fail(timedOut()),
-        }),
       );
 
     const answersOf = (drawn: DrawnPdfPages, pages: ReadonlyArray<number>) =>
@@ -355,6 +370,8 @@ export class PdfPageReader extends Context.Service<
         Option.getOrElse(raw, () => ({})),
       ).pipe(Effect.mapError((cause) => invalid(cause.message)));
 
+      // One budget for the whole call: drawing the pages, then counting them if still uncounted.
+      const deadline = (yield* Clock.currentTimeMillis) + callMillis;
       const pages = Arr.dedupe(args.pages);
       const { detail, file } = yield* pdfRevision(args.documentId, args.revision);
       const known = Option.fromNullOr(file.page_count);
@@ -379,10 +396,10 @@ export class PdfPageReader extends Context.Service<
 
       const missing = Arr.filter(pages, (_, index) => Option.isNone(found[index] ?? Option.none()));
 
-      // The page count is asked of the engine when the upload could not count the pages.
-      const drawn =
-        Arr.isReadonlyArrayNonEmpty(missing) || Option.isNone(known)
-          ? yield* Effect.asSome(
+      const drawn = Arr.isReadonlyArrayNonEmpty(missing)
+        ? yield* Effect.asSome(
+            until(
+              deadline,
               draw(
                 detail.id,
                 file.revision,
@@ -390,8 +407,10 @@ export class PdfPageReader extends Context.Service<
                 missing,
                 missing.length < pages.length,
               ),
-            )
-          : Option.none<DrawnPdfPages>();
+              () => Effect.fail(timedOut(callMillis)),
+            ),
+          )
+        : Option.none<DrawnPdfPages>();
 
       const engineCount = Option.match(drawn, {
         onNone: () => 0,
@@ -399,18 +418,19 @@ export class PdfPageReader extends Context.Service<
       });
 
       // Uncounted by the upload, and no page drawn now (the others cached): the count alone is asked
-      // of the engine. When it cannot say either, the pages are labelled without one.
+      // of the engine, in what is left of the call. When it cannot say in time, or at all, the pages
+      // are labelled without one: the pages it has are not lost for want of a count.
       const pageCount =
         Option.isSome(known) || engineCount > 0
           ? Option.getOrElse(known, () => engineCount)
-          : yield* drawOnce(detail.id, file.revision, file.byte_length, []).pipe(
-              Effect.map((counted) => counted.pageCount),
-              Effect.timeoutOrElse({
-                duration: Duration.millis(PDF_PAGE_LIMITS.callMillis),
-                orElse: () => Effect.succeed(0),
-              }),
-              Effect.orElseSucceed(() => 0),
-            );
+          : yield* until(
+              deadline,
+              Effect.map(
+                drawOnce(detail.id, file.revision, file.byte_length, []),
+                (counted) => counted.pageCount,
+              ),
+              () => Effect.succeed(0),
+            ).pipe(Effect.orElseSucceed(() => 0));
 
       // A count of 0 is none: the engine could not count the pages of a file the upload did not.
       if (pageCount > 0 && Arr.isReadonlyArrayNonEmpty(beyond(pageCount))) {

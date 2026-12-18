@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Schema, type Scope } from "effect";
+import { Clock, Effect, Layer, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
+
+import { AppError } from "../src/core/errors.ts";
+import { DRAWING_FAMILY, DRAWING_GENERATION, drawingKey } from "../src/mcp/pageReader.ts";
+import { PdfPageRenderer, type PdfPagesJob } from "../src/render/pdfPages.ts";
 
 import { diagramPdf, imagePdf, markerOf, pageSizeOf } from "./fixtures/diagramPdf.ts";
 import { modernPost } from "./fixtures/modern.ts";
@@ -59,6 +63,9 @@ const ToolResult = Schema.Struct({
 });
 
 const ToolError = Schema.Struct({ error: Schema.String });
+
+/** An answer's page count, which is null when neither the upload nor PDFium could count. */
+const Counted = Schema.Struct({ pageCount: Schema.NullOr(Schema.Int) });
 
 const Published = Schema.Struct({ documentId: Schema.String });
 
@@ -506,6 +513,163 @@ describe("manual_read_pages", () => {
         const summary = yield* Schema.decodeUnknownEffect(ReadPages, lenient)(replay.data);
 
         assert.equal(summary.pageCount, 2);
+      }),
+    ));
+
+  it("sends cached pages of an uncounted PDF the engine cannot count, labelled without a count", () =>
+    run(
+      Effect.gen(function* () {
+        // A header and nothing PDFium can open: the upload counts no pages, and neither can PDFium.
+        const uploaded = yield* uncountedWithPage1Cached;
+
+        const read = yield* readPages({ documentId: uploaded.documentId, revision: 1, pages: [1] });
+
+        assert.ok(!read.isError);
+        assert.deepEqual(
+          Arr.map(labelsOf(read.content), (item) => item.text),
+          ['Page 1 · "Opaque" v1'],
+        );
+        assert.equal(imagesOf(read.content).length, 1);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
+      }),
+    ));
+
+  /** Starts this test's Manual again, with `draw` as its PDF engine and `deadlineMillis` per call. */
+  const withEngine = (
+    draw: (job: PdfPagesJob) => ReturnType<(typeof PdfPageRenderer)["Service"]["draw"]>,
+    deadlineMillis: number,
+  ) =>
+    Effect.gen(function* () {
+      yield* Effect.promise(() => h.close());
+
+      h = yield* Effect.promise(() =>
+        startHarness({
+          readPages: { renderer: Layer.succeed(PdfPageRenderer, { draw }), deadlineMillis },
+        }),
+      );
+    });
+
+  /** An uncounted PDF whose page 1 was drawn and cached before (here by hand). */
+  const uncountedWithPage1Cached = Effect.gen(function* () {
+    const bytes = new TextEncoder().encode(`%PDF-1.4\n%${Str.repeat(64)("x")}\n%%EOF\n`);
+    const uploaded = yield* uploadPdf({ title: "Opaque", projectKey: "locus" }, bytes);
+
+    assert.equal(uploaded.pageCount, null);
+
+    h.app.store.putCappedComposite(
+      drawingKey(uploaded.sha256, 1),
+      {
+        id: "blb_opaque1",
+        mime: "image/png",
+        sha256: Str.repeat(64)("b"),
+        width: 10,
+        height: 10,
+        inline: new Canvas(10, 10).png(),
+      },
+      { family: DRAWING_FAMILY, generation: DRAWING_GENERATION, keep: 200 },
+    );
+
+    return uploaded;
+  });
+
+  it("sends the cached pages when counting an uncounted PDF runs out of time", () =>
+    run(
+      Effect.gen(function* () {
+        const asked = { count: 0 };
+
+        // An engine that never answers: the count is given up at the call's deadline.
+        yield* withEngine((job) => {
+          if (job.pages.length === 0) asked.count += 1;
+
+          return Effect.never;
+        }, 1000);
+
+        const uploaded = yield* uncountedWithPage1Cached;
+
+        const read = yield* readPages({
+          documentId: uploaded.documentId,
+          revision: 1,
+          pages: [1],
+        }).pipe(
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die("the count was waited for past the call's deadline"),
+          }),
+        );
+
+        assert.equal(asked.count, 1, "the engine was asked for the count");
+        assert.ok(!read.isError);
+        assert.deepEqual(
+          Arr.map(labelsOf(read.content), (item) => item.text),
+          ['Page 1 · "Opaque" v1'],
+        );
+        assert.equal(imagesOf(read.content).length, 1);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
+      }),
+    ));
+
+  it("counts an uncounted PDF in what is left of the call, not in a budget of its own", () =>
+    run(
+      Effect.gen(function* () {
+        const asked = { count: 0 };
+
+        const refused = () =>
+          new AppError({ status: 422, code: "pdf_too_complex", message: "too complex here" });
+
+        // Page 2 is refused after 2 s (then at once, alone); the count never comes.
+        const first = { slow: true };
+
+        yield* withEngine((job) => {
+          if (job.pages.length === 0) {
+            asked.count += 1;
+
+            return Effect.never;
+          }
+
+          if (first.slow) {
+            first.slow = false;
+
+            return Effect.andThen(Effect.sleep("2 seconds"), Effect.fail(refused()));
+          }
+
+          return Effect.fail(refused());
+        }, 3000);
+
+        const uploaded = yield* uncountedWithPage1Cached;
+        const started = yield* Clock.currentTimeMillis;
+
+        const read = yield* readPages({
+          documentId: uploaded.documentId,
+          revision: 1,
+          pages: [1, 2],
+        }).pipe(
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die("the count was waited for past the call's deadline"),
+          }),
+        );
+
+        const took = (yield* Clock.currentTimeMillis) - started;
+
+        assert.equal(asked.count, 1, "the engine was asked for the count");
+        // The call's 3 s, not 2 s of drawing and then 3 s more of counting.
+        assert.ok(took < 4500, `the call took ${took} ms`);
+        assert.ok(!read.isError);
+        assert.deepEqual(
+          Arr.map(labelsOf(read.content), (item) => item.text),
+          ['Page 1 · "Opaque" v1', 'Page 2 · "Opaque" v1 · not drawn: too complex here'],
+        );
+        assert.equal(imagesOf(read.content).length, 1);
+
+        const { pageCount } = yield* Schema.decodeUnknownEffect(Counted, lenient)(read.data);
+
+        assert.equal(pageCount, null);
       }),
     ));
 
