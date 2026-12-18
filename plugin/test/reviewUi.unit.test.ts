@@ -4,7 +4,9 @@ import { createRequire } from "node:module";
 import { it } from "node:test";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
+import { ManualApiError } from "../build/test-dist/core/apiClient.js";
 import * as core from "../build/test-dist/core/controller.js";
+import { openTestPlan } from "./reviewFixtures.ts";
 
 const simulator = createRequire(
   new URL("../../packages/supernote-simulator/package.json", import.meta.url),
@@ -726,6 +728,96 @@ for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
   });
 }
 
+for (const failure of ["offline", "503"]) {
+  it(`does not show Token revoked when a poll fails (${failure})`, async (t) => {
+    const plan = await openTestPlan();
+
+    t.after(() => plan.close());
+
+    if (failure === "offline") {
+      plan.server.offline = true;
+    } else {
+      t.mock.method(plan.controller.api, "listDocuments", async () => {
+        throw new ManualApiError({ status: 503, code: "unavailable", message: "Unavailable" });
+      });
+    }
+
+    await plan.controller.pollOnce();
+    const ui = await mount(t, plan.controller.getSnapshot());
+    assert.equal(ui.snapshot().auth.revoked, false);
+    assert.doesNotMatch(ui.text(), /Token revoked/);
+  });
+}
+
+it("clears Token revoked after a fresh pairing replaces the revoked login", async (t) => {
+  const plan = await openTestPlan();
+  const { controller, server } = plan;
+
+  t.after(() => plan.close());
+  server.revokeCurrentToken();
+  await controller.pollOnce();
+  const revoked = controller.getSnapshot();
+  let refresh;
+
+  const ui = await mount(t, revoked, (update) => {
+    refresh = () => update(controller.getSnapshot());
+
+    return {};
+  });
+
+  assert.ok(ui.label("Token revoked"));
+  assert.match(revoked.banner.text, /^Token revoked: pair again in Settings/);
+  server.pairCode("AGAIN-3");
+  await controller.pairDevice(server.origin, "AGAIN-3");
+  await React.act(async () => refresh());
+  assert.notEqual(ui.snapshot().auth.deviceId, revoked.auth.deviceId);
+  assert.doesNotMatch(ui.text(), /Token revoked/);
+});
+
+it("keeps expanded sections readable but disables opening notes during a resume check", async (t) => {
+  const check = Promise.withResolvers();
+  let hold = false;
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: 1 }],
+      activeRevisionView: {
+        documentId: "doc_notes",
+        revision: 1,
+        sections: [{ id: "player", title: "Audio player", annotations: [] }],
+      },
+    },
+    () => ({
+      refreshActivePage: async () => {
+        if (hold) await check.promise;
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Audio player"));
+  await ui.life(3);
+  hold = true;
+  await ui.life(2);
+  assert.ok(ui.label("Hide sections"));
+  assert.ok(ui.label("Audio player"));
+  assert.ok(ui.label("Checking for updates…"));
+  assert.equal(ui.label("Open section note").parent.props.disabled, true);
+  await React.act(async () => check.resolve());
+  assert.equal(ui.label("Checking for updates…"), undefined);
+  assert.equal(ui.label("Open section note").parent.props.disabled, false);
+  await ui.press("Hide sections");
+  assert.ok(ui.label("Sections"));
+  assert.equal(ui.label("Audio player"), undefined);
+});
+
 it("waits for the opening check before offering a cached section note", async (t) => {
   const check = Promise.withResolvers();
   const opened = [];
@@ -832,6 +924,7 @@ it("remembers a Sections tap while a send is finishing without starting work ear
   assert.ok(ui.label("Open ›").parent.props.disabled);
   assert.ok(!ui.label("Sections").parent.props.disabled);
   await ui.press("Sections");
+  assert.ok(ui.label("Sections…"));
   assert.deepEqual(selected, []);
   await React.act(async () => release());
   assert.deepEqual(selected, ["doc_launch"]);

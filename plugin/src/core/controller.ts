@@ -2974,7 +2974,7 @@ export class ManualController {
           await this.persist();
           this.setBanner(
             "error",
-            "Device revoked on the server. Pair again in Settings; any queued items must be re-sent from the original sheet.",
+            "Token revoked: pair again in Settings, then re-send any queued items from the original sheet.",
           );
         });
 
