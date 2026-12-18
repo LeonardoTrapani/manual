@@ -22,7 +22,7 @@ import {
 import { encodePng } from "./pngStream.ts";
 
 /** The functions of @embedpdf/pdfium's wrapped module this file calls. */
-export interface PdfiumModule {
+interface PdfiumModule {
   readonly pdfium: {
     readonly wasmExports: {
       readonly malloc: (size: number) => number;
@@ -71,7 +71,7 @@ export interface EmscriptenImports {
 }
 
 /** Emscripten's hook for a module whose WebAssembly is compiled elsewhere. */
-export interface PdfiumOverrides<Instance, Imports extends EmscriptenImports = EmscriptenImports> {
+interface PdfiumOverrides<Instance, Imports extends EmscriptenImports = EmscriptenImports> {
   readonly instantiateWasm: (
     imports: Imports,
     ready: (instance: Instance) => void,
@@ -165,7 +165,7 @@ const bitmapRows = (
 };
 
 /** The page's size in pixels: its longer side `longSide`, its proportions kept, at least 1 × 1. */
-export const pixelSize = (
+const pixelSize = (
   points: { readonly width: number; readonly height: number },
   longSide: number,
 ) => {
