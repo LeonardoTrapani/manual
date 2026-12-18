@@ -154,7 +154,11 @@ describe("Manual Cloud on workerd", () => {
     run(
       Effect.gen(function* () {
         const directory = yield* stateDirectory;
-        const firstRun = yield* Scope.make();
+
+        const firstRun = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+          Scope.close(scope, Exit.void),
+        );
+
         const url = yield* Scope.provide(runningStack(directory), firstRun);
         const space = yield* provisioned(url, "Uno");
         const { device } = space;
