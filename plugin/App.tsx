@@ -76,6 +76,10 @@ function App(): React.JSX.Element {
       }
 
       if (action.type === "open_panel") {
+        if (controller.getSnapshot().reviewPrompt?.reason.includes("local")) {
+          await controller.cancelReview();
+        }
+
         setIsForeground(true);
         setTab("home");
         controller.clearBanner();
@@ -346,7 +350,13 @@ function App(): React.JSX.Element {
       <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
         {tab === "home" ? (
-          <HomeView snap={snap} onOpen={handleOpenPlan} onSettings={settings} onRetry={retry} />
+          <HomeView
+            snap={snap}
+            onOpen={handleOpenPlan}
+            onSettings={settings}
+            onRetry={retry}
+            onOpenOutbox={() => navigate("outbox")}
+          />
         ) : null}
 
         {tab === "sheet" ? (

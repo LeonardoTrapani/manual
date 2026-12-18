@@ -10,11 +10,13 @@ import { Webhook } from "standardwebhooks";
 import { R2Blobs } from "../src/cloudflare/r2Blobs.ts";
 import { Database, first, type SqlNull } from "../src/core/sql.ts";
 import type { AppError } from "../src/core/errors.ts";
+import { EVENT_DEFINITIONS } from "../src/core/eventLog.ts";
 import { jsonText } from "../src/core/json.ts";
 import { Repository } from "../src/core/store.ts";
 import type { WebhookFetch } from "../src/mcp/eventEgress.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
+import { syntheticPdf } from "./fixtures/pdfs.ts";
 import {
   bearer,
   bodyOf,
@@ -344,6 +346,95 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         assert.ok(Predicate.isString(actor) && Str.startsWith("agt_")(actor));
         assert.equal(doc1.data.revision, 2);
         assert.equal(doc1.data.updatedByCredentialId, actor);
+      }),
+      host,
+    );
+  });
+
+  it("delivers a PDF sent through a link at once: document.updated with no sections", () => {
+    const receiver = makeReceiver();
+    const alarms: Array<number> = [];
+
+    const host = {
+      ...workerHost({ allowedOrigins: ALLOWED, webhookFetch: Option.some(receiver.fetchImpl) }),
+      alarm: {
+        getAlarm: () => Promise.resolve(Option.getOrNull(Arr.last(alarms))),
+        setAlarm: (at: number) => {
+          alarms.push(at);
+
+          return Promise.resolve();
+        },
+      },
+    };
+
+    return inWorker(
+      Effect.gen(function* () {
+        const events = yield* WebhookEvents;
+        const { agent } = yield* credentials;
+        const secret = secretOf(0x51);
+
+        const subscribed = yield* mcpCall(agent, "events/subscribe", {
+          name: "document.updated",
+          delivery: { mode: "webhook", url: CALLBACK_URL, secret },
+        });
+
+        assert.equal((yield* bodyOf(subscribed, RpcEnvelope)).error, undefined);
+
+        const linked = yield* rpc(agent, "manual_upload_pdf", {
+          title: "Wake guide",
+          projectKey: "locus",
+        });
+
+        const { result } = yield* bodyOf(
+          linked,
+          Schema.Struct({
+            result: Schema.Struct({
+              structuredContent: Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) }),
+            }),
+          }),
+        );
+
+        // Only the upload may set the alarm from here on: it must ask for delivery now.
+        alarms.length = 0;
+
+        const before = yield* Clock.currentTimeMillis;
+
+        const sent = yield* send(new URL(result.structuredContent.upload.url).pathname, {
+          method: "PUT",
+          headers: { "content-type": "application/pdf" },
+          body: new Uint8Array(syntheticPdf({ pages: 2, seed: 21 })),
+        });
+
+        const after = yield* Clock.currentTimeMillis;
+
+        assert.equal(sent.status, 201);
+        assert.ok(
+          Arr.some(alarms, (at) => at >= before && at <= after),
+          `an alarm set during the upload, not later: ${Arr.join(Arr.map(alarms, String), ", ")}`,
+        );
+
+        yield* events.onAlarm;
+
+        const delivered = yield* Effect.forEach(
+          Arr.filter(receiver.captured, (item) => Option.isNone(decodeVerification(item.body))),
+          (item) => decodeEvent(item.body),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          Arr.map(delivered, (event) => [event.name, event.data["sectionCount"]]),
+          [["document.updated", 0]],
+        );
+
+        const definition = Arr.findFirst(
+          EVENT_DEFINITIONS,
+          (entry) => entry.name === "document.updated",
+        );
+
+        assert.deepEqual(
+          Option.map(definition, (entry) => entry.payloadSchema.properties.sectionCount),
+          Option.some({ type: "integer", minimum: 0 }),
+        );
       }),
       host,
     );

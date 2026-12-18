@@ -520,8 +520,8 @@ export const runReviewCases = (params: {
       "held stale queued review is not submitted before confirmation",
     );
 
-    yield* device.tap("⚙");
-    yield* device.tap(/^Outbox/u);
+    yield* device.waitForText("Review of v1 needs confirmation");
+    yield* device.tap("Open Outbox");
     yield* device.waitForText(
       "A newer version is available. Tap Retry now to open the next confirmation — this review won’t be sent until you confirm.",
       10_000,
@@ -530,14 +530,15 @@ export const runReviewCases = (params: {
     const heldOutboxText = device.text();
 
     yield* check(
-      Str.includes("Confirm")(heldOutboxText) && Str.includes("Retry now")(heldOutboxText),
-      "Outbox shows Confirm pill and Retry now for the held stale queued review",
+      Str.includes("Awaiting confirmation")(heldOutboxText) &&
+        Str.includes("Retry now")(heldOutboxText),
+      "Outbox shows Awaiting confirmation and Retry now for the held stale queued review",
     );
     yield* evidence.ui(
       device,
       "stale-queued-outbox",
       "Held stale queued review in Outbox",
-      "Outbox displays the held stale review with Confirm state and Retry now",
+      "Outbox displays the held stale review with Awaiting confirmation and Retry now",
     );
 
     yield* device.tap("Retry now");

@@ -100,6 +100,11 @@ export class Blobs extends Context.Service<
      * from the first. At least one, so an agent always makes progress.
      */
     readonly fitting: (answers: ReadonlyArray<ReadonlyArray<string>>) => number;
+    /**
+     * Image bytes one answer may carry, as sent (ink drawn over a page makes it larger than stored);
+     * none when an answer has no such limit.
+     */
+    readonly answerBytes: Option.Option<number>;
     /** Call after deleting rows: bytes that live elsewhere are then deleted too, later. */
     readonly scheduleSweep: Effect.Effect<void, AppError>;
   }
@@ -116,6 +121,7 @@ export class Blobs extends Context.Service<
     load: Effect.fn("Blobs.load")((blob: StoredBlob) => Effect.succeedSome(blob.inline)),
     storedSize: () => Option.none(),
     fitting: Arr.length,
+    answerBytes: Option.none(),
     scheduleSweep: Effect.void,
   });
 }

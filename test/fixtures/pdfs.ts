@@ -23,6 +23,8 @@ export interface SyntheticPdf {
   readonly dropLastPageInUpdate?: boolean;
   /** Changes the filler, so that two PDFs of the same shape have different bytes. */
   readonly seed?: number;
+  /** What the page tree root's `/Count` says instead of the page count, such as `4 0 R`. */
+  readonly count?: string;
 }
 
 const concat = (parts: ReadonlyArray<Uint8Array>) => {
@@ -81,7 +83,7 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
     `<< /Type /Pages /Kids [${Arr.join(
       Arr.map(pageIds, (id) => `${id} 0 R`),
       " ",
-    )}] /Count ${pages} >>`,
+    )}] /Count ${options.count ?? String(pages)} >>`,
   );
   object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 

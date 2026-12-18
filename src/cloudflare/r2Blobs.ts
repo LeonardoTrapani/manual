@@ -407,6 +407,7 @@ export class R2Blobs extends Context.Service<
       load,
       storedSize,
       fitting,
+      answerBytes: Option.some(ANSWER_BYTES),
       scheduleSweep: armSweep,
     };
 

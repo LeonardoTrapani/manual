@@ -51,10 +51,11 @@ outside its InkHub: install only this file.
 
 ## 4. Pair
 
-1. Open a notebook and tap **Plugins → Manual → Settings**.
+1. Open a notebook, tap **Plugins → Manual**, then **⚙** (Settings) at the top.
 2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (`https://manual.leotrapani.com` from `v0.1.0-alpha.2`; the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings**).
-3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 15 minutes, and a newer code
-   from the agent replaces it. After 10 wrong codes, pairing waits 10 minutes.
+3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 15 minutes. Your workspace has
+   one code at a time: asking the agent again gives you the same code, and a new one only if you say it expired or
+   was lost (the new one replaces it). After 10 wrong codes, pairing waits 10 minutes: the agent tells you until when.
 
 Allow network access when Manual asks.
 
@@ -62,14 +63,15 @@ Allow network access when Manual asks.
 
 Every new workspace starts with the sample document **Welcome to Manual**. On the Supernote:
 
-1. Open **Plugins → Manual → Plans** and tap **Refresh**.
-2. Under **Welcome to Manual**, tap **Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
+1. Open any notebook or PDF and tap **Plugins → Manual**. **Home** shows your latest document:
+   **Welcome to Manual v1 Open ›**.
+2. Tap **Open ›**. Manual saves the PDF in `Document/Manual` and opens it.
 3. On the card, cross out **3** and write **5**.
 4. Tap **Plugins → Send review**. Nothing is sent before you do.
 
-Wait for **Review sent**. If you are offline, Manual shows **Review saved on this device** instead. Removing a saved
-review from **Outbox** stops the retries, but it cannot recall notes that may already have reached the server. Open
-Manual again once you are online and it sends the review.
+Home then shows the truthful status: **Review of v1 sent**. If you are offline it shows **Review of v1 queued on this
+device** with **Retry**, and Manual sends it once you are online. Removing a queued review from **Outbox** stops the
+retries, but it cannot recall notes that may already have reached the server.
 
 Then tell your agent:
 
@@ -77,12 +79,13 @@ Then tell your agent:
 Read my notes and revise the plan.
 ```
 
-Back on the Supernote, open **Plans**, tap **Refresh**, then **Open v2 PDF** under **Welcome to Manual**. Your old ink
-stays on v1.
+Back on the Supernote, tap **Plugins → Manual**. While it is open, Manual checks for new versions by itself: Home shows
+**Welcome to Manual v2 Open ›** and **Review of v1 answered**. Tap **Open ›**. Your old ink stays on v1.
 
 ## Review a PDF
 
-PDFs are what Manual is for. Ask your agent, for example:
+PDFs are what Manual is for, and they are what your agent sends by default, including documents it writes for you. Ask
+your agent, for example:
 
 ```text
 Put the field guide PDF on Manual.
@@ -90,19 +93,24 @@ Put the field guide PDF on Manual.
 
 An agent with access to your files sends the PDF itself. Otherwise it gives you a one-time link: open it, choose the
 PDF and tap **Send**. Agents never paste a PDF into the chat, download it from a web address or clone a repository
-for it. On the Supernote, tap **Refresh** in **Plans** and open the PDF. Mark it by hand, then tap
-**Plugins → Send review**. Each page you marked reaches the agent as an image with your ink.
+for it. On the Supernote, tap **Plugins → Manual**: Home shows the PDF with **Open ›** (earlier documents are under
+**Documents**). Mark it by hand, then tap **Plugins → Send review**. Each page you marked reaches the agent as an image
+with your ink drawn in red.
 
-If a mark is ambiguous, the agent asks you one short question in the chat and leaves the note open until its next
-version. When it answers, it sends v2 of the PDF: tap **Refresh** and open it.
+If a mark is ambiguous, or the agent cannot tell your ink from red already in the PDF, it asks you one short question in
+the chat and leaves the note open until its next version. When it answers, it sends v2 of the PDF: Home shows
+**v2 Open ›**.
 
 A PDF that is already on the Supernote, and did not come from Manual, can be reviewed too. Manual lists the marked
 pages and sends nothing until you confirm. Then it sends only those pages, as images with your ink, never the file.
-The agent finds that review in a session of its own. If you erase all the ink on a page and send the review again,
-the agent hears that the page was erased.
+The agent finds that review in a session of its own. Erasing ink on such a PDF does not update reviews you already
+sent: to withdraw a mark, tell your agent.
 
-To write on one section in a note, tap **Sections** in **Plans**, then **Open section note**. Outside plans, notebooks
-have **Send**, PDFs have **Send page**, and both have **Lasso › Send** for a selection.
+To write on one section of a document your agent composed in sections, tap **Sections** under it in **Documents**,
+then **Open section note**. Outside Manual's documents, notebooks have **Send**, PDFs have **Send page**, and both have
+**Lasso › Send** for a selection.
+
+An older Manual plugin (before v0.1.0-alpha.3) has a **Plans** tab instead of Home: install the current one (step 3).
 
 ## Optional: run Manual yourself
 

@@ -14,6 +14,17 @@ const SAMPLE_BODY = `This page is ready for your pen. Try the whole loop once:
 1. Change the card above by hand: cross out 3 and write 5.
 2. Tap Plugins > Send review. Nothing is sent before you do.
 3. Ask your agent, "Read my notes and revise the plan."
+4. Tap Plugins > Manual: Home shows Welcome to Manual v2. Tap Open ›. Your handwriting stays on version 1.`;
+
+/**
+ * The body earlier releases published, for plugins before 0.1.0-alpha.3. A workspace may still hold
+ * that sample untouched, and a restore must recognise it as the sample (src/files/backup.ts).
+ */
+const LEGACY_SAMPLE_BODY = `This page is ready for your pen. Try the whole loop once:
+
+1. Change the card above by hand: cross out 3 and write 5.
+2. Tap Plugins > Send review. Nothing is sent before you do.
+3. Ask your agent, "Read my notes and revise the plan."
 4. Open Plugins > Manual > Plans, tap Refresh and tap Open v2 PDF. Your handwriting stays on version 1.`;
 
 /** The wire name of a figure's drawing items, as in src/mcp/tools.ts. */
@@ -77,6 +88,15 @@ export const SAMPLE_DOCUMENT = {
     },
   ],
 } as const;
+
+/** Every sample this or an earlier release published untouched, newest first. */
+export const SAMPLE_SOURCES = [
+  SAMPLE_DOCUMENT,
+  {
+    ...SAMPLE_DOCUMENT,
+    sections: [{ ...SAMPLE_DOCUMENT.sections[0], body: LEGACY_SAMPLE_BODY }],
+  },
+] as const;
 
 /**
  * True until a document has been published here, even one that is gone since: publishing is always

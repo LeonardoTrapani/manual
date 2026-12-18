@@ -26,6 +26,7 @@ export type PdfPickerView =
     }
   | {
       readonly kind: "refused";
+      /** Plain copy selected by error code in the file-link route. */
       readonly message: string;
       /** Whether the same link may be used again. */
       readonly retry: boolean;

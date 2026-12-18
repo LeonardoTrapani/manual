@@ -207,6 +207,7 @@ export interface FakeContractServer {
   deviceId: string;
   revokedTokens: Set<string>;
   offline: boolean;
+  clearedResponse?: "omit" | "ignore";
   pdfResponseOverride:
     | ((rev: number, reqCount: number) => Buffer | { status: number } | null)
     | null;
@@ -373,6 +374,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
       const sha256 = sha256Buf(params.pdfBytes);
 
       const file: ReviewFile = {
+        kind: params.kind,
         documentId: params.documentId,
         sessionId: params.sessionId,
         title: params.title,
@@ -387,7 +389,6 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
       };
 
       if (params.kind === "pdf") {
-        file.kind = params.kind;
         file.filename = "guide.pdf";
       } else {
         file.pageWidth = 1404;
@@ -721,7 +722,12 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         documentId: body.documentId,
         sessionId: rf?.sessionId ?? "ses_inbox",
         source: body.source,
-        cleared: body.cleared,
+        cleared:
+          stateObj.clearedResponse === "omit"
+            ? undefined
+            : stateObj.clearedResponse === "ignore"
+              ? []
+              : body.cleared,
         revision: body.revision,
         fileSha256: body.fileSha256,
         pageCount: rf?.pageCount ?? body.pageCount,
@@ -1106,7 +1112,7 @@ export interface OpenPlan {
 
 export const PLAN_ID = "doc_openplan";
 
-export async function openTestPlan(): Promise<OpenPlan> {
+export async function openTestPlan(kind?: "plan"): Promise<OpenPlan> {
   const dir = mkdtempSync(join(tmpdir(), "manual-review-"));
   const server = await startContractFakeServer();
   const storage = new NodeNativeStorage(join(dir, "files"), join(dir, "external"));
@@ -1123,6 +1129,7 @@ export async function openTestPlan(): Promise<OpenPlan> {
   }
 
   server.registerRevision({
+    kind,
     documentId: PLAN_ID,
     sessionId: "ses_open",
     title: "Open plan",

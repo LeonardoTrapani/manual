@@ -4,7 +4,8 @@ import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { pngOfSize } from "manual/test/fixtures/memory.ts";
-import { SetupResult } from "manual/test/fixtures/setup.ts";
+import { PLUGIN_RELEASE, PLUGIN_VERSION_HEADER } from "manual/src/protocol/device.ts";
+import { SetupAnswer, SetupResult } from "manual/test/fixtures/setup.ts";
 
 import {
   call,
@@ -37,10 +38,12 @@ describe("Setting up a hosted workspace", () => {
         const directory = yield* stateDirectory;
         const url = yield* runningStack(directory, { env: { MANUAL_PLUGIN_URL: PLUGIN_URL } });
         const { client, space } = yield* connectNewWorkspace(url, "Studio");
-        const setup = Effect.map(call(client, "manual_setup", {}, SetupResult), ({ data }) => data);
+        const setup = Effect.map(call(client, "manual_setup", {}, SetupAnswer), ({ data }) => data);
 
-        // Two first requests at once: one sample, and two codes of this workspace.
-        const [first, second] = yield* Effect.all([setup, setup], { concurrency: 2 });
+        // Two first requests at once: one sample, and one code of this workspace, given once.
+        const [one, other] = yield* Effect.all([setup, setup], { concurrency: 2 });
+        const [first, second] = one.pairingCode.new ? [one, other] : [other, one];
+        const code = Option.getOrThrow(Option.fromNullOr(first.pairingCode.code));
 
         assert.equal(first.status, "needs_pairing");
         assert.deepEqual(first.workspace, {
@@ -55,18 +58,27 @@ describe("Setting up a hosted workspace", () => {
         assert.match(first.nextStep, /not reachable from a tablet/u);
         assert.match(first.nextStep, /docs\/SETUP\.md/u);
         assert.equal(first.plugin.downloadUrl, PLUGIN_URL);
-        assert.ok(Str.startsWith(`${space}-`)(first.pairingCode.code));
-        assert.ok(Str.includes(first.pairingCode.code)(first.nextStep));
-        assert.notEqual(first.pairingCode.code, second.pairingCode.code);
+        assert.ok(Str.startsWith(`${space}-`)(code));
+        assert.ok(Str.includes(code)(first.nextStep));
+        assert.equal(second.pairingCode.new, false);
+        assert.equal(second.pairingCode.code, null);
+        assert.equal(second.pairingCode.expiresAt, first.pairingCode.expiresAt);
+        assert.ok(!Str.includes(code)(second.nextStep));
         assert.equal((yield* pair(url, `${space}-AAAA-BBBB`)).status, 401);
 
-        // One active code per workspace: the newest replaces both.
-        const latest = yield* setup;
+        // One active code per workspace: asked for, a new one replaces it.
+        const latest = yield* Effect.map(
+          call(client, "manual_setup", { newCode: true }, SetupResult),
+          ({ data }) => data,
+        );
 
-        assert.equal((yield* pair(url, first.pairingCode.code)).status, 401);
-        assert.equal((yield* pair(url, second.pairingCode.code)).status, 401);
+        assert.equal((yield* pair(url, code)).status, 401);
 
-        const answer = yield* pair(url, latest.pairingCode.code);
+        // Through the gateway, which rebuilds the request: the plugin's version must come along.
+        const answer = yield* pair(url, latest.pairingCode.code, {
+          [PLUGIN_VERSION_HEADER]: PLUGIN_RELEASE,
+        });
+
         const tablet = yield* decoded(answer, Paired);
         const listed = yield* deviceGet(url, tablet.token, "/documents");
         const { documents } = yield* decoded(listed, Documents);
@@ -78,6 +90,15 @@ describe("Setting up a hosted workspace", () => {
 
         const paired = yield* setup;
         const sample = Option.getOrThrow(Option.fromNullOr(paired.sampleDocument));
+
+        assert.deepEqual(
+          Arr.map(paired.pairedTablets, ({ pluginVersion, pluginCurrent }) => [
+            pluginVersion,
+            pluginCurrent,
+          ]),
+          [[PLUGIN_RELEASE, true]],
+        );
+        assert.match(paired.plugin.installed, /^current/u);
 
         assert.equal(paired.status, "needs_sample_note");
 

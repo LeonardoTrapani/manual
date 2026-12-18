@@ -181,6 +181,60 @@ describe("SupernoteDevice simulator core", () => {
       }),
     ));
 
+  it("models legacy unsigned black as a white stroke after getInt saturation", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ legacyUnsignedInk: true });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { storage } = device;
+        const base = path.join(storage.privateRoot, "gray.png");
+        yield* fs.makeDirectory(storage.privateRoot, { recursive: true });
+        yield* fs.writeFile(base, encodePng(createBlankRgba(200, 100, 150)));
+
+        const composite = yield* Effect.promise(() =>
+          storage.compositeDocInkPng(
+            base,
+            [
+              {
+                segments: [
+                  [
+                    [20, 50],
+                    [180, 50],
+                  ],
+                ],
+                width: 6,
+                color: -16777216,
+                alpha: 255,
+              },
+            ],
+            200,
+            100,
+            storage.privateRoot,
+            "capture/legacy.png",
+          ),
+        );
+
+        const bytes = yield* readFileBytes(composite.path);
+        assert.equal(countDarkPixels(bytes), 0);
+        const image = decodePng(bytes);
+        let white = 0;
+
+        for (let x = 20; x < 180; x++) {
+          const pixel = 4 * (50 * image.width + x);
+
+          if (
+            (image.data[pixel] ?? 0) >= 250 &&
+            (image.data[pixel + 1] ?? 0) >= 250 &&
+            (image.data[pixel + 2] ?? 0) >= 250
+          )
+            white += 1;
+        }
+
+        assert.ok(white >= 152, "at least 95% of the stroke path must be white on gray");
+      }),
+    ));
+
   it("shows exact local pages without disclosing a digest or uploading on cancel", () =>
     runTest(
       Effect.gen(function* () {
@@ -237,9 +291,28 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.pressToolbarButton("Send review");
         yield* device.waitForText("Pages 1, 3 → My workspace (private)");
         assert.match(device.text(), /Reading notes.pdf/);
+        assert.deepEqual(network.getLog(), []);
         yield* device.emitLifeState(2);
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "foreground poll" });
+        assert.match(device.text(), /Pages 1, 3/);
+        network.clearLog();
         yield* device.tap("Cancel");
         assert.deepEqual(network.getLog(), []);
+
+        yield* device.pressToolbarButton("Manual");
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "home after cancel" });
+        network.clearLog();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText("Pages 1, 3 → My workspace (private)");
+        yield* device.emitLifeState(3);
+        yield* device.pressToolbarButton("Manual");
+        yield* device.waitForText("Your latest document will appear here.");
+        assert.doesNotMatch(device.text(), /Reading notes|Pages 1, 3/);
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "home poll" });
+
+        for (const request of network.getLog()) {
+          assert.match(request.url, /\/v1\/device\/documents\?kinds=plan,pdf$/u);
+        }
       }),
     ));
 

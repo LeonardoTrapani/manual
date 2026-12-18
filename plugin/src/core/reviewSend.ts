@@ -80,6 +80,19 @@ export interface ReviewSenderDeps {
   onReviewSent: (review: Review) => void;
 }
 
+function localReviewTitle(path: string): string {
+  const name = path.split("/").pop() || "Document.pdf";
+  let title = "";
+
+  // The API counts UTF-16 units. Append whole code points within that limit.
+  for (const char of name) {
+    if (title.length + char.length > 200) break;
+    title += char;
+  }
+
+  return title;
+}
+
 /** The exact file, hash, pages and pairing that one gesture is about. */
 interface ReviewTarget {
   filePath: string;
@@ -87,7 +100,13 @@ interface ReviewTarget {
   fileSha256: string;
   binding: Pick<
     ReviewFileBinding,
-    "title" | "documentId" | "revision" | "latestRevision" | "kind" | "fingerprintsRelPath"
+    | "title"
+    | "documentId"
+    | "revision"
+    | "latestRevision"
+    | "kind"
+    | "supportsErasures"
+    | "fingerprintsRelPath"
   > & {
     pageCount: number;
     source?: "local";
@@ -235,7 +254,6 @@ export class ReviewSender {
   private dismissedQueuedPrompts = new Set<string>();
   private queuedPromptShownOrder = new Map<string, number>();
   private queuedPromptSeq = 0;
-  private queuedNoticeClientId: string | null = null;
   private running = false;
   private sendingPages?: number[];
   private clearingPages?: number[];
@@ -264,15 +282,11 @@ export class ReviewSender {
       return true;
     }
 
-    if (
-      this.notice.outcome === "queued_offline" &&
-      this.queuedNoticeClientId !== null &&
-      newlyHeldItems.some((item) => item.clientId === this.queuedNoticeClientId)
-    ) {
-      return true;
-    }
+    const { outcome, clientId } = this.notice;
 
-    return false;
+    return (
+      outcome === "queued_offline" && newlyHeldItems.some((item) => item.clientId === clientId)
+    );
   }
 
   /** The file a confirmation is waiting for, which must not be evicted meanwhile. */
@@ -290,13 +304,11 @@ export class ReviewSender {
     this.dismissedQueuedPrompts.clear();
     this.queuedPromptShownOrder.clear();
     this.queuedPromptSeq = 0;
-    this.queuedNoticeClientId = null;
   }
 
   clearNotice(): void {
     const wasStandaloneError = this.notice?.outcome === "error" && this.prompt === null;
     this.notice = null;
-    this.queuedNoticeClientId = null;
 
     if (wasStandaloneError) {
       this.refusals = [];
@@ -386,7 +398,6 @@ export class ReviewSender {
 
     if (this.notice?.outcome === "needs_confirmation") {
       this.notice = null;
-      this.queuedNoticeClientId = null;
     }
 
     return dismissedClientId;
@@ -490,7 +501,6 @@ export class ReviewSender {
     this.queuedPromptShownOrder.set(item.clientId, this.queuedPromptSeq);
     this.progress = null;
     this.prompt = prompt;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "needs_confirmation",
@@ -530,20 +540,38 @@ export class ReviewSender {
     return { outcome: "needs_confirmation", message, pages: [...prompt.readyPages], prompt };
   }
 
+  onSending(item: ReviewOutboxItem, previousClientId: string): void {
+    if (this.notice?.clientId === previousClientId && previousClientId !== item.clientId) {
+      this.notice = { ...this.notice, clientId: item.clientId, clearedPages: [] };
+    }
+
+    this.deps.emit();
+  }
+
+  reportNoNewMarks(item: ReviewOutboxItem, held: HeldReviewDetail[]): ReviewActionResult {
+    this.clearingPages = undefined;
+
+    return this.finish("nothing_to_send", "No new marks to share.", {
+      banner: "info",
+      title: item.title,
+      revision: item.revision,
+      held,
+    });
+  }
+
   /** Updates the review notice and banner when a queued review is delivered asynchronously. */
   reportDeliveredQueuedReview(
     item: ReviewOutboxItem,
-    opts: { held?: HeldReviewDetail[] } = {},
+    opts: { held?: HeldReviewDetail[]; cleared?: Review["cleared"] } = {},
   ): void {
     const pages = item.pages.map((p) => p.page);
     const message = `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`;
 
     this.progress = null;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "sent",
-      clearedPages: item.cleared?.map((p) => p.page),
+      clearedPages: opts.cleared?.map((p) => p.page),
       title: item.title,
       revision: item.revision,
       message,
@@ -590,7 +618,6 @@ export class ReviewSender {
         : formatRefusalsBanner(this.refusals);
 
     this.progress = null;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "error",
@@ -686,10 +713,15 @@ export class ReviewSender {
     const pages = extras.pages?.slice() ?? [];
 
     this.progress = null;
-    this.queuedNoticeClientId =
-      outcome === "queued_offline" && extras.outboxItem ? extras.outboxItem.clientId : null;
 
-    const notice: ReviewNotice = { outcome, message, pages, clearedPages: this.clearingPages };
+    const notice: ReviewNotice = {
+      outcome,
+      message,
+      pages,
+      clientId: extras.outboxItem?.clientId,
+      clearedPages:
+        outcome === "sent" ? extras.review?.cleared?.map((p) => p.page) : this.clearingPages,
+    };
 
     if (title !== undefined) {
       notice.title = title;
@@ -815,9 +847,7 @@ export class ReviewSender {
         ? {
             kind: "pdf",
             source: "local",
-            title: Array.from(open.filePath.split("/").pop() || "Document.pdf")
-              .slice(0, 200)
-              .join(""),
+            title: localReviewTitle(open.filePath),
             documentId: "",
             revision: 0,
             latestRevision: 0,
@@ -1116,6 +1146,11 @@ export class ReviewSender {
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    if (flush.noNewMarks.includes(item)) {
+      return this.reportNoNewMarks(item, allHeld);
+    }
+
     const delivered = flush.sent.find((s) => s.item === item || s.item.clientId === item.clientId);
 
     if (delivered) {
@@ -1201,7 +1236,9 @@ export class ReviewSender {
       initialPage: target.initialPage,
       pageCount: target.binding.pageCount,
       kind: target.binding.kind,
-      local: target.binding.source === "local",
+      includeErasures:
+        target.binding.source !== "local" &&
+        (target.binding.kind === "pdf" || target.binding.supportsErasures === true),
       sentFingerprints,
       queuedFingerprints: collectActiveQueuedFingerprints(
         this.deps.getState(),
@@ -1327,6 +1364,7 @@ export class ReviewSender {
 
       if (binding.source === "local") {
         return this.finish("already_queued", "Queued on this device", {
+          outboxItem: matchSamePathOrHash(this.deps.getState().reviewOutbox ?? []),
           banner: "info",
           title: binding.title,
           pages,
@@ -1345,6 +1383,12 @@ export class ReviewSender {
           pages,
           held: allHeld,
         });
+      }
+
+      const unchanged = matchSamePathOrHash(flush.noNewMarks);
+
+      if (unchanged) {
+        return this.reportNoNewMarks(unchanged, allHeld);
       }
 
       const held = matchSamePathOrHash(flush.needsConfirmation);
@@ -1388,6 +1432,7 @@ export class ReviewSender {
           "already_queued",
           "These pages are already queued. Manual keeps retrying until they are delivered.",
           {
+            outboxItem: matchSamePathOrHash(flush.deferred.map((entry) => entry.item)),
             banner: "info",
             title: binding.title,
             revision: binding.revision,
@@ -1464,6 +1509,15 @@ export class ReviewSender {
         : "The waiting review was removed because its pages no longer have ink. Nothing was sent.";
 
       return this.finish("nothing_to_send", msg, {
+        banner: "info",
+        title: binding.title,
+        revision: binding.revision,
+        skippedPages,
+      });
+    }
+
+    if (scan.skippedErasures && binding.source !== "local" && !nonReplaceableNote) {
+      return this.finish("nothing_to_send", "No new marks to share.", {
         banner: "info",
         title: binding.title,
         revision: binding.revision,
@@ -1639,6 +1693,11 @@ export class ReviewSender {
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    if (flush.noNewMarks.includes(outboxItem)) {
+      return this.reportNoNewMarks(outboxItem, allHeld);
+    }
+
     const delivered = flush.sent.find((s) => s.item === outboxItem || s.item.clientId === clientId);
 
     if (delivered) {

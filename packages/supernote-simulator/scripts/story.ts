@@ -31,7 +31,7 @@ import { cropReferences, proveInkReceived } from "./inkProof.ts";
 import { runLongPlanScenario, type LongPlanError } from "./longPlan.ts";
 import { pressOpenSectionNote } from "./planNavigation.ts";
 import {
-  manualSetup,
+  setupWithCode,
   type OnboardingError,
   PLUGIN_URL,
   runExpiredCode,
@@ -194,7 +194,7 @@ export const connect = (params: {
       userKey,
     } = yield* connectNewWorkspace(params.stackUrl, params.label);
 
-    const setup = yield* manualSetup(agent);
+    const setup = yield* setupWithCode(agent);
 
     const project = yield* Effect.fromOption(Arr.head(setup.workspace.projects));
 

@@ -9,9 +9,12 @@ reference.
 Open **Manual** and tap **Open ›** beside the latest document. Each revision has its own PDF
 in `Document/Manual/`. Earlier revisions and their ink stay in place. Write in the PDF, then tap
 **Send review**. Manual sends page images with ink to your paired workspace. When previously
-sent ink is erased, the next review identifies the cleared pages without sending blank images.
+sent ink is erased, the next review identifies the cleared pages without sending blank images
+if the server supports erasures.
 
-For a PDF from outside Manual, check the exact pages and recipient before confirming. The original
+For a PDF from outside Manual, check the exact pages and recipient before confirming. This includes
+a plan PDF copied via USB or downloaded from the web, even if Manual has its own identical copy.
+Only files opened through Manual are registered for one-tap reviews. The original
 PDF stays on the tablet. Manual sends the filename, file digest, page count, marked page images
 and their ink only after confirmation. Erasing marks in local PDFs leaves earlier reviews unchanged. Use **⚙ › Documents** to revisit earlier versions, or
 **⚙ › Outbox** to check queued reviews. Notebook **Send** and **Lasso › Send** remain separate.

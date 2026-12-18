@@ -3,10 +3,11 @@ import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { Effect, type FileSystem, Result, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Result, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient } from "effect/http";
 import * as Record from "effect/Record";
+import * as Str from "effect/String";
 
 import { jsonText } from "../src/core/json.ts";
 import { parseFrontmatter, skillOf } from "../src/mcp/skills.ts";
@@ -176,4 +177,81 @@ describe("The skill's frontmatter", () => {
 
     assert.deepEqual(refused, [true, true, true, true, true]);
   });
+});
+
+describe("What an agent is told, with or without the skill", () => {
+  it("describes the current tablet, PDFs first, one reused code, one project used silently, and red ink honestly", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const repo = yield* repoSkill;
+        const copy = yield* fs.readFileString("agent-plugin/skills/manual/SKILL.md", "utf8");
+        const client = yield* sdkClient(h, false);
+        const instructions = client.getInstructions() ?? "";
+        const { tools } = yield* Effect.promise(() => client.listTools());
+
+        const described = (name: string) =>
+          Option.getOrThrow(
+            Arr.findFirst(tools, (tool) => tool.name === name).pipe(
+              Option.flatMap((tool) => Option.fromUndefinedOr(tool.description)),
+            ),
+          );
+
+        const has = (text: string, ...parts: ReadonlyArray<string>) =>
+          Arr.forEach(parts, (part) => assert.ok(Str.includes(part)(text), `missing: ${part}`));
+
+        assert.equal(copy, repo.text, "agent-plugin's copy is synced (pnpm agent-plugin:sync)");
+
+        for (const text of [
+          repo.text,
+          instructions,
+          ...Arr.map(tools, (t) => t.description ?? ""),
+        ]) {
+          assert.ok(!Str.includes("Refresh")(text));
+          assert.ok(!Str.includes("Open plan PDF")(text));
+          assert.ok(!Str.includes("always the user's ink")(text));
+        }
+
+        has(repo.text, "**Home** shows the latest", "Open ›", "Review of\nv1 sent");
+        has(repo.text, '{"newCode": true}', "one pairing code at a time");
+        has(repo.text, "**A PDF is the default**", "**Optional compatibility path.**");
+        has(
+          repo.text,
+          "exactly one project key",
+          "never ask the user\n   to choose or create a project",
+        );
+        has(repo.text, "Red marks are the user's\nhandwriting", "may also contain red");
+        has(repo.text, "A local PDF's erasures never reach you", "`pairingCode.lockedUntil`");
+
+        has(instructions, "newCode", "make one with your own tools", "only a fallback");
+        has(instructions, "the page may hold red too", "one short question");
+
+        has(
+          described("manual_upload_pdf"),
+          "The default way",
+          "curl -sS -T",
+          "give the user the link",
+          "never open or fetch it yourself",
+          "Never put a PDF's bytes",
+          "exactly one project key",
+          "never ask the user to choose or create a project",
+        );
+        has(
+          described("manual_publish"),
+          "Optional compatibility path",
+          "manual_upload_pdf",
+          "exactly one project key",
+          "never ask the user to choose or create a project",
+        );
+        has(
+          described("manual_annotations"),
+          "red marks are the user's handwriting",
+          "may also contain red",
+          "one short question",
+          "unresolved",
+        );
+        has(described("manual_setup"), "one pairing code at a time", '{"newCode": true}');
+      }),
+    ));
 });

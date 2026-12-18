@@ -25,6 +25,7 @@ export type ReviewScanResult =
       readyPages: ScannedReviewPage[];
       skippedPages: number[];
       conclusivelyNoInkPages: number[];
+      skippedErasures: boolean;
       clearedPages: number[];
       unreadablePages: ReviewUnreadableDetail[];
       alreadySentPages: number[];
@@ -128,7 +129,7 @@ export async function scanReviewPages(params: {
   pageCount: number;
   sentFingerprints: SentPages;
   kind?: "plan" | "pdf";
-  local?: boolean;
+  includeErasures: boolean;
   queuedFingerprints: Map<number, QueuedPageFingerprint>;
   replaceableQueuedPages?: Set<number>;
   carryOverReplaceablePages?: Set<number>;
@@ -281,11 +282,17 @@ export async function scanReviewPages(params: {
 
   const clearedPages: number[] = [];
   const queuedClears: number[] = [];
+  let skippedErasures = false;
 
   for (const page of conclusivelyNoInkPages) {
     const sent = params.sentFingerprints[String(page)];
 
-    if (!sent?.fingerprint || params.local) continue;
+    if (!sent?.fingerprint) continue;
+
+    if (!params.includeErasures) {
+      skippedErasures = true;
+      continue;
+    }
 
     const queued = params.queuedFingerprints.get(page);
 
@@ -324,6 +331,7 @@ export async function scanReviewPages(params: {
     readyPages,
     skippedPages,
     conclusivelyNoInkPages,
+    skippedErasures,
     clearedPages,
     unreadablePages,
     alreadySentPages,

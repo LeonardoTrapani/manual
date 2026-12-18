@@ -19,22 +19,30 @@ import { SAMPLE_DOCUMENT } from "../src/onboarding/sample.ts";
 import { layoutSection } from "../src/render/render.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
 import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
-import { SetupResult } from "./fixtures/setup.ts";
+import { SetupAnswer, SetupResult } from "./fixtures/setup.ts";
 import { bearer, bodyOf, inWorker, ORIGIN, rpc, send, workerHost } from "./fixtures/worker.ts";
 
 const PLUGIN_URL = "https://downloads.example/Manual.snplg";
 
-const ToolAnswer = Schema.Struct({ result: Schema.Struct({ structuredContent: SetupResult }) });
+const ToolAnswer = Schema.Struct({ result: Schema.Struct({ structuredContent: SetupAnswer }) });
 
 const agentToken = Effect.map(Repository, (store) => store.createAgentToken("agent").token);
 
-const setup = (agent: string) =>
+const setup = (agent: string, args: { readonly newCode?: boolean } = {}) =>
   Effect.gen(function* () {
-    const response = yield* rpc(agent, "manual_setup", {});
+    const response = yield* rpc(agent, "manual_setup", args);
     const answer = yield* bodyOf(response, ToolAnswer);
 
     return answer.result.structuredContent;
   });
+
+/** The code an answer issued: only an answer that made a new one shows it. */
+const issued = (answer: SetupAnswer) =>
+  Option.getOrThrow(Option.fromNullOr(answer.pairingCode.code));
+
+/** A setup call that must issue a code, and that code. */
+const newCodeFrom = (agent: string, args: { readonly newCode?: boolean } = {}) =>
+  Effect.map(setup(agent, args), issued);
 
 const pairWith = (code: string) =>
   Effect.gen(function* () {
@@ -77,11 +85,12 @@ describe("manual_setup", () => {
         assert.equal(start.status, "needs_pairing");
         assert.deepEqual(start.pairedTablets, []);
         assert.match(start.plugin.installed, /^unknown/u);
-        assert.ok(Str.includes(start.pairingCode.code)(start.nextStep));
-        assert.ok(Str.includes(start.pairingCode.expiresAt)(start.nextStep));
+        assert.ok(Str.includes(issued(start))(start.nextStep));
+        assert.ok(Str.includes(start.pairingCode.expiresAt ?? "")(start.nextStep));
+        assert.ok(Str.includes("Settings (the ⚙ button at the top)")(start.nextStep));
         assert.ok(Str.includes(ORIGIN)(start.nextStep));
 
-        const tablet = yield* pairedToken(start.pairingCode.code);
+        const tablet = yield* pairedToken(issued(start));
         const paired = yield* setup(agent);
         const sample = Option.getOrThrow(Option.fromNullOr(paired.sampleDocument));
 
@@ -92,7 +101,10 @@ describe("manual_setup", () => {
         assert.equal(paired.pairedTablets[0]?.pluginVersion, null);
         assert.ok(Str.includes("older than 0.1.0-alpha.3")(paired.nextStep));
         assert.ok(Str.includes(sample.title)(paired.nextStep));
-        assert.ok(Str.includes(`tap Open plan PDF under "${sample.title}"`)(paired.nextStep));
+        // Only for such a tablet does setup describe the old plugin's Plans tab.
+        assert.ok(Str.includes("Plans, tap Refresh")(paired.nextStep));
+        assert.ok(Str.includes(`tap Open v1 PDF under "${sample.title}"`)(paired.nextStep));
+        assert.ok(!Str.includes("Open ›")(paired.nextStep));
         assert.ok(Str.includes("Plugins > Send review")(paired.nextStep));
         assert.doesNotMatch(paired.nextStep, /\bannotate\b/iu);
         assert.doesNotMatch(paired.nextStep, /Plugins > Send(?! review)/u);
@@ -156,11 +168,27 @@ describe("manual_setup", () => {
 
         assert.equal(answered.status, "ready");
         assert.match(answered.nextStep, /version 2 of "Welcome to Manual"/u);
+        // PDFs first, in the one project there is, without asking the user to choose one.
+        assert.ok(Str.includes("Hand it over as an ordinary PDF")(answered.nextStep));
+        assert.ok(
+          Str.includes(`projectKey "${answered.workspace.projects[0]?.key ?? ""}"`)(
+            answered.nextStep,
+          ),
+        );
+        assert.ok(Str.includes("use it without asking")(answered.nextStep));
+        assert.ok(
+          Str.includes("never ask the user to choose or create a project")(answered.nextStep),
+        );
         assert.ok(Str.includes("Open v2 PDF")(answered.nextStep));
         assert.ok(Str.includes("Open plan PDF")(answered.nextStep));
 
         // A second tablet, or the same one after a reinstall, pairs without an operator.
-        yield* pairedToken(answered.pairingCode.code);
+        // Status calls give no new code. A second tablet, or the same one after a reinstall, asks for
+        // one and pairs without an operator.
+        assert.equal(answered.pairingCode.code, null);
+        const another = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairedToken(another);
         assert.equal((yield* setup(agent)).pairedTablets.length, 2);
       }),
     ));
@@ -170,7 +198,7 @@ describe("manual_setup", () => {
       Effect.gen(function* () {
         const agent = yield* agentToken;
         const start = yield* setup(agent);
-        const tablet = yield* pairedToken(start.pairingCode.code);
+        const tablet = yield* pairedToken(issued(start));
         const sample = Option.getOrThrow(Option.fromNullOr(start.sampleDocument));
 
         const publishedRes = yield* rpc(agent, "manual_publish", {
@@ -289,14 +317,14 @@ describe("manual_setup", () => {
       }),
     ));
 
-  it("is safe to repeat: the newest code pairs once, an earlier one no more, and none is stored readably", () =>
+  it("is safe to repeat: one code, given once, kept until used, and none stored readably", () =>
     inWorker(
       Effect.gen(function* () {
         const agent = yield* agentToken;
-        const first = (yield* setup(agent)).pairingCode.code;
-        const second = (yield* setup(agent)).pairingCode.code;
+        const first = yield* newCodeFrom(agent);
+        const again = yield* setup(agent);
 
-        assert.notEqual(first, second);
+        assert.equal(again.pairingCode.code, null);
 
         const stored = yield* Effect.flatMap(Database, (db) =>
           jsonText(db.sql.exec("SELECT * FROM pairing_codes").toArray()),
@@ -307,10 +335,9 @@ describe("manual_setup", () => {
         );
         assert.equal((yield* pairWith("AAAA-BBBB")).status, 401);
 
-        // One code at a time: the earlier one went when the newer was given.
+        // The repeated call replaced nothing: the first code pairs, once.
+        yield* pairedToken(first);
         assert.equal((yield* pairWith(first)).status, 401);
-        yield* pairedToken(second);
-        assert.equal((yield* pairWith(second)).status, 401);
       }),
     ));
 
@@ -319,12 +346,12 @@ describe("manual_setup", () => {
       Effect.gen(function* () {
         const agent = yield* agentToken;
         const db = yield* Database;
-        const expired = (yield* setup(agent)).pairingCode.code;
+        const expired = yield* newCodeFrom(agent);
 
         db.sql.exec("UPDATE pairing_codes SET expires_at = 0");
         assert.equal((yield* pairWith(expired)).status, 401);
 
-        const fresh = (yield* setup(agent)).pairingCode.code;
+        const fresh = yield* newCodeFrom(agent);
 
         assert.equal(db.sql.exec("SELECT code_hash FROM pairing_codes").toArray().length, 1);
         yield* pairedToken(fresh);
@@ -462,7 +489,7 @@ describe("manual_setup", () => {
         );
         assert.match(result.nextStep, /not reachable from a tablet/u);
         assert.match(result.nextStep, /docs\/SETUP\.md/u);
-        assert.match(result.pairingCode.code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
+        assert.match(issued(result), /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/u);
       }
 
       const reachable = yield* Effect.promise(() =>
@@ -507,7 +534,9 @@ describe("The sample document", () => {
         assert.equal(sample?.title, SAMPLE_DOCUMENT.title);
         assert.ok(section !== undefined);
         assert.ok(Str.includes("Plugins > Send review")(section.body));
-        assert.ok(Str.includes("Open v2 PDF")(section.body));
+        assert.ok(Str.includes("Welcome to Manual v2. Tap Open ›")(section.body));
+        assert.ok(!Str.includes("Refresh")(section.body));
+        assert.ok(!Str.includes("Open plan PDF")(section.body));
         assert.ok(Str.includes("Read my notes and revise the plan.")(section.body));
         assert.doesNotMatch(section.body, /Plugins > Send(?! review)/u);
         assert.doesNotMatch(section.body, /\bannotate\b/iu);

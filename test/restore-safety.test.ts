@@ -7,8 +7,11 @@ import { TestClock } from "effect/testing";
 import { R2Blobs } from "../src/cloudflare/r2Blobs.ts";
 import { storedBlob, type BlobRow } from "../src/core/blobs.ts";
 import { Database, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
+import { normalizeSource } from "../src/core/document.ts";
+import { canonicalJson } from "../src/core/ids.ts";
 import type { AppError } from "../src/core/errors.ts";
 import { WorkspaceBackup } from "../src/files/backup.ts";
+import { SAMPLE_SOURCES } from "../src/onboarding/sample.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
 import { cursor as rowsCursor } from "./fixtures/sqlite.ts";
 import { bodyOf, credentials, inWorker, rpc, send, upload, workerHost } from "./fixtures/worker.ts";
@@ -285,6 +288,30 @@ describe("untouched sample exemption", () => {
           assert.equal(codeOf(exit), "restored");
         }),
       ),
+    ));
+
+  it("still counts a sample an earlier release published, in its old wording, as untouched", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const { agent } = yield* credentials;
+        const db = yield* Database;
+        const service = yield* WorkspaceBackup;
+        const setupRes = yield* rpc(agent, "manual_setup", {});
+        const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result.structuredContent;
+        const legacy = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 1));
+
+        assert.ok(Str.includes("tap Refresh")(legacy.sections[0].body));
+
+        db.sql.exec(
+          "UPDATE revisions SET source_json = ? WHERE document_id = ?",
+          canonicalJson(normalizeSource(legacy.title, legacy.sections)),
+          sampleDocument.documentId,
+        );
+
+        const empty = yield* service.isEmpty;
+
+        assert.equal(empty, true);
+      }),
     ));
 });
 

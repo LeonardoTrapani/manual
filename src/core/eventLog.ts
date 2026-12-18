@@ -188,7 +188,7 @@ export const EVENT_DEFINITIONS = [
         documentId: { type: "string" },
         sessionId: { type: "string" },
         revision: { type: "integer", minimum: 1 },
-        sectionCount: { type: "integer", minimum: 1 },
+        sectionCount: { type: "integer", minimum: 0 },
         resolvedCount: { type: "integer", minimum: 0 },
         merged: { type: "boolean" },
         updatedByCredentialId: { type: ["string", "null"] },

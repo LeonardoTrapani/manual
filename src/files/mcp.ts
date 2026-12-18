@@ -23,7 +23,7 @@ export const FILE_TOOLS = [
     name: "manual_upload_pdf",
     title: "Hand a PDF to the Nomad",
     description:
-      "Returns a one-time upload link, valid for 10 minutes, that turns one PDF into a Manual document: revision 1 of a new document (title, plus sessionId, or an allowlisted projectKey from manual_list), or the next revision of a PDF document (documentId and baseRevision = its latest revision, with resolves and note). If you have a file system, send the file itself: `curl -sS -T file.pdf -H 'Content-Type: application/pdf' '<url>'` (a raw PUT); the JSON answer gives documentId, revision, pageCount, sha256 and byteLength. If you have none, give the user the link: it opens a page with one PDF picker and a Send button. Never put a PDF's bytes in tool arguments, never fetch a PDF from a URL for this, and never clone a repository to make one. One PDF up to 50 MiB; encrypted or password-protected PDFs are refused. Every revision stays as uploaded, byte for byte, and older ones stay downloadable with manual_export. A failed upload changes nothing and the link stays usable until it expires.",
+      "The default way to put anything on the user's Supernote: a PDF they have, or an ordinary PDF you make with your own tools when you write the document yourself (manual_publish, composed sections, is only a fallback when you cannot make one). Returns a one-time upload link, valid for 10 minutes, that turns one PDF into a Manual document: revision 1 of a new document (title, plus sessionId, or an allowlisted projectKey from manual_list), or the next revision of a PDF document (documentId and baseRevision = its latest revision, with resolves listing the annotation or review ids it addresses, and note). When manual_list returns exactly one project key (the default workspace), use it without asking: never ask the user to choose or create a project. Ask only when several keys exist and the context does not decide. If you have a file system, send the file itself: `curl -sS -T file.pdf -H 'Content-Type: application/pdf' '<url>'` (a raw PUT); the JSON answer gives documentId, revision, pageCount, sha256 and byteLength, or an error code with details. If you have none, give the user the link: it opens a page with one PDF picker and a Send button, and the user sees the result there. The link is only for that PUT or for the user: never open or fetch it yourself. Never put a PDF's bytes or base64 in tool arguments or chat, never download a PDF from a URL for this, and never clone a repository to make one. One PDF up to 50 MiB; encrypted or password-protected PDFs are refused. Every revision stays as uploaded, byte for byte, and older ones stay downloadable with manual_export. A failed upload changes nothing and the link stays usable until it expires.",
     inputSchema: {
       type: "object",
       properties: {
@@ -176,6 +176,11 @@ const uploadTargetOf = (args: typeof UploadPdfArgs.Type) => {
     );
   }
 
+  // Two competing targets: refused, as manual_publish does, rather than one silently chosen.
+  if (args.sessionId !== undefined && args.projectKey !== undefined) {
+    return Effect.fail(invalidArguments("Pass either sessionId or projectKey, not both"));
+  }
+
   return Effect.succeed({
     kind: "new" as const,
     title: args.title,
@@ -197,7 +202,7 @@ export const jsonToolResult = <A extends Readonly<Record<string, Schema.Json>>>(
     structuredContent: value,
   }));
 
-const decodeArgs = <S extends Schema.Decoder<unknown>>(
+export const decodeArgs = <S extends Schema.Decoder<unknown>>(
   schema: S & Schema.Decoder<S["Type"], never>,
   raw: Option.Option<unknown>,
 ) =>

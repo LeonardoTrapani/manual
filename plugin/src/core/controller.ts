@@ -564,7 +564,9 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
-    this.reviewOutbox = new ReviewOutboxManager(api, storage, now);
+    this.reviewOutbox = new ReviewOutboxManager(api, storage, now, (item, previousClientId) =>
+      this.reviewSender.onSending(item, previousClientId),
+    );
     this.reviewSender = new ReviewSender({
       host,
       storage,
@@ -2633,9 +2635,14 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (reviewRes.noNewMarks[0]) {
+      this.reviewSender.reportNoNewMarks(reviewRes.noNewMarks[0], allHeld);
     } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
@@ -2710,8 +2717,6 @@ export class ManualController {
       return;
     }
 
-    if (this.reviewSender.prompt?.reason.includes("local")) return;
-
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
 
     if (currentNet > 0) {
@@ -2783,7 +2788,10 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       if (hasUndismissedFinalNotice) {
         this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: true });
@@ -2797,6 +2805,8 @@ export class ManualController {
       );
     } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
+    } else if (reviewFlush.noNewMarks[0] && !hasUndismissedFinalNotice) {
+      this.reviewSender.reportNoNewMarks(reviewFlush.noNewMarks[0], allHeld);
     } else if (allHeld.length > 0) {
       this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }
@@ -2890,6 +2900,7 @@ export class ManualController {
         await this.loadDocumentUnlocked(
           targetDocId,
           binding?.revision ?? this.reviewFile?.revision,
+          targetDocId === docs[0]?.id,
         );
       } else {
         this.activeDocumentDetail = null;
@@ -2946,6 +2957,7 @@ export class ManualController {
   private async loadDocumentUnlocked(
     documentId: string,
     compareRevision?: number,
+    reviewsAlreadyFetched = false,
   ): Promise<RevisionView | null> {
     const auth = this.state.auth;
 
@@ -3037,7 +3049,7 @@ export class ManualController {
       }
     }
 
-    await this.refreshReviews(auth, documentId);
+    if (!reviewsAlreadyFetched) await this.refreshReviews(auth, documentId);
 
     await this.persist();
     this.emit();

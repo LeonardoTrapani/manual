@@ -33,8 +33,8 @@ import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
-import { SAMPLE_DOCUMENT } from "../onboarding/sample.ts";
-import { LIMITS } from "../protocol/device.ts";
+import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../onboarding/sample.ts";
+import { LIMITS, SHA256_HEX } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
 import {
@@ -117,8 +117,6 @@ const BLOB_PATH = /^blobs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.(png|pdf)$/u;
 const PNG_MIME = "image/png";
 
 const PDF_MIME = "application/pdf";
-
-const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 const isAllowedBackupPath = (path: string): boolean =>
   path === "manifest.json" || DATA_PART.test(path) || INK_PATH.test(path) || BLOB_PATH.test(path);
@@ -302,8 +300,9 @@ const countOf = (db: SpaceSql, sql: string, ...params: ReadonlyArray<string | nu
 
 const SAMPLE_AUTHOR = "sample";
 
-const SAMPLE_SOURCE_CANONICAL = canonicalJson(
-  normalizeSource(SAMPLE_DOCUMENT.title, SAMPLE_DOCUMENT.sections),
+/** The sample as this or an earlier release published it: an untouched one is still the sample. */
+const SAMPLE_SOURCE_CANONICALS = Arr.map(SAMPLE_SOURCES, (sample) =>
+  canonicalJson(normalizeSource(sample.title, sample.sections)),
 );
 
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -404,7 +403,7 @@ const workspaceRestoreState = (db: SpaceSql): WorkspaceRestoreState => {
 
   const revCanonical = canonicalizeJson(rev.source_json);
 
-  if (Option.isNone(revCanonical) || revCanonical.value !== SAMPLE_SOURCE_CANONICAL) {
+  if (Option.isNone(revCanonical) || !Arr.contains(SAMPLE_SOURCE_CANONICALS, revCanonical.value)) {
     return { kind: "non_empty" };
   }
 
@@ -628,11 +627,19 @@ const queryLocalFilePage = (
 ): ReadonlyArray<LocalFileRecord> =>
   db.sql
     .exec<LocalFileRecord>(
-      "SELECT document_id, device_id, sha256, page_count, created_at FROM local_files ORDER BY created_at, document_id LIMIT ? OFFSET ?",
+      `SELECT document_id, device_id, sha256, page_count, created_at FROM local_files
+      WHERE ${RESTORABLE_LOCAL_FILE} ORDER BY created_at, document_id LIMIT ? OFFSET ?`,
       rowCap(limit, maxBytes),
       offset,
     )
     .toArray();
+
+/**
+ * A local file row a restore takes: its digest is 64 lowercase hex digits. Reviews now refuse any
+ * other, but a row written before they did would make the whole backup unrestorable, so the backup
+ * leaves it out. It only ties a tablet's file to its document; its document stays.
+ */
+const RESTORABLE_LOCAL_FILE = "length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'";
 
 const queryPromptPage = (
   db: SpaceSql,
@@ -1173,7 +1180,10 @@ export class WorkspaceBackup extends Context.Service<
         ink: countOf(db, "SELECT count(*) AS n FROM prompts WHERE ink_json IS NOT NULL"),
         reviews: countOf(db, "SELECT count(*) AS n FROM reviews WHERE state = 'submitted'"),
         pdfFiles: countOf(db, "SELECT count(*) AS n FROM pdf_files"),
-        localFiles: countOf(db, "SELECT count(*) AS n FROM local_files"),
+        localFiles: countOf(
+          db,
+          `SELECT count(*) AS n FROM local_files WHERE ${RESTORABLE_LOCAL_FILE}`,
+        ),
       };
 
       const metadataBytes = Arr.reduce(measureTables(), 0, (sum, part) => sum + part.bytes);
@@ -2026,6 +2036,50 @@ export class WorkspaceBackup extends Context.Service<
           }),
         );
 
+        /** One staged piece's bytes: inline in the staging table, or where the blobs live. */
+        const stagedPiece = (id: string) =>
+          Effect.gen(function* () {
+            const inline = stagedBlobs.get(id)?.inlineStaged === true;
+
+            const bytes = inline
+              ? yield* attempt(() =>
+                  Option.map(
+                    Option.fromUndefinedOr(
+                      first(
+                        db.sql.exec<{ readonly bytes: ArrayBuffer }>(
+                          "SELECT bytes FROM restore_staged_blobs WHERE restore_id = ? AND id = ?",
+                          restoreId,
+                          id,
+                        ),
+                      ),
+                    ),
+                    // SQLite gives a BLOB as an ArrayBuffer of its own.
+                    (row) => new Uint8Array(row.bytes),
+                  ),
+                )
+              : yield* blobs.load({ id, mime: PDF_MIME, inline: new Uint8Array(0) });
+
+            return yield* Option.match(bytes, {
+              onNone: () =>
+                restoreInterrupted(`Staged PDF piece ${id} is gone; upload the backup again`),
+              onSome: Effect.succeed,
+            });
+          });
+
+        /** The SHA-256 of a PDF's pieces streamed in order, one piece in memory at a time. */
+        const pdfDigest = (pieces: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            const hash = createSha256();
+
+            yield* Effect.forEach(
+              pieces,
+              (id) => Effect.map(stagedPiece(id), (bytes) => hash.update(bytes)),
+              { concurrency: 1, discard: true },
+            );
+
+            return hash.digest("hex");
+          });
+
         const pdfRevisions = new Set<string>();
         const claimedPieces = new Set<string>();
 
@@ -2070,6 +2124,17 @@ export class WorkspaceBackup extends Context.Service<
               return yield* restoreError(
                 "digest_mismatch",
                 `PDF file ${key} pieces add up to ${total} bytes, not ${row.byte_length}`,
+              );
+            }
+
+            // The pieces, in their order, must be the file its digest names: reordered pieces
+            // add up to the same length but would be served as corrupt bytes under that digest.
+            const digest = yield* pdfDigest(row.chunks);
+
+            if (digest !== row.sha256) {
+              return yield* restoreError(
+                "digest_mismatch",
+                `PDF file ${key}: its pieces in order do not match its SHA-256`,
               );
             }
           }),
