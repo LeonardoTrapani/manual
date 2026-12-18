@@ -290,6 +290,14 @@ describe("PDF documents handed over by link", () => {
           [413, "pdf_too_large"],
         ]);
 
+        // An empty file is said plainly, as the picker says it: its code stays the same.
+        const empty = yield* put(url, new Uint8Array(0));
+
+        assert.match(
+          textOf(empty),
+          /"message":"This file is empty\. Choose a PDF and send it again\."/u,
+        );
+
         // Nothing of them is stored, and the link still works.
         assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
         assert.equal(h.app.db.all("SELECT 1 FROM blobs WHERE mime = 'application/pdf'").length, 0);

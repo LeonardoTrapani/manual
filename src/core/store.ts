@@ -26,7 +26,7 @@ import {
 } from "./ids.ts";
 import { PLUGIN_VERSION } from "../protocol/device.ts";
 import { pdfTables } from "./pdfs.ts";
-import { reviewTables } from "./reviews.ts";
+import { reviewTables, UNSEEN_ERASURES } from "./reviews.ts";
 
 /**
  * Pairing. A code is 8 Crockford characters (40 bits), stored only as its SHA-256, used once, and
@@ -1498,7 +1498,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     Arr.map(
       db.all<SessionRow & { pending: number; seen: number }>(
         `SELECT s.*,
-           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending,
+           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered'))
+             + (SELECT count(*) FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}) AS pending,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status = 'seen') AS seen
          FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
       ),
@@ -1629,9 +1630,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return p?.session_id === sessionId ? getBlob(p.image_blob_id) : undefined;
   };
 
+  /** Unread notes of a session: unread annotations, and reviews that only erased pages. */
   const unreadCount = (sessionId: string) =>
     db.get<{ n: number }>(
-      "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
+      `SELECT (SELECT count(*) FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered'))
+            + (SELECT count(*) FROM reviews WHERE session_id = ? AND ${UNSEEN_ERASURES}) AS n`,
+      sessionId,
       sessionId,
     )?.n ?? 0;
 

@@ -15,7 +15,7 @@ import { FileLinks, FILES_PATH } from "../files/links.ts";
 import { PdfFiles } from "../files/pdfFiles.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { WebhookEvents } from "../mcp/events.ts";
-import { Inbox } from "../mcp/inbox.ts";
+import { Inbox, parseInboxCursor } from "../mcp/inbox.ts";
 import { Era, eraOf, statusOf } from "../mcp/modern.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
 import {
@@ -262,10 +262,7 @@ const modernMcp = (services: Services, request: Request, agentId: string, body: 
 
 /** What an SSE stream resumes from: the id of the last event received, when it is one of ours. */
 const lastEvent = (request: Request) =>
-  Option.fromNullOr(request.headers.get("last-event-id")).pipe(
-    Option.flatMap(Str.match(/^\d{1,15}$/u)),
-    Option.match({ onNone: () => 0, onSome: ([id]) => Number(id) }),
-  );
+  parseInboxCursor(Option.fromNullOr(request.headers.get("last-event-id")));
 
 /** The MCP endpoint with a session, for a client that asked for events. */
 const eventfulMcp = (
@@ -547,9 +544,16 @@ export class ManualApi extends Context.Service<
       if (Str.startsWith(FILES_PATH)(path)) {
         const token = Str.slice(FILES_PATH.length)(path);
 
+        // A PDF sent through a link may record events (document.updated): deliver them now.
         return Str.includes("/")(token)
           ? failWith(404, "not_found", "No such route")
-          : services.files.handle(request, token);
+          : services.files
+              .handle(request, token)
+              .pipe(
+                Effect.tap((response) =>
+                  request.method !== "GET" && response.ok ? services.events.wake : Effect.void,
+                ),
+              );
       }
 
       return failWith(404, "not_found", "No such route");

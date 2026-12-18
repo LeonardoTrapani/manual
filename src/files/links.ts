@@ -18,7 +18,7 @@ import { LIMITS } from "../protocol/device.ts";
 import { DEFAULT_RESTORE_LIMITS, WorkspaceBackup } from "./backup.ts";
 import { DocumentExporter } from "./export.ts";
 import { PdfFiles } from "./pdfFiles.ts";
-import { FORM_OVERHEAD_BYTES, multipartBoundary, pdfTooLarge } from "./pdfIntake.ts";
+import { FORM_OVERHEAD_BYTES, multipartBoundary, pdfEmpty, pdfTooLarge } from "./pdfIntake.ts";
 import { pdfPickerPage, type PdfPickerView } from "./pdfPicker.ts";
 
 export { FILES_PATH };
@@ -410,10 +410,9 @@ export class FileLinks extends Context.Service<
           return yield* pdfTooLarge(LIMITS.pdfBytes);
         }
 
-        const body = yield* Option.match(Option.fromNullOr(request.body), {
-          onNone: () => failWith(422, "pdf_empty", "The upload is empty: send the PDF's bytes"),
-          onSome: Effect.succeed,
-        });
+        const body = yield* Effect.fromOption(Option.fromNullOr(request.body)).pipe(
+          Effect.mapError(pdfEmpty),
+        );
 
         return yield* Effect.scoped(
           Effect.gen(function* () {

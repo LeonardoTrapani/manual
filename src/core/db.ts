@@ -517,6 +517,12 @@ const MIGRATIONS: ReadonlyArray<string> = [
   ALTER TABLE credentials ADD COLUMN plugin_version TEXT;
   ALTER TABLE credentials ADD COLUMN plugin_version_at INTEGER;
   `,
+  // 14: reviews that only say which pages were erased are unread until an agent reads them
+  // (src/core/reviews.ts UNSEEN_ERASURES), so the inbox and unread counts look them up.
+  `
+  CREATE INDEX reviews_unseen_erasures ON reviews(session_id)
+    WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL;
+  `,
 ];
 
 interface VersionRow {

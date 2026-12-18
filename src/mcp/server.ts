@@ -314,7 +314,7 @@ const envelopeOf = (body: Schema.Json) => {
 const ResourceParams = Schema.Struct({ uri: Schema.String });
 
 /** The inbox, or one of its later pages. */
-const INBOX_PAGE = /^manual:\/\/inbox(?:\?after=(\d{1,15}))?$/u;
+const INBOX_PAGE = /^manual:\/\/inbox(?:\?after=(s?)(\d{1,15}))?$/u;
 
 const unknownResource = (id: RpcId, uri: string) => rpcError(id, -32002, `No resource ${uri}`);
 
@@ -368,7 +368,9 @@ const resourceMethod = (
 
     if (page === null || Option.isNone(session)) return unknownResource(id, uri);
 
-    const content = yield* inbox.read(Number(page[1] ?? "0"));
+    // `after=s<rowid>` names a session. A bare number is a page link from before that: start over,
+    // which may repeat sessions but skips none.
+    const content = yield* inbox.read(page[1] === "s" ? Number(page[2] ?? "0") : 0);
     const text = yield* jsonText(content);
 
     return answer({ contents: [{ uri, mimeType: "application/json", text }] });
@@ -660,14 +662,18 @@ const makeTools = (
 
     const reviews = yield* attempt(() => store.reviews.summaries(read.rows));
 
-    const erased = yield* attempt(() =>
-      store.reviews.erasures({
-        sessionId: Option.fromNullishOr(input.sessionId),
-        documentId: Option.fromNullishOr(input.documentId),
-        reviewId: Option.fromNullishOr(input.reviewId),
-        all: status === "all",
-      }),
-    );
+    // Erasures come with the first page of an answer: a page behind `after` repeats none.
+    const erased =
+      input.after === undefined || input.after === null
+        ? yield* attempt(() =>
+            store.reviews.erasures({
+              sessionId: Option.fromNullishOr(input.sessionId),
+              documentId: Option.fromNullishOr(input.documentId),
+              reviewId: Option.fromNullishOr(input.reviewId),
+              status,
+            }),
+          )
+        : [];
 
     // Only when there are some: older readers of this answer know no such field.
     const erasures = Arr.map(erased, ({ line: _line, ...erasure }) => erasure);

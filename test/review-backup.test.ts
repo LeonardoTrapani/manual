@@ -217,7 +217,7 @@ describe("reviews across versions of Manual", () => {
           "SELECT max(version) AS v FROM schema_version",
         );
 
-        assert.equal(version?.v, 13);
+        assert.equal(version?.v, 14);
         assert.deepEqual(tableNames(h), ["review_files", "review_pages", "reviews"]);
         const columns = yield* reviewColumns(h);
 

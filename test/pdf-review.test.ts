@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Schema, type Scope } from "effect";
+import { Effect, Option, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
@@ -331,6 +331,127 @@ describe("a review of a PDF", () => {
         );
 
         assert.equal(after.review.resolvedRevision, 2);
+      }),
+    ));
+
+  it("erases only pages that had ink, and wakes the agent for an erasure alone until it is answered", () =>
+    run(
+      Effect.gen(function* () {
+        const v1 = syntheticPdf({ pages: 3, seed: 11 });
+        const first = yield* uploadPdf({ title: "Erased guide", projectKey: "locus" }, v1);
+        const of = { documentId: first.documentId, revision: 1, fileSha256: first.sha256 };
+
+        const Refused = Schema.Struct({
+          error: Schema.Struct({
+            code: Schema.String,
+            message: Schema.String,
+            details: Schema.Struct({ pages: Schema.Array(Schema.Int) }),
+          }),
+        });
+
+        const refusal = (body: Readonly<Record<string, Schema.Json>>) =>
+          Effect.flatMap(begin(body), (answer) =>
+            Effect.map(parsed(answer, Refused), ({ error }) => [answer.status, error] as const),
+          );
+
+        const Sessions = Schema.Struct({
+          sessions: Schema.Array(
+            Schema.Struct({ sessionId: Schema.String, pendingAnnotations: Schema.Int }),
+          ),
+        });
+
+        const pendingOf = (sessionId: string) =>
+          Effect.map(called(h, "manual_list", {}, Sessions), ({ sessions }) =>
+            Arr.findFirst(sessions, (entry) => entry.sessionId === sessionId).pipe(
+              Option.map((entry) => entry.pendingAnnotations),
+            ),
+          );
+
+        const erasuresOf = (args: Readonly<Record<string, Schema.Json>>) =>
+          Effect.flatMap(
+            Effect.promise(() => tool(h, "manual_annotations", args)),
+            ({ data }) => Schema.decodeUnknownEffect(Erasures)(data),
+          ).pipe(Effect.map(({ erasures }) => Arr.map(erasures ?? [], (e) => e.reviewId)));
+
+        // Nothing was marked yet: the tablet hears which page, and sends the review without it.
+        const never = yield* refusal(
+          announced("erase-never", [], { ...of, cleared: [{ page: 1 }] }),
+        );
+
+        assert.deepEqual(never, [
+          422,
+          {
+            code: "invalid_cleared",
+            message: "Page 2 had no earlier marks from this tablet to erase",
+            details: { pages: [1] },
+          },
+        ]);
+
+        const { review: marked } = yield* review(announced("erase-marked", [0, 1], of), [0, 1]);
+
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        const some = yield* refusal(
+          announced("erase-some", [], { ...of, cleared: [{ page: 1 }, { page: 2 }] }),
+        );
+
+        assert.deepEqual(some[1].details.pages, [2]);
+
+        // An erasure alone: one event that names the review, and one unread note until it is read.
+        const { review: erasing } = yield* review(
+          announced("erase-alone", [], { ...of, cleared: [{ page: 1 }] }),
+          [],
+        );
+
+        const [event] = h.app.db.all<{ readonly name: string; readonly data_json: string }>(
+          "SELECT name, data_json FROM events ORDER BY seq DESC LIMIT 1",
+        );
+
+        const data = yield* Schema.decodeEffect(
+          Schema.fromJsonString(
+            Schema.Struct({ annotationId: Schema.String, pendingAnnotations: Schema.Int }),
+          ),
+          { onExcessProperty: "ignore" },
+        )(event?.data_json ?? "");
+
+        assert.equal(event?.name, "annotation.created");
+        const unread = yield* pendingOf(marked.sessionId);
+
+        assert.deepEqual(data, { annotationId: erasing.id, pendingAnnotations: 1 });
+        assert.deepEqual(unread, Option.some(1));
+
+        // Erased already: nothing left to erase on that page.
+        const twice = yield* refusal(
+          announced("erase-twice", [], { ...of, cleared: [{ page: 1 }] }),
+        );
+
+        assert.equal(twice[1].code, "invalid_cleared");
+
+        // Read once; after an interrupted turn `unresolved` gives it again, but not behind `after`.
+        const firstRead = yield* erasuresOf({});
+        const secondRead = yield* erasuresOf({});
+        const readAll = yield* pendingOf(marked.sessionId);
+        const recovered = yield* erasuresOf({ status: "unresolved" });
+        const behind = Arr.head(marked.prompts).pipe(Option.map((prompt) => prompt.id));
+        const paged = yield* erasuresOf({ status: "all", after: Option.getOrThrow(behind) });
+
+        assert.deepEqual(firstRead, [erasing.id]);
+        assert.deepEqual(secondRead, []);
+        assert.deepEqual(readAll, Option.some(0));
+        assert.deepEqual(recovered, [erasing.id]);
+        assert.deepEqual(paged, []);
+
+        // A newer revision answers it.
+        yield* uploadPdf(
+          { documentId: first.documentId, baseRevision: 1, resolves: [marked.id] },
+          syntheticPdf({ pages: 3, seed: 12 }),
+        );
+
+        const answered = yield* erasuresOf({ status: "unresolved" });
+        const history = yield* erasuresOf({ status: "all" });
+
+        assert.deepEqual(answered, []);
+        assert.deepEqual(history, [erasing.id]);
       }),
     ));
 
@@ -671,14 +792,18 @@ describe("a review of a PDF", () => {
           [0, 4],
         );
 
+        const pocket = {
+          source: "local",
+          title: "Pocket notes",
+          pageCount: 12,
+          fileSha256: Str.repeat(64)("c"),
+        } as const;
+
+        // Page 6 has ink first, so that the next review may say it was erased.
+        yield* review(announced("local-before", [5], pocket), [5]);
+
         const { review: localReview } = yield* review(
-          announced("local-review", [2], {
-            source: "local",
-            title: "Pocket notes",
-            pageCount: 12,
-            fileSha256: Str.repeat(64)("c"),
-            cleared: [{ page: 5 }],
-          }),
+          announced("local-review", [2], { ...pocket, cleared: [{ page: 5 }] }),
           [2],
         );
 
@@ -743,7 +868,7 @@ describe("a review of a PDF", () => {
         const notes = yield* Schema.decodeUnknownEffect(Notes)(answer.data);
         const said = textsOf(answer.result);
 
-        assert.equal(notes.annotations.length, 3);
+        assert.equal(notes.annotations.length, 4);
         assert.ok(Str.includes('"Pocket notes" (local PDF)')(said), said);
         assert.ok(Str.includes("Erased pages 6")(said), said);
       }),

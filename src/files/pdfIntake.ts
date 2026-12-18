@@ -60,6 +60,10 @@ export const pdfTooLarge = (limit: number) =>
     `The PDF is larger than ${limit} bytes (${limit / 1024 / 1024} MiB)`,
   );
 
+/** Nothing arrived. Said as plainly as the picker says it: a person may read this one too. */
+export const pdfEmpty = () =>
+  refused(422, "pdf_empty", "This file is empty. Choose a PDF and send it again.");
+
 const notAPdf = () =>
   refused(415, "not_a_pdf", "This is not a PDF: its first 1024 bytes have no %PDF- header");
 
@@ -243,7 +247,7 @@ export const pdfScanner = (maxBytes: number) => {
   /** What the whole file was, or why it is refused. */
   const finish = (): Result.Result<PdfFacts, AppError> => {
     if (byteLength === 0) {
-      return Result.fail(refused(422, "pdf_empty", "The upload is empty: send the PDF's bytes"));
+      return Result.fail(pdfEmpty());
     }
 
     if (indexOfBytes(head, ascii("%PDF-")) === -1) return Result.fail(notAPdf());
