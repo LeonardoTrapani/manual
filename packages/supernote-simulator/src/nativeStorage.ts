@@ -544,6 +544,7 @@ export interface NativeStorageConfig {
   readonly externalStorageDir: string;
   readonly network: NetworkController;
   readonly pluginId?: string;
+  readonly legacyUnsignedInk?: boolean;
 }
 
 export interface SimulatedManualNativeStorage {
@@ -1299,7 +1300,13 @@ export const createManualNativeStorage = Effect.fn("NativeStorage.create")(funct
 
           const decoded = decodePng(srcBytes);
 
-          const composited = compositeDocInk(decoded, strokes, {
+          // Older JS passed unsigned ARGB. Let the same simulated getInt conversion handle both.
+          const bridgeStrokes =
+            config.legacyUnsignedInk === true
+              ? Arr.map(strokes, (stroke) => ({ ...stroke, color: stroke.color >>> 0 }))
+              : strokes;
+
+          const composited = compositeDocInk(decoded, bridgeStrokes, {
             width: pageWidth,
             height: pageHeight,
           });

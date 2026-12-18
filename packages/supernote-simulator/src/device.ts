@@ -63,6 +63,8 @@ export interface SupernoteDeviceOptions {
   readonly network?: NetworkController;
   readonly rootDir?: string;
   readonly pluginRoot?: string;
+  /** Replay the unsigned Android colour values sent by older plugins. */
+  readonly legacyUnsignedInk?: boolean;
   readonly markPagesListsErasedPages?: boolean;
 }
 
@@ -124,6 +126,7 @@ export class SupernoteDevice {
 
       const storage = yield* createManualNativeStorage({
         filesDir: path.join(baseDir, "files"),
+        legacyUnsignedInk: opts.legacyUnsignedInk ?? false,
         externalStorageDir: path.join(baseDir, "external"),
         network,
       });

@@ -10,6 +10,7 @@
   },
   "scripts": {
     "simulate": "node scripts/simulate.ts",
+    "simulate:pdf-first": "node scripts/pdfFirstStory.ts",
     "simulate:review": "node scripts/simulateReview.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "effect-tsgo tsrs --noEmit"
