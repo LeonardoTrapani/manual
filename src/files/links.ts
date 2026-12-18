@@ -198,29 +198,31 @@ const lookupActiveLink = (
   return Option.fromUndefinedOr(row);
 };
 
-/** Spends a one-time link of `kind`: false when it is no longer active, or was spent already. */
+/**
+ * Spends a one-time link of `kind`: false when it is no longer active, or was spent already. It runs
+ * in its caller's transaction: the PDF it lets in commits with it, and a restore opens its own.
+ */
 const consumeLink = (
   db: SpaceSql,
   tokenHash: string,
   now: number,
   kind: "restore" | "pdf-upload",
-): boolean =>
-  db.transactionSync(() => {
-    const row = lookupActiveLink(db, tokenHash, now);
+): boolean => {
+  const row = lookupActiveLink(db, tokenHash, now);
 
-    if (Option.isNone(row) || row.value.kind !== kind || row.value.used_at !== null) {
-      return false;
-    }
+  if (Option.isNone(row) || row.value.kind !== kind || row.value.used_at !== null) {
+    return false;
+  }
 
-    const updated = db.sql.exec(
-      "UPDATE file_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-      now,
-      tokenHash,
-      now,
-    );
+  const updated = db.sql.exec(
+    "UPDATE file_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+    now,
+    tokenHash,
+    now,
+  );
 
-    return updated.rowsWritten > 0;
-  });
+  return updated.rowsWritten > 0;
+};
 
 export interface IssuedLink {
   readonly url: string;
@@ -521,7 +523,9 @@ export class FileLinks extends Context.Service<
           return response;
         }
 
-        const consumed = yield* attempt(() => consumeLink(db, tokenHash, now, "restore"));
+        const consumed = yield* attempt(() =>
+          db.transactionSync(() => consumeLink(db, tokenHash, now, "restore")),
+        );
 
         if (!consumed) return yield* invalidLink;
 
