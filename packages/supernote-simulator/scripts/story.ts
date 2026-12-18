@@ -332,7 +332,9 @@ function callMcp<S extends Schema.Top & Schema.Decoder<unknown>>(
   args: JsonRecord,
   schema: S,
 ) {
-  return call(client, name, args, schema).pipe(
+  // Pixel comparisons can outlast an idle connection. Let Node process
+  // socket closures before the agent asks the HTTP pool for a connection.
+  return Effect.andThen(Effect.yieldNow, call(client, name, args, schema)).pipe(
     Effect.mapError((cause) =>
       StoryError.make({ message: `MCP ${name} failed: ${String(cause)}` }),
     ),
