@@ -137,20 +137,32 @@ const PROMPT_SUMMARY = `id, client_id, kind, status, session_id, document_id, re
 /** Longer ink is left out of an annotation's view: only its length is read. */
 const INK_SHOWN = 20_000;
 
+/** The bytes of a SQL text in UTF-8: `length` of a BLOB, which a NUL does not end. */
+const bytesOf = (text: string) => `length(CAST(${text} AS BLOB))`;
+
+/** A SQL text with every byte of `bytes` taken out of it. */
+const without = (text: string, bytes: ReadonlyArray<string>) =>
+  Arr.reduce(bytes, text, (rest, byte) => `replace(${rest}, X'${byte}', '')`);
+
+/** UTF-8 lead bytes of the characters past U+FFFF, which are two UTF-16 units. */
+const LEADS_PAST_FFFF = ["F0", "F1", "F2", "F3", "F4"];
+
+/** UTF-8 continuation bytes, 80 to BF: every byte of a character but its first. */
+const CONTINUATIONS = Arr.map(Arr.range(0x80, 0xbf), (byte) => byte.toString(16));
+
 /**
  * The length of a TEXT column as JavaScript counts it, in UTF-16 code units, without reading it
- * out: SQLite's `length` counts characters, and a character past U+FFFF is two units. In UTF-8 such
- * a character, and only such a character, starts with one of the bytes F0 to F4; removing those
- * bytes and comparing byte lengths counts them.
+ * out. A character past U+FFFF is two units; in UTF-8 such a character, and only such a character,
+ * starts with one of the bytes F0 to F4, and the bytes those take count its second unit. SQLite's
+ * `length` counts the characters, but only up to a first NUL: a text with a NUL counts them by its
+ * bytes instead, one for each byte that starts a character. `replace` cannot take a NUL out, and
+ * the bytes are counted only then, as it takes a pass over the text for each continuation byte.
  */
 export const utf16Length = (column: string) => {
-  const stripped = Arr.reduce(
-    ["F0", "F1", "F2", "F3", "F4"],
-    column,
-    (text, byte) => `replace(${text}, X'${byte}', '')`,
-  );
+  const pastFFFF = `${bytesOf(column)} - ${bytesOf(without(column, LEADS_PAST_FFFF))}`;
 
-  return `(length(${column}) + length(CAST(${column} AS BLOB)) - length(CAST(${stripped} AS BLOB)))`;
+  return `(CASE WHEN instr(CAST(${column} AS BLOB), X'00') = 0 THEN length(${column})
+    ELSE ${bytesOf(without(column, CONTINUATIONS))} END + ${pastFFFF})`;
 };
 
 /**

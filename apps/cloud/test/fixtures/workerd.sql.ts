@@ -272,6 +272,10 @@ export class WorkerdSql {
       "\u{1F600}",
       "a\u{40000}b\u{10FFFF}",
       Str.repeat(20)("\u{100000}"),
+      // SQLite's own length stops at a NUL; the store's count does not.
+      "a\u0000b",
+      "\u0000\u{1F600}\u0000",
+      `{\u0000${Str.repeat(20_001)("x")}`,
     ];
 
     return Arr.map(texts, (text) => [

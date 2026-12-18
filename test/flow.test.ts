@@ -334,7 +334,12 @@ describe("Locus wireframe: two rounds", () => {
   });
 });
 
-const Inks = Schema.Struct({ annotations: Schema.Array(Schema.Struct({ ink: Schema.Unknown })) });
+const Inks = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String, ink: Schema.Unknown })),
+});
+
+/** Stored ink as JSON, if it is. */
+const storedJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json));
 
 const ToolText = Schema.Struct({
   content: Schema.NonEmptyArray(Schema.Struct({ type: Schema.String, text: Schema.String })),
@@ -454,6 +459,116 @@ describe("ink in an agent's view of a note", () => {
 
         assert.deepEqual(
           Arr.map(annotations, ({ ink }) => ink),
+          expected,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
+
+  it("counts stored ink with a NUL in it as fc13716 did, around the limit and past U+FFFF", () =>
+    Effect.gen(function* () {
+      // Damaged ink: SQLite's own length stops at the NUL, JavaScript's does not.
+      const inks = [
+        `{\u0000${Str.repeat(19_997)("x")}`,
+        `{\u0000${Str.repeat(19_998)("x")}`,
+        `{\u0000${Str.repeat(19_999)("x")}`,
+        `{\u0000${Str.repeat(20_001)("x")}`,
+        // Under the limit in characters (15,002), over it in UTF-16 units (25,002).
+        `{\u0000${Str.repeat(5_000)(ASTRAL)}${Str.repeat(10_000)("x")}`,
+        "\u0000",
+      ];
+
+      assert.deepEqual(
+        Arr.map(inks, (text) => text.length),
+        [19_999, 20_000, 20_001, 20_003, 40_002, 1],
+      );
+
+      const clientIds = Arr.map(inks, (_, index) => `ink-nul-${index}`);
+
+      yield* Effect.forEach(
+        clientIds,
+        (clientId, index) =>
+          Effect.promise(() =>
+            sendPrompt(
+              h,
+              {
+                clientId,
+                kind: "page",
+                target: { pageKey: `pk_nul_${index}`, projectKey: "locus" },
+                page: { fileKind: "NOTE", page: 0 },
+              },
+              locusWireframePng(),
+              { ink: { strokes: [] } },
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      Arr.forEach(Arr.zip(clientIds, inks), ([clientId, text]) => {
+        h.app.db.sql.exec("UPDATE prompts SET ink_json = ? WHERE client_id = ?", text, clientId);
+      });
+
+      const ids = Arr.flatMap(clientIds, (clientId) =>
+        Arr.map(
+          h.app.db.sql
+            .exec<{ readonly id: string }>("SELECT id FROM prompts WHERE client_id = ?", clientId)
+            .toArray(),
+          ({ id }) => id,
+        ),
+      );
+
+      assert.equal(ids.length, inks.length);
+
+      const ours = <A extends { readonly id: string }>(rows: ReadonlyArray<A>) =>
+        Arr.map(ids, (id) => Arr.findFirst(rows, (row) => row.id === id));
+
+      // fc13716 read the ink out and answered by its length in UTF-16 units.
+      const expected = Arr.map(inks, (text) =>
+        Option.some(
+          text.length > 20_000
+            ? { omitted: true, bytes: text.length }
+            : Option.getOrElse(storedJson(text), () => ({ unreadable: true, bytes: text.length })),
+        ),
+      );
+
+      const stored = h.app.store.agentAnnotations({
+        status: "all",
+        limit: 50,
+        fitting: (rows) => rows.length,
+      });
+
+      assert.deepEqual(
+        Arr.map(
+          ours(stored.rows),
+          Option.map(({ ink }) => ink),
+        ),
+        Arr.map(inks, (text) => Option.some(text.length > 20_000 ? text.length : text)),
+        "the store reads out only ink within the limit",
+      );
+
+      const args = { status: "all", includeImages: false };
+
+      const legacy = yield* Effect.promise(() => tool(h, "manual_annotations", args));
+
+      const modern = yield* Effect.flatMap(
+        modernPost(
+          h.url,
+          h.agentToken,
+        )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+        ({ answer }) =>
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(ToolText)(Option.getOrNull(answer)?.result),
+            ({ content }) => Schema.decodeEffect(Schema.fromJsonString(Inks))(content[0].text),
+          ),
+      );
+
+      for (const data of [legacy.data, modern]) {
+        const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+
+        assert.deepEqual(
+          Arr.map(
+            ours(annotations),
+            Option.map(({ ink }) => ink),
+          ),
           expected,
         );
       }

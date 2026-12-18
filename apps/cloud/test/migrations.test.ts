@@ -88,7 +88,7 @@ describe("Durable Object SQLite", () => {
         );
         assert.deepEqual(
           Arr.map(utf16, ([javascript]) => javascript),
-          [0, 3, 2, 2, 6, 40],
+          [0, 3, 2, 2, 6, 40, 3, 4, 20_003],
         );
 
         const nested = yield* scenario("/nested", Nested);
