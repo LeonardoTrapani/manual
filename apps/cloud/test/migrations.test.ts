@@ -43,6 +43,9 @@ const RECORDED = Arr.map(MIGRATION_RECORDS, ({ name, hash }) => [name, hash]);
 
 const ALL = Arr.range(1, MIGRATION_RECORDS.length);
 
+/** The files deployed before Alchemy's migrations, which the version 9 database ran. */
+const NINE = Arr.take(RECORDED, 9);
+
 describe("Durable Object SQLite", () => {
   it("nests transactions as savepoints, and opens spaces atomically with Alchemy's applier", () =>
     run(
@@ -66,9 +69,9 @@ describe("Durable Object SQLite", () => {
 
         const v9 = yield* scenario("/v9", V9);
 
-        assert.deepEqual(v9.history, RECORDED);
+        assert.deepEqual(v9.history, NINE);
         assert.ok(v9.schemaKept, "no migration ran on a version 9 database");
-        assert.deepEqual(v9.again, RECORDED);
+        assert.deepEqual(v9.again, RECORDED, "files added since ran on the next open");
         assert.deepEqual(v9.versions, ALL);
 
         const v7 = yield* scenario("/v7", V7);

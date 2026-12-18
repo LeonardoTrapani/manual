@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
 import { Effect, FileSystem } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { sha256 } from "../src/core/ids.ts";
 import { migrate } from "../src/core/migrations.ts";
 import { alchemyMigrations } from "./fixtures/alchemyMigrations.ts";
@@ -109,7 +110,16 @@ const versionsOf = (raw: DatabaseSync) =>
     ({ version }) => version,
   );
 
-const RECORDED = Arr.map(MIGRATION_RECORDS, ({ name, hash }) => ({ name, hash, applied: true }));
+/** The files deployed before Alchemy's migrations: what the databases of test/fixtures ran. */
+const NINE = Arr.take(MIGRATION_RECORDS, DEPLOYED.length);
+
+const recorded = (records: typeof MIGRATION_RECORDS) =>
+  Arr.map(records, ({ name, hash }) => ({ name, hash, applied: true }));
+
+const RECORDED = recorded(MIGRATION_RECORDS);
+
+/** Versions 1 to `count`, as `schema_version` lists them. */
+const upTo = (count: number) => Arr.range(1, count);
 
 /** Opens the database as a space does. */
 const open = (raw: DatabaseSync, records = MIGRATION_RECORDS) => {
@@ -124,41 +134,57 @@ describe("migrations", () => {
     const schema = schemaOf(raw);
     const data = dataOf(raw);
 
-    open(raw);
+    open(raw, NINE);
 
-    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(historyOf(raw), recorded(NINE));
     assert.deepEqual(schemaOf(raw), schema, "no migration's DDL ran");
     assert.deepEqual(dataOf(raw), data, "no row changed, schema_version included");
-    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(versionsOf(raw), upTo(9));
 
     const cookie = cookieOf(raw);
     const changes = changesOf(raw);
 
-    open(raw);
+    open(raw, NINE);
 
     assert.equal(cookieOf(raw), cookie, "no DDL on the second open");
     assert.equal(changesOf(raw), changes, "no write on the second open");
+    assert.deepEqual(historyOf(raw), recorded(NINE));
+
+    // Files added since run once, after the nine it adopted.
+    open(raw);
+
     assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(versionsOf(raw), upTo(MIGRATION_RECORDS.length));
   });
 
   it("upgrades a version 7 database: adopts 1 to 7, runs 8 and 9 once, and lists them in schema_version", () => {
     const raw = databaseOf("workspace-v7.sql");
     const notes = raw.prepare("SELECT id, status FROM prompts ORDER BY id").all();
 
-    open(raw);
-    open(raw);
+    open(raw, NINE);
+    open(raw, NINE);
 
-    assert.deepEqual(historyOf(raw), RECORDED);
-    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(historyOf(raw), recorded(NINE));
+    assert.deepEqual(versionsOf(raw), upTo(9));
     assert.deepEqual(raw.prepare("SELECT id, status FROM prompts ORDER BY id").all(), notes);
 
     const fresh = new DatabaseSync(":memory:");
 
-    open(fresh);
+    open(fresh, NINE);
 
     assert.deepEqual(migratedSchemaOf(raw), migratedSchemaOf(fresh), "a new space's schema");
-    assert.deepEqual(historyOf(fresh), RECORDED);
-    assert.deepEqual(versionsOf(fresh), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(historyOf(fresh), recorded(NINE));
+    assert.deepEqual(versionsOf(fresh), upTo(9));
+
+    // Every file, those added since included: the same schema as a new space's.
+    const latest = new DatabaseSync(":memory:");
+
+    open(raw);
+    open(latest);
+
+    assert.deepEqual(migratedSchemaOf(raw), migratedSchemaOf(latest));
+    assert.deepEqual(historyOf(raw), RECORDED);
+    assert.deepEqual(versionsOf(latest), upTo(MIGRATION_RECORDS.length));
   });
 
   it("leaves a database as it was when a migration fails, and upgrades it on the next open", () => {
@@ -188,7 +214,7 @@ describe("migrations", () => {
     open(raw);
 
     assert.deepEqual(historyOf(raw), RECORDED);
-    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(versionsOf(raw), upTo(MIGRATION_RECORDS.length));
   });
 
   it("adopts a version newer code ran once its file is here, and never runs it", () => {
@@ -196,8 +222,12 @@ describe("migrations", () => {
 
     open(raw);
 
-    // Newer code ran a migration 10 that this code has no file for.
-    raw.exec("CREATE TABLE later (id TEXT); INSERT INTO schema_version (version) VALUES (10)");
+    // Newer code ran the next migration, one this code has no file for.
+    const version = MIGRATION_RECORDS.length + 1;
+
+    raw.exec(
+      `CREATE TABLE later (id TEXT); INSERT INTO schema_version (version) VALUES (${version})`,
+    );
 
     open(raw);
 
@@ -205,8 +235,8 @@ describe("migrations", () => {
 
     const sql = "CREATE TABLE later (id TEXT);";
 
-    const tenth = {
-      name: "0010_later.sql",
+    const next = {
+      name: `${Str.padStart(4, "0")(String(version))}_later.sql`,
       hash: sha256(sql),
       createdAtMillis: undefined,
       sql,
@@ -214,13 +244,13 @@ describe("migrations", () => {
     };
 
     // Running it again would fail: the table is there.
-    open(raw, [...MIGRATION_RECORDS, tenth]);
+    open(raw, [...MIGRATION_RECORDS, next]);
 
     assert.deepEqual(historyOf(raw), [
       ...RECORDED,
-      { name: tenth.name, hash: tenth.hash, applied: true },
+      { name: next.name, hash: next.hash, applied: true },
     ]);
-    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert.deepEqual(versionsOf(raw), upTo(version));
   });
 
   it("refuses to adopt files that are not numbered 1, 2, 3…", () => {
@@ -229,7 +259,7 @@ describe("migrations", () => {
 
     assert.ok(one !== undefined && two !== undefined);
     assert.throws(() => open(raw, [two, one, ...rest]), RangeError);
-    assert.deepEqual(versionsOf(raw), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(versionsOf(raw), upTo(7));
   });
 
   it("numbers its files 1, 2, 3… once each, and keeps every deployed one as it was", () => {

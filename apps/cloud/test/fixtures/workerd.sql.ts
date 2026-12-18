@@ -17,6 +17,9 @@ interface Bindings {
 
 const HISTORY = "__alchemy_migrations";
 
+/** The files deployed before Alchemy's migrations, which the version 9 database ran. */
+const DEPLOYED = 9;
+
 export class WorkerdSql {
   readonly #storage: DurableObjectStorage;
   readonly #env: Bindings;
@@ -103,13 +106,13 @@ export class WorkerdSql {
     return { history: this.#history(), versions: this.#versions() };
   }
 
-  /** A version 9 database, opened twice. */
+  /** A version 9 database, opened with the nine files it ran, then with every file. */
   #v9() {
     this.#storage.sql.exec(this.#env.V9);
 
     const schema = this.#schema();
 
-    this.#migrate();
+    this.#migrate(Arr.take(this.#env.MIGRATIONS, DEPLOYED));
 
     const opened = { history: this.#history(), schemaKept: this.#schema() === schema };
 

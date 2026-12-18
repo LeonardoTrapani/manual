@@ -40,8 +40,9 @@ describe("grants of the retired OAuth server", () => {
 
           db.sql.exec(subscribe(LEGACY_GRANT, "sub_legacy"));
           db.sql.exec(subscribe(SHADOW_GRANT, "sub_shadow"));
-          // As the code before Alchemy's migrations left it, at version 8.
-          db.sql.exec("DELETE FROM schema_version WHERE version > 8");
+          // As the code before Alchemy's migrations left it, at version 8. Files added since 9 stay
+          // listed: their tables are there, and are not this test's.
+          db.sql.exec("DELETE FROM schema_version WHERE version = 9");
           db.sql.exec('DROP TABLE "__alchemy_migrations"');
         }),
       );

@@ -12,6 +12,7 @@ import { sha256 } from "../src/core/ids.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { pngInfo } from "../src/render/png.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
+import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
 import {
   bearer,
   bodyOf,
@@ -223,7 +224,7 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
 
         assert.equal(
           first(db.sql.exec<{ v: number }>("SELECT max(version) AS v FROM schema_version"))?.v,
-          9,
+          MIGRATION_RECORDS.length,
         );
 
         assert.throws(() =>

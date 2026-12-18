@@ -20,6 +20,7 @@ import {
   SubmitAnswer,
 } from "./fixtures/reviews.ts";
 import { Canvas } from "./fixtures/synth.ts";
+import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 import { first } from "../src/core/sql.ts";
@@ -280,7 +281,7 @@ describe("reviews across versions of Manual", () => {
           h.app.db.sql.exec<{ readonly v: number }>("SELECT max(version) AS v FROM schema_version"),
         );
 
-        assert.equal(version?.v, 9);
+        assert.equal(version?.v, MIGRATION_RECORDS.length);
         assert.deepEqual(tableNames(h), ["review_files", "review_pages", "reviews"]);
         const columns = yield* reviewColumns(h);
 
