@@ -41,7 +41,7 @@ function App(): React.JSX.Element {
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   const [tab, setTab] = useState<MainTab>(
-    snap.reviewNotice || snap.reviewPrompt ? "sheet" : "home",
+    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
   );
 
   const [openingPlan, setOpeningPlan] = useState(false);
@@ -55,6 +55,7 @@ function App(): React.JSX.Element {
       if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
+          controller.onForegroundSessionStart();
           setIsForeground(true);
           await controller.refreshActivePage();
           await controller.pollOnce({ permissionPrompt: "once_per_session" });
@@ -66,6 +67,8 @@ function App(): React.JSX.Element {
 
         return;
       }
+
+      controller.onForegroundSessionStart();
 
       if (action.type === "open_settings") {
         setTab("settings");
@@ -94,7 +97,7 @@ function App(): React.JSX.Element {
         setIsForeground(true);
         controller.clearBanner();
         setTab("sheet");
-        await controller.sendReview();
+        await controller.sendReview({ returnWhenSaved: true });
 
         return;
       }
@@ -147,6 +150,7 @@ function App(): React.JSX.Element {
     return () => {
       detachQueue();
       unsubscribe();
+      controller.onForegroundSessionEnd();
     };
   }, [controller]);
 
@@ -244,7 +248,7 @@ function App(): React.JSX.Element {
   const handleClose = () => {
     dismissReview();
     setIsForeground(false);
-    controller.onForegroundSessionEnd();
+    controller.onForegroundSessionEnd({ suspended: false });
     PluginManager.closePluginView().catch(() => {});
   };
 
@@ -324,6 +328,7 @@ function App(): React.JSX.Element {
           </Text>
         </View>
       ) : snap.banner &&
+        !(tab === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
         !(
           tab === "home" &&
           snap.banner.kind === "ok" &&
@@ -364,9 +369,10 @@ function App(): React.JSX.Element {
             snap={hideError ? { ...snap, reviewNotice: null } : snap}
             onOpenPlan={handleOpenPlan}
             onRetryReview={retry}
+            onBackToPdf={handleClose}
             onConfirmReview={() => {
               controller
-                .confirmReview()
+                .confirmReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
             onCancelReview={() => navigate("home")}
@@ -376,7 +382,7 @@ function App(): React.JSX.Element {
             }}
             onSendReview={() => {
               controller
-                .sendReview()
+                .sendReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
             onSendPage={() => {

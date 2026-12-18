@@ -46,7 +46,7 @@ function loadView(name, controller) {
         { get: (obj, prop) => obj[prop] ?? prop },
       );
 
-    if (id === "sn-plugin-lib") return {};
+    if (id === "sn-plugin-lib") return { PluginManager: controller.panel };
 
     if (key === "controller")
       return {
@@ -101,6 +101,7 @@ async function mount(t, extra) {
   };
 
   let emit;
+  const actions = [];
 
   const update = (patch) => {
     snap = { ...snap, ...patch };
@@ -116,6 +117,8 @@ async function mount(t, extra) {
       return () => {};
     },
     init: async () => {},
+    panel: { closePluginView: async () => actions.push("close") },
+    openPlanForReview: async () => actions.push("open"),
     checkPermissions: async () => ({}),
     refreshActivePage: async () => {},
     pollOnce: async () => {},
@@ -146,6 +149,7 @@ async function mount(t, extra) {
         await button.props.onPress();
       }),
     snapshot: () => snap,
+    actions,
   };
 }
 
@@ -490,4 +494,64 @@ it("shows Sending only while the matching queued item is sending", async (t) => 
 
   assert.ok(sending.label("Sending"));
   assert.equal(sending.label("Queued on this device"), undefined);
+});
+
+it("offers Back to PDF only after saving, and closes without reopening the document", async (t) => {
+  for (const [step, text] of [
+    ["checking", "Checking…"],
+    ["capturing", "Collecting…"],
+    ["saving", "Saving…"],
+  ]) {
+    const ui = await mount(t, {
+      reviewRefusals: [],
+      reviewProgress: { step, pages: step === "checking" ? undefined : [1], done: 0, total: 1 },
+    });
+
+    assert.ok(ui.label(text));
+    assert.match(ui.text(), /My workspace/);
+    assert.equal(ui.label("Back to PDF"), undefined);
+    assert.equal(ui.label("Sent"), undefined);
+  }
+
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: {
+      outcome: "saved",
+      clientId: "review",
+      title: "Guide",
+      revision: 1,
+      pages: [1, 3, 5],
+    },
+    reviewOutbox: [
+      {
+        clientId: "review",
+        state: "sending",
+        pages: [{ uploaded: true }, { uploaded: false }, { uploaded: false }],
+      },
+    ],
+  });
+
+  assert.match(
+    ui.text(),
+    /Guide · v1Pages 2, 4, 6 → My workspaceSending page 2 of 3Saved on this device\./,
+  );
+  assert.equal(ui.label("Sent"), undefined);
+  assert.equal(ui.label("Retry"), undefined);
+  await ui.press("Back to PDF");
+  assert.deepEqual(ui.actions, ["close"]);
+  assert.equal(ui.snapshot().reviewNotice, null);
+  assert.equal(ui.snapshot().reviewOutbox.length, 1);
+});
+
+it("keeps Retry and Back to PDF available while delivery is paused", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: { outcome: "queued_offline", clientId: "review", title: "Guide", pages: [0] },
+    reviewOutbox: [{ clientId: "review", state: "pending", pages: [{}] }],
+  });
+
+  assert.ok(ui.label("Queued on this device"));
+  assert.ok(ui.label("Retry"));
+  assert.ok(ui.label("Back to PDF"));
+  assert.equal(ui.label("Sending"), undefined);
 });
