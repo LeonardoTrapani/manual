@@ -4,7 +4,7 @@ import { Effect, Option, Order, Predicate, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { Base64 } from "effect/encoding";
 import * as Str from "effect/String";
-import { Database, type SqlNull } from "../src/core/db.ts";
+import { Database, first, type SqlNull } from "../src/core/sql.ts";
 import { jsonText } from "../src/core/json.ts";
 import type { WebhookFetch } from "../src/mcp/eventEgress.ts";
 import { WebhookEvents } from "../src/mcp/events.ts";
@@ -104,8 +104,10 @@ const drain = Effect.gen(function* () {
   const db = yield* Database;
 
   const waiting = () =>
-    db.get<{ n: number }>(
-      "SELECT count(*) AS n FROM event_deliveries WHERE state IN ('pending', 'delivering')",
+    first(
+      db.sql.exec<{ n: number }>(
+        "SELECT count(*) AS n FROM event_deliveries WHERE state IN ('pending', 'delivering')",
+      ),
     )?.n ?? 0;
 
   yield* Effect.whileLoop({
@@ -113,7 +115,7 @@ const drain = Effect.gen(function* () {
     body: () =>
       Effect.andThen(
         Effect.sync(() =>
-          db.run("UPDATE event_deliveries SET next_attempt_at = 0 WHERE state = 'pending'"),
+          db.sql.exec("UPDATE event_deliveries SET next_attempt_at = 0 WHERE state = 'pending'"),
         ),
         events.onAlarm,
       ),
@@ -131,7 +133,7 @@ const notes = (device: string, prefix: string, count: number) =>
 const sorted = Arr.sort(Order.String);
 
 const promptIds = Effect.map(Database, (db) =>
-  sorted(Arr.map(db.all<{ id: string }>("SELECT id FROM prompts"), ({ id }) => id)),
+  sorted(Arr.map(db.sql.exec<{ id: string }>("SELECT id FROM prompts").toArray(), ({ id }) => id)),
 );
 
 const options = (fetchImpl: WebhookFetch) => ({
@@ -148,7 +150,7 @@ describe("event replay after an outage", () => {
     return inWorker(
       Effect.gen(function* () {
         const { agent, device } = yield* credentials;
-        const first = yield* subscribe(agent);
+        const initial = yield* subscribe(agent);
 
         yield* notes(device, "before", 1);
         yield* drain;
@@ -160,7 +162,7 @@ describe("event replay after an outage", () => {
         const refreshed = yield* subscribe(agent);
 
         state.up = true;
-        const replayed = yield* subscribe(agent, first.cursor);
+        const replayed = yield* subscribe(agent, initial.cursor);
 
         assert.equal(replayed.truncated, false);
         yield* drain;
@@ -168,8 +170,10 @@ describe("event replay after an outage", () => {
         const ids = yield* promptIds;
         const db = yield* Database;
 
-        const firstFailed = db.get<{ seq: number }>(
-          "SELECT seq FROM events WHERE name = 'annotation.created' ORDER BY seq LIMIT 1 OFFSET 1",
+        const firstFailed = first(
+          db.sql.exec<{ seq: number }>(
+            "SELECT seq FROM events WHERE name = 'annotation.created' ORDER BY seq LIMIT 1 OFFSET 1",
+          ),
         )?.seq;
 
         assert.deepEqual(sorted(state.received), ids, "each note arrived once");
@@ -230,7 +234,7 @@ describe("event replay after an outage", () => {
     return inWorker(
       Effect.gen(function* () {
         const { agent, device } = yield* credentials;
-        const first = yield* subscribe(agent);
+        const initial = yield* subscribe(agent);
 
         state.up = false;
         yield* notes(device, "short", 2);
@@ -238,7 +242,7 @@ describe("event replay after an outage", () => {
         yield* notes(device, "short-late", 1);
 
         state.up = true;
-        const cut = yield* subscribe(agent, first.cursor);
+        const cut = yield* subscribe(agent, initial.cursor);
 
         assert.equal(cut.truncated, true, "the cap left an event unsent");
         yield* drain;
@@ -263,7 +267,7 @@ describe("event replay after an outage", () => {
     return inWorker(
       Effect.gen(function* () {
         const { agent, device } = yield* credentials;
-        const first = yield* subscribe(agent);
+        const initial = yield* subscribe(agent);
 
         state.up = false;
         state.failStatus = 413;
@@ -279,18 +283,20 @@ describe("event replay after an outage", () => {
         const deliveriesBeforeReplay = state.deliveries;
 
         state.up = true;
-        const replayed = yield* subscribe(agent, first.cursor);
+        const replayed = yield* subscribe(agent, initial.cursor);
 
         assert.equal(replayed.truncated, false);
         yield* drain;
 
         const db = yield* Database;
 
-        const rows = db.all<{
-          readonly state: string;
-          readonly last_status: number | SqlNull;
-          readonly last_error: string | SqlNull;
-        }>("SELECT state, last_status, last_error FROM event_deliveries ORDER BY event_seq ASC");
+        const rows = db.sql
+          .exec<{
+            readonly state: string;
+            readonly last_status: number | SqlNull;
+            readonly last_error: string | SqlNull;
+          }>("SELECT state, last_status, last_error FROM event_deliveries ORDER BY event_seq ASC")
+          .toArray();
 
         assert.equal(state.deliveries, deliveriesBeforeReplay + 1, "only the 503 event replayed");
         assert.equal(state.received.length, 1, "only the transient event was delivered on replay");

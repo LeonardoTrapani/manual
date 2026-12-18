@@ -21,12 +21,19 @@ import {
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
-import { Database, type Db, NUMBER_RESTORED_REVIEWS, type SqlNull } from "../core/db.ts";
+import {
+  Blobs,
+  storedBlob,
+  type BlobRow,
+  type UploadedImage,
+  uploadedImage,
+} from "../core/blobs.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "../core/sql.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
+import { NUMBER_RESTORED_REVIEWS } from "../core/reviews.ts";
 import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../onboarding/sample.ts";
 import { LIMITS, SHA256_HEX } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
@@ -285,12 +292,12 @@ type LocalFileRecord = typeof LocalFileRecordSchema.Type;
 
 // ------------------------------------------------------------------ empty workspace check
 
-interface CountRow {
+type CountRow = {
   readonly n: number;
-}
+};
 
-const countOf = (db: Db, sql: string, ...params: ReadonlyArray<string | number>): number =>
-  Number(db.get<CountRow>(sql, ...params)?.n ?? 0);
+const countOf = (db: SpaceSql, sql: string, ...params: ReadonlyArray<string | number>): number =>
+  Number(first(db.sql.exec<CountRow>(sql, ...params))?.n ?? 0);
 
 const SAMPLE_AUTHOR = "sample";
 
@@ -318,7 +325,7 @@ type WorkspaceRestoreState =
  * exact untouched seed (the sample document, at its seed revision, with no notes, as the only
  * document in its session and nothing else in the workspace) is eligible.
  */
-const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
+const workspaceRestoreState = (db: SpaceSql): WorkspaceRestoreState => {
   if (countOf(db, "SELECT count(*) AS n FROM prompts") > 0) return { kind: "non_empty" };
 
   if (countOf(db, "SELECT count(*) AS n FROM page_bindings") > 0) return { kind: "non_empty" };
@@ -338,22 +345,26 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
     return { kind: "non_empty" };
   }
 
-  const session = db.get<{
-    readonly id: string;
-    readonly created_by: string;
-    readonly thread_id: string | SqlNull;
-  }>("SELECT id, created_by, thread_id FROM sessions LIMIT 1");
+  const session = first(
+    db.sql.exec<{
+      readonly id: string;
+      readonly created_by: string;
+      readonly thread_id: string | SqlNull;
+    }>("SELECT id, created_by, thread_id FROM sessions LIMIT 1"),
+  );
 
   if (session === undefined || session.created_by !== SAMPLE_AUTHOR || session.thread_id !== null) {
     return { kind: "non_empty" };
   }
 
-  const doc = db.get<{
-    readonly id: string;
-    readonly session_id: string;
-    readonly title: string;
-    readonly latest_revision: number;
-  }>("SELECT id, session_id, title, latest_revision FROM documents LIMIT 1");
+  const doc = first(
+    db.sql.exec<{
+      readonly id: string;
+      readonly session_id: string;
+      readonly title: string;
+      readonly latest_revision: number;
+    }>("SELECT id, session_id, title, latest_revision FROM documents LIMIT 1"),
+  );
 
   if (
     doc === undefined ||
@@ -364,17 +375,19 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
     return { kind: "non_empty" };
   }
 
-  const rev = db.get<{
-    readonly document_id: string;
-    readonly revision: number;
-    readonly base_revision: number | SqlNull;
-    readonly source_json: string;
-    readonly note: string | SqlNull;
-    readonly resolves_json: string;
-    readonly merged: number;
-  }>(
-    `SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged
+  const rev = first(
+    db.sql.exec<{
+      readonly document_id: string;
+      readonly revision: number;
+      readonly base_revision: number | SqlNull;
+      readonly source_json: string;
+      readonly note: string | SqlNull;
+      readonly resolves_json: string;
+      readonly merged: number;
+    }>(
+      `SELECT document_id, revision, base_revision, source_json, note, resolves_json, merged
        FROM revisions LIMIT 1`,
+    ),
   );
 
   if (
@@ -407,27 +420,30 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
 };
 
 /** True when the workspace holds no user data (an untouched sample document does not count). */
-export const isWorkspaceEmpty = (db: Db): boolean => workspaceRestoreState(db).kind !== "non_empty";
+export const isWorkspaceEmpty = (db: SpaceSql): boolean =>
+  workspaceRestoreState(db).kind !== "non_empty";
 
 const clearUntouchedSample = (
-  db: Db,
+  db: SpaceSql,
   sample: Extract<WorkspaceRestoreState, { readonly kind: "untouched_sample" }>,
 ): void => {
-  const renderBlobs = db.all<{ blob_id: string }>(
-    "SELECT blob_id FROM renders WHERE document_id = ?",
-    sample.documentId,
-  );
+  const renderBlobs = db.sql
+    .exec<{ blob_id: string }>(
+      "SELECT blob_id FROM renders WHERE document_id = ?",
+      sample.documentId,
+    )
+    .toArray();
 
-  db.run("DELETE FROM review_files WHERE document_id = ?", sample.documentId);
-  db.run("DELETE FROM renders WHERE document_id = ?", sample.documentId);
-  db.run("DELETE FROM revisions WHERE document_id = ?", sample.documentId);
-  db.run("DELETE FROM documents WHERE id = ?", sample.documentId);
+  db.sql.exec("DELETE FROM review_files WHERE document_id = ?", sample.documentId);
+  db.sql.exec("DELETE FROM renders WHERE document_id = ?", sample.documentId);
+  db.sql.exec("DELETE FROM revisions WHERE document_id = ?", sample.documentId);
+  db.sql.exec("DELETE FROM documents WHERE id = ?", sample.documentId);
 
   for (const row of renderBlobs) {
-    db.run("DELETE FROM blobs WHERE id = ?", row.blob_id);
+    db.sql.exec("DELETE FROM blobs WHERE id = ?", row.blob_id);
   }
 
-  db.run("DELETE FROM sessions WHERE id = ?", sample.sessionId);
+  db.sql.exec("DELETE FROM sessions WHERE id = ?", sample.sessionId);
 };
 
 // ------------------------------------------------------------------ backup queries
@@ -444,7 +460,7 @@ const REFERENCED_BLOBS_WHERE = `
   )
 `;
 
-interface RawBlobMeta {
+type RawBlobMeta = {
   readonly id: string;
   readonly mime: string;
   readonly sha256: string;
@@ -452,9 +468,9 @@ interface RawBlobMeta {
   readonly height: number;
   readonly inline_size: number;
   readonly created_at: number;
-}
+};
 
-interface RawPromptExportRow {
+type RawPromptExportRow = {
   readonly id: string;
   readonly device_id: string;
   readonly client_id: string;
@@ -476,55 +492,62 @@ interface RawPromptExportRow {
   readonly resolved_at: number | SqlNull;
   readonly review_id: string | SqlNull;
   readonly review_page: number | SqlNull;
-}
+};
 
 const rowCap = (limit: number, maxBytes: number, approxRowBytes = 512): number =>
   Math.max(1, Math.min(limit, Math.floor(maxBytes / approxRowBytes)));
 
 const querySessionPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<SessionRecord> =>
-  db.all<SessionRecord>(
-    "SELECT id, project_key, title, created_by, created_at, updated_at FROM sessions ORDER BY created_at, id LIMIT ? OFFSET ?",
-    rowCap(limit, maxBytes),
-    offset,
-  );
+  db.sql
+    .exec<SessionRecord>(
+      "SELECT id, project_key, title, created_by, created_at, updated_at FROM sessions ORDER BY created_at, id LIMIT ? OFFSET ?",
+      rowCap(limit, maxBytes),
+      offset,
+    )
+    .toArray();
 
 const queryPageBindingPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<PageBindingRecord> =>
-  db.all<PageBindingRecord>(
-    "SELECT device_id, page_key, session_id, created_at FROM page_bindings ORDER BY device_id, page_key LIMIT ? OFFSET ?",
-    rowCap(limit, maxBytes),
-    offset,
-  );
+  db.sql
+    .exec<PageBindingRecord>(
+      "SELECT device_id, page_key, session_id, created_at FROM page_bindings ORDER BY device_id, page_key LIMIT ? OFFSET ?",
+      rowCap(limit, maxBytes),
+      offset,
+    )
+    .toArray();
 
 const queryDocumentPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<DocumentRecord> =>
-  db.all<DocumentRecord>(
-    "SELECT id, session_id, title, kind, latest_revision, created_at, updated_at FROM documents ORDER BY created_at, id LIMIT ? OFFSET ?",
-    rowCap(limit, maxBytes),
-    offset,
-  );
+  db.sql
+    .exec<DocumentRecord>(
+      "SELECT id, session_id, title, kind, latest_revision, created_at, updated_at FROM documents ORDER BY created_at, id LIMIT ? OFFSET ?",
+      rowCap(limit, maxBytes),
+      offset,
+    )
+    .toArray();
 
 const queryRevisionPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<RevisionRecord> =>
-  db.all<RevisionRecord>(
-    `WITH page AS (
+  db.sql
+    .exec<RevisionRecord>(
+      `WITH page AS (
        SELECT rowid, document_id, revision,
               length(CAST(source_json AS BLOB))
                 + coalesce(length(CAST(note AS BLOB)), 0)
@@ -548,44 +571,49 @@ const queryRevisionPage = (
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?
       ORDER BY s.rn`,
-    limit,
-    offset,
-    maxBytes,
-  );
+      limit,
+      offset,
+      maxBytes,
+    )
+    .toArray();
 
 const queryRenderPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<RenderRecord> =>
-  db.all<RenderRecord>(
-    "SELECT document_id, revision, section_id, blob_id FROM renders ORDER BY document_id, revision, section_id LIMIT ? OFFSET ?",
-    rowCap(limit, maxBytes),
-    offset,
-  );
+  db.sql
+    .exec<RenderRecord>(
+      "SELECT document_id, revision, section_id, blob_id FROM renders ORDER BY document_id, revision, section_id LIMIT ? OFFSET ?",
+      rowCap(limit, maxBytes),
+      offset,
+    )
+    .toArray();
 
 const decodeChunkIds = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.String)),
 );
 
 const queryPdfFilePage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<PdfFileRecord> =>
   Arr.map(
-    db.all<Omit<PdfFileRecord, "chunks"> & { readonly chunks_json: string }>(
-      `SELECT f.document_id, f.revision, f.sha256, f.byte_length, f.page_count, f.filename, f.created_at,
+    db.sql
+      .exec<Omit<PdfFileRecord, "chunks"> & { readonly chunks_json: string }>(
+        `SELECT f.document_id, f.revision, f.sha256, f.byte_length, f.page_count, f.filename, f.created_at,
               (SELECT json_group_array(c.blob_id) FROM
                  (SELECT blob_id FROM pdf_chunks
                    WHERE document_id = f.document_id AND revision = f.revision ORDER BY part) c
               ) AS chunks_json
          FROM pdf_files f ORDER BY f.document_id, f.revision LIMIT ? OFFSET ?`,
-      rowCap(limit, maxBytes),
-      offset,
-    ),
+        rowCap(limit, maxBytes),
+        offset,
+      )
+      .toArray(),
     ({ chunks_json, ...row }): PdfFileRecord => ({
       ...row,
       chunks: Option.getOrElse(decodeChunkIds(chunks_json), (): ReadonlyArray<string> => []),
@@ -593,17 +621,19 @@ const queryPdfFilePage = (
   );
 
 const queryLocalFilePage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<LocalFileRecord> =>
-  db.all<LocalFileRecord>(
-    `SELECT document_id, device_id, sha256, page_count, created_at FROM local_files
+  db.sql
+    .exec<LocalFileRecord>(
+      `SELECT document_id, device_id, sha256, page_count, created_at FROM local_files
       WHERE ${RESTORABLE_LOCAL_FILE} ORDER BY created_at, document_id LIMIT ? OFFSET ?`,
-    rowCap(limit, maxBytes),
-    offset,
-  );
+      rowCap(limit, maxBytes),
+      offset,
+    )
+    .toArray();
 
 /**
  * A local file row a restore takes: its digest is 64 lowercase hex digits. Reviews now refuse any
@@ -613,14 +643,15 @@ const queryLocalFilePage = (
 const RESTORABLE_LOCAL_FILE = "length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'";
 
 const queryPromptPage = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<PromptRecord> =>
   Arr.map(
-    db.all<RawPromptExportRow>(
-      `WITH page AS (
+    db.sql
+      .exec<RawPromptExportRow>(
+        `WITH page AS (
          SELECT rowid, created_at,
                 length(CAST(meta_json AS BLOB)) + 512 AS approx_bytes
            FROM prompts
@@ -644,10 +675,11 @@ const queryPromptPage = (
          JOIN sized s ON s.rowid = p.rowid
         WHERE s.rn = 1 OR s.running_bytes <= ?
         ORDER BY s.rn`,
-      limit,
-      offset,
-      maxBytes,
-    ),
+        limit,
+        offset,
+        maxBytes,
+      )
+      .toArray(),
     (row): PromptRecord => ({ ...row, has_ink: row.has_ink === 1 }),
   );
 
@@ -788,8 +820,8 @@ const decodeUtf8 = (bytes: Uint8Array, label: string): Effect.Effect<string, App
     catch: (cause) => restoreError("invalid_backup", `${label} is not valid UTF-8`, 422, cause),
   });
 
-const ensureRestoreStagingTables = (db: Db): void => {
-  db.exec(`
+const ensureRestoreStagingTables = (db: SpaceSql): void => {
+  db.sql.exec(`
     CREATE TABLE IF NOT EXISTS restore_staged_blobs (
       restore_id TEXT NOT NULL,
       id TEXT NOT NULL,
@@ -812,10 +844,10 @@ const ensureRestoreStagingTables = (db: Db): void => {
   `);
 };
 
-const cleanupStagingTables = (db: Db, restoreId: string): void => {
-  db.run("DELETE FROM restore_staged_blobs WHERE restore_id = ?", restoreId);
-  db.run("DELETE FROM restore_staged_ink WHERE restore_id = ?", restoreId);
-  db.run("DELETE FROM restore_staged_rows WHERE restore_id = ?", restoreId);
+const cleanupStagingTables = (db: SpaceSql, restoreId: string): void => {
+  db.sql.exec("DELETE FROM restore_staged_blobs WHERE restore_id = ?", restoreId);
+  db.sql.exec("DELETE FROM restore_staged_ink WHERE restore_id = ?", restoreId);
+  db.sql.exec("DELETE FROM restore_staged_rows WHERE restore_id = ?", restoreId);
 };
 
 /** Staged rows read back per query. */
@@ -856,15 +888,20 @@ export class RestoreLease extends Context.Service<RestoreLease, RestoreLeaseStat
  * Rows a restore staged before the object died with it. Active restore ids (carried across
  * service rebuilds via RestoreLease) are preserved; everything else is left over and removed.
  */
-const dropAbandonedStaging = (db: Db, activeIds: MutableHashSet.MutableHashSet<string>): void => {
-  const tables = db.all<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('restore_staged_blobs', 'restore_staged_ink', 'restore_staged_rows')",
-  );
+const dropAbandonedStaging = (
+  db: SpaceSql,
+  activeIds: MutableHashSet.MutableHashSet<string>,
+): void => {
+  const tables = db.sql
+    .exec<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('restore_staged_blobs', 'restore_staged_ink', 'restore_staged_rows')",
+    )
+    .toArray();
 
   const active = Arr.fromIterable(activeIds);
 
   if (active.length === 0) {
-    Arr.forEach(tables, ({ name }) => db.run(`DELETE FROM ${name}`));
+    Arr.forEach(tables, ({ name }) => db.sql.exec(`DELETE FROM ${name}`));
 
     return;
   }
@@ -872,7 +909,10 @@ const dropAbandonedStaging = (db: Db, activeIds: MutableHashSet.MutableHashSet<s
   const kept = canonicalJson(active);
 
   Arr.forEach(tables, ({ name }) =>
-    db.run(`DELETE FROM ${name} WHERE restore_id NOT IN (SELECT value FROM json_each(?))`, kept),
+    db.sql.exec(
+      `DELETE FROM ${name} WHERE restore_id NOT IN (SELECT value FROM json_each(?))`,
+      kept,
+    ),
   );
 };
 
@@ -896,14 +936,14 @@ const stalled = () =>
 const restoreInterrupted = (message: string) =>
   new AppError({ status: 409, code: "restore_interrupted", message });
 
-interface StagedBlobMeta {
+type StagedBlobMeta = {
   readonly sha256: string;
   readonly bytes: number;
   readonly mime: typeof PNG_MIME | typeof PDF_MIME;
   readonly width: number;
   readonly height: number;
   readonly inlineStaged: boolean;
-}
+};
 
 const SourceEnvelope = Schema.Struct({
   title: Schema.optionalKey(Schema.Unknown),
@@ -1045,12 +1085,14 @@ export class WorkspaceBackup extends Context.Service<
       maxBytes: number,
     ): ReadonlyArray<BlobRecord> =>
       Arr.map(
-        db.all<RawBlobMeta>(
-          `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
+        db.sql
+          .exec<RawBlobMeta>(
+            `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
              FROM blobs WHERE ${REFERENCED_BLOBS_WHERE} ORDER BY id LIMIT ? OFFSET ?`,
-          rowCap(limit, maxBytes),
-          offset,
-        ),
+            rowCap(limit, maxBytes),
+            offset,
+          )
+          .toArray(),
         (row): BlobRecord => ({
           id: row.id,
           mime: row.mime === PDF_MIME ? PDF_MIME : PNG_MIME,
@@ -1114,10 +1156,12 @@ export class WorkspaceBackup extends Context.Service<
     const isEmpty = attempt(() => isWorkspaceEmpty(db));
 
     const describe = attempt(() => {
-      const blobRows = db.all<RawBlobMeta>(
-        `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
+      const blobRows = db.sql
+        .exec<RawBlobMeta>(
+          `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
            FROM blobs WHERE ${REFERENCED_BLOBS_WHERE} ORDER BY id`,
-      );
+        )
+        .toArray();
 
       const blobBytes = Arr.reduce(blobRows, 0, (sum, row) => sum + blobByteSize(row));
 
@@ -1162,9 +1206,11 @@ export class WorkspaceBackup extends Context.Service<
       const metadata = yield* attempt(() => {
         const tables = measureTables();
 
-        const inkIds = db.all<{ id: string }>(
-          "SELECT id FROM prompts WHERE ink_json IS NOT NULL ORDER BY created_at, id",
-        );
+        const inkIds = db.sql
+          .exec<{ id: string }>(
+            "SELECT id FROM prompts WHERE ink_json IS NOT NULL ORDER BY created_at, id",
+          )
+          .toArray();
 
         const inkEntries: Array<{
           readonly path: string;
@@ -1174,7 +1220,9 @@ export class WorkspaceBackup extends Context.Service<
         }> = [];
 
         for (const { id } of inkIds) {
-          const row = db.get<{ ink_json: string }>("SELECT ink_json FROM prompts WHERE id = ?", id);
+          const row = first(
+            db.sql.exec<{ ink_json: string }>("SELECT ink_json FROM prompts WHERE id = ?", id),
+          );
 
           if (row === undefined) continue;
 
@@ -1184,10 +1232,12 @@ export class WorkspaceBackup extends Context.Service<
           inkEntries.push({ path: `ink/${id}.json`, sha256: digest, bytes: bytes.byteLength, id });
         }
 
-        const blobRows = db.all<RawBlobMeta>(
-          `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
+        const blobRows = db.sql
+          .exec<RawBlobMeta>(
+            `SELECT id, mime, sha256, width, height, length(bytes) AS inline_size, created_at
              FROM blobs WHERE ${REFERENCED_BLOBS_WHERE} ORDER BY id`,
-        );
+          )
+          .toArray();
 
         const blobEntries = Arr.map(blobRows, (row) => ({
           id: row.id,
@@ -1259,9 +1309,11 @@ export class WorkspaceBackup extends Context.Service<
         Stream.mapEffect(
           (entry) =>
             attempt(() => {
-              const row = db.get<{ ink_json: string }>(
-                "SELECT ink_json FROM prompts WHERE id = ?",
-                entry.id,
+              const row = first(
+                db.sql.exec<{ ink_json: string }>(
+                  "SELECT ink_json FROM prompts WHERE id = ?",
+                  entry.id,
+                ),
               );
 
               if (row === undefined) {
@@ -1288,9 +1340,11 @@ export class WorkspaceBackup extends Context.Service<
           (entry) =>
             Effect.gen(function* () {
               const row = yield* attempt(() =>
-                db.get<{ id: string; mime: string; inline: Uint8Array }>(
-                  "SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?",
-                  entry.id,
+                first(
+                  db.sql.exec<BlobRow>(
+                    "SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?",
+                    entry.id,
+                  ),
                 ),
               );
 
@@ -1302,7 +1356,7 @@ export class WorkspaceBackup extends Context.Service<
                 });
               }
 
-              const loaded = yield* blobs.load(row);
+              const loaded = yield* blobs.load(storedBlob(row));
 
               if (Option.isNone(loaded)) {
                 return yield* new AppError({
@@ -1432,7 +1486,7 @@ export class WorkspaceBackup extends Context.Service<
 
                 stagedRows.set(table, ord);
                 yield* attempt(() =>
-                  db.run(
+                  db.sql.exec(
                     "INSERT INTO restore_staged_rows (restore_id, tbl, ord, json) VALUES (?, ?, ?, ?)",
                     restoreId,
                     table,
@@ -1488,8 +1542,9 @@ export class WorkspaceBackup extends Context.Service<
               ? Effect.void
               : Effect.gen(function* () {
                   const rows = yield* attempt(() =>
-                    db.all<{ readonly ord: number; readonly json: string }>(
-                      `WITH page AS (
+                    db.sql
+                      .exec<{ readonly ord: number; readonly json: string }>(
+                        `WITH page AS (
                          SELECT ord, length(CAST(json AS BLOB)) + 64 AS approx_bytes
                            FROM restore_staged_rows
                           WHERE restore_id = ? AND tbl = ? AND ord > ?
@@ -1511,14 +1566,15 @@ export class WorkspaceBackup extends Context.Service<
                         WHERE r.restore_id = ? AND r.tbl = ?
                           AND (s.rn = 1 OR s.running_bytes <= ?)
                         ORDER BY s.rn`,
-                      restoreId,
-                      table,
-                      afterOrd,
-                      STAGED_PAGE,
-                      restoreId,
-                      table,
-                      QUERY_BYTES,
-                    ),
+                        restoreId,
+                        table,
+                        afterOrd,
+                        STAGED_PAGE,
+                        restoreId,
+                        table,
+                        QUERY_BYTES,
+                      )
+                      .toArray(),
                   );
 
                   const last = Arr.last(rows);
@@ -1677,7 +1733,7 @@ export class WorkspaceBackup extends Context.Service<
               );
 
               yield* attempt(() =>
-                db.run(
+                db.sql.exec(
                   "INSERT INTO restore_staged_ink (restore_id, prompt_id, ink_json) VALUES (?, ?, ?)",
                   restoreId,
                   promptId,
@@ -1716,7 +1772,7 @@ export class WorkspaceBackup extends Context.Service<
 
               if (inlineStaged) {
                 yield* attempt(() =>
-                  db.run(
+                  db.sql.exec(
                     "INSERT INTO restore_staged_blobs (restore_id, id, bytes) VALUES (?, ?, ?)",
                     restoreId,
                     blobId,
@@ -1988,12 +2044,18 @@ export class WorkspaceBackup extends Context.Service<
 
             const bytes = inline
               ? yield* attempt(() =>
-                  Option.fromUndefinedOr(
-                    db.get<{ readonly bytes: Uint8Array }>(
-                      "SELECT bytes FROM restore_staged_blobs WHERE restore_id = ? AND id = ?",
-                      restoreId,
-                      id,
-                    )?.bytes,
+                  Option.map(
+                    Option.fromUndefinedOr(
+                      first(
+                        db.sql.exec<{ readonly bytes: ArrayBuffer }>(
+                          "SELECT bytes FROM restore_staged_blobs WHERE restore_id = ? AND id = ?",
+                          restoreId,
+                          id,
+                        ),
+                      ),
+                    ),
+                    // SQLite gives a BLOB as an ArrayBuffer of its own.
+                    (row) => new Uint8Array(row.bytes),
                   ),
                 )
               : yield* blobs.load({ id, mime: PDF_MIME, inline: new Uint8Array(0) });
@@ -2218,7 +2280,7 @@ export class WorkspaceBackup extends Context.Service<
         );
 
         yield* attempt(() =>
-          db.tx(() => {
+          db.transactionSync(() => {
             const restoreState = workspaceRestoreState(db);
 
             if (restoreState.kind === "non_empty") {
@@ -2292,7 +2354,7 @@ export class WorkspaceBackup extends Context.Service<
               `FROM restore_staged_rows r WHERE r.restore_id = ? AND r.tbl = '${table}' ORDER BY r.ord`;
 
             // Every value was validated row by row; SQL copies them in archive order.
-            db.run(
+            db.sql.exec(
               `INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at)
                SELECT ${fields(["id", "mime", "sha256", "width", "height"])},
                       coalesce((SELECT s.bytes FROM restore_staged_blobs s
@@ -2302,21 +2364,21 @@ export class WorkspaceBackup extends Context.Service<
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at)
                SELECT ${fields(["id", "project_key", "title", "created_by", "created_at", "updated_at"])}
                ${fromStaged("sessions")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO page_bindings (device_id, page_key, session_id, created_at)
                SELECT ${fields(["device_id", "page_key", "session_id", "created_at"])}
                ${fromStaged("page_bindings")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO documents (id, session_id, title, kind, latest_revision, created_at, updated_at)
                SELECT ${fields(["id", "session_id", "title"])}, coalesce(${field("kind")}, 'plan'),
                       ${fields(["latest_revision", "created_at", "updated_at"])}
@@ -2324,21 +2386,21 @@ export class WorkspaceBackup extends Context.Service<
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash)
                SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at", "request_hash"])}
                ${fromStaged("revisions")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO pdf_files (document_id, revision, sha256, byte_length, page_count, filename, created_at)
                SELECT ${fields(["document_id", "revision", "sha256", "byte_length", "page_count", "filename", "created_at"])}
                ${fromStaged("pdf_files")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO pdf_chunks (document_id, revision, part, blob_id)
                SELECT ${fields(["document_id", "revision"])}, c.key, c.value
                  FROM restore_staged_rows r, json_each(r.json, '$.chunks') c
@@ -2347,36 +2409,37 @@ export class WorkspaceBackup extends Context.Service<
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO local_files (document_id, device_id, sha256, page_count, created_at)
                SELECT ${fields(["document_id", "device_id", "sha256", "page_count", "created_at"])}
                ${fromStaged("local_files")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO renders (document_id, revision, section_id, blob_id)
                SELECT ${fields(["document_id", "revision", "section_id", "blob_id"])}
                ${fromStaged("renders")}`,
               restoreId,
             );
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO reviews
                  (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
                   file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq)
+                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq,
+                  erasures_seen_at)
                SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json"])},
                       coalesce(${field("cleared_json")}, '[]'),
-                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq"])}
+                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq", "erasures_seen_at"])}
                ${fromStaged("reviews")}`,
               restoreId,
             );
             // Restored reviews take places in the submission order after every one given here, in
             // the order the backup kept.
-            db.exec(NUMBER_RESTORED_REVIEWS);
+            db.sql.exec(NUMBER_RESTORED_REVIEWS);
 
-            db.run(
+            db.sql.exec(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
                  meta_json, ink_json, image_blob_id, page_blob_id, status, resolved_revision, device_created_at, created_at, seen_at, resolved_at,
                  review_id, review_page)

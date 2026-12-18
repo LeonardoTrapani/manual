@@ -5,7 +5,7 @@ import { Effect, Layer } from "effect";
 import { AppError } from "manual/src/core/errors.ts";
 import { PdfPageRenderer, type PdfPagesJob } from "manual/src/render/pdfPages.ts";
 
-import type { PdfPagesAnswer } from "../renderer/contract.ts";
+import type { DrawPdfPages } from "../renderer/contract.ts";
 
 const unavailable = (cause: unknown) =>
   new AppError({
@@ -15,11 +15,15 @@ const unavailable = (cause: unknown) =>
     cause,
   });
 
-/** Pages drawn by `draw` (the renderer Worker); its refusals become the agent's errors. */
-export const remotePdfPagesLayer = (draw: (job: PdfPagesJob) => Promise<PdfPagesAnswer>) =>
+/** Pages drawn by `draw` (the renderer Worker, over RPC); its refusals become the agent's errors. */
+export const remotePdfPagesLayer = (draw: DrawPdfPages) =>
   Layer.succeed(PdfPageRenderer, {
     draw: Effect.fn("PdfPageRenderer.draw")(function* (job: PdfPagesJob) {
-      const answer = yield* Effect.tryPromise({ try: () => draw(job), catch: unavailable });
+      // A failed call or a broken renderer is unavailable, whatever broke.
+      const answer = yield* Effect.suspend(() => draw(job)).pipe(
+        Effect.mapError(unavailable),
+        Effect.catchDefect((defect) => Effect.fail(unavailable(defect))),
+      );
 
       if (answer.drawn) return answer.pages;
 

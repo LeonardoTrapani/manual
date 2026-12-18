@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import { Effect, Order, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { ANSWER_BYTES, R2Blobs } from "../src/cloudflare/r2Blobs.ts";
-import { Database } from "../src/core/db.ts";
+import { Database } from "../src/core/sql.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
 import {
   bearer,
@@ -16,6 +17,7 @@ import {
   upload,
   workerHost,
 } from "./fixtures/worker.ts";
+import { testRuntime } from "./fixtures/r2.ts";
 
 /**
  * Images in R2 and their rows in SQLite cannot commit together. Whatever fails in between, a note is
@@ -52,7 +54,9 @@ const images = (content: ReadonlyArray<{ readonly type: string }>) =>
 
 /** How many rows each table has. */
 const counts = (...tables: ReadonlyArray<"prompts" | "sessions" | "blobs" | "r2_objects">) =>
-  Effect.map(Database, (db) => Arr.map(tables, (table) => db.all(`SELECT * FROM ${table}`).length));
+  Effect.map(Database, (db) =>
+    Arr.map(tables, (table) => db.sql.exec(`SELECT * FROM ${table}`).toArray().length),
+  );
 
 const failureOf = (response: Response) =>
   Effect.map(bodyOf(response, Failure), ({ error }) => [response.status, error.code] as const);
@@ -118,6 +122,29 @@ describe("images in R2", () => {
         const [prompts] = yield* counts("prompts");
 
         assert.deepEqual([prompts, host.bucket.objects.size], [1, 1]);
+      }),
+      host,
+    );
+  });
+
+  it("commits no note when R2 answers null for its image: the object was not written", () => {
+    const host = workerHost();
+
+    return inWorker(
+      Effect.gen(function* () {
+        const { device } = yield* credentials;
+        const before = yield* counts("prompts", "blobs");
+
+        host.bucket.refuseNext(3);
+        const refused = yield* upload(device, "null-0001", pngOfSize(64));
+        const failure = yield* failureOf(refused);
+
+        assert.deepEqual(failure, [503, "blob_store_unavailable"]);
+
+        const after = yield* counts("prompts", "blobs");
+
+        assert.deepEqual(after, before);
+        assert.equal(host.bucket.objects.size, 0);
       }),
       host,
     );
@@ -201,7 +228,7 @@ describe("images in R2", () => {
 
         const db = yield* Database;
 
-        db.run("UPDATE r2_objects SET created_at = 0");
+        db.sql.exec("UPDATE r2_objects SET created_at = 0");
         yield* sweep;
 
         assert.equal(kept.status, 202);
@@ -308,7 +335,11 @@ describe("images in R2", () => {
         const note = Arr.take(Arr.fromIterable(host.bucket.objects.keys()), 1);
         const render = Arr.difference(Arr.fromIterable(host.bucket.objects.keys()), note);
 
-        yield* Effect.promise(() => host.bucket.binding.delete(render));
+        yield* Effect.provideService(
+          host.bucket.binding.delete(render),
+          RuntimeContext,
+          testRuntime,
+        );
 
         const redrawn = yield* section;
         const stored = yield* counts("blobs");

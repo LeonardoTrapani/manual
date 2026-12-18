@@ -8,7 +8,7 @@ import * as Str from "effect/String";
 import { Webhook } from "standardwebhooks";
 
 import { R2Blobs } from "../src/cloudflare/r2Blobs.ts";
-import { Database, type SqlNull } from "../src/core/db.ts";
+import { Database, first, type SqlNull } from "../src/core/sql.ts";
 import type { AppError } from "../src/core/errors.ts";
 import { EVENT_DEFINITIONS } from "../src/core/eventLog.ts";
 import { jsonText } from "../src/core/json.ts";
@@ -236,7 +236,7 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         verifyWithStandardWebhooks(secret, Option.getOrThrow(Arr.head(receiver.captured)));
 
         const countEvents = () =>
-          db.get<{ readonly n: number }>("SELECT count(*) AS n FROM events")?.n ?? 0;
+          first(db.sql.exec<{ readonly n: number }>("SELECT count(*) AS n FROM events"))?.n ?? 0;
 
         const before = countEvents();
 
@@ -250,7 +250,7 @@ describe("MCP Webhook Events (in-worker & local)", () => {
 
         // 2. Rolled-back nested SQLite transaction around a real store.createPrompt writes zero events.
         assert.throws(() =>
-          db.tx(() => {
+          db.transactionSync(() => {
             store.createPrompt({
               deviceId: "dev_fake",
               meta: {
@@ -492,7 +492,10 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         verifyWithStandardWebhooks(secret1, duringWindow.value);
 
         // Move previous_secret_until into the past to simulate end of rotation window.
-        db.run("UPDATE event_subscriptions SET previous_secret_until = 0 WHERE id = ?", sub1.id);
+        db.sql.exec(
+          "UPDATE event_subscriptions SET previous_secret_until = 0 WHERE id = ?",
+          sub1.id,
+        );
 
         yield* upload(device, "rot-0002", pngOfSize(64));
         yield* events.onAlarm;
@@ -503,18 +506,22 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         verifyWithStandardWebhooks(secret2, afterWindow.value);
         assert.throws(() => verifyWithStandardWebhooks(secret1, afterWindow.value));
 
-        const cleared = db.get<{ readonly previous_secret: string | SqlNull }>(
-          "SELECT previous_secret FROM event_subscriptions WHERE id = ?",
-          sub1.id,
+        const cleared = first(
+          db.sql.exec<{ readonly previous_secret: string | SqlNull }>(
+            "SELECT previous_secret FROM event_subscriptions WHERE id = ?",
+            sub1.id,
+          ),
         );
 
         assert.equal(cleared?.previous_secret, null);
 
         // Expiry deletes the subscription and its secret.
-        db.run("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", sub1.id);
+        db.sql.exec("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", sub1.id);
         yield* events.onAlarm;
         assert.equal(
-          db.get<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions")?.n,
+          first(
+            db.sql.exec<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions"),
+          )?.n,
           0,
         );
 
@@ -524,7 +531,9 @@ describe("MCP Webhook Events (in-worker & local)", () => {
           delivery: { mode: "webhook", url: CALLBACK_URL, secret: secret2 },
         });
         assert.equal(
-          db.get<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions")?.n,
+          first(
+            db.sql.exec<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions"),
+          )?.n,
           1,
         );
 
@@ -545,7 +554,9 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         assert.deepEqual(unsub1.result, {});
         assert.deepEqual(unsub2.result, {});
         assert.equal(
-          db.get<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions")?.n,
+          first(
+            db.sql.exec<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions"),
+          )?.n,
           0,
         );
 
@@ -560,7 +571,9 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         assert.ok(Option.isSome(agentRow));
         assert.equal(store.revokeCredential(agentRow.value.id), true);
         assert.equal(
-          db.get<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions")?.n,
+          first(
+            db.sql.exec<{ readonly n: number }>("SELECT count(*) AS n FROM event_subscriptions"),
+          )?.n,
           0,
         );
       }),
@@ -614,9 +627,11 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         assert.equal(refreshed.id, initial.id);
         assert.equal(refreshed.cursor, initial.cursor);
 
-        const queued = db.get<{ readonly n: number }>(
-          "SELECT count(*) AS n FROM event_deliveries WHERE subscription_id = ?",
-          initial.id,
+        const queued = first(
+          db.sql.exec<{ readonly n: number }>(
+            "SELECT count(*) AS n FROM event_deliveries WHERE subscription_id = ?",
+            initial.id,
+          ),
         )?.n;
 
         assert.equal(queued, 1);
@@ -626,7 +641,7 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         const delivered1 = yield* decodeEvent(firstDelivered.body);
 
         // Expire the subscription, then produce 2 events while expired.
-        db.run("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", initial.id);
+        db.sql.exec("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", initial.id);
         yield* events.onAlarm;
 
         yield* upload(device, "missed-0001", pngOfSize(64));
@@ -650,7 +665,7 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         assert.equal(receiver.captured.length, 4); // 1 verification + 1 initial + 2 replayed
 
         // Now expire again and push past retention limit (3 retained events -> prune old ones).
-        db.run("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", initial.id);
+        db.sql.exec("UPDATE event_subscriptions SET expires_at = 0 WHERE id = ?", initial.id);
         yield* events.onAlarm;
 
         yield* Effect.forEach(
@@ -802,8 +817,10 @@ describe("MCP Webhook Events (in-worker & local)", () => {
           { concurrency: 1 },
         );
 
-        const pendingTotal = db.get<{ readonly n: number }>(
-          "SELECT count(*) AS n FROM event_deliveries WHERE state = 'pending'",
+        const pendingTotal = first(
+          db.sql.exec<{ readonly n: number }>(
+            "SELECT count(*) AS n FROM event_deliveries WHERE state = 'pending'",
+          ),
         )?.n;
 
         // 2 subscriptions * 100 cap = 200 (not 204).
@@ -812,7 +829,10 @@ describe("MCP Webhook Events (in-worker & local)", () => {
         // Now run alarm: slow times out, fast succeeds on every pass, and R2Blobs sweep still works!
         const now = yield* Clock.currentTimeMillis;
 
-        db.run("UPDATE r2_objects SET created_at = ?", now - Duration.toMillis(Duration.hours(1)));
+        db.sql.exec(
+          "UPDATE r2_objects SET created_at = ?",
+          now - Duration.toMillis(Duration.hours(1)),
+        );
         yield* events.onAlarm;
         yield* r2.sweep;
 
@@ -849,13 +869,15 @@ describe("MCP Webhook Events (in-worker & local)", () => {
             });
             yield* upload(device, "crash-0001", pngOfSize(64));
 
-            const row = db.get<{ readonly event_id: string; readonly event_seq: number }>(
-              "SELECT event_id, event_seq FROM event_deliveries LIMIT 1",
+            const row = first(
+              db.sql.exec<{ readonly event_id: string; readonly event_seq: number }>(
+                "SELECT event_id, event_seq FROM event_deliveries LIMIT 1",
+              ),
             );
 
             assert.ok(row !== undefined);
             stuckEventId = row.event_id;
-            db.run(
+            db.sql.exec(
               "UPDATE event_deliveries SET state = 'delivering' WHERE event_seq = ?",
               row.event_seq,
             );

@@ -13,6 +13,7 @@ import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
 import { jsonText } from "../src/core/json.ts";
+import { first } from "../src/core/sql.ts";
 import { startHarness, tool } from "../test/helpers.ts";
 
 const UploadLink = Schema.Struct({
@@ -81,9 +82,11 @@ const proof = (dir: string, files: ReadonlyArray<string>) =>
           const previous =
             index === 0
               ? undefined
-              : h.app.db.all<{ readonly id: string }>(
-                  "SELECT id FROM documents WHERE kind = 'pdf'",
-                )[0];
+              : first(
+                  h.app.db.sql.exec<{ readonly id: string }>(
+                    "SELECT id FROM documents WHERE kind = 'pdf'",
+                  ),
+                );
 
           const args =
             previous === undefined
@@ -174,8 +177,9 @@ const proof = (dir: string, files: ReadonlyArray<string>) =>
       downloads,
       devicesWithoutKindsSeeIt: Str.includes(documentId)(textOf(listedOld.bytes)),
       devicesWithKindsSeeIt: Str.includes(documentId)(textOf(listedNew.bytes)),
-      storedPieces: h.app.db.all("SELECT revision, part FROM pdf_chunks ORDER BY revision, part")
-        .length,
+      storedPieces: h.app.db.sql
+        .exec("SELECT revision, part FROM pdf_chunks ORDER BY revision, part")
+        .toArray().length,
     };
 
     const text = yield* jsonText(report);

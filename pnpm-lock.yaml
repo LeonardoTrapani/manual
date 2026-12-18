@@ -189,6 +189,9 @@ catalogs:
     '@alchemy.run/cloudflare':
       specifier: 2.0.0-beta.88
       version: 2.0.0-beta.88
+    '@alchemy.run/sql':
+      specifier: 2.0.0-beta.88
+      version: 2.0.0-beta.88
     '@better-auth/mcp':
       specifier: 1.7.30
       version: 1.7.30
@@ -309,6 +312,15 @@ importers:
         specifier: 'catalog:'
         version: 4.6.7
     devDependencies:
+      '@alchemy.run/cloudflare':
+        specifier: 'catalog:'
+        version: 2.0.0-beta.88(@cloudflare/workers-types@5.20261210.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@24.19.5)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@24.19.5)(jiti@2.7.0)(typescript@6.0.3)(yaml@2.9.1))(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/react@19.3.3)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@24.19.5)(jiti@2.7.0)(typescript@6.0.3)(yaml@2.9.1))(effect@4.2.1)(ws@8.23.2))(effect@4.2.1)(typescript@6.0.3)
+      '@alchemy.run/sql':
+        specifier: 'catalog:'
+        version: 2.0.0-beta.88(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/react@19.3.3)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@24.19.5)(jiti@2.7.0)(typescript@6.0.3)(yaml@2.9.1))(effect@4.2.1)(ws@8.23.2))(effect@4.2.1)
+      '@cloudflare/workers-types':
+        specifier: 'catalog:'
+        version: 5.20261210.1
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
@@ -336,6 +348,9 @@ importers:
       '@typescript-eslint/parser':
         specifier: 'catalog:'
         version: 8.74.0(eslint@10.17.0(jiti@2.7.0))(typescript@6.0.3)
+      alchemy:
+        specifier: 'catalog:'
+        version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/react@19.3.3)(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@24.19.5)(jiti@2.7.0)(typescript@6.0.3)(yaml@2.9.1))(effect@4.2.1)(ws@8.23.2)
       dejavu-fonts-ttf:
         specifier: 'catalog:'
         version: 2.37.3
@@ -782,9 +797,6 @@ packages:
 
   '@cloudflare/workers-types@5.20261210.1':
     resolution: {integrity: sha512-Vd0mQBI15mjxeXNt8Md6pALkdVQmVoMzN96TEFQscaku8O//kbYFBQI9KDLMPFNZs2sEFutGhwWgYiS0sfgsGg==}
-
-  '@cloudflare/workers-types@5.20261211.1':
-    resolution: {integrity: sha512-YRLqA8XVBT78i2GjU6A0Tl+crHfwMegzNRkszSapYAXMQx54xREyFUQ6dmMAqn+KYgOHoCX5nRa1JO8VbLbp7A==}
 
   '@distilled.cloud/acme@1.0.0-rc.23':
     resolution: {integrity: sha512-RF3fiPyhl+jZIV3R6AEP94chdd5G0JHJap8E4ammY3/GXzQaH8Jmvl5RU8qMSKjOeU8yYjx/pVr+xwSS8ZRGvw==}
@@ -3845,8 +3857,6 @@ snapshots:
 
   '@cloudflare/workers-types@5.20261210.1': {}
 
-  '@cloudflare/workers-types@5.20261211.1': {}
-
   '@distilled.cloud/acme@1.0.0-rc.23(effect@4.2.1)':
     dependencies:
       '@distilled.cloud/core': 1.0.0-rc.23(effect@4.2.1)
@@ -3905,7 +3915,7 @@ snapshots:
 
   '@effect/sql-d1@4.2.1(effect@4.2.1)':
     dependencies:
-      '@cloudflare/workers-types': 5.20261211.1
+      '@cloudflare/workers-types': 5.20261210.1
       effect: 4.2.1
 
   '@effect/tsgo-darwin-arm64@0.73.7':

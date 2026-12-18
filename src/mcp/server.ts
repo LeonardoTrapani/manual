@@ -14,13 +14,7 @@ import { Blobs } from "../core/blobs.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { jsonText } from "../core/json.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
-import {
-  ALL_KINDS,
-  Repository,
-  type AnnotationImages,
-  type PromptRow,
-  type Store,
-} from "../core/store.ts";
+import { ALL_KINDS, Repository, type AnnotationImages, type Store } from "../core/store.ts";
 import { FileTools } from "../files/mcp.ts";
 import { SetupTools } from "../onboarding/mcp.ts";
 import { Inbox, INBOX_URI } from "./inbox.ts";
@@ -62,6 +56,34 @@ const Envelope = Schema.Struct({
 });
 
 const WithId = Schema.Struct({ id: RpcId });
+
+const ImageRead = Schema.Struct({
+  method: Schema.Literal("tools/call"),
+  params: Schema.Struct({ name: Schema.Literal("manual_annotations") }),
+});
+
+/** Notes read without their images: `includeImages` is true unless the call says false. */
+const ImageFreeRead = Schema.Struct({
+  params: Schema.Struct({ arguments: Schema.Struct({ includeImages: Schema.Literal(false) }) }),
+});
+
+/** A note's ink, from its JSON text. */
+const storedInk = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json));
+
+/** A call for PDF pages: always drawn images, rasters and PNGs of up to megabytes each. */
+const PagesRead = Schema.Struct({
+  method: Schema.Literal("tools/call"),
+  params: Schema.Struct({ name: Schema.Literal("manual_read_pages") }),
+});
+
+/**
+ * A call whose answer may carry images, notes' or PDF pages': megabytes, several times that once
+ * encoded.
+ */
+export const readsImages: Predicate.Predicate<unknown> = Predicate.or(
+  Predicate.and(Schema.is(ImageRead), Predicate.not(Schema.is(ImageFreeRead))),
+  Schema.is(PagesRead),
+);
 
 const InitializeParams = Schema.Struct({ protocolVersion: Schema.optionalKey(Schema.Unknown) });
 
@@ -166,7 +188,7 @@ const decodeArgs = <S extends Schema.Decoder<unknown>>(
 /** An image under its label, or the label saying why there is none. */
 /** The notes of an answer so far, their images as sent, and whether the next one did not fit. */
 interface AnsweredNotes {
-  readonly rows: ReadonlyArray<PromptRow>;
+  readonly rows: ReturnType<Store["agentAnnotations"]>["rows"];
   readonly images: ReadonlyArray<{
     readonly content: ReadonlyArray<Content>;
     readonly drawn: boolean;
@@ -609,9 +631,21 @@ const makeTools = (
      * of a review page or a page note is the page, and a lasso note's strokes are on its page context
      * (its own image is the tablet's crop of them).
      */
-    const planOf = (row: PromptRow) => {
+    // The whole ink of each review page whose image is sent: drawn over the page, never cut to the
+    // part an agent's view of the note shows.
+    const inks = yield* attempt(
+      () =>
+        new Map(
+          Arr.map(
+            Arr.filter(read.rows, (row) => row.review_id !== null && input.includeImages !== false),
+            (row) => [row.id, store.noteInk(row.id)] as const,
+          ),
+        ),
+    );
+
+    const planOf = (row: (typeof read.rows)[number]) => {
       const ink = Option.map(
-        Option.filter(Option.fromNullOr(row.ink_json), (json) => json !== ""),
+        Option.filter(Option.fromNullishOr(inks.get(row.id)), Str.isNonEmpty),
         (json): InkSource => ({ json, space: Option.none() }),
       );
 
@@ -725,7 +759,6 @@ const makeTools = (
     const images = answered.images;
     const left = read.rows.length - rows.length;
     const remaining = read.remaining + left;
-    const annotations = Arr.take(read.annotations, rows.length);
 
     const legend = Arr.some(images, (image) => image.drawn)
       ? [{ type: "text", text: INK_LEGEND } satisfies Content]
@@ -785,6 +818,20 @@ const makeTools = (
       status !== "pending" && remaining > 0
         ? Arr.last(rows).pipe(Option.map((row) => row.id))
         : Option.none();
+
+    // The notes answered, their ink parsed from the text the store gave. Stored ink that is not
+    // JSON (written by a faulty tablet or damaged since) is named, not thrown: the note and the rest
+    // of the answer still reach the agent.
+    const annotations = Arr.map(Arr.take(read.annotations, rows.length), (annotation) => {
+      const { ink } = annotation;
+
+      return Predicate.isString(ink)
+        ? {
+            ...annotation,
+            ink: Option.getOrElse(storedInk(ink), () => ({ unreadable: true, bytes: ink.length })),
+          }
+        : annotation;
+    });
 
     const summary = Option.match(nextCursor, {
       onNone: () => ({ annotations, reviews, ...withErasures, remaining: outstanding }),

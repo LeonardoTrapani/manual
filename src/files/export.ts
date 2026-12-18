@@ -18,7 +18,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { Blobs, uploadedImage } from "../core/blobs.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "../core/sql.ts";
 import { parseBody, typefaceOf, type Section, type Typeface } from "../core/document.ts";
 import { AppError, attempt, notFound } from "../core/errors.ts";
 import { canonicalJson } from "../core/ids.ts";
@@ -31,7 +31,7 @@ import { streamPdf, type PdfOverlay, type PdfPageSpec } from "./pdf.ts";
 import { pngContainsBaseContent } from "./pngCodec.ts";
 import { streamZip, type ZipWriteEntry, type ZipWrittenEntry } from "./zip.ts";
 
-interface ExportPromptRow {
+type ExportPromptRow = {
   readonly id: string;
   readonly device_id: string;
   readonly client_id: string;
@@ -50,9 +50,9 @@ interface ExportPromptRow {
   readonly created_at: number;
   readonly seen_at: number | SqlNull;
   readonly resolved_at: number | SqlNull;
-}
+};
 
-interface PdfPromptRow {
+type PdfPromptRow = {
   readonly id: string;
   readonly kind: "page" | "lasso";
   readonly section_id: string | SqlNull;
@@ -61,13 +61,13 @@ interface PdfPromptRow {
   readonly page_blob_id: string | SqlNull;
   readonly status: string;
   readonly created_at: number;
-}
+};
 
-interface PromptSizeRow {
+type PromptSizeRow = {
   readonly image_blob_id: string;
   readonly page_blob_id: string | SqlNull;
   readonly ink_bytes: number;
-}
+};
 
 const StoredPromptMeta = Schema.Struct({
   page: Schema.Struct({
@@ -201,68 +201,84 @@ const isFullPageAlignedToSection = (
       fullInfo.height >= sectionInfo.height,
   );
 
-const revisionPrompts = (db: Db, documentId: string, revision: number) =>
-  db.all<PdfPromptRow>(
-    `SELECT id, kind, section_id, meta_json, image_blob_id, page_blob_id, status, created_at
+const revisionPrompts = (db: SpaceSql, documentId: string, revision: number) =>
+  db.sql
+    .exec<PdfPromptRow>(
+      `SELECT id, kind, section_id, meta_json, image_blob_id, page_blob_id, status, created_at
        FROM prompts WHERE document_id = ? AND revision = ? ORDER BY created_at, rowid`,
-    documentId,
-    revision,
-  );
+      documentId,
+      revision,
+    )
+    .toArray();
 
-const revisionNumbersOf = (db: Db, documentId: string, onlyRevision?: number) =>
+const revisionNumbersOf = (db: SpaceSql, documentId: string, onlyRevision?: number) =>
   Arr.map(
     onlyRevision !== undefined
-      ? db.all<{ readonly revision: number }>(
-          "SELECT revision FROM revisions WHERE document_id = ? AND revision = ?",
-          documentId,
-          onlyRevision,
-        )
-      : db.all<{ readonly revision: number }>(
-          "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
-          documentId,
-        ),
+      ? db.sql
+          .exec<{ readonly revision: number }>(
+            "SELECT revision FROM revisions WHERE document_id = ? AND revision = ?",
+            documentId,
+            onlyRevision,
+          )
+          .toArray()
+      : db.sql
+          .exec<{ readonly revision: number }>(
+            "SELECT revision FROM revisions WHERE document_id = ? ORDER BY revision",
+            documentId,
+          )
+          .toArray(),
     (row) => row.revision,
   );
 
-const documentPromptIds = (db: Db, documentId: string, onlyRevision?: number) =>
+const documentPromptIds = (db: SpaceSql, documentId: string, onlyRevision?: number) =>
   Arr.map(
     onlyRevision !== undefined
-      ? db.all<{ readonly id: string }>(
-          "SELECT id FROM prompts WHERE document_id = ? AND (revision IS NULL OR revision = ?) ORDER BY created_at, rowid",
-          documentId,
-          onlyRevision,
-        )
-      : db.all<{ readonly id: string }>(
-          "SELECT id FROM prompts WHERE document_id = ? ORDER BY created_at, rowid",
-          documentId,
-        ),
+      ? db.sql
+          .exec<{ readonly id: string }>(
+            "SELECT id FROM prompts WHERE document_id = ? AND (revision IS NULL OR revision = ?) ORDER BY created_at, rowid",
+            documentId,
+            onlyRevision,
+          )
+          .toArray()
+      : db.sql
+          .exec<{ readonly id: string }>(
+            "SELECT id FROM prompts WHERE document_id = ? ORDER BY created_at, rowid",
+            documentId,
+          )
+          .toArray(),
     (row) => row.id,
   );
 
-const revisionPromptSizes = (db: Db, documentId: string, revision: number) =>
-  db.all<PromptSizeRow>(
-    `SELECT image_blob_id, page_blob_id,
+const revisionPromptSizes = (db: SpaceSql, documentId: string, revision: number) =>
+  db.sql
+    .exec<PromptSizeRow>(
+      `SELECT image_blob_id, page_blob_id,
             CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
        FROM prompts WHERE document_id = ? AND revision = ?`,
-    documentId,
-    revision,
-  );
+      documentId,
+      revision,
+    )
+    .toArray();
 
-const documentPromptSizes = (db: Db, documentId: string, onlyRevision?: number) =>
+const documentPromptSizes = (db: SpaceSql, documentId: string, onlyRevision?: number) =>
   onlyRevision !== undefined
-    ? db.all<PromptSizeRow>(
-        `SELECT image_blob_id, page_blob_id,
+    ? db.sql
+        .exec<PromptSizeRow>(
+          `SELECT image_blob_id, page_blob_id,
                 CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
            FROM prompts WHERE document_id = ? AND (revision IS NULL OR revision = ?)`,
-        documentId,
-        onlyRevision,
-      )
-    : db.all<PromptSizeRow>(
-        `SELECT image_blob_id, page_blob_id,
+          documentId,
+          onlyRevision,
+        )
+        .toArray()
+    : db.sql
+        .exec<PromptSizeRow>(
+          `SELECT image_blob_id, page_blob_id,
                 CASE WHEN ink_json IS NULL THEN 0 ELSE length(CAST(ink_json AS BLOB)) END AS ink_bytes
            FROM prompts WHERE document_id = ?`,
-        documentId,
-      );
+          documentId,
+        )
+        .toArray();
 
 export type PdfVariant = "clean" | "annotated";
 
@@ -425,9 +441,11 @@ export class DocumentExporter extends Context.Service<
       });
 
     const blobDimensions = (blobId: string): Option.Option<PngInfo> => {
-      const row = db.get<{ readonly width: number | SqlNull; readonly height: number | SqlNull }>(
-        "SELECT width, height FROM blobs WHERE id = ?",
-        blobId,
+      const row = first(
+        db.sql.exec<{ readonly width: number | SqlNull; readonly height: number | SqlNull }>(
+          "SELECT width, height FROM blobs WHERE id = ?",
+          blobId,
+        ),
       );
 
       if (row === undefined || row.width === null || row.height === null) return Option.none();
@@ -1027,7 +1045,7 @@ export class DocumentExporter extends Context.Service<
             Effect.gen(function* () {
               const note = yield* attempt(() =>
                 Option.fromUndefinedOr(
-                  db.get<ExportPromptRow>("SELECT * FROM prompts WHERE id = ?", noteId),
+                  first(db.sql.exec<ExportPromptRow>("SELECT * FROM prompts WHERE id = ?", noteId)),
                 ),
               );
 
@@ -1144,8 +1162,12 @@ export class DocumentExporter extends Context.Service<
       Option.getOrElse(
         blobs.storedSize(blobId),
         () =>
-          db.get<{ size: number }>("SELECT length(bytes) AS size FROM blobs WHERE id = ?", blobId)
-            ?.size ?? 0,
+          first(
+            db.sql.exec<{ size: number }>(
+              "SELECT length(bytes) AS size FROM blobs WHERE id = ?",
+              blobId,
+            ),
+          )?.size ?? 0,
       );
 
     const describe = Effect.fn("DocumentExporter.describe")(function* (

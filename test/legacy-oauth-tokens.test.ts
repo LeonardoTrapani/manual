@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Clock, Effect, Layer, Option } from "effect";
-import { durableObjectDatabaseLayer } from "../src/cloudflare/durableObjectSql.ts";
 import { ManualConfig } from "../src/core/config.ts";
-import { Database } from "../src/core/db.ts";
+import { Database } from "../src/core/sql.ts";
 import { sha256 } from "../src/core/ids.ts";
 import { Repository } from "../src/core/store.ts";
-import { durableObjectStorage } from "./fixtures/memory.ts";
+import { memoryStorage, sqliteDatabaseLayer } from "./fixtures/sqlite.ts";
 
 /**
  * Tokens of the retired bespoke OAuth server stay in `oauth_access_tokens` (no data is deleted),
@@ -17,7 +16,7 @@ const services = Repository.layer.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       Layer.succeed(ManualConfig, { publicBaseUrl: Option.none(), projects: [] }),
-      durableObjectDatabaseLayer(durableObjectStorage()),
+      sqliteDatabaseLayer(memoryStorage()),
     ),
   ),
 );
@@ -30,11 +29,11 @@ describe("legacy OAuth access tokens", () => {
       const now = yield* Clock.currentTimeMillis;
       const legacy = "mnl_oat_legacy-token-from-the-retired-server";
 
-      db.run(
+      db.sql.exec(
         "INSERT INTO oauth_grants (id, client_id, client_name, scope, resource, created_at) VALUES ('grt_legacy', 'client', 'Legacy Client', 'mcp', 'https://manual.example/mcp', ?)",
         now,
       );
-      db.run(
+      db.sql.exec(
         "INSERT INTO oauth_access_tokens (token_hash, grant_id, expires_at, created_at) VALUES (?, 'grt_legacy', ?, ?)",
         sha256(legacy),
         now + 3_600_000,

@@ -17,7 +17,7 @@ import { ReviewPdf } from "../files/reviewPdf.ts";
 import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox, parseInboxCursor } from "../mcp/inbox.ts";
 import { Era, eraOf, statusOf } from "../mcp/modern.ts";
-import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
+import { McpEndpoint, readsImages, type RpcResponse, SERVER_VERSION } from "../mcp/server.ts";
 import {
   DeviceRoute,
   LIMITS,
@@ -70,6 +70,18 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
     return id.value;
   });
 
+/**
+ * Runs the MCP calls that hold images in memory (reading notes with their images). A host with a
+ * small isolate lets one through at a time, as it does its device routes with images; without one,
+ * they run like any other call.
+ */
+export class HeavyWork extends Context.Service<
+  HeavyWork,
+  {
+    readonly run: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | AppError, R>;
+  }
+>()("manual/api/handler/HeavyWork") {}
+
 /** The plugin version a tablet reports, as it sent it (the store keeps only well-formed ones). */
 const reportedPluginVersion = (request: Request) =>
   Option.fromNullOr(request.headers.get(PLUGIN_VERSION_HEADER));
@@ -86,6 +98,7 @@ const kindsOf = (url: URL): ReadonlyArray<DocumentKind> => {
 };
 
 interface Services {
+  readonly heavy: (typeof HeavyWork)["Service"]["run"];
   readonly store: Store;
   readonly blobs: (typeof Blobs)["Service"];
   readonly mcp: (typeof McpEndpoint)["Service"];
@@ -247,22 +260,29 @@ const modernMcp = (services: Services, request: Request, agentId: string, body: 
   return Era.$match(eraOf(request.headers, body), {
     Legacy: () => Option.none(),
     Refused: ({ answer, status }) => Option.some(jsonResponse(answer, status)),
-    Modern: () =>
-      Option.some(
-        Effect.flatMap(
-          services.mcp.handleModern({ agentId, body, baseUrl }),
-          Option.match({
-            onNone: () => Effect.succeed(emptyResponse(202)),
-            onSome: (answer) => jsonResponse(answer, statusOf(answer)),
-          }),
-        ),
-      ),
+    Modern: () => {
+      const answer = Effect.flatMap(
+        services.mcp.handleModern({ agentId, body, baseUrl }),
+        Option.match({
+          onNone: () => Effect.succeed(emptyResponse(202)),
+          onSome: (value) => jsonResponse(value, statusOf(value)),
+        }),
+      );
+
+      return Option.some(readsImages(body) ? services.heavy(answer) : answer);
+    },
   });
 };
 
 /** What an SSE stream resumes from: the id of the last event received, when it is one of ours. */
 const lastEvent = (request: Request) =>
   parseInboxCursor(Option.fromNullOr(request.headers.get("last-event-id")));
+
+/** An answer as HTTP; none is a notification's (202). */
+const mcpResponse = Option.match({
+  onNone: () => Effect.succeed(emptyResponse(202)),
+  onSome: (value: RpcResponse<unknown>) => jsonResponse(value),
+});
 
 /** The MCP endpoint with a session, for a client that asked for events. */
 const eventfulMcp = (
@@ -302,12 +322,13 @@ const eventfulMcp = (
       const starting = Schema.is(Initialize)(body);
       const id = yield* starting ? inbox.start(agentId) : session;
       const baseUrl = new URL(request.url).origin;
-      const answer = yield* services.mcp.handle({ agentId, body, baseUrl, session: id });
 
-      const response = yield* Option.match(answer, {
-        onNone: () => Effect.succeed(emptyResponse(202)),
-        onSome: (value) => jsonResponse(value),
-      });
+      const answer = Effect.flatMap(
+        services.mcp.handle({ agentId, body, baseUrl, session: id }),
+        mcpResponse,
+      );
+
+      const response = yield* readsImages(body) ? services.heavy(answer) : answer;
 
       if (starting) response.headers.set(SESSION_HEADER, id);
 
@@ -367,12 +388,9 @@ const mcp = (
     if (Option.isSome(modern)) return yield* modern.value;
 
     const baseUrl = new URL(request.url).origin;
-    const response = yield* services.mcp.handle({ agentId, body, baseUrl });
+    const answer = Effect.flatMap(services.mcp.handle({ agentId, body, baseUrl }), mcpResponse);
 
-    return yield* Option.match(response, {
-      onNone: () => Effect.succeed(emptyResponse(202)),
-      onSome: (value) => jsonResponse(value),
-    });
+    return yield* readsImages(body) ? services.heavy(answer) : answer;
   });
 
 const revisionOf = (store: Store, documentId: string, revision: string) =>
@@ -496,7 +514,10 @@ const device = (services: Services, request: Request, url: URL) =>
   });
 
 const makeServices = Effect.gen(function* () {
+  const heavyWork = yield* Effect.serviceOption(HeavyWork);
+
   const services: Services = {
+    heavy: (effect) => (Option.isSome(heavyWork) ? heavyWork.value.run(effect) : effect),
     store: yield* Repository,
     blobs: yield* Blobs,
     mcp: yield* McpEndpoint,

@@ -5,7 +5,7 @@
 import { Effect, Schema } from "effect";
 import * as Arr from "effect/Array";
 
-import type { Db, SqlNull } from "../core/db.ts";
+import type { SpaceSql, SqlNull } from "../core/sql.ts";
 import { AppError } from "../core/errors.ts";
 import { ReviewPageSchema } from "../protocol/device.ts";
 
@@ -46,6 +46,11 @@ export const ReviewRecord = Schema.Struct({
    * left out by backups made before reviews had one.
    */
   submitted_seq: Positive.pipe(Schema.NullOr, Schema.optionalKey),
+  /**
+   * When an agent read the pages a review only erased; null while unread. Left out by backups made
+   * before it was kept, whose erasures come back unread.
+   */
+  erasures_seen_at: Schema.Finite.pipe(Schema.NullOr, Schema.optionalKey),
 });
 
 export type ReviewRecord = typeof ReviewRecord.Type;
@@ -62,13 +67,14 @@ interface ReviewedPrompt extends Schema.Schema.Type<typeof ReviewOfPrompt> {
 
 /** One bounded batch of the records to back up, always in the same order. */
 export const reviewRecords = (
-  db: Db,
+  db: SpaceSql,
   offset: number,
   limit: number,
   maxBytes: number,
 ): ReadonlyArray<ReviewRecord> =>
-  db.all<ReviewRecord>(
-    `WITH page AS (
+  db.sql
+    .exec<ReviewRecord>(
+      `WITH page AS (
        SELECT rowid, created_at, id,
               length(CAST(pages_map_json AS BLOB))
                 + length(CAST(expected_json AS BLOB))
@@ -91,15 +97,16 @@ export const reviewRecords = (
      SELECT r.id, r.device_id, r.client_id, r.request_hash, r.state, r.document_id, r.session_id, r.revision,
             r.file_sha256, r.page_count, r.pages_map_json, r.expected_json, r.unreadable_json,
             r.cleared_json, r.device_created_at, r.created_at, r.updated_at, r.submitted_at,
-            r.submitted_seq
+            r.submitted_seq, r.erasures_seen_at
        FROM reviews r
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?
       ORDER BY s.rn`,
-    limit,
-    offset,
-    maxBytes,
-  );
+      limit,
+      offset,
+      maxBytes,
+    )
+    .toArray();
 
 const invalid = (message: string, cause?: unknown) =>
   new AppError({ status: 422, code: "invalid_backup", message, cause });

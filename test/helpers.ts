@@ -62,15 +62,15 @@ export const startHarness = async (
 
   if (opts.sample !== true) {
     // As if someone removed it: the event log keeps it from coming back on restart.
-    h.app.db.tx(() => {
+    h.app.db.transactionSync(() => {
       const sessions = "SELECT id FROM sessions WHERE created_by = 'sample'";
       const documents = `SELECT id FROM documents WHERE session_id IN (${sessions})`;
 
-      h.app.db.run(`DELETE FROM renders WHERE document_id IN (${documents})`);
-      h.app.db.run(`DELETE FROM revisions WHERE document_id IN (${documents})`);
-      h.app.db.run(`DELETE FROM documents WHERE session_id IN (${sessions})`);
-      h.app.db.run(`DELETE FROM deliveries WHERE session_id IN (${sessions})`);
-      h.app.db.run(`DELETE FROM sessions WHERE created_by = 'sample'`);
+      h.app.db.sql.exec(`DELETE FROM renders WHERE document_id IN (${documents})`);
+      h.app.db.sql.exec(`DELETE FROM revisions WHERE document_id IN (${documents})`);
+      h.app.db.sql.exec(`DELETE FROM documents WHERE session_id IN (${sessions})`);
+      h.app.db.sql.exec(`DELETE FROM deliveries WHERE session_id IN (${sessions})`);
+      h.app.db.sql.exec(`DELETE FROM sessions WHERE created_by = 'sample'`);
     });
   }
 

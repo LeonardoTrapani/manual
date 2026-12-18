@@ -6,7 +6,7 @@ import { compositeSvg } from "manual/src/render/inkOverlay.ts";
 import { Rasterizer, type InkCompositeInput } from "manual/src/render/rasterizer.ts";
 import { layoutSection, type SectionRenderInput } from "manual/src/render/render.ts";
 
-import type { RenderJob } from "../renderer/contract.ts";
+import type { Render, RenderJob } from "../renderer/contract.ts";
 import { BAND_ROWS, CLOUD_LIMITS, FONT_FAMILY } from "../renderer/limits.ts";
 
 /** resvg asks for an image by name only when the name is a URL; this one never resolves. */
@@ -69,14 +69,22 @@ const inkJobOf = ({ paths, png, size }: InkCompositeInput): RenderJob => {
   };
 };
 
-/** Lays sections out here and has `render` (the renderer Worker) draw them. */
-export const remoteRasterizerLayer = (render: (job: RenderJob) => Promise<Uint8Array>) =>
+/** Lays sections out here and has `render` (the renderer Worker, over RPC) draw them. */
+export const remoteRasterizerLayer = (render: Render) =>
   Layer.succeed(Rasterizer, {
+    // The space only learns that drawing failed, whatever failed: the layout, the call, the draw.
     sectionPng: Effect.fn("Rasterizer.sectionPng")((input: SectionRenderInput) =>
-      Effect.tryPromise({ try: () => render(jobOf(input)), catch: unavailable }),
+      Effect.suspend(() => render(jobOf(input))).pipe(
+        Effect.mapError(unavailable),
+        Effect.catchDefect((defect) => Effect.fail(unavailable(defect))),
+      ),
     ),
     sectionLayout: (input: SectionRenderInput) => layoutOf(input, hrefOf),
+    // An ink composite is drawn as a section is, with the same failure.
     inkCompositePng: Effect.fn("Rasterizer.inkCompositePng")((input: InkCompositeInput) =>
-      Effect.tryPromise({ try: () => render(inkJobOf(input)), catch: unavailable }),
+      Effect.suspend(() => render(inkJobOf(input))).pipe(
+        Effect.mapError(unavailable),
+        Effect.catchDefect((defect) => Effect.fail(unavailable(defect))),
+      ),
     ),
   });

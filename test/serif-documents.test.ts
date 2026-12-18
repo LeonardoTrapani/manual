@@ -11,6 +11,7 @@ import { decodePng } from "./fixtures/pngDecode.ts";
 import { Canvas } from "./fixtures/synth.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { deviceGet, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
+import { first } from "../src/core/sql.ts";
 
 /** A document's typeface from the first publish to a restored backup, through a real local Manual. */
 
@@ -150,9 +151,11 @@ describe("a document's typeface", () => {
         assert.equal(plain.data.typeface, "mono");
         assert.equal(unknown.data.error, "invalid_source");
 
-        const stored = harness.app.db.get<{ source_json: string }>(
-          "SELECT source_json FROM revisions WHERE document_id = ?",
-          String(plain.data.documentId),
+        const stored = first(
+          harness.app.db.sql.exec<{ source_json: string }>(
+            "SELECT source_json FROM revisions WHERE document_id = ?",
+            String(plain.data.documentId),
+          ),
         );
 
         assert.ok(!Str.includes("typeface")(stored?.source_json ?? ""), "the source is unchanged");

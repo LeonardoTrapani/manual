@@ -24,7 +24,7 @@ import {
 } from "effect";
 import * as Arr from "effect/Array";
 
-import { Database, type SqlNull } from "../core/db.ts";
+import { Database, first, type SqlNull } from "../core/sql.ts";
 import { attempt } from "../core/errors.ts";
 import { newId } from "../core/ids.ts";
 import { jsonText } from "../core/json.ts";
@@ -44,17 +44,17 @@ const PAGE = 100;
 
 const UNREAD = "status IN ('received', 'delivered')";
 
-interface InboxRow {
+type InboxRow = {
   readonly cursor: number;
   readonly session_id: string;
   readonly project_key: string;
   readonly unread: number;
-}
+};
 
-interface LatestRow {
+type LatestRow = {
   readonly note: number | SqlNull;
   readonly erasure: number | SqlNull;
-}
+};
 
 /**
  * The newest unread annotation (its rowid) and erasure-only review (its submitted_seq) a stream told
@@ -89,9 +89,9 @@ export const parseInboxCursor = (raw: Option.Option<string>): InboxCursor =>
 const formatCursor = ({ erasure, note }: InboxCursor) =>
   erasure === 0 ? `${note}` : `${note}-q${erasure}`;
 
-interface SessionRow {
+type SessionRow = {
   readonly subscribed: number;
-}
+};
 
 /** A moment at which a stream looks at the inbox. */
 type Look = "beat" | "change";
@@ -127,15 +127,17 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
     const sessionOf = (agentId: string, id: string) =>
       attempt(() =>
         Option.fromUndefinedOr(
-          db.get<SessionRow>(
-            `SELECT m.subscribed FROM mcp_sessions m
+          first(
+            db.sql.exec<SessionRow>(
+              `SELECT m.subscribed FROM mcp_sessions m
              WHERE m.id = ? AND m.agent_id = ?
                AND (
                  EXISTS (SELECT 1 FROM credentials c WHERE c.id = m.agent_id AND c.revoked_at IS NULL)
                  OR EXISTS (SELECT 1 FROM oauth_grants g WHERE g.id = m.agent_id AND g.revoked_at IS NULL)
                )`,
-            id,
-            agentId,
+              id,
+              agentId,
+            ),
           ),
         ),
       );
@@ -144,16 +146,16 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
       const now = yield* Clock.currentTimeMillis;
 
       return yield* attempt(() =>
-        db.tx(() => {
+        db.transactionSync(() => {
           const id = newId("mcp");
 
-          db.run(
+          db.sql.exec(
             "INSERT INTO mcp_sessions (id, agent_id, last_used_at) VALUES (?, ?, ?)",
             id,
             agentId,
             now,
           );
-          db.run(
+          db.sql.exec(
             `DELETE FROM mcp_sessions WHERE last_used_at < ? OR (agent_id = ? AND id NOT IN
                (SELECT id FROM mcp_sessions WHERE agent_id = ? ORDER BY last_used_at DESC, rowid DESC LIMIT ?))`,
             now - Duration.toMillis(SESSION_IDLE),
@@ -175,7 +177,7 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
       if (Option.isNone(found)) return false;
 
       yield* attempt(() =>
-        db.run("UPDATE mcp_sessions SET last_used_at = ? WHERE id = ?", now, id),
+        db.sql.exec("UPDATE mcp_sessions SET last_used_at = ? WHERE id = ?", now, id),
       );
 
       return true;
@@ -183,11 +185,11 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
 
     const subscribe = (id: string, subscribed: boolean) =>
       attempt(() =>
-        db.run("UPDATE mcp_sessions SET subscribed = ? WHERE id = ?", subscribed ? 1 : 0, id),
+        db.sql.exec("UPDATE mcp_sessions SET subscribed = ? WHERE id = ?", subscribed ? 1 : 0, id),
       ).pipe(Effect.andThen(changed), Effect.withSpan("Inbox.subscribe"));
 
     const end = (id: string) =>
-      attempt(() => db.run("DELETE FROM mcp_sessions WHERE id = ?", id)).pipe(
+      attempt(() => db.sql.exec("DELETE FROM mcp_sessions WHERE id = ?", id)).pipe(
         Effect.andThen(changed),
         Effect.withSpan("Inbox.end"),
       );
@@ -198,8 +200,9 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
      */
     const read = Effect.fn("Inbox.read")((after: number) =>
       attempt(() => {
-        const rows = db.all<InboxRow>(
-          `SELECT s.rowid AS cursor, s.id AS session_id, s.project_key,
+        const rows = db.sql
+          .exec<InboxRow>(
+            `SELECT s.rowid AS cursor, s.id AS session_id, s.project_key,
                   (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.${UNREAD})
                     + (SELECT count(*) FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}) AS unread
            FROM sessions s
@@ -207,9 +210,10 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
              AND (EXISTS (SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.${UNREAD})
                   OR EXISTS (SELECT 1 FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}))
            ORDER BY s.rowid LIMIT ?`,
-          after,
-          PAGE + 1,
-        );
+            after,
+            PAGE + 1,
+          )
+          .toArray();
 
         const shown = Arr.take(rows, PAGE);
 
@@ -230,9 +234,11 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
     );
 
     const latestUnread = attempt((): InboxCursor => {
-      const row = db.get<LatestRow>(
-        `SELECT (SELECT max(rowid) FROM prompts WHERE ${UNREAD}) AS note,
+      const row = first(
+        db.sql.exec<LatestRow>(
+          `SELECT (SELECT max(rowid) FROM prompts WHERE ${UNREAD}) AS note,
                 (SELECT max(submitted_seq) FROM reviews WHERE ${UNSEEN_ERASURES}) AS erasure`,
+        ),
       );
 
       return { note: row?.note ?? 0, erasure: row?.erasure ?? 0 };

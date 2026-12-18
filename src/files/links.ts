@@ -8,7 +8,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { failWith, FILES_PATH, jsonResponse, NOSNIFF, releaseUnread } from "../api/web.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "../core/sql.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import { newToken, sha256 } from "../core/ids.ts";
 import { jsonText } from "../core/json.ts";
@@ -82,13 +82,13 @@ const FileLinkPayload = Schema.Union([
 
 export type FileLinkPayload = typeof FileLinkPayload.Type;
 
-interface FileLinkRow {
+type FileLinkRow = {
   readonly kind: FileLinkPayload["kind"];
   readonly credential_id: string;
   readonly payload_json: string;
   readonly expires_at: number;
   readonly used_at: number | SqlNull;
-}
+};
 
 const decodePayload = Schema.decodeEffect(Schema.fromJsonString(FileLinkPayload));
 
@@ -327,8 +327,8 @@ export class FileLinkRouter extends Context.Service<
   static readonly localLayer = this.layer((secret) => secret);
 }
 
-const ensureLinksTable = (db: Db): void => {
-  db.exec(`
+const ensureLinksTable = (db: SpaceSql): void => {
+  db.sql.exec(`
     CREATE TABLE IF NOT EXISTS file_links (
       token_hash TEXT PRIMARY KEY,
       kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore', 'pdf-upload')),
@@ -342,9 +342,14 @@ const ensureLinksTable = (db: Db): void => {
   `);
 };
 
-const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option<FileLinkRow> => {
-  const row = db.get<FileLinkRow>(
-    `SELECT f.kind, f.credential_id, f.payload_json, f.expires_at, f.used_at
+const lookupActiveLink = (
+  db: SpaceSql,
+  tokenHash: string,
+  now: number,
+): Option.Option<FileLinkRow> => {
+  const row = first(
+    db.sql.exec<FileLinkRow>(
+      `SELECT f.kind, f.credential_id, f.payload_json, f.expires_at, f.used_at
        FROM file_links f
       WHERE f.token_hash = ?
         AND f.expires_at > ?
@@ -361,36 +366,39 @@ const lookupActiveLink = (db: Db, tokenHash: string, now: number): Option.Option
                AND g.revoked_at IS NULL
           )
         )`,
-    tokenHash,
-    now,
+      tokenHash,
+      now,
+    ),
   );
 
   return Option.fromUndefinedOr(row);
 };
 
-/** Spends a one-time link of `kind`: false when it is no longer active, or was spent already. */
+/**
+ * Spends a one-time link of `kind`: false when it is no longer active, or was spent already. It runs
+ * in its caller's transaction: the PDF it lets in commits with it, and a restore opens its own.
+ */
 const consumeLink = (
-  db: Db,
+  db: SpaceSql,
   tokenHash: string,
   now: number,
   kind: "restore" | "pdf-upload",
-): boolean =>
-  db.tx(() => {
-    const row = lookupActiveLink(db, tokenHash, now);
+): boolean => {
+  const row = lookupActiveLink(db, tokenHash, now);
 
-    if (Option.isNone(row) || row.value.kind !== kind || row.value.used_at !== null) {
-      return false;
-    }
+  if (Option.isNone(row) || row.value.kind !== kind || row.value.used_at !== null) {
+    return false;
+  }
 
-    const updated = db.run(
-      "UPDATE file_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-      now,
-      tokenHash,
-      now,
-    );
+  const updated = db.sql.exec(
+    "UPDATE file_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+    now,
+    tokenHash,
+    now,
+  );
 
-    return Number(updated.changes) > 0;
-  });
+  return updated.rowsWritten > 0;
+};
 
 export interface IssuedLink {
   readonly url: string;
@@ -432,9 +440,9 @@ export class FileLinks extends Context.Service<
       const payloadJson = yield* jsonText(payload);
 
       yield* attempt(() =>
-        db.tx(() => {
-          db.run("DELETE FROM file_links WHERE expires_at <= ?", now);
-          db.run(
+        db.transactionSync(() => {
+          db.sql.exec("DELETE FROM file_links WHERE expires_at <= ?", now);
+          db.sql.exec(
             `INSERT INTO file_links (token_hash, kind, credential_id, payload_json, expires_at, created_at)
              VALUES (?, ?, ?, ?, ?, ?)`,
             tokenHash,
@@ -718,7 +726,9 @@ export class FileLinks extends Context.Service<
           return response;
         }
 
-        const consumed = yield* attempt(() => consumeLink(db, tokenHash, now, "restore"));
+        const consumed = yield* attempt(() =>
+          db.transactionSync(() => consumeLink(db, tokenHash, now, "restore")),
+        );
 
         if (!consumed) return yield* invalidLink;
 

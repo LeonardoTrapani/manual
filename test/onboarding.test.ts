@@ -10,7 +10,7 @@ import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
 
 import { appConfig, nodeApp } from "./fixtures/node/app.ts";
-import { Database } from "../src/core/db.ts";
+import { Database } from "../src/core/sql.ts";
 import { normalizeSource } from "../src/core/document.ts";
 import { jsonText } from "../src/core/json.ts";
 import { Repository } from "../src/core/store.ts";
@@ -18,6 +18,7 @@ import { tabletReachableUrl } from "../src/onboarding/mcp.ts";
 import { SAMPLE_DOCUMENT } from "../src/onboarding/sample.ts";
 import { layoutSection } from "../src/render/render.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
+import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
 import { SetupAnswer, SetupResult } from "./fixtures/setup.ts";
 import { bearer, bodyOf, inWorker, ORIGIN, rpc, send, workerHost } from "./fixtures/worker.ts";
 
@@ -67,10 +68,10 @@ const titlesIn = (host: ReturnType<typeof workerHost>) =>
   Effect.promise(() => inWorker(titles, host));
 
 const removeEverything = Effect.map(Database, (db) =>
-  db.tx(() => {
-    db.run("DELETE FROM revisions");
-    db.run("DELETE FROM documents");
-    db.run("DELETE FROM sessions");
+  db.transactionSync(() => {
+    db.sql.exec("DELETE FROM revisions");
+    db.sql.exec("DELETE FROM documents");
+    db.sql.exec("DELETE FROM sessions");
   }),
 );
 
@@ -326,7 +327,7 @@ describe("manual_setup", () => {
         assert.equal(again.pairingCode.code, null);
 
         const stored = yield* Effect.flatMap(Database, (db) =>
-          jsonText(db.all("SELECT * FROM pairing_codes")),
+          jsonText(db.sql.exec("SELECT * FROM pairing_codes").toArray()),
         );
 
         assert.ok(
@@ -347,12 +348,12 @@ describe("manual_setup", () => {
         const db = yield* Database;
         const expired = yield* newCodeFrom(agent);
 
-        db.run("UPDATE pairing_codes SET expires_at = 0");
+        db.sql.exec("UPDATE pairing_codes SET expires_at = 0");
         assert.equal((yield* pairWith(expired)).status, 401);
 
         const fresh = yield* newCodeFrom(agent);
 
-        assert.equal(db.all("SELECT code_hash FROM pairing_codes").length, 1);
+        assert.equal(db.sql.exec("SELECT code_hash FROM pairing_codes").toArray().length, 1);
         yield* pairedToken(fresh);
       }),
     ));
@@ -573,7 +574,7 @@ describe("The sample document", () => {
           resolves: [],
           note: null,
         });
-        db.run("DELETE FROM events");
+        db.sql.exec("DELETE FROM events");
       });
 
       yield* Effect.promise(() => inWorker(older, host));
@@ -594,8 +595,8 @@ describe("The sample document", () => {
       assert.deepEqual(removed, []);
 
       const forget = Effect.map(Database, (db) => {
-        db.run("UPDATE event_state SET pruned_through_seq = (SELECT max(seq) FROM events)");
-        db.run("DELETE FROM events");
+        db.sql.exec("UPDATE event_state SET pruned_through_seq = (SELECT max(seq) FROM events)");
+        db.sql.exec("DELETE FROM events");
       });
 
       yield* Effect.promise(() => inWorker(forget, host));
@@ -680,6 +681,16 @@ describe("The sample document", () => {
           );
 
           assert.equal(after.store.listDocuments().length, 1);
+
+          // Each migration ran once, whichever process got to it.
+          const history = after.db.sql
+            .exec<{ name: string }>('SELECT name FROM "__alchemy_migrations" ORDER BY id')
+            .toArray();
+
+          assert.deepEqual(
+            Arr.map(history, ({ name }) => name),
+            Arr.map(MIGRATION_RECORDS, ({ name }) => name),
+          );
         });
 
       // 1) A brand-new data directory with no database file yet.

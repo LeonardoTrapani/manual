@@ -154,12 +154,12 @@ embedded images scaled to at most 3744 px tall.
 
 | Module                          | Role                                                                                | Runs on       |
 | ------------------------------- | ----------------------------------------------------------------------------------- | ------------- |
-| `src/core/`                     | Store, document merge, ids; the port `SqlPort`                                      | Any runtime\* |
+| `src/core/`                     | Store, document merge, ids; the space's SQL schema (`migrations/`)                  | Any runtime\* |
 | `src/protocol/`, `src/api/`     | Device protocol, and the HTTP handler over Web `Request`/`Response`                 | Any runtime\* |
 | `src/mcp/`                      | The MCP endpoint, its tools and events                                              | Any runtime\* |
 | `src/files/`                    | Export, backup and restore                                                          | Any runtime\* |
 | `src/render/`                   | Section layout and the `Rasterizer` port                                            | Any runtime   |
-| `src/cloudflare/`               | The SQL and image ports over a Durable Object and R2                                | Worker        |
+| `src/cloudflare/`               | Image bytes in R2 and the space's alarm                                             | Worker        |
 | `apps/cloud/`                   | Manual Cloud: gateway, spaces, renderer, operator commands and their Alchemy stack  | Worker        |
 | `test/fixtures/node/`           | The core over `node:http`, `node:sqlite` and native resvg, in the test process only | Node (tests)  |
 | `packages/supernote-simulator/` | A simulated Supernote that drives the real plugin against `workerd`                 | Node (tests)  |
@@ -168,9 +168,9 @@ embedded images scaled to at most 3744 px tall.
 `src/core/document.ts` use `node:crypto` (random ids, SHA-256), so a Worker needs the `nodejs_compat`
 flag. `test/cloudflare.test.ts` fails if another one, or a native module, gets in.
 
-[Manual Cloud](CLOUD.md) runs the handler, store and MCP endpoint in a Durable Object, with SQL over
-the object's storage (`durableObjectSql.ts`), image bytes in R2 (`blobStore.ts`, `r2Blobs.ts`) and a
-rasterizer in WebAssembly. `bin/manual.js` only says that the Node server was removed and where to go.
+[Manual Cloud](CLOUD.md) runs the handler, store and MCP endpoint in a Durable Object, with SQL on
+the object's own storage (`src/core/sql.ts`, migrated by `Cloudflare.SqlMigrations`), image bytes in R2
+(`src/cloudflare/r2Blobs.ts`) and a rasterizer in WebAssembly. `bin/manual.js` only says that the Node server was removed and where to go.
 
 ## Develop
 

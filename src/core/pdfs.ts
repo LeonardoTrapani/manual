@@ -6,8 +6,8 @@ import { DateTime, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import type { StagedBlob, StoredBlob } from "./blobs.ts";
-import type { Db, SqlNull } from "./db.ts";
+import { storedBlob, type BlobRow, type StagedBlob } from "./blobs.ts";
+import { first, type SpaceSql, type SqlNull } from "./sql.ts";
 import { AppError, conflict, notFound, unprocessable } from "./errors.ts";
 import { recordEvent } from "./eventLog.ts";
 import { canonicalJson, newId } from "./ids.ts";
@@ -43,7 +43,7 @@ export interface ReceivedPdf {
   readonly chunks: ReadonlyArray<StagedBlob>;
 }
 
-interface PdfFileRow {
+type PdfFileRow = {
   readonly document_id: string;
   readonly revision: number;
   readonly sha256: string;
@@ -51,15 +51,15 @@ interface PdfFileRow {
   readonly page_count: number | SqlNull;
   readonly filename: string;
   readonly created_at: number;
-}
+};
 
-interface DocRow {
+type DocRow = {
   readonly id: string;
   readonly session_id: string;
   readonly title: string;
   readonly kind: string;
   readonly latest_revision: number;
-}
+};
 
 /** What PDF documents need of the rest of the store. */
 interface PdfStorePorts {
@@ -108,11 +108,13 @@ export const pdfFilename = (title: string, revision: number) => {
 /** A PDF revision has no sections: its source says only its title. */
 const sourceJson = (title: string) => canonicalJson({ title, sections: [] });
 
-export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
+export const pdfTables = (db: SpaceSql, now: () => number, ports: PdfStorePorts) => {
   const docRow = (id: string) =>
-    db.get<DocRow>(
-      "SELECT id, session_id, title, kind, latest_revision FROM documents WHERE id = ?",
-      id,
+    first(
+      db.sql.exec<DocRow>(
+        "SELECT id, session_id, title, kind, latest_revision FROM documents WHERE id = ?",
+        id,
+      ),
     ) ?? notFound("Document");
 
   const requirePdfDocument = (id: string) => {
@@ -155,21 +157,28 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
   };
 
   const fileRow = (documentId: string, revision: number) =>
-    db.get<PdfFileRow>(
-      "SELECT * FROM pdf_files WHERE document_id = ? AND revision = ?",
-      documentId,
-      revision,
+    first(
+      db.sql.exec<PdfFileRow>(
+        "SELECT * FROM pdf_files WHERE document_id = ? AND revision = ?",
+        documentId,
+        revision,
+      ),
     );
 
   /** The stored PDF of a revision, with the blob of each piece in order. */
   const file = (documentId: string, revision: number) => {
     const row = fileRow(documentId, revision) ?? notFound("PDF");
 
-    const chunks = db.all<StoredBlob>(
-      `SELECT b.id, b.mime, b.bytes AS inline FROM pdf_chunks c JOIN blobs b ON b.id = c.blob_id
-        WHERE c.document_id = ? AND c.revision = ? ORDER BY c.part`,
-      documentId,
-      revision,
+    const chunks = Arr.map(
+      db.sql
+        .exec<BlobRow>(
+          `SELECT b.id, b.mime, b.bytes AS inline FROM pdf_chunks c JOIN blobs b ON b.id = c.blob_id
+          WHERE c.document_id = ? AND c.revision = ? ORDER BY c.part`,
+          documentId,
+          revision,
+        )
+        .toArray(),
+      storedBlob,
     );
 
     return {
@@ -185,7 +194,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
   };
 
   const insertFile = (documentId: string, revision: number, pdf: ReceivedPdf, t: number) => {
-    db.run(
+    db.sql.exec(
       `INSERT INTO pdf_files (document_id, revision, sha256, byte_length, page_count, filename, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       documentId,
@@ -197,7 +206,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
       t,
     );
     Arr.forEach(pdf.chunks, (chunk, part) =>
-      db.run(
+      db.sql.exec(
         "INSERT INTO pdf_chunks (document_id, revision, part, blob_id) VALUES (?, ?, ?, ?)",
         documentId,
         revision,
@@ -213,7 +222,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
     const resolves = ports.expandResolves(sessionId, Option.none(), target.resolves);
     const id = newId("doc");
 
-    db.run(
+    db.sql.exec(
       "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at, kind) VALUES (?, ?, ?, 1, ?, ?, 'pdf')",
       id,
       sessionId,
@@ -230,7 +239,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
     const revision = doc.latest_revision + 1;
     const resolves = ports.expandResolves(doc.session_id, Option.some(doc.id), target.resolves);
 
-    db.run(
+    db.sql.exec(
       "UPDATE documents SET latest_revision = ?, updated_at = ? WHERE id = ?",
       revision,
       t,
@@ -257,7 +266,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
     readonly pdf: ReceivedPdf;
     readonly consume: () => boolean;
   }) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const { actorId, pdf, target } = input;
 
       // The link first: an upload that lost the race for it learns nothing of the document. A
@@ -277,7 +286,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
       const written =
         target.kind === "new" ? newDocument(target, actorId, t) : nextRevision(target, t);
 
-      db.run(
+      db.sql.exec(
         "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
         written.documentId,
         written.revision,
@@ -350,9 +359,11 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
   const reviewFileByHash = (hash: string) =>
     Option.map(
       Option.fromUndefinedOr(
-        db.get<{ document_id: string; revision: number }>(
-          "SELECT document_id, revision FROM pdf_files WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
-          hash,
+        first(
+          db.sql.exec<{ document_id: string; revision: number }>(
+            "SELECT document_id, revision FROM pdf_files WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
+            hash,
+          ),
         ),
       ),
       (row) => reviewFile(row.document_id, row.revision),

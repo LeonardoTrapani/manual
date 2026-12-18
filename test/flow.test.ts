@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { Option } from "effect";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, Option, Predicate, Schema } from "effect";
+import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { pngInfo } from "../src/render/png.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
+import { modernPost } from "./fixtures/modern.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
 /**
@@ -329,4 +333,245 @@ describe("Locus wireframe: two rounds", () => {
       "Total 24.70, pinned at the top above the list.",
     );
   });
+});
+
+const Inks = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String, ink: Schema.Unknown })),
+});
+
+/** Stored ink as JSON, if it is. */
+const storedJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json));
+
+const ToolText = Schema.Struct({
+  content: Schema.NonEmptyArray(Schema.Struct({ type: Schema.String, text: Schema.String })),
+});
+
+/** Three characters past U+FFFF, two UTF-16 units each, with UTF-8 lead bytes F0, F1 and F4. */
+const ASTRAL = "\u{1F600}\u{40000}\u{10FFFF}";
+
+/** Ink JSON `units` UTF-16 units long, `astral` times ASTRAL in it. */
+const inkText = (units: number, astral: number) => {
+  const head = `{"t":"${Str.repeat(astral)(ASTRAL)}`;
+
+  return `${head}${Str.repeat(units - head.length - 2)("a")}"}`;
+};
+
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json));
+
+/** Ink longer than 20,000 UTF-16 units, as 1aea2e7 answered it: their number. */
+const omitted = (text: string) => ({ omitted: true, bytes: text.length });
+
+/** What 1aea2e7 answered for a note's ink: up to 20,000 UTF-16 units as is, else their number. */
+const answeredBefore = (text: string) =>
+  text.length <= 20_000 ? decodeJson(text) : Effect.succeed(omitted(text));
+
+describe("ink in an agent's view of a note", () => {
+  let h: Harness;
+
+  before(() =>
+    startHarness().then((started) => {
+      h = started;
+    }),
+  );
+  after(() => h.close());
+
+  it("answers ink exactly as before, characters past U+FFFF around the limit included", () =>
+    Effect.gen(function* () {
+      const inks = [
+        inkText(20_000, 100),
+        inkText(19_999, 100),
+        inkText(20_001, 100),
+        // Under the limit in characters (20,000), over it in UTF-16 units (30,000).
+        inkText(30_000, 3334),
+        // Over it in both: only its length is read.
+        inkText(40_000, 1000),
+        '{"strokes":[[[1,2]]]}',
+      ];
+
+      assert.deepEqual(
+        Arr.map(inks, (text) => text.length),
+        [20_000, 19_999, 20_001, 30_000, 40_000, 21],
+      );
+      assert.equal(Arr.fromIterable(inkText(30_000, 3334)).length, 19_998, "characters");
+
+      const sent = yield* Effect.forEach(
+        inks,
+        (text, index) =>
+          Effect.flatMap(decodeJson(text), (ink) =>
+            Effect.promise(() =>
+              sendPrompt(
+                h,
+                {
+                  clientId: `ink-case-${index}`,
+                  kind: "page",
+                  target: { pageKey: `pk_ink_${index}`, projectKey: "locus" },
+                  page: { fileKind: "NOTE", page: 0 },
+                },
+                locusWireframePng(),
+                { ink },
+              ),
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      assert.deepEqual(
+        Arr.map(sent, ({ body, status }) => [status, body.error?.code]),
+        Arr.map(inks, () => [202, undefined]),
+      );
+
+      const expected = yield* Effect.forEach(inks, answeredBefore, { concurrency: 1 });
+
+      // The store gives the ink it shows as its text, and the length of the rest.
+      const stored = h.app.store.agentAnnotations({
+        status: "all",
+        limit: 50,
+        fitting: (rows) => rows.length,
+      });
+
+      // SQLite gives the ink only within 20,000 UTF-16 units, else their number alone.
+      assert.deepEqual(
+        Arr.map(stored.rows, ({ ink }) => (Predicate.isNumber(ink) ? ink : "the ink")),
+        ["the ink", "the ink", 20_001, 30_000, 40_000, "the ink"],
+      );
+      assert.deepEqual(
+        Arr.map(stored.annotations, ({ ink }) => ink),
+        Arr.map(inks, (text) => (text.length <= 20_000 ? text : omitted(text))),
+      );
+
+      const args = { status: "all", includeImages: false };
+
+      const legacy = yield* Effect.promise(() => tool(h, "manual_annotations", args));
+
+      const modern = yield* Effect.flatMap(
+        modernPost(
+          h.url,
+          h.agentToken,
+        )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+        ({ answer }) =>
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(ToolText)(Option.getOrNull(answer)?.result),
+            ({ content }) => Schema.decodeEffect(Schema.fromJsonString(Inks))(content[0].text),
+          ),
+      );
+
+      for (const data of [legacy.data, modern]) {
+        const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+
+        assert.deepEqual(
+          Arr.map(annotations, ({ ink }) => ink),
+          expected,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
+
+  it("counts stored ink with a NUL in it as fc13716 did, around the limit and past U+FFFF", () =>
+    Effect.gen(function* () {
+      // Damaged ink: SQLite's own length stops at the NUL, JavaScript's does not.
+      const inks = [
+        `{\u0000${Str.repeat(19_997)("x")}`,
+        `{\u0000${Str.repeat(19_998)("x")}`,
+        `{\u0000${Str.repeat(19_999)("x")}`,
+        `{\u0000${Str.repeat(20_001)("x")}`,
+        // Under the limit in characters (15,002), over it in UTF-16 units (25,002).
+        `{\u0000${Str.repeat(5_000)(ASTRAL)}${Str.repeat(10_000)("x")}`,
+        "\u0000",
+      ];
+
+      assert.deepEqual(
+        Arr.map(inks, (text) => text.length),
+        [19_999, 20_000, 20_001, 20_003, 40_002, 1],
+      );
+
+      const clientIds = Arr.map(inks, (_, index) => `ink-nul-${index}`);
+
+      yield* Effect.forEach(
+        clientIds,
+        (clientId, index) =>
+          Effect.promise(() =>
+            sendPrompt(
+              h,
+              {
+                clientId,
+                kind: "page",
+                target: { pageKey: `pk_nul_${index}`, projectKey: "locus" },
+                page: { fileKind: "NOTE", page: 0 },
+              },
+              locusWireframePng(),
+              { ink: { strokes: [] } },
+            ),
+          ),
+        { concurrency: 1 },
+      );
+
+      Arr.forEach(Arr.zip(clientIds, inks), ([clientId, text]) => {
+        h.app.db.sql.exec("UPDATE prompts SET ink_json = ? WHERE client_id = ?", text, clientId);
+      });
+
+      const ids = Arr.flatMap(clientIds, (clientId) =>
+        Arr.map(
+          h.app.db.sql
+            .exec<{ readonly id: string }>("SELECT id FROM prompts WHERE client_id = ?", clientId)
+            .toArray(),
+          ({ id }) => id,
+        ),
+      );
+
+      assert.equal(ids.length, inks.length);
+
+      const ours = <A extends { readonly id: string }>(rows: ReadonlyArray<A>) =>
+        Arr.map(ids, (id) => Arr.findFirst(rows, (row) => row.id === id));
+
+      // fc13716 read the ink out and answered by its length in UTF-16 units.
+      const expected = Arr.map(inks, (text) =>
+        Option.some(
+          text.length > 20_000
+            ? { omitted: true, bytes: text.length }
+            : Option.getOrElse(storedJson(text), () => ({ unreadable: true, bytes: text.length })),
+        ),
+      );
+
+      const stored = h.app.store.agentAnnotations({
+        status: "all",
+        limit: 50,
+        fitting: (rows) => rows.length,
+      });
+
+      assert.deepEqual(
+        Arr.map(
+          ours(stored.rows),
+          Option.map(({ ink }) => ink),
+        ),
+        Arr.map(inks, (text) => Option.some(text.length > 20_000 ? text.length : text)),
+        "the store reads out only ink within the limit",
+      );
+
+      const args = { status: "all", includeImages: false };
+
+      const legacy = yield* Effect.promise(() => tool(h, "manual_annotations", args));
+
+      const modern = yield* Effect.flatMap(
+        modernPost(
+          h.url,
+          h.agentToken,
+        )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+        ({ answer }) =>
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(ToolText)(Option.getOrNull(answer)?.result),
+            ({ content }) => Schema.decodeEffect(Schema.fromJsonString(Inks))(content[0].text),
+          ),
+      );
+
+      for (const data of [legacy.data, modern]) {
+        const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+
+        assert.deepEqual(
+          Arr.map(
+            ours(annotations),
+            Option.map(({ ink }) => ink),
+          ),
+          expected,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
 });

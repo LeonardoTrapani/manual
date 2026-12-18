@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, mock } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Exit, FileSystem, Layer } from "effect";
+import { Effect, Exit, FileSystem, Layer, Option } from "effect";
+import * as Arr from "effect/Array";
 import * as Str from "effect/String";
-import { Database, type SqlPort } from "../src/core/db.ts";
-import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
+import { ManualConfig } from "../src/core/config.ts";
+import { Database, first, type SpaceSql, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
+import { Repository } from "../src/core/store.ts";
+import { SetupEnvironment, SetupTools } from "../src/onboarding/mcp.ts";
+import { publishSampleOnce } from "../src/onboarding/sample.ts";
+import { memoryStorage, nodeDatabaseLayer, sqliteDatabaseLayer } from "./fixtures/sqlite.ts";
 
 /** A database that opens but cannot be used is closed, not left to the garbage collector. */
 
@@ -30,28 +35,32 @@ const inDataDir = <A, E>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise);
 
 describe("opening the database", () => {
-  it("closes the port once when the migrations fail", () => {
-    let closed = 0;
+  it("closes the file once when its migrations fail, and leaves it as it was", () =>
+    inDataDir((dataDir, closed) =>
+      Effect.gen(function* () {
+        const file = `${dataDir}/manual.sqlite`;
+        const conflicting = new DatabaseSync(file);
 
-    const port: SqlPort = {
-      all: () => [],
-      run: () => ({ changes: 0 }),
-      exec: () => {
-        throw new Error("disk I/O error");
-      },
-      tx: (fn) => fn(),
-      close: () => {
-        closed += 1;
-      },
-    };
+        // A table the first migration creates, already there: the migration fails.
+        conflicting.exec("CREATE TABLE credentials (id TEXT PRIMARY KEY)");
+        conflicting.close();
 
-    return Effect.gen(function* () {
-      const exit = yield* opened(Database.layer(Effect.succeed(port)));
+        const before = closed();
+        const exit = yield* opened(nodeDatabaseLayer(dataDir));
+        const closes = closed() - before;
+        const after = new DatabaseSync(file, { readOnly: true });
+        const tables = after.prepare("SELECT name FROM sqlite_master ORDER BY name").all();
 
-      assert.ok(Exit.isFailure(exit));
-      assert.equal(closed, 1);
-    }).pipe(Effect.runPromise);
-  });
+        after.close();
+
+        assert.ok(Exit.isFailure(exit));
+        assert.equal(closes, 1);
+        assert.deepEqual(
+          Arr.map(tables, ({ name }) => name),
+          ["credentials", "sqlite_autoindex_credentials_1"],
+        );
+      }),
+    ));
 
   it("closes the file when SQLite refuses to set it up, and leaves it as it was", () =>
     inDataDir((dataDir, closed) =>
@@ -80,4 +89,161 @@ describe("opening the database", () => {
         assert.equal(closed(), 1);
       }),
     ));
+});
+
+const count = (storage: SpaceSql, table: string) =>
+  first(storage.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM ${table}`))?.n;
+
+describe("transactions", () => {
+  it("make a transaction inside another a savepoint: its failure undoes it alone", () =>
+    Effect.gen(function* () {
+      const storage = memoryStorage();
+
+      yield* Layer.build(sqliteDatabaseLayer(storage));
+
+      const insert = (hash: string) =>
+        storage.sql.exec(
+          "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, 1, 1)",
+          hash,
+        );
+
+      storage.transactionSync(() => {
+        insert("outer");
+
+        assert.throws(() =>
+          storage.transactionSync(() => {
+            insert("inner");
+            throw new Error("abort the inner one");
+          }),
+        );
+      });
+
+      assert.deepEqual(
+        Arr.map(storage.sql.exec("SELECT code_hash FROM pairing_codes").toArray(), (row) =>
+          String(row.code_hash),
+        ),
+        ["outer"],
+      );
+    }).pipe(Effect.scoped, Effect.runPromise));
+
+  it("publish the sample whole or not at all: a failure midway leaves no row of it", () => {
+    const storage = memoryStorage();
+    let failing = true;
+
+    // The revision of the sample cannot be written, after its session and document were.
+    const faulty: SpaceSql = {
+      transactionSync: storage.transactionSync,
+      sql: {
+        exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+          if (failing && Str.includes("INSERT INTO revisions")(query)) {
+            throw new Error("synthetic storage failure");
+          }
+
+          return storage.sql.exec<T>(query, ...bindings);
+        },
+      },
+    };
+
+    const config = Layer.succeed(ManualConfig, {
+      publicBaseUrl: Option.none(),
+      projects: [{ key: "notes", label: "Notes" }],
+    });
+
+    return Effect.gen(function* () {
+      const db = yield* Database;
+      const store = yield* Repository;
+
+      assert.throws(() => publishSampleOnce(db, store), /synthetic storage failure/u);
+      assert.deepEqual(
+        Arr.map(["sessions", "documents", "revisions", "events"], (table) => count(storage, table)),
+        [0, 0, 0, 0],
+      );
+
+      failing = false;
+      publishSampleOnce(db, store);
+      publishSampleOnce(db, store);
+
+      assert.deepEqual(
+        Arr.map(["sessions", "documents", "revisions"], (table) => count(storage, table)),
+        [1, 1, 1],
+      );
+    }).pipe(
+      Effect.provide(
+        Repository.layer.pipe(
+          Layer.provideMerge(sqliteDatabaseLayer(faulty)),
+          Layer.provide(config),
+        ),
+      ),
+      Effect.runPromise,
+    );
+  });
+
+  it("issue a pairing code with the sweep of expired ones: a failed issue sweeps nothing", () => {
+    const storage = memoryStorage();
+    let failing = true;
+
+    // The new code cannot be written, after the expired ones were deleted.
+    const faulty: SpaceSql = {
+      transactionSync: storage.transactionSync,
+      sql: {
+        exec: <T extends SqlRow>(query: string, ...bindings: ReadonlyArray<SqlBinding>) => {
+          if (failing && Str.includes("INSERT INTO pairing_codes")(query)) {
+            throw new Error("synthetic storage failure");
+          }
+
+          return storage.sql.exec<T>(query, ...bindings);
+        },
+      },
+    };
+
+    const config = Layer.succeed(ManualConfig, {
+      publicBaseUrl: Option.none(),
+      projects: [{ key: "notes", label: "Notes" }],
+    });
+
+    const setup = Effect.gen(function* () {
+      const tools = yield* SetupTools;
+
+      const call = tools.dispatch("manual_setup", Option.none(), {
+        agentId: "agent",
+        baseUrl: "http://127.0.0.1",
+      });
+
+      return yield* Option.getOrElse(call, () => Effect.die("manual_setup is not answered"));
+    });
+
+    return Effect.gen(function* () {
+      storage.sql.exec(
+        "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES ('expired', 1, 1)",
+      );
+
+      const failed = yield* Effect.exit(setup);
+
+      assert.ok(Exit.isFailure(failed));
+      assert.deepEqual(
+        Arr.map(storage.sql.exec("SELECT code_hash FROM pairing_codes").toArray(), (row) =>
+          String(row.code_hash),
+        ),
+        ["expired"],
+      );
+
+      failing = false;
+      yield* setup;
+
+      assert.equal(count(storage, "pairing_codes WHERE code_hash = 'expired'"), 0);
+      assert.equal(count(storage, "pairing_codes"), 1);
+    }).pipe(
+      Effect.provide(
+        SetupTools.layer.pipe(
+          Layer.provideMerge(Repository.layer),
+          Layer.provideMerge(sqliteDatabaseLayer(faulty)),
+          Layer.provide(config),
+          Layer.provide(
+            SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
+          ),
+        ),
+      ),
+      Effect.runPromise,
+    );
+  });
 });

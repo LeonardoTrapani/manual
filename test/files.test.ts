@@ -10,7 +10,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
 
-import { Database } from "../src/core/db.ts";
+import { Database, first } from "../src/core/sql.ts";
 import { canonicalJson, sha256 } from "../src/core/ids.ts";
 import {
   HOSTED_RESTORE_UPLOAD_BYTES,
@@ -1025,11 +1025,13 @@ describe("Local Manual export, backup, restore and link security", () => {
         // SAFETY: section PNG endpoints return raw Uint8Array bytes for image/png responses.
         assert.deepEqual(Buffer.from(dstV2LayoutResp.body as Uint8Array), Buffer.from(v2LayoutPng));
 
-        const dstInk = dst.app.db.get<{
-          ink_json: string;
-          status: string;
-          resolved_revision: number;
-        }>("SELECT ink_json, status, resolved_revision FROM prompts WHERE id = ?", fullNoteId);
+        const dstInk = first(
+          dst.app.db.sql.exec<{
+            ink_json: string;
+            status: string;
+            resolved_revision: number;
+          }>("SELECT ink_json, status, resolved_revision FROM prompts WHERE id = ?", fullNoteId),
+        );
 
         assert.equal(dstInk?.ink_json, rawInk1, "ink JSON restored byte for byte");
         assert.equal(dstInk?.status, "resolved");
@@ -1060,7 +1062,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         );
 
         // Expiring a link causes 401.
-        src.app.db.run("UPDATE file_links SET expires_at = 1");
+        src.app.db.sql.exec("UPDATE file_links SET expires_at = 1");
         const expiredRes = yield* httpGet(String(expPdf.data.files.clean.url));
 
         assert.equal(expiredRes.status, 401);
@@ -1078,7 +1080,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         const srcDb = yield* Database;
         const now = yield* Clock.currentTimeMillis;
 
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO events (id, name, session_id, document_id, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
           "evt_do_not_export",
           "annotation.created",
@@ -1087,7 +1089,7 @@ describe("Local Manual export, backup, restore and link security", () => {
           "{}",
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO event_subscriptions (id, principal_id, name, arguments_json, callback_url, secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           "sub_do_not_export",
           "agt_1",
@@ -1098,7 +1100,7 @@ describe("Local Manual export, backup, restore and link security", () => {
           now,
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO event_deliveries (subscription_id, event_seq, event_id, state, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           "sub_do_not_export",
           1,
@@ -1109,16 +1111,16 @@ describe("Local Manual export, backup, restore and link security", () => {
           now,
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO event_verifications (principal_id, callback_url, verified_at, expires_at) VALUES (?, ?, ?, ?)",
           "agt_1",
           "https://hooks.example/manual",
           now,
           now + 60_000,
         );
-        srcDb.run("UPDATE event_state SET pruned_through_seq = 5 WHERE one = 1");
+        srcDb.sql.exec("UPDATE event_state SET pruned_through_seq = 5 WHERE one = 1");
 
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO passkeys (id, credential_id, public_key, counter, label, created_at) VALUES (?, ?, ?, 0, ?, ?)",
           "pk_src_1",
           "passkey_secret_do_not_export",
@@ -1126,32 +1128,32 @@ describe("Local Manual export, backup, restore and link security", () => {
           "Source Passkey",
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO recovery_keys (one, key_hash, created_at) VALUES (1, ?, ?)",
           "recovery_secret_do_not_export",
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO passkey_challenges (id, kind, challenge, expires_at, created_at) VALUES (?, 'recover', ?, ?, ?)",
           "chg_src_1",
           "challenge_secret_do_not_export",
           now + 60_000,
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO browser_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
           "browser_sess_secret_do_not_export",
           now,
           now + 60_000,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO oauth_grants (id, client_id, client_name, scope, resource, created_at) VALUES (?, ?, ?, 'mcp', 'https://manual.example/mcp', ?)",
           "grt_src_do_not_export",
           "client_src",
           "Source Client",
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO oauth_codes (code_hash, client_id, client_name, redirect_uri, code_challenge, scope, resource, expires_at, created_at) VALUES (?, ?, ?, 'https://app.example/cb', 'chal', 'mcp', 'https://manual.example/mcp', ?, ?)",
           "oauth_code_secret_do_not_export",
           "client_src",
@@ -1159,14 +1161,14 @@ describe("Local Manual export, backup, restore and link security", () => {
           now + 60_000,
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO oauth_access_tokens (token_hash, grant_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
           "oauth_access_secret_do_not_export",
           "grt_src_do_not_export",
           now + 60_000,
           now,
         );
-        srcDb.run(
+        srcDb.sql.exec(
           "INSERT INTO oauth_refresh_tokens (token_hash, grant_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
           "oauth_refresh_secret_do_not_export",
           "grt_src_do_not_export",
@@ -1333,7 +1335,7 @@ describe("Local Manual export, backup, restore and link security", () => {
               const targetNow = yield* Clock.currentTimeMillis;
 
               // Seed target workspace sign-in state; restore must leave it untouched.
-              targetDb.run(
+              targetDb.sql.exec(
                 "INSERT INTO passkeys (id, credential_id, public_key, counter, label, created_at) VALUES (?, ?, ?, 0, ?, ?)",
                 "pk_dst_keep",
                 "dst_passkey_cred_id",
@@ -1341,12 +1343,12 @@ describe("Local Manual export, backup, restore and link security", () => {
                 "Target Passkey",
                 targetNow,
               );
-              targetDb.run(
+              targetDb.sql.exec(
                 "INSERT INTO recovery_keys (one, key_hash, created_at) VALUES (1, ?, ?)",
                 "dst_recovery_hash",
                 targetNow,
               );
-              targetDb.run(
+              targetDb.sql.exec(
                 "INSERT INTO oauth_grants (id, client_id, client_name, scope, resource, created_at) VALUES (?, ?, ?, 'mcp', 'https://manual.example/mcp', ?)",
                 "grt_dst_keep",
                 "client_dst",
@@ -1371,20 +1373,28 @@ describe("Local Manual export, backup, restore and link security", () => {
                 "restore must never delay an earlier workspace alarm",
               );
 
-              const keptPasskey = targetDb.get<{ credential_id: string }>(
-                "SELECT credential_id FROM passkeys WHERE id = 'pk_dst_keep'",
+              const keptPasskey = first(
+                targetDb.sql.exec<{ credential_id: string }>(
+                  "SELECT credential_id FROM passkeys WHERE id = 'pk_dst_keep'",
+                ),
               );
 
-              const keptRecovery = targetDb.get<{ key_hash: string }>(
-                "SELECT key_hash FROM recovery_keys WHERE one = 1",
+              const keptRecovery = first(
+                targetDb.sql.exec<{ key_hash: string }>(
+                  "SELECT key_hash FROM recovery_keys WHERE one = 1",
+                ),
               );
 
-              const keptGrant = targetDb.get<{ id: string }>(
-                "SELECT id FROM oauth_grants WHERE id = 'grt_dst_keep'",
+              const keptGrant = first(
+                targetDb.sql.exec<{ id: string }>(
+                  "SELECT id FROM oauth_grants WHERE id = 'grt_dst_keep'",
+                ),
               );
 
-              const leakedGrant = targetDb.get<{ id: string }>(
-                "SELECT id FROM oauth_grants WHERE id = 'grt_src_do_not_export'",
+              const leakedGrant = first(
+                targetDb.sql.exec<{ id: string }>(
+                  "SELECT id FROM oauth_grants WHERE id = 'grt_src_do_not_export'",
+                ),
               );
 
               assert.equal(keptPasskey?.credential_id, "dst_passkey_cred_id");
@@ -1392,22 +1402,30 @@ describe("Local Manual export, backup, restore and link security", () => {
               assert.equal(keptGrant?.id, "grt_dst_keep");
               assert.equal(leakedGrant, undefined);
 
-              const eventCount = targetDb.get<{ count: number }>(
-                `SELECT COUNT(*) AS count FROM events
+              const eventCount = first(
+                targetDb.sql.exec<{ count: number }>(
+                  `SELECT COUNT(*) AS count FROM events
                   WHERE id = 'evt_do_not_export' OR document_id IN (SELECT id FROM documents)
                      OR session_id IN (SELECT id FROM sessions)`,
+                ),
               )?.count;
 
-              const subCount = targetDb.get<{ count: number }>(
-                "SELECT COUNT(*) AS count FROM event_subscriptions",
+              const subCount = first(
+                targetDb.sql.exec<{ count: number }>(
+                  "SELECT COUNT(*) AS count FROM event_subscriptions",
+                ),
               )?.count;
 
-              const dlvCount = targetDb.get<{ count: number }>(
-                "SELECT COUNT(*) AS count FROM event_deliveries",
+              const dlvCount = first(
+                targetDb.sql.exec<{ count: number }>(
+                  "SELECT COUNT(*) AS count FROM event_deliveries",
+                ),
               )?.count;
 
-              const verCount = targetDb.get<{ count: number }>(
-                "SELECT COUNT(*) AS count FROM event_verifications",
+              const verCount = first(
+                targetDb.sql.exec<{ count: number }>(
+                  "SELECT COUNT(*) AS count FROM event_verifications",
+                ),
               )?.count;
 
               assert.equal(eventCount, 0, "restore must not emit events for restored data");
@@ -1557,7 +1575,7 @@ describe("Local Manual export, backup, restore and link security", () => {
         const db = yield* Database;
         const now = yield* Clock.currentTimeMillis;
 
-        db.run(
+        db.sql.exec(
           "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_big', 'locus', 'Big Workspace', 'device', ?, ?)",
           now,
           now,
@@ -1567,20 +1585,20 @@ describe("Local Manual export, backup, restore and link security", () => {
         for (let i = 0; i < 11; i += 1) {
           const id = `blob_big_${i}`;
 
-          db.run(
+          db.sql.exec(
             "INSERT INTO blobs (id, mime, width, height, sha256, bytes, created_at) VALUES (?, 'image/png', 1404, 1872, ?, ?, ?)",
             id,
             `deadbeef${i}`,
             new Uint8Array(0),
             now,
           );
-          db.run(
+          db.sql.exec(
             "INSERT INTO r2_objects (id, size, created_at) VALUES (?, ?, ?)",
             id,
             10_000_000,
             now,
           );
-          db.run(
+          db.sql.exec(
             "INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, meta_json, image_blob_id, status, created_at) VALUES (?, 'dev_1', ?, ?, 'ses_big', 'page', '{}', ?, 'received', ?)",
             `ann_big_${i}`,
             `big-client-${i}`,

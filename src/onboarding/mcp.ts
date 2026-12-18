@@ -1,11 +1,11 @@
 // MCP tool for guided setup: manual_setup. Registered in src/mcp/tools.ts and src/mcp/server.ts
 // with a single line each.
 
-import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Database, type Db } from "../core/db.ts";
+import { Database, type SpaceSql } from "../core/sql.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { PLUGIN_RELEASE } from "../protocol/device.ts";
@@ -329,37 +329,36 @@ const NEEDS_PROJECT = {
 /**
  * The pairing code of this answer. A workspace has one active code (src/core/store.ts). While it
  * works, repeated calls give no new one (only its digest is stored, so it is described, not shown):
- * a new code comes only when none is active and no tablet is paired yet, or when asked for. Expired
- * rows go, so they do not pile up.
+ * a new code comes only when none is active and no tablet is paired yet, or when asked for. One
+ * transaction: the lock and the active code are read as the new code replaces them, and a new code
+ * that fails leaves the code before active.
  */
 const issuePairing = (
-  db: Db,
+  db: SpaceSql,
   store: Store,
-  now: number,
   wanted: { readonly newCode: boolean; readonly tabletsPaired: boolean },
-): Pairing => {
-  db.run("DELETE FROM pairing_codes WHERE expires_at < ?", now);
+): Pairing =>
+  db.transactionSync((): Pairing => {
+    const lockedUntil = store.pairingLockedUntil();
 
-  const lockedUntil = store.pairingLockedUntil();
+    // Locked, every code was revoked, and a new one could not pair before the lock ends.
+    if (Option.isSome(lockedUntil))
+      return { code: Option.none(), active: Option.none(), lockedUntil };
 
-  // Locked, every code was revoked, and a new one could not pair before the lock ends.
-  if (Option.isSome(lockedUntil))
-    return { code: Option.none(), active: Option.none(), lockedUntil };
+    const active = store.activePairingCode();
 
-  const active = store.activePairingCode();
+    if (!wanted.newCode && (Option.isSome(active) || wanted.tabletsPaired)) {
+      return { code: Option.none(), active, lockedUntil };
+    }
 
-  if (!wanted.newCode && (Option.isSome(active) || wanted.tabletsPaired)) {
-    return { code: Option.none(), active, lockedUntil };
-  }
+    const { code, issuedAt, expiresAt } = store.issuePairingCode();
 
-  const { code, issuedAt, expiresAt } = store.createPairingCode();
-
-  return {
-    code: Option.some(code),
-    active: Option.some({ issuedAt, expiresAt }),
-    lockedUntil,
-  };
-};
+    return {
+      code: Option.some(code),
+      active: Option.some({ issuedAt, expiresAt }),
+      lockedUntil,
+    };
+  });
 
 /** What the agent may do with this answer's pairing code. */
 const pairingUse = (pairing: Pairing) => {
@@ -479,8 +478,6 @@ export class SetupTools extends Context.Service<
       requestOrigin: string,
       rawArgs: Option.Option<unknown>,
     ) {
-      const now = yield* Clock.currentTimeMillis;
-
       const args = yield* decodeArgs(SetupArgs, rawArgs);
 
       const tabletOrigin = Option.flatMap(
@@ -498,7 +495,7 @@ export class SetupTools extends Context.Service<
           tablets,
           sample: findSample(db),
           documents: store.listDocuments().length,
-          issued: issuePairing(db, store, now, {
+          issued: issuePairing(db, store, {
             newCode: args.newCode === true,
             tabletsPaired: tablets.length > 0,
           }),

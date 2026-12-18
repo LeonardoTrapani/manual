@@ -178,7 +178,7 @@ const proof = (dir: string) =>
       textLines: Arr.filterMap(content, (item) =>
         item.type === "text" ? Result.succeed(item.text ?? "") : Result.failVoid,
       ),
-      cachedComposites: h.app.db.all("SELECT * FROM ink_composites").length,
+      cachedComposites: h.app.db.sql.exec("SELECT * FROM ink_composites").toArray().length,
     };
 
     const text = yield* jsonText(report);

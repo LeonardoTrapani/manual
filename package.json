@@ -39,6 +39,9 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@alchemy.run/sql": "catalog:",
+    "@cloudflare/workers-types": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/tsgo": "catalog:",
     "@embedpdf/pdfium": "catalog:",
@@ -48,6 +51,7 @@
     "@resvg/resvg-js": "catalog:",
     "@types/node": "catalog:",
     "@typescript-eslint/parser": "catalog:",
+    "alchemy": "catalog:",
     "dejavu-fonts-ttf": "catalog:",
     "eslint-plugin-ai-guard": "catalog:",
     "knip": "catalog:",

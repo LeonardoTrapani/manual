@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Clock, Effect, Option, Schema } from "effect";
+import { Clock, Effect, Exit, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Database } from "../src/core/db.ts";
 import { jsonText } from "../src/core/json.ts";
+import { Database } from "../src/core/sql.ts";
 import { Repository } from "../src/core/store.ts";
 import { PLUGIN_RELEASE } from "../src/protocol/device.ts";
 import { SetupAnswer } from "./fixtures/setup.ts";
@@ -48,7 +48,7 @@ const refusal = (response: Response) =>
 
 const unusedCodes = Effect.map(
   Database,
-  (db) => db.all("SELECT code_hash FROM pairing_codes WHERE used_at IS NULL").length,
+  (db) => db.sql.exec("SELECT code_hash FROM pairing_codes WHERE used_at IS NULL").toArray().length,
 );
 
 describe("pairing", () => {
@@ -103,6 +103,34 @@ describe("pairing", () => {
       }),
     ));
 
+  it("keeps the earlier code working when a new one cannot be stored, from either entry point", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const store = yield* Repository;
+        const db = yield* Database;
+        const first = yield* newCodeFrom(agent);
+
+        db.sql.exec(
+          "CREATE TRIGGER refuse_code BEFORE INSERT ON pairing_codes BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+
+        // The operator's path, then manual_setup's when asked for a new code: neither stores a code,
+        // nor revokes the earlier one.
+        assert.throws(() => store.createPairingCode(), /refused/u);
+
+        const refused = yield* Effect.exit(setup(agent, { newCode: true }));
+
+        assert.ok(Exit.isFailure(refused));
+
+        db.sql.exec("DROP TRIGGER refuse_code");
+
+        const paired = yield* pairWith(first);
+
+        assert.equal(paired.status, 201);
+      }),
+    ));
+
   it("mints after expiry, and with a tablet paired only when asked", () =>
     inWorker(
       Effect.gen(function* () {
@@ -110,7 +138,7 @@ describe("pairing", () => {
         const db = yield* Database;
         const expired = yield* newCodeFrom(agent);
 
-        db.run("UPDATE pairing_codes SET expires_at = 0");
+        db.sql.exec("UPDATE pairing_codes SET expires_at = 0");
 
         const fresh = yield* newCodeFrom(agent);
 
@@ -216,7 +244,7 @@ describe("pairing", () => {
         assert.equal(wrong, 10);
         assert.equal(guesses.length - wrong, 4);
         assert.ok(Arr.every(guesses, ([status]) => status === 401 || status === 429));
-        assert.equal(db.all("SELECT 1 FROM pairing_failures").length, 10);
+        assert.equal(db.sql.exec("SELECT 1 FROM pairing_failures").toArray().length, 10);
       }),
     ));
 

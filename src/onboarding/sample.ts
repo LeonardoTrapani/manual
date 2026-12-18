@@ -2,7 +2,7 @@
 
 import { Option } from "effect";
 
-import type { Db } from "../core/db.ts";
+import { first, type SpaceSql } from "../core/sql.ts";
 import { prunedThroughSeq } from "../core/eventLog.ts";
 import type { Store } from "../core/store.ts";
 
@@ -103,22 +103,23 @@ export const SAMPLE_SOURCES = [
  * in the event log, and retention leaves `pruned_through_seq` behind. So the sample needs no table
  * or flag of its own, and a removed one stays removed.
  */
-const neverPublished = (db: Db): boolean =>
-  db.get("SELECT 1 AS found FROM sessions LIMIT 1") === undefined &&
-  db.get("SELECT 1 AS found FROM events WHERE document_id IS NOT NULL LIMIT 1") === undefined &&
+const neverPublished = (db: SpaceSql): boolean =>
+  first(db.sql.exec("SELECT 1 AS found FROM sessions LIMIT 1")) === undefined &&
+  first(db.sql.exec("SELECT 1 AS found FROM events WHERE document_id IS NOT NULL LIMIT 1")) ===
+    undefined &&
   prunedThroughSeq(db) === 0;
 
 /**
  * Publishes the sample into a new workspace. One transaction decides and writes, so two first starts
  * at once publish it once. Without a project there is nowhere to file it: the next start tries again.
  */
-export const publishSampleOnce = (db: Db, store: Store): void =>
-  db.tx(() => {
+export const publishSampleOnce = (db: SpaceSql, store: Store): void =>
+  db.transactionSync(() => {
     const project = Option.fromUndefinedOr(store.listProjects()[0]);
 
     if (Option.isNone(project) || !neverPublished(db)) return;
 
-    store.publish({
+    store.publishRows({
       binding: { projectKey: project.value.key, agentId: SAMPLE_AUTHOR },
       ...SAMPLE_DOCUMENT,
       resolves: [],
@@ -136,15 +137,17 @@ type SampleRow = {
 };
 
 /** The sample as it is now, if the workspace has one. */
-export const findSample = (db: Db): Option.Option<SampleRow> =>
+export const findSample = (db: SpaceSql): Option.Option<SampleRow> =>
   Option.fromUndefinedOr(
-    db.get<SampleRow>(
-      `SELECT d.id AS documentId, d.session_id AS sessionId, d.title AS title,
+    first(
+      db.sql.exec<SampleRow>(
+        `SELECT d.id AS documentId, d.session_id AS sessionId, d.title AS title,
               d.latest_revision AS latestRevision,
               (SELECT count(*) FROM prompts p
                 WHERE p.document_id = d.id AND p.status != 'resolved') AS unresolvedNotes
          FROM documents d JOIN sessions s ON s.id = d.session_id
         WHERE s.created_by = ? ORDER BY d.created_at, d.rowid LIMIT 1`,
-      SAMPLE_AUTHOR,
+        SAMPLE_AUTHOR,
+      ),
     ),
   );

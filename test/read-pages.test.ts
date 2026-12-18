@@ -206,8 +206,11 @@ describe("manual_read_pages", () => {
         // The user marked page 2 (zero-based 1); the agent reads pages 1, 4 and 6, none marked.
         yield* reviewPage(fileOf(uploaded), 1);
 
-        const unreadBefore = h.app.db.all("SELECT id FROM prompts WHERE status = 'pending'");
-        const drawingsBefore = h.app.db.all(DRAWINGS).length;
+        const unreadBefore = h.app.db.sql
+          .exec("SELECT id FROM prompts WHERE status = 'pending'")
+          .toArray();
+
+        const drawingsBefore = h.app.db.sql.exec(DRAWINGS).toArray().length;
         const of = { documentId: uploaded.documentId, revision: 1 };
         const first = yield* readPages({ ...of, pages: [1, 4, 6] });
 
@@ -277,25 +280,26 @@ describe("manual_read_pages", () => {
         });
 
         // Reading marks nothing seen and changes no document.
-        const unreadAfter = h.app.db.all("SELECT id FROM prompts WHERE status = 'pending'");
+        const unreadAfter = h.app.db.sql
+          .exec("SELECT id FROM prompts WHERE status = 'pending'")
+          .toArray();
 
-        const revisions = h.app.db.all(
-          "SELECT 1 FROM revisions WHERE document_id = ?",
-          uploaded.documentId,
-        );
+        const revisions = h.app.db.sql
+          .exec("SELECT 1 FROM revisions WHERE document_id = ?", uploaded.documentId)
+          .toArray();
 
         assert.deepEqual(unreadAfter, unreadBefore);
         assert.equal(revisions.length, 1);
 
         // Each page was drawn once: a second read sends the same images from the cache.
-        const drawings = h.app.db.all(DRAWINGS).length;
+        const drawings = h.app.db.sql.exec(DRAWINGS).toArray().length;
 
         assert.equal(drawings, drawingsBefore + 3);
 
         const second = yield* readPages({ ...of, pages: [6, 1] });
         const firstImages = imagesOf(first.content);
 
-        assert.equal(h.app.db.all(DRAWINGS).length, drawings);
+        assert.equal(h.app.db.sql.exec(DRAWINGS).toArray().length, drawings);
         assert.deepEqual(
           Arr.map(imagesOf(second.content), (item) => item.data),
           [firstImages[2]?.data, firstImages[0]?.data],
@@ -306,13 +310,17 @@ describe("manual_read_pages", () => {
   it("keeps a bounded cache of drawings: the oldest leave first, and an older engine's at once", () => {
     const store = h.app.store;
     const cap = { family: "pdf-page:", keep: 2 };
-    const blobCount = () => h.app.db.all("SELECT id FROM blobs WHERE id LIKE 'blb_cache%'").length;
+
+    const blobCount = () =>
+      h.app.db.sql.exec("SELECT id FROM blobs WHERE id LIKE 'blb_cache%'").toArray().length;
 
     const keys = () =>
       Arr.map(
-        h.app.db.all<{ readonly key: string }>(
-          "SELECT key FROM ink_composites WHERE key LIKE 'pdf-page:%' ORDER BY key",
-        ),
+        h.app.db.sql
+          .exec<{ readonly key: string }>(
+            "SELECT key FROM ink_composites WHERE key LIKE 'pdf-page:%' ORDER BY key",
+          )
+          .toArray(),
         (row) => row.key,
       );
 

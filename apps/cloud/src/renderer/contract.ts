@@ -33,6 +33,9 @@ export class RenderFailed extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("RenderFailed", { message: Schema.String, cause: Schema.Defect() }) {}
 
+/** Draws one section. Over a service binding it is an Effect RPC: the space calls it as it is. */
+export type Render = (job: RenderJob) => Effect.Effect<Uint8Array, RenderFailed>;
+
 /**
  * The pages PDFium drew, or why it drew none: a refusal the agent should read (an unreadable PDF, one
  * too large for the engine's memory) crosses as an answer, as only a broken renderer is a failure.
@@ -46,11 +49,10 @@ export type PdfPagesAnswer =
       readonly message: string;
     };
 
+/** Pages of a PDF the job streams, drawn by PDFium (manual/src/render/pdfium.ts), as an Effect RPC. */
+export type DrawPdfPages = (job: PdfPagesJob) => Effect.Effect<PdfPagesAnswer, RenderFailed>;
+
 export class Renderer extends Cloudflare.Worker<
   Renderer,
-  {
-    readonly render: (job: RenderJob) => Effect.Effect<Uint8Array, RenderFailed>;
-    /** Pages of a PDF the job streams, drawn by PDFium (manual/src/render/pdfium.ts). */
-    readonly drawPdfPages: (job: PdfPagesJob) => Effect.Effect<PdfPagesAnswer, RenderFailed>;
-  }
+  { readonly render: Render; readonly drawPdfPages: DrawPdfPages }
 >()("Renderer") {}

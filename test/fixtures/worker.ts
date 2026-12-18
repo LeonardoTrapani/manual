@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { Effect, Layer, ManagedRuntime, Option, Schema } from "effect";
 import { ManualApi } from "../../src/api/handler.ts";
 import { ServiceLayer } from "../../src/api/layer.ts";
-import { BlobStore } from "../../src/cloudflare/blobStore.ts";
-import { durableObjectDatabaseLayer } from "../../src/cloudflare/durableObjectSql.ts";
 import { R2Blobs } from "../../src/cloudflare/r2Blobs.ts";
 import { ManualConfig, type ServiceConfig } from "../../src/core/config.ts";
 import { jsonText } from "../../src/core/json.ts";
@@ -13,9 +11,10 @@ import { WebhookEvents, type WebhookEventsOptions } from "../../src/mcp/events.t
 import { SetupEnvironment } from "../../src/onboarding/mcp.ts";
 import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
-import { durableObjectStorage, pngOfSize } from "./memory.ts";
+import { pngOfSize } from "./memory.ts";
 import { pdfiumPagesLayer } from "./node/pdfium.ts";
-import { memoryAlarm, memoryBucket } from "./r2.ts";
+import { memoryStorage, sqliteDatabaseLayer } from "./sqlite.ts";
+import { memoryAlarm, memoryBucket, testRuntime } from "./r2.ts";
 
 // Manual as a Worker composes it, without workerd: the portable handler, Durable-Object-shaped
 // storage and an R2-shaped bucket, driven with Web Requests.
@@ -52,7 +51,7 @@ export const workerHost = (
   events?: Omit<WebhookEventsOptions, "alarm">,
   settings: Partial<typeof config> = {},
 ) => ({
-  storage: durableObjectStorage(),
+  storage: memoryStorage(),
   bucket: memoryBucket(),
   alarm: memoryAlarm(),
   events,
@@ -69,10 +68,12 @@ const workerLayer = (host: WorkerHost) => {
     SetupEnvironment.localLayer(host.config),
   );
 
-  const blobs = R2Blobs.blobsLayer({ prefix: "spaces/TEST/blobs/", alarm: host.alarm }).pipe(
-    Layer.provide(BlobStore.layer(host.bucket.binding)),
-    Layer.provideMerge(durableObjectDatabaseLayer(host.storage)),
-  );
+  const blobs = R2Blobs.blobsLayer({
+    bucket: host.bucket.binding,
+    runtime: testRuntime,
+    prefix: "spaces/TEST/blobs/",
+    alarm: host.alarm,
+  }).pipe(Layer.provideMerge(sqliteDatabaseLayer(host.storage)));
 
   const events =
     host.events === undefined

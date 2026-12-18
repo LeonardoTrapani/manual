@@ -57,6 +57,13 @@ const longStroke = () =>
     ",",
   )}]]}]}`;
 
+/**
+ * One stroke, its JSON carrying a field of astral characters: under 20000 characters as SQLite
+ * counts them, over 20000 UTF-16 units as the agent's view counts them.
+ */
+const astralStroke = (y: number) =>
+  `{"coordSpace":"android_px","pen":"${Str.repeat(10_500)("\u{1F58B}")}","strokes":[{"width":6,"segments":[[[40,${y}],[260,${y}]]]}]}`;
+
 const Shown = Schema.Struct({ annotations: Schema.Array(Schema.Struct({ ink: Schema.Unknown })) });
 
 const Published = Schema.Struct({ documentId: Schema.String });
@@ -162,7 +169,7 @@ describe("ink drawn for the agent", () => {
       return (yield* parsed(submitted, SubmitAnswer)).review;
     });
 
-  const composites = () => h.app.db.all("SELECT * FROM ink_composites").length;
+  const composites = () => h.app.db.sql.exec("SELECT * FROM ink_composites").toArray().length;
 
   it("draws white-ink pages red, long ink included, sends a repeated page once and caches every composite", () =>
     run(
@@ -244,6 +251,44 @@ describe("ink drawn for the agent", () => {
           Arr.map(labelled(again.content), ({ image }) => inkRedPixels(image)),
           Arr.map(images, ({ image }) => inkRedPixels(image)),
         );
+      }),
+    ));
+
+  it("draws ink over 20000 UTF-16 units of astral characters whole, though it is not shown inline", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan;
+        const ink = astralStroke(150);
+
+        const review = yield* reviewed(file, "ink-astral", [
+          { clientId: "", image: blankPage(), ink },
+        ]);
+
+        const { content, data } = yield* annotations({ reviewId: review.id });
+        const [only] = labelled(content);
+
+        // SQLite counts its characters under the inline limit; the agent's view counts its units.
+        const [stored] = h.app.db.sql
+          .exec<{ readonly n: number }>(
+            "SELECT length(ink_json) AS n FROM prompts WHERE review_id = ?",
+            review.id,
+          )
+          .toArray();
+
+        assert.ok(stored !== undefined && stored.n < 20_000);
+        assert.ok(ink.length > 20_000);
+
+        const shown = yield* Schema.decodeUnknownEffect(Shown)(data);
+
+        assert.deepEqual(shown.annotations[0]?.ink, { omitted: true, bytes: ink.length });
+        assert.ok(only !== undefined);
+        assert.ok(
+          Arr.every(
+            Arr.makeBy(200, (dx) => 50 + dx),
+            (x) => isInkRed(only.image, x, 150),
+          ),
+        );
+        assert.equal(composites(), 1);
       }),
     ));
 
@@ -348,7 +393,7 @@ describe("ink drawn for the agent", () => {
         ]);
 
         // Damaged after it was stored: written by a faulty tablet, or restored from a bad copy.
-        h.app.db.run(
+        h.app.db.sql.exec(
           "UPDATE prompts SET ink_json = ? WHERE review_id = ? AND review_page = 0",
           '{"strokes":[',
           review.id,

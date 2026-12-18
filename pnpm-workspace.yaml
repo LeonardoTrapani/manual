@@ -14,6 +14,8 @@ catalog:
   # and alchemy together, and @effect/platform-node with effect.
   "@alchemy.run/better-auth": 2.0.0-beta.88
   "@alchemy.run/cloudflare": 2.0.0-beta.88
+  # Its SQL migration applier, which the root tests run on node:sqlite (test/fixtures/sqlite.ts).
+  "@alchemy.run/sql": 2.0.0-beta.88
   "@better-auth/mcp": 1.7.30
   "@better-auth/oauth-provider": 1.7.30
   "@cloudflare/workers-types": 5.20261210.1

@@ -6,7 +6,7 @@ import { Clock, Effect } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
-import { Database } from "../../src/core/db.ts";
+import { Database } from "../../src/core/sql.ts";
 import { canonicalJson } from "../../src/core/ids.ts";
 import { WorkspaceBackup } from "../../src/files/backup.ts";
 import { inWorker, workerHost } from "./worker.ts";
@@ -53,12 +53,12 @@ const report = await inWorker(
     const db = yield* Database;
     const now = yield* Clock.currentTimeMillis;
 
-    db.run(
+    db.sql.exec(
       "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES ('ses_long', 'locus', 'Long', 'agent', ?, ?)",
       now,
       now,
     );
-    db.run(
+    db.sql.exec(
       "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at) VALUES ('doc_long', 'ses_long', 'Long', ?, ?, ?)",
       REVISIONS,
       now,
@@ -66,7 +66,7 @@ const report = await inWorker(
     );
 
     Arr.forEach(Arr.range(1, REVISIONS), (revision) =>
-      db.run(
+      db.sql.exec(
         `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at)
          VALUES ('doc_long', ?, NULL, ?, NULL, '[]', 0, ?)`,
         revision,

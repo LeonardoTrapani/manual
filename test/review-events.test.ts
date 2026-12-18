@@ -63,9 +63,11 @@ describe("annotation.created for a review", () => {
   /** The events written so far, oldest first. */
   const reported = () =>
     Effect.forEach(
-      h.app.db.all<{ readonly data_json: string }>(
-        "SELECT data_json FROM events WHERE name = 'annotation.created' ORDER BY seq",
-      ),
+      h.app.db.sql
+        .exec<{ readonly data_json: string }>(
+          "SELECT data_json FROM events WHERE name = 'annotation.created' ORDER BY seq",
+        )
+        .toArray(),
       (row) =>
         Effect.map(decodeReported(row.data_json), (event) => ({
           annotationId: event.annotationId,

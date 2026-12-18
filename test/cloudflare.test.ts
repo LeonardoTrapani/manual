@@ -2,17 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, ManagedRuntime, Option, Order, Schema, Stream } from "effect";
+import { Effect, Option, Order, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
-import { BlobStore, type R2BucketLike } from "../src/cloudflare/blobStore.ts";
-import { Database } from "../src/core/db.ts";
+import { Blobs, uploadedImage } from "../src/core/blobs.ts";
+import { Database, first } from "../src/core/sql.ts";
 import { sha256 } from "../src/core/ids.ts";
 import { LIMITS } from "../src/protocol/device.ts";
 import { pngInfo } from "../src/render/png.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
-import { memoryBucket } from "./fixtures/r2.ts";
+import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
 import {
   bearer,
   bodyOf,
@@ -22,6 +22,7 @@ import {
   rpc,
   send,
   upload,
+  workerHost,
 } from "./fixtures/worker.ts";
 
 /**
@@ -195,7 +196,11 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
         );
 
         const db = yield* Database;
-        const rows = db.all<{ token_hash: string }>("SELECT token_hash FROM credentials");
+
+        const rows = db.sql
+          .exec<{ token_hash: string }>("SELECT token_hash FROM credentials")
+          .toArray();
+
         const hashes = Arr.map(rows, (row) => row.token_hash);
 
         assert.equal(hashes.length, 2);
@@ -207,83 +212,165 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
     inWorker(
       Effect.gen(function* () {
         const db = yield* Database;
-        const count = () => db.get<{ n: number }>("SELECT count(*) AS n FROM pairing_codes")?.n;
+
+        const count = () =>
+          first(db.sql.exec<{ n: number }>("SELECT count(*) AS n FROM pairing_codes"))?.n;
 
         const insert = (hash: string) =>
-          db.run(
+          db.sql.exec(
             "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, 1, 1)",
             hash,
           );
 
-        assert.equal(db.get<{ v: number }>("SELECT max(version) AS v FROM schema_version")?.v, 15);
+        assert.equal(
+          first(db.sql.exec<{ v: number }>("SELECT max(version) AS v FROM schema_version"))?.v,
+          MIGRATION_RECORDS.length,
+        );
 
         assert.throws(() =>
-          db.tx(() => {
+          db.transactionSync(() => {
             insert("outer");
 
-            db.tx(() => insert("inner"));
+            db.transactionSync(() => insert("inner"));
             throw new Error("abort");
           }),
         );
 
         assert.equal(count(), 0);
 
-        db.tx(() => db.tx(() => insert("kept")));
+        db.transactionSync(() => db.transactionSync(() => insert("kept")));
         assert.equal(count(), 1);
       }),
     ));
 });
 
-const pngObject = (bytes: Uint8Array) => ({ bytes, mime: "image/png", sha256: sha256(bytes) });
+const imageOfSize = (size: number) =>
+  uploadedImage({ bytes: pngOfSize(size), width: 1, height: 1 });
+
+/** How many rows each table has. */
+const rows = (...tables: ReadonlyArray<"blobs" | "r2_objects">) =>
+  Effect.map(Database, (db) =>
+    Arr.map(tables, (table) => db.sql.exec(`SELECT * FROM ${table}`).toArray().length),
+  );
 
 describe("R2 object store", () => {
   it("keeps a 10 MiB image with its type, refuses a larger one before R2, and reports a miss", () => {
-    const { binding, objects } = memoryBucket();
+    const host = workerHost();
 
-    const runtime = ManagedRuntime.make(BlobStore.layer(binding));
-
-    return runtime
-      .runPromise(
+    return inWorker(
+      Effect.scoped(
         Effect.gen(function* () {
-          const blobs = yield* BlobStore;
-          const image = pngOfSize(LIMITS.imageBytes);
+          const blobs = yield* Blobs;
+          const staged = yield* blobs.stage(imageOfSize(LIMITS.imageBytes));
+          const [stored] = Arr.fromIterable(host.bucket.objects.values());
 
-          yield* blobs.put("blob-1", pngObject(image));
+          assert.equal(stored?.contentType, "image/png");
 
-          const found = yield* blobs.get("blob-1");
-          const stored = Option.getOrThrow(found);
+          const found = yield* blobs.load(staged);
 
-          assert.equal(stored.mime, "image/png");
-          assert.equal(stored.bytes.byteLength, LIMITS.imageBytes);
+          assert.equal(Option.getOrThrow(found).byteLength, LIMITS.imageBytes);
 
-          const tooBig = pngObject(pngOfSize(LIMITS.imageBytes + 1));
-          const refused = yield* Effect.flip(blobs.put("blob-2", tooBig));
+          const writes = host.bucket.calls.put;
+          const refused = yield* Effect.flip(blobs.stage(imageOfSize(LIMITS.imageBytes + 1)));
 
           assert.deepEqual([refused.status, refused.code], [413, "image_too_large"]);
-          assert.equal(objects.size, 1);
-          const missing = yield* blobs.get("blob-2");
+          assert.deepEqual([host.bucket.objects.size, host.bucket.calls.put], [1, writes]);
+
+          const missing = yield* blobs.load({ ...staged, id: "blob-missing" });
 
           assert.ok(Option.isNone(missing));
         }),
-      )
-      .finally(() => runtime.dispose());
+      ),
+      host,
+    );
   });
 
-  it("fails when R2 answers null: the object was not written", () => {
-    const { binding } = memoryBucket();
+  it("fails when R2 answers null: the object was not written, and nothing refers to it", () => {
+    const host = workerHost();
 
-    const refusing: R2BucketLike = { ...binding, put: () => Promise.resolve(null) };
-    const runtime = ManagedRuntime.make(BlobStore.layer(refusing));
+    host.bucket.refuseNext(3);
 
-    return runtime
-      .runPromise(
-        Effect.gen(function* () {
-          const blobs = yield* BlobStore;
-          const failure = yield* Effect.flip(blobs.put("blob-1", pngObject(pngOfSize(64))));
+    return inWorker(
+      Effect.gen(function* () {
+        const blobs = yield* Blobs;
+        const failure = yield* blobs.stage(imageOfSize(64)).pipe(Effect.scoped, Effect.flip);
 
-          assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
-        }),
-      )
-      .finally(() => runtime.dispose());
+        assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
+        assert.match(failure.message, /did not write/u);
+        assert.deepEqual([host.bucket.calls.put, host.bucket.objects.size], [3, 0]);
+
+        const [blobRows] = yield* rows("blobs");
+
+        assert.equal(blobRows, 0);
+
+        // One null is a blip: the next attempt writes it.
+        host.bucket.refuseNext(1);
+        yield* Effect.scoped(blobs.stage(imageOfSize(64)));
+        assert.equal(host.bucket.calls.put, 5);
+      }),
+      host,
+    );
+  });
+
+  it("answers 503 while R2 fails a put or a get, and keeps no object without its row", () => {
+    const host = workerHost();
+
+    return inWorker(
+      Effect.gen(function* () {
+        const blobs = yield* Blobs;
+
+        host.bucket.failNext("put", 3);
+        const down = yield* blobs.stage(imageOfSize(64)).pipe(Effect.scoped, Effect.flip);
+
+        assert.deepEqual([down.status, down.code], [503, "blob_store_unavailable"]);
+        assert.deepEqual([host.bucket.calls.put, host.bucket.objects.size], [3, 0]);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const staged = yield* blobs.stage(imageOfSize(64));
+
+            host.bucket.failNext("get", 3);
+            const unread = yield* Effect.flip(blobs.load(staged));
+
+            assert.deepEqual([unread.status, unread.code], [503, "blob_store_unavailable"]);
+            assert.equal(host.bucket.calls.get, 3);
+
+            const read = yield* blobs.load(staged);
+
+            assert.ok(Option.isSome(read));
+          }),
+        );
+
+        // Its request ended without a row: the object is deleted at once, not left as an orphan.
+        assert.equal(host.bucket.objects.size, 0);
+
+        const [blobRows] = yield* rows("blobs");
+
+        assert.equal(blobRows, 0);
+      }),
+      host,
+    );
+  });
+
+  it("refuses bytes whose digest does not match, and leaves neither row nor object", () => {
+    const host = workerHost();
+
+    return inWorker(
+      Effect.gen(function* () {
+        const blobs = yield* Blobs;
+        const image = { ...imageOfSize(64), sha256: sha256(pngOfSize(65)) };
+        const failure = yield* blobs.stage(image).pipe(Effect.scoped, Effect.flip);
+
+        assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
+        assert.equal(host.bucket.calls.put, 3, "a refused write is tried three times");
+        assert.equal(host.bucket.objects.size, 0);
+
+        // Only the record of the attempt stays, for the alarm's sweep.
+        const [blobRows, records] = yield* rows("blobs", "r2_objects");
+
+        assert.deepEqual([blobRows, records], [0, 1]);
+      }),
+      host,
+    );
   });
 });

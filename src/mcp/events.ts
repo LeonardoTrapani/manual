@@ -23,7 +23,7 @@ import { Base64Url } from "effect/encoding";
 import { FetchHttpClient } from "effect/http";
 
 import type { AlarmLike } from "../cloudflare/r2Blobs.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, first, type SpaceSql, type SqlNull } from "../core/sql.ts";
 import { AppError, attempt } from "../core/errors.ts";
 import {
   decodeEventFilters,
@@ -184,7 +184,7 @@ const UnsubscribeParams = Schema.Struct({
 
 const ChallengeBody = Schema.Struct({ challenge: Schema.String });
 
-interface SubscriptionRow {
+type SubscriptionRow = {
   readonly id: string;
   readonly principal_id: string;
   readonly name: EventName;
@@ -194,22 +194,22 @@ interface SubscriptionRow {
   readonly previous_secret: string | SqlNull;
   readonly previous_secret_until: number | SqlNull;
   readonly expires_at: number | SqlNull;
-}
+};
 
-interface DueDeliveryRow {
+type DueDeliveryRow = {
   readonly subscription_id: string;
   readonly event_seq: number;
   readonly event_id: string;
   readonly attempts: number;
-}
+};
 
-interface MinRow {
+type MinRow = {
   readonly value: number | SqlNull;
-}
+};
 
-interface CountRow {
+type CountRow = {
   readonly n: number;
-}
+};
 
 type RequestedTtl =
   | { readonly kind: "omitted" }
@@ -223,26 +223,30 @@ const requestedTtlOf = (raw: Option.Option<number | SqlNull>): RequestedTtl =>
   });
 
 /** Single principal-liveness check: active agent credential or active OAuth grant. */
-const isPrincipalActive = (db: Db, principalId: string): boolean =>
-  db.get<{ readonly found: number }>(
-    `SELECT 1 AS found FROM credentials WHERE id = ? AND revoked_at IS NULL
+const isPrincipalActive = (db: SpaceSql, principalId: string): boolean =>
+  first(
+    db.sql.exec<{ readonly found: number }>(
+      `SELECT 1 AS found FROM credentials WHERE id = ? AND revoked_at IS NULL
      UNION ALL
      SELECT 1 AS found FROM oauth_grants WHERE id = ? AND revoked_at IS NULL
      LIMIT 1`,
-    principalId,
-    principalId,
+      principalId,
+      principalId,
+    ),
   ) !== undefined;
 
-const deleteSubscription = (db: Db, subscriptionId: string): void => {
-  db.run("DELETE FROM event_deliveries WHERE subscription_id = ?", subscriptionId);
-  db.run("DELETE FROM event_subscriptions WHERE id = ?", subscriptionId);
+const deleteSubscription = (db: SpaceSql, subscriptionId: string): void => {
+  db.sql.exec("DELETE FROM event_deliveries WHERE subscription_id = ?", subscriptionId);
+  db.sql.exec("DELETE FROM event_subscriptions WHERE id = ?", subscriptionId);
 };
 
-const safeSubscriptionCursor = (db: Db, subscriptionId: string): string => {
-  const minPending = db.get<MinRow>(
-    `SELECT min(event_seq) AS value FROM event_deliveries
+const safeSubscriptionCursor = (db: SpaceSql, subscriptionId: string): string => {
+  const minPending = first(
+    db.sql.exec<MinRow>(
+      `SELECT min(event_seq) AS value FROM event_deliveries
      WHERE subscription_id = ? AND ${UNDELIVERED}`,
-    subscriptionId,
+      subscriptionId,
+    ),
   )?.value;
 
   const seq = minPending !== null && minPending !== undefined ? minPending - 1 : latestEventSeq(db);
@@ -250,12 +254,14 @@ const safeSubscriptionCursor = (db: Db, subscriptionId: string): string => {
   return formatCursor(Math.max(0, seq));
 };
 
-const safeDeliveryCursor = (db: Db, subscriptionId: string, eventSeq: number): string => {
-  const minEarlier = db.get<MinRow>(
-    `SELECT min(event_seq) AS value FROM event_deliveries
+const safeDeliveryCursor = (db: SpaceSql, subscriptionId: string, eventSeq: number): string => {
+  const minEarlier = first(
+    db.sql.exec<MinRow>(
+      `SELECT min(event_seq) AS value FROM event_deliveries
      WHERE subscription_id = ? AND ${UNDELIVERED} AND event_seq < ?`,
-    subscriptionId,
-    eventSeq,
+      subscriptionId,
+      eventSeq,
+    ),
   )?.value;
 
   const seq = minEarlier !== null && minEarlier !== undefined ? minEarlier - 1 : eventSeq;
@@ -264,32 +270,40 @@ const safeDeliveryCursor = (db: Db, subscriptionId: string, eventSeq: number): s
 };
 
 const nextNeededAlarmTime = (
-  db: Db,
+  db: SpaceSql,
   now: number,
   staleDeliveryMs: number,
 ): Option.Option<number> => {
   const candidates = Arr.getSomes([
     Option.fromNullishOr(
-      db.get<MinRow>(
-        "SELECT min(next_attempt_at) AS value FROM event_deliveries WHERE state = 'pending'",
+      first(
+        db.sql.exec<MinRow>(
+          "SELECT min(next_attempt_at) AS value FROM event_deliveries WHERE state = 'pending'",
+        ),
       )?.value,
     ),
     Option.map(
       Option.fromNullishOr(
-        db.get<MinRow>(
-          "SELECT min(updated_at) AS value FROM event_deliveries WHERE state = 'delivering'",
+        first(
+          db.sql.exec<MinRow>(
+            "SELECT min(updated_at) AS value FROM event_deliveries WHERE state = 'delivering'",
+          ),
         )?.value,
       ),
       (updatedAt) => updatedAt + staleDeliveryMs,
     ),
     Option.fromNullishOr(
-      db.get<MinRow>(
-        "SELECT min(expires_at) AS value FROM event_subscriptions WHERE expires_at IS NOT NULL",
+      first(
+        db.sql.exec<MinRow>(
+          "SELECT min(expires_at) AS value FROM event_subscriptions WHERE expires_at IS NOT NULL",
+        ),
       )?.value,
     ),
     Option.fromNullishOr(
-      db.get<MinRow>(
-        "SELECT min(previous_secret_until) AS value FROM event_subscriptions WHERE previous_secret_until IS NOT NULL",
+      first(
+        db.sql.exec<MinRow>(
+          "SELECT min(previous_secret_until) AS value FROM event_subscriptions WHERE previous_secret_until IS NOT NULL",
+        ),
       )?.value,
     ),
   ]);
@@ -386,7 +400,7 @@ const grantedTtlOf = (config: ResolvedConfig, requested: RequestedTtl): number =
 };
 
 const replayMatchingEvents = (
-  db: Db,
+  db: SpaceSql,
   input: {
     readonly subscriptionId: string;
     readonly name: EventName;
@@ -396,11 +410,13 @@ const replayMatchingEvents = (
   },
   limits: EventQueueLimits,
 ): boolean => {
-  const rows = db.all<EventRow>(
-    "SELECT * FROM events WHERE name = ? AND seq > ? ORDER BY seq ASC",
-    input.name,
-    input.afterSeq,
-  );
+  const rows = db.sql
+    .exec<EventRow>(
+      "SELECT * FROM events WHERE name = ? AND seq > ? ORDER BY seq ASC",
+      input.name,
+      input.afterSeq,
+    )
+    .toArray();
 
   const matching = Arr.filter(rows, (row) =>
     matchesEventFilters(input.filters, {
@@ -424,7 +440,7 @@ const replayMatchingEvents = (
 const encodeFilters = (filters: EventFilters): string => canonicalJson(filters);
 
 const upsertSubscription = (
-  db: Db,
+  db: SpaceSql,
   config: ResolvedConfig,
   input: {
     readonly id: string;
@@ -447,7 +463,7 @@ const upsertSubscription = (
   },
   { readonly code: number; readonly message: string }
 > =>
-  db.tx(() => {
+  db.transactionSync(() => {
     purgeExpiredSubscriptions(db, input.now);
     pruneEvents(db, input.now, config.retention);
 
@@ -455,13 +471,13 @@ const upsertSubscription = (
       return Result.fail({ code: -32000, message: "Credential has been revoked" });
     }
 
-    const existing = db.get<SubscriptionRow>(
-      "SELECT * FROM event_subscriptions WHERE id = ?",
-      input.id,
+    const existing = first(
+      db.sql.exec<SubscriptionRow>("SELECT * FROM event_subscriptions WHERE id = ?", input.id),
     );
 
     if (existing === undefined) {
-      const total = db.get<CountRow>("SELECT count(*) AS n FROM event_subscriptions")?.n ?? 0;
+      const total =
+        first(db.sql.exec<CountRow>("SELECT count(*) AS n FROM event_subscriptions"))?.n ?? 0;
 
       if (total >= config.queueLimits.maxSubscriptionsPerWorkspace) {
         return Result.fail({
@@ -472,7 +488,7 @@ const upsertSubscription = (
     }
 
     if (input.verifiedNow) {
-      db.run(
+      db.sql.exec(
         `INSERT OR REPLACE INTO event_verifications (principal_id, callback_url, verified_at, expires_at)
          VALUES (?, ?, ?, ?)`,
         input.principalId,
@@ -501,7 +517,7 @@ const upsertSubscription = (
         : null;
 
     if (existing === undefined) {
-      db.run(
+      db.sql.exec(
         `INSERT INTO event_subscriptions
            (id, principal_id, name, arguments_json, callback_url, secret,
             previous_secret, previous_secret_until, expires_at, created_at, updated_at)
@@ -519,7 +535,7 @@ const upsertSubscription = (
         input.now,
       );
     } else {
-      db.run(
+      db.sql.exec(
         `UPDATE event_subscriptions
          SET secret = ?, previous_secret = ?, previous_secret_until = ?, expires_at = ?, updated_at = ?
          WHERE id = ?`,
@@ -559,7 +575,7 @@ const upsertSubscription = (
   });
 
 const prepareDeliveryAttempt = (
-  db: Db,
+  db: SpaceSql,
   candidate: DueDeliveryRow,
   now: number,
 ): Option.Option<{
@@ -570,10 +586,12 @@ const prepareDeliveryAttempt = (
   readonly body: string;
   readonly secrets: ReadonlyArray<Uint8Array>;
 }> =>
-  db.tx(() => {
-    const sub = db.get<SubscriptionRow>(
-      "SELECT * FROM event_subscriptions WHERE id = ?",
-      candidate.subscription_id,
+  db.transactionSync(() => {
+    const sub = first(
+      db.sql.exec<SubscriptionRow>(
+        "SELECT * FROM event_subscriptions WHERE id = ?",
+        candidate.subscription_id,
+      ),
     );
 
     if (sub === undefined) return Option.none();
@@ -587,10 +605,12 @@ const prepareDeliveryAttempt = (
       return Option.none();
     }
 
-    const eventRow = db.get<EventRow>("SELECT * FROM events WHERE seq = ?", candidate.event_seq);
+    const eventRow = first(
+      db.sql.exec<EventRow>("SELECT * FROM events WHERE seq = ?", candidate.event_seq),
+    );
 
     if (eventRow === undefined) {
-      db.run(
+      db.sql.exec(
         `UPDATE event_deliveries SET state = 'failed', last_error = 'event_pruned', updated_at = ?
          WHERE subscription_id = ? AND event_seq = ?`,
         now,
@@ -617,7 +637,7 @@ const prepareDeliveryAttempt = (
 
         if (Result.isSuccess(previous)) secrets.push(previous.success);
       } else {
-        db.run(
+        db.sql.exec(
           "UPDATE event_subscriptions SET previous_secret = NULL, previous_secret_until = NULL WHERE id = ?",
           sub.id,
         );
@@ -628,7 +648,7 @@ const prepareDeliveryAttempt = (
     const data = decodeJsonOption(eventRow.data_json);
 
     if (Option.isNone(data)) {
-      db.run(
+      db.sql.exec(
         `UPDATE event_deliveries SET state = 'failed', last_error = 'invalid_event_data', updated_at = ?
          WHERE subscription_id = ? AND event_seq = ?`,
         now,
@@ -648,7 +668,7 @@ const prepareDeliveryAttempt = (
     });
 
     if (utf8ByteLength(body) > MAX_EVENT_PAYLOAD_BYTES) {
-      db.run(
+      db.sql.exec(
         `UPDATE event_deliveries SET state = 'failed', last_error = 'payload_too_large', updated_at = ?
          WHERE subscription_id = ? AND event_seq = ?`,
         now,
@@ -659,7 +679,7 @@ const prepareDeliveryAttempt = (
       return Option.none();
     }
 
-    db.run(
+    db.sql.exec(
       `UPDATE event_deliveries SET state = 'delivering', updated_at = ?
        WHERE subscription_id = ? AND event_seq = ?`,
       now,
@@ -678,7 +698,7 @@ const prepareDeliveryAttempt = (
   });
 
 const recordRetryOrFail = (
-  db: Db,
+  db: SpaceSql,
   config: ResolvedConfig,
   candidate: DueDeliveryRow,
   failure: {
@@ -690,7 +710,7 @@ const recordRetryOrFail = (
   const attempts = candidate.attempts + 1;
 
   if (attempts >= config.maxDeliveryAttempts) {
-    db.run(
+    db.sql.exec(
       `UPDATE event_deliveries SET state = 'failed', attempts = ?, last_status = ?, last_error = ?, updated_at = ?
        WHERE subscription_id = ? AND event_seq = ?`,
       attempts,
@@ -706,7 +726,7 @@ const recordRetryOrFail = (
 
   const backoffMs = Math.min(config.maxBackoffMs, config.baseBackoffMs * 2 ** (attempts - 1));
 
-  db.run(
+  db.sql.exec(
     `UPDATE event_deliveries
      SET state = 'pending', attempts = ?, next_attempt_at = ?, last_status = ?, last_error = ?, updated_at = ?
      WHERE subscription_id = ? AND event_seq = ?`,
@@ -721,17 +741,19 @@ const recordRetryOrFail = (
 };
 
 const settleDeliveryAttempt = (
-  db: Db,
+  db: SpaceSql,
   config: ResolvedConfig,
   candidate: DueDeliveryRow,
   outcome: Result.Result<number, EgressError>,
   settledAt: number,
 ): void =>
-  db.tx(() => {
-    const exists = db.get<{ readonly found: number }>(
-      "SELECT 1 AS found FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
-      candidate.subscription_id,
-      candidate.event_seq,
+  db.transactionSync(() => {
+    const exists = first(
+      db.sql.exec<{ readonly found: number }>(
+        "SELECT 1 AS found FROM event_deliveries WHERE subscription_id = ? AND event_seq = ?",
+        candidate.subscription_id,
+        candidate.event_seq,
+      ),
     );
 
     if (exists === undefined) return;
@@ -740,7 +762,7 @@ const settleDeliveryAttempt = (
       const status = outcome.success;
 
       if (status >= 200 && status < 300) {
-        db.run(
+        db.sql.exec(
           `UPDATE event_deliveries SET state = 'delivered', last_status = ?, last_error = NULL, updated_at = ?
            WHERE subscription_id = ? AND event_seq = ?`,
           status,
@@ -759,7 +781,7 @@ const settleDeliveryAttempt = (
       }
 
       if (status === 413) {
-        db.run(
+        db.sql.exec(
           `UPDATE event_deliveries SET state = 'failed', last_status = 413, last_error = 'payload_too_large', updated_at = ?
            WHERE subscription_id = ? AND event_seq = ?`,
           settledAt,
@@ -788,7 +810,7 @@ const settleDeliveryAttempt = (
     }
 
     if (reason !== "timeout" && reason !== "network_error") {
-      db.run(
+      db.sql.exec(
         `UPDATE event_deliveries SET state = 'failed', last_status = ?, last_error = ?, updated_at = ?
          WHERE subscription_id = ? AND event_seq = ?`,
         outcome.failure.status ?? null,
@@ -941,23 +963,28 @@ export class WebhookEvents extends Context.Service<
       const now = yield* Clock.currentTimeMillis;
 
       const precheck = yield* attempt(() =>
-        db.tx(() => {
+        db.transactionSync(() => {
           purgeExpiredSubscriptions(db, now);
 
-          const existing = db.get<{ readonly found: number }>(
-            "SELECT 1 AS found FROM event_subscriptions WHERE id = ?",
-            subscriptionId,
+          const existing = first(
+            db.sql.exec<{ readonly found: number }>(
+              "SELECT 1 AS found FROM event_subscriptions WHERE id = ?",
+              subscriptionId,
+            ),
           );
 
-          const total = db.get<CountRow>("SELECT count(*) AS n FROM event_subscriptions")?.n ?? 0;
+          const total =
+            first(db.sql.exec<CountRow>("SELECT count(*) AS n FROM event_subscriptions"))?.n ?? 0;
 
           const cached =
-            db.get<{ readonly found: number }>(
-              `SELECT 1 AS found FROM event_verifications
+            first(
+              db.sql.exec<{ readonly found: number }>(
+                `SELECT 1 AS found FROM event_verifications
                WHERE principal_id = ? AND callback_url = ? AND expires_at > ?`,
-              call.principalId,
-              validatedUrl.success,
-              now,
+                call.principalId,
+                validatedUrl.success,
+                now,
+              ),
             ) !== undefined;
 
           return {
@@ -1045,11 +1072,13 @@ export class WebhookEvents extends Context.Service<
       });
 
       yield* attempt(() =>
-        db.tx(() => {
-          const owned = db.get<{ readonly found: number }>(
-            "SELECT 1 AS found FROM event_subscriptions WHERE id = ? AND principal_id = ?",
-            subscriptionId,
-            call.principalId,
+        db.transactionSync(() => {
+          const owned = first(
+            db.sql.exec<{ readonly found: number }>(
+              "SELECT 1 AS found FROM event_subscriptions WHERE id = ? AND principal_id = ?",
+              subscriptionId,
+              call.principalId,
+            ),
           );
 
           if (owned !== undefined) deleteSubscription(db, subscriptionId);
@@ -1135,8 +1164,9 @@ export class WebhookEvents extends Context.Service<
       const now = yield* Clock.currentTimeMillis;
 
       const batch = yield* attempt(() =>
-        db.all<DueDeliveryRow>(
-          `SELECT d.subscription_id, d.event_seq, d.event_id, d.attempts
+        db.sql
+          .exec<DueDeliveryRow>(
+            `SELECT d.subscription_id, d.event_seq, d.event_id, d.attempts
            FROM event_deliveries d
            WHERE d.state = 'pending'
              AND d.next_attempt_at <= ?
@@ -1152,9 +1182,10 @@ export class WebhookEvents extends Context.Service<
              )
            ORDER BY d.next_attempt_at ASC, d.event_seq ASC
            LIMIT ?`,
-          now,
-          DELIVERY_BATCH_SIZE,
-        ),
+            now,
+            DELIVERY_BATCH_SIZE,
+          )
+          .toArray(),
       );
 
       if (batch.length === 0) return false;
@@ -1169,23 +1200,25 @@ export class WebhookEvents extends Context.Service<
       const activeFlights = yield* Ref.get(inFlight);
 
       yield* attempt(() =>
-        db.tx(() => {
+        db.transactionSync(() => {
           purgeExpiredSubscriptions(db, startedAt);
           pruneEvents(db, startedAt, config.retention);
 
-          const stuck = db.all<{
-            readonly subscription_id: string;
-            readonly event_seq: number;
-            readonly updated_at: number;
-          }>(
-            "SELECT subscription_id, event_seq, updated_at FROM event_deliveries WHERE state = 'delivering'",
-          );
+          const stuck = db.sql
+            .exec<{
+              readonly subscription_id: string;
+              readonly event_seq: number;
+              readonly updated_at: number;
+            }>(
+              "SELECT subscription_id, event_seq, updated_at FROM event_deliveries WHERE state = 'delivering'",
+            )
+            .toArray();
 
           Arr.forEach(stuck, (row) => {
             const key = `${row.subscription_id}:${row.event_seq}`;
 
             if (!activeFlights.has(key) || row.updated_at <= startedAt - config.staleDeliveryMs) {
-              db.run(
+              db.sql.exec(
                 `UPDATE event_deliveries
                  SET state = 'pending', next_attempt_at = ?, updated_at = ?
                  WHERE subscription_id = ? AND event_seq = ?`,
@@ -1219,7 +1252,7 @@ export class WebhookEvents extends Context.Service<
     }).pipe(Effect.withSpan("WebhookEvents.onAlarm"));
 
     const purgePrincipal = Effect.fn("WebhookEvents.purgePrincipal")((principalId: string) =>
-      attempt(() => db.tx(() => purgePrincipalSubscriptions(db, principalId))),
+      attempt(() => db.transactionSync(() => purgePrincipalSubscriptions(db, principalId))),
     );
 
     return { enabled: true, handle, wake, onAlarm, purgePrincipal };

@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 import { Effect, Layer, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { jsonText } from "manual/src/core/json.ts";
-import { durableObjectStorage } from "manual/test/fixtures/memory.ts";
-import { memoryAlarm, memoryBucket } from "manual/test/fixtures/r2.ts";
+import { memorySpace } from "manual/test/fixtures/sqlite.ts";
+import { memoryAlarm, memoryBucket, testRuntime } from "manual/test/fixtures/r2.ts";
 import { Canvas } from "manual/test/fixtures/synth.ts";
 
 import { SpaceHost, type SpacePorts } from "../src/space/host.ts";
@@ -51,9 +51,10 @@ describe("SpaceHost review-PDF measurement concurrency", () => {
     let started = 0;
 
     const ports: SpacePorts = {
-      storage: durableObjectStorage(),
+      ...memorySpace(),
       alarm: memoryAlarm(),
       bucket: memoryBucket().binding,
+      runtime: testRuntime,
       render: () =>
         Effect.gen(function* () {
           active += 1;
@@ -68,7 +69,6 @@ describe("SpaceHost review-PDF measurement concurrency", () => {
               active -= 1;
             }),
           ),
-          Effect.runPromise,
         ),
     };
 

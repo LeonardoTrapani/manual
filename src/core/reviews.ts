@@ -15,7 +15,7 @@ import {
   type ReviewPageMeta,
 } from "../protocol/device.ts";
 import type { StagedBlob } from "./blobs.ts";
-import type { Db, SqlNull } from "./db.ts";
+import { first, type SpaceSql, type SqlNull } from "./sql.ts";
 import type { DocSource } from "./document.ts";
 import { AppError, conflict, notFound, unprocessable } from "./errors.ts";
 import { CHANGED_PAGES_IN_EVENT, recordEvent } from "./eventLog.ts";
@@ -31,7 +31,7 @@ const LISTED_REVIEWS = 20;
 /** Max staged page rows deleted per batch during expiry, keeping memory bounded. */
 const EXPIRY_PAGE_BATCH = 32;
 
-interface ReviewFileRow {
+type ReviewFileRow = {
   readonly sha256: string;
   readonly document_id: string;
   readonly revision: number;
@@ -40,9 +40,9 @@ interface ReviewFileRow {
   readonly page_width: number;
   readonly page_height: number;
   readonly pages_json: string;
-}
+};
 
-interface ReviewRow {
+type ReviewRow = {
   readonly id: string;
   readonly device_id: string;
   readonly client_id: string;
@@ -62,16 +62,16 @@ interface ReviewRow {
   readonly device_created_at: string | SqlNull;
   readonly created_at: number;
   readonly submitted_at: number | SqlNull;
-}
+};
 
 /** What a review is of: a plan, a PDF an agent handed over, or a PDF only on the tablet. */
 type ReviewedKind = "plan" | "pdf" | "local";
 
-interface ReviewPageMetaRow {
+type ReviewPageMetaRow = {
   readonly client_id: string;
   readonly width: number;
   readonly height: number;
-}
+};
 
 /** A review PDF the server made: what `review_files` records of it. */
 export interface BuiltReviewFile {
@@ -179,6 +179,30 @@ const stored = <A>(value: Option.Option<A>): A =>
 export const UNSEEN_ERASURES =
   "state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL";
 
+/**
+ * Gives the submitted reviews `which` picks places in the order reviews were submitted in, after
+ * every number given before, in `order`. Migration 15 (migrations/0015_review_submission_order.sql)
+ * holds it as it numbered the reviews then: `numberSubmitted("submitted_seq IS NULL", "submitted_at, rowid")`.
+ */
+export const numberSubmitted = (which: string, order: string) => `
+  UPDATE reviews SET submitted_seq = numbered.seq
+    FROM (SELECT rowid AS rid,
+                 (SELECT last FROM review_sequence) + row_number() OVER (ORDER BY ${order}) AS seq
+            FROM reviews WHERE state = 'submitted' AND ${which}) AS numbered
+   WHERE reviews.rowid = numbered.rid;
+  UPDATE review_sequence SET last = max(last, (SELECT coalesce(max(submitted_seq), 0) FROM reviews));
+`;
+
+/**
+ * Numbers the reviews a restore just wrote, the only ones in a workspace that was empty, after every
+ * number given before. A backup that keeps each review's place gives back its order exactly; one
+ * from before it kept them leaves `submitted_seq` empty, and the times of submission decide.
+ */
+export const NUMBER_RESTORED_REVIEWS = numberSubmitted(
+  "1",
+  "submitted_seq IS NULL, submitted_seq, submitted_at, rowid",
+);
+
 /** Erasure-only reviews in one answer of `manual_annotations`. */
 const ERASURES_PER_ANSWER = 50;
 
@@ -243,7 +267,7 @@ const incomplete = (message: string, missing: ReadonlyArray<number>) =>
   new AppError({ status: 409, code: "review_incomplete", message, details: { missing } });
 
 export const reviewTables = <PromptView>(
-  db: Db,
+  db: SpaceSql,
   now: () => number,
   ports: ReviewStorePorts<PromptView>,
 ) => {
@@ -271,7 +295,7 @@ export const reviewTables = <PromptView>(
 
   const fileByHash = (hash: string) =>
     fileView(
-      db.get<ReviewFileRow>("SELECT * FROM review_files WHERE sha256 = ?", hash) ??
+      first(db.sql.exec<ReviewFileRow>("SELECT * FROM review_files WHERE sha256 = ?", hash)) ??
         notFound("Review file"),
     );
 
@@ -279,10 +303,12 @@ export const reviewTables = <PromptView>(
   const latestFile = (documentId: string, revision: number) =>
     Option.map(
       Option.fromUndefinedOr(
-        db.get<ReviewFileRow>(
-          "SELECT * FROM review_files WHERE document_id = ? AND revision = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-          documentId,
-          revision,
+        first(
+          db.sql.exec<ReviewFileRow>(
+            "SELECT * FROM review_files WHERE document_id = ? AND revision = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            documentId,
+            revision,
+          ),
         ),
       ),
       fileView,
@@ -290,7 +316,7 @@ export const reviewTables = <PromptView>(
 
   /** Records a file next to the revision's older ones, which tablets may still hold. */
   const recordFile = (documentId: string, revision: number, built: BuiltReviewFile) => {
-    db.run(
+    db.sql.exec(
       `INSERT INTO review_files
          (sha256, document_id, revision, byte_length, page_count, page_width, page_height, pages_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -311,27 +337,33 @@ export const reviewTables = <PromptView>(
 
   // ---------------------------------------------------------------- reading reviews
 
-  const reviewRow = (id: string) => db.get<ReviewRow>("SELECT * FROM reviews WHERE id = ?", id);
+  const reviewRow = (id: string) =>
+    first(db.sql.exec<ReviewRow>("SELECT * FROM reviews WHERE id = ?", id));
 
   /** Another device's review does not exist for this one. */
   const ownReview = (deviceId: string, id: string): ReviewRow =>
-    db.get<ReviewRow>("SELECT * FROM reviews WHERE id = ? AND device_id = ?", id, deviceId) ??
-    notFound("Review");
+    first(
+      db.sql.exec<ReviewRow>("SELECT * FROM reviews WHERE id = ? AND device_id = ?", id, deviceId),
+    ) ?? notFound("Review");
 
   const promptsOf = (reviewId: string) =>
-    db.all<PromptSummaryRow>(
-      `SELECT id, client_id, kind, status, session_id, document_id, revision, section_id,
+    db.sql
+      .exec<PromptSummaryRow>(
+        `SELECT id, client_id, kind, status, session_id, document_id, revision, section_id,
               resolved_revision, created_at
          FROM prompts WHERE review_id = ? ORDER BY review_page`,
-      reviewId,
-    );
+        reviewId,
+      )
+      .toArray();
 
   const uploadedPageNumbers = (reviewId: string) =>
     Arr.map(
-      db.all<{ readonly page: number }>(
-        "SELECT page FROM review_pages WHERE review_id = ? ORDER BY page",
-        reviewId,
-      ),
+      db.sql
+        .exec<{ readonly page: number }>(
+          "SELECT page FROM review_pages WHERE review_id = ? ORDER BY page",
+          reviewId,
+        )
+        .toArray(),
       ({ page }) => page,
     );
 
@@ -379,13 +411,15 @@ export const reviewTables = <PromptView>(
   /** The device's reviews, of one document or of all, newest first. */
   const list = (deviceId: string, documentId: Option.Option<string>) =>
     Arr.map(
-      db.all<ReviewRow>(
-        `SELECT * FROM reviews WHERE device_id = ? AND document_id = coalesce(?, document_id)
+      db.sql
+        .exec<ReviewRow>(
+          `SELECT * FROM reviews WHERE device_id = ? AND document_id = coalesce(?, document_id)
           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-        deviceId,
-        Option.getOrNull(documentId),
-        LISTED_REVIEWS,
-      ),
+          deviceId,
+          Option.getOrNull(documentId),
+          LISTED_REVIEWS,
+        )
+        .toArray(),
       view,
     );
 
@@ -396,36 +430,48 @@ export const reviewTables = <PromptView>(
    * rows: bytes kept elsewhere are orphans from then on (see `Blobs.scheduleSweep`).
    */
   const expireStale = (): number =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const t = now();
       const cutoff = t - REVIEW_EXPIRY_MS;
       let deleted = 0;
 
       for (;;) {
-        const stale = db.get<{ readonly id: string }>(
-          "SELECT id FROM reviews WHERE state = 'uploading' AND updated_at <= ? LIMIT 1",
-          cutoff,
+        const stale = first(
+          db.sql.exec<{ readonly id: string }>(
+            "SELECT id FROM reviews WHERE state = 'uploading' AND updated_at <= ? LIMIT 1",
+            cutoff,
+          ),
         );
 
         if (stale === undefined) return deleted;
 
         for (;;) {
-          const batch = db.all<{ readonly page: number; readonly image_blob_id: string }>(
-            "SELECT page, image_blob_id FROM review_pages WHERE review_id = ? ORDER BY page LIMIT ?",
-            stale.id,
-            EXPIRY_PAGE_BATCH,
-          );
+          const batch = db.sql
+            .exec<{ readonly page: number; readonly image_blob_id: string }>(
+              "SELECT page, image_blob_id FROM review_pages WHERE review_id = ? ORDER BY page LIMIT ?",
+              stale.id,
+              EXPIRY_PAGE_BATCH,
+            )
+            .toArray();
 
           if (batch.length === 0) break;
 
           for (const { image_blob_id, page } of batch) {
-            db.run("DELETE FROM review_pages WHERE review_id = ? AND page = ?", stale.id, page);
-            db.run("DELETE FROM blobs WHERE id = ?", image_blob_id);
+            db.sql.exec(
+              "DELETE FROM review_pages WHERE review_id = ? AND page = ?",
+              stale.id,
+              page,
+            );
+            db.sql.exec("DELETE FROM blobs WHERE id = ?", image_blob_id);
             deleted += 1;
           }
         }
 
-        db.run("UPDATE reviews SET state = 'expired', updated_at = ? WHERE id = ?", t, stale.id);
+        db.sql.exec(
+          "UPDATE reviews SET state = 'expired', updated_at = ? WHERE id = ?",
+          t,
+          stale.id,
+        );
       }
     });
 
@@ -433,9 +479,11 @@ export const reviewTables = <PromptView>(
   const nextExpiry = () =>
     Option.map(
       Option.fromNullishOr(
-        db.get<{ readonly at: number | SqlNull }>(
-          `SELECT min(updated_at) AS at FROM reviews
+        first(
+          db.sql.exec<{ readonly at: number | SqlNull }>(
+            `SELECT min(updated_at) AS at FROM reviews
             WHERE state = 'uploading' AND id IN (SELECT review_id FROM review_pages)`,
+          ),
         )?.at,
       ),
       (touched) => touched + REVIEW_EXPIRY_MS,
@@ -445,10 +493,12 @@ export const reviewTables = <PromptView>(
 
   /** A page becomes a prompt with its own clientId, which no other prompt of the device may have. */
   const requireUnusedClientId = (deviceId: string, { clientId, page }: ExpectedPage) => {
-    const taken = db.get(
-      "SELECT 1 FROM prompts WHERE device_id = ? AND client_id = ?",
-      deviceId,
-      clientId,
+    const taken = first(
+      db.sql.exec(
+        "SELECT 1 FROM prompts WHERE device_id = ? AND client_id = ?",
+        deviceId,
+        clientId,
+      ),
     );
 
     if (taken === undefined) return;
@@ -460,7 +510,7 @@ export const reviewTables = <PromptView>(
   };
 
   const touch = (id: string) =>
-    db.run("UPDATE reviews SET state = 'uploading', updated_at = ? WHERE id = ?", now(), id);
+    db.sql.exec("UPDATE reviews SET state = 'uploading', updated_at = ? WHERE id = ?", now(), id);
 
   /** The tablet's page count, checked against the server's when both are known. */
   const pagesOf = (server: number | SqlNull, device: Option.Option<number>) => {
@@ -566,11 +616,13 @@ export const reviewTables = <PromptView>(
     }
 
     const file =
-      db.get<ReviewFileRow>(
-        "SELECT * FROM review_files WHERE sha256 = ? AND document_id = ? AND revision = ?",
-        body.fileSha256,
-        doc.id,
-        body.revision,
+      first(
+        db.sql.exec<ReviewFileRow>(
+          "SELECT * FROM review_files WHERE sha256 = ? AND document_id = ? AND revision = ?",
+          body.fileSha256,
+          doc.id,
+          body.revision,
+        ),
       ) ??
       conflict(
         "review_file_unknown",
@@ -597,19 +649,21 @@ export const reviewTables = <PromptView>(
     revision: number,
     page: number,
   ) => {
-    const latest = db.get<{ readonly marked: number }>(
-      `SELECT EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS marked
+    const latest = first(
+      db.sql.exec<{ readonly marked: number }>(
+        `SELECT EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS marked
          FROM reviews r
         WHERE r.device_id = ? AND r.document_id = ? AND r.revision = ? AND r.state = 'submitted'
           AND (EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?)
                OR EXISTS (SELECT 1 FROM json_each(r.cleared_json) c WHERE json_extract(c.value, '$.page') = ?))
         ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1`,
-      page,
-      deviceId,
-      documentId,
-      revision,
-      page,
-      page,
+        page,
+        deviceId,
+        documentId,
+        revision,
+        page,
+        page,
+      ),
     );
 
     return latest?.marked !== 1;
@@ -617,13 +671,15 @@ export const reviewTables = <PromptView>(
 
   /** Announces a review. The same request again is the same review, reopened if it had expired. */
   const begin = (deviceId: string, body: ReviewCreateRequest) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const request = normalized(body);
 
-      const existing = db.get<ReviewRow>(
-        "SELECT * FROM reviews WHERE device_id = ? AND client_id = ?",
-        deviceId,
-        body.clientId,
+      const existing = first(
+        db.sql.exec<ReviewRow>(
+          "SELECT * FROM reviews WHERE device_id = ? AND client_id = ?",
+          deviceId,
+          body.clientId,
+        ),
       );
 
       if (existing !== undefined) {
@@ -664,7 +720,7 @@ export const reviewTables = <PromptView>(
       const id = newId("rvw");
       const t = now();
 
-      db.run(
+      db.sql.exec(
         `INSERT INTO reviews
            (id, device_id, client_id, request_hash, state, document_id, session_id, revision, file_sha256,
             page_count, pages_map_json, expected_json, unreadable_json, cleared_json, device_created_at,
@@ -718,12 +774,14 @@ export const reviewTables = <PromptView>(
       return unprocessable("invalid_review", `clientId is not the one announced for page ${page}`);
     }
 
-    const existing = db.get<{ readonly request_hash: string }>(
-      review.state === "submitted"
-        ? "SELECT request_hash FROM prompts WHERE review_id = ? AND review_page = ?"
-        : "SELECT request_hash FROM review_pages WHERE review_id = ? AND page = ?",
-      reviewId,
-      page,
+    const existing = first(
+      db.sql.exec<{ readonly request_hash: string }>(
+        review.state === "submitted"
+          ? "SELECT request_hash FROM prompts WHERE review_id = ? AND review_page = ?"
+          : "SELECT request_hash FROM review_pages WHERE review_id = ? AND page = ?",
+        reviewId,
+        page,
+      ),
     );
 
     if (existing === undefined) return Option.none();
@@ -734,12 +792,12 @@ export const reviewTables = <PromptView>(
   };
 
   const addPage = (upload: Omit<ReviewPageUpload, "image"> & { readonly image: StagedBlob }) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const replayed = replayedPage(upload);
 
       if (Option.isSome(replayed)) return { review: replayed.value, replayed: true };
 
-      db.run(
+      db.sql.exec(
         `INSERT INTO review_pages
            (review_id, page, client_id, request_hash, width, height, ink_json, image_blob_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -760,10 +818,12 @@ export const reviewTables = <PromptView>(
 
   /** Makes one uploaded page an annotation, copying ink_json and image_blob_id inside SQL. */
   const promptFrom = (review: ReviewRow, page: number, sectionId: string | SqlNull, t: number) => {
-    const uploaded = db.get<ReviewPageMetaRow>(
-      "SELECT client_id, width, height FROM review_pages WHERE review_id = ? AND page = ?",
-      review.id,
-      page,
+    const uploaded = first(
+      db.sql.exec<ReviewPageMetaRow>(
+        "SELECT client_id, width, height FROM review_pages WHERE review_id = ? AND page = ?",
+        review.id,
+        page,
+      ),
     );
 
     if (uploaded === undefined) {
@@ -778,7 +838,7 @@ export const reviewTables = <PromptView>(
 
     const id = newId("ann");
 
-    db.run(
+    db.sql.exec(
       `INSERT INTO prompts
          (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,
           meta_json, ink_json, image_blob_id, status, device_created_at, created_at, review_id, review_page)
@@ -814,7 +874,7 @@ export const reviewTables = <PromptView>(
 
   /** Hands the whole review over, or nothing of it. Once it is submitted this changes nothing. */
   const submit = (deviceId: string, reviewId: string) =>
-    db.tx(() => {
+    db.transactionSync(() => {
       const review = ownReview(deviceId, reviewId);
 
       if (review.state === "submitted") {
@@ -845,20 +905,20 @@ export const reviewTables = <PromptView>(
         promptFrom(review, page, sectionId, t),
       );
 
-      db.run("DELETE FROM review_pages WHERE review_id = ?", reviewId);
-      db.run(
+      db.sql.exec("DELETE FROM review_pages WHERE review_id = ?", reviewId);
+      db.sql.exec(
         "UPDATE reviews SET state = 'submitted', submitted_at = ?, updated_at = ? WHERE id = ?",
         t,
         t,
         reviewId,
       );
       // Its place in the order reviews were submitted in: the inbox follows it, not when it began.
-      db.run("UPDATE review_sequence SET last = last + 1");
-      db.run(
+      db.sql.exec("UPDATE review_sequence SET last = last + 1");
+      db.sql.exec(
         "UPDATE reviews SET submitted_seq = (SELECT last FROM review_sequence) WHERE id = ?",
         reviewId,
       );
-      db.run("UPDATE sessions SET updated_at = ? WHERE id = ?", t, review.session_id);
+      db.sql.exec("UPDATE sessions SET updated_at = ? WHERE id = ?", t, review.session_id);
 
       // One event for the review: it names the first page, and its reader gets all of them. A review
       // that only says which pages were erased has no page to name: its event names the review.
@@ -967,8 +1027,12 @@ export const reviewTables = <PromptView>(
       Option.match(documentId, {
         onSome: (answer) => answer === reviewed,
         onNone: () =>
-          db.get<{ readonly kind: string }>("SELECT kind FROM documents WHERE id = ?", reviewed)
-            ?.kind === "local",
+          first(
+            db.sql.exec<{ readonly kind: string }>(
+              "SELECT kind FROM documents WHERE id = ?",
+              reviewed,
+            ),
+          )?.kind === "local",
       });
 
     const prompts =
@@ -1024,9 +1088,11 @@ export const reviewTables = <PromptView>(
     isReviewId(id)
       ? Option.some(id)
       : Option.fromNullishOr(
-          db.get<{ readonly review_id: string | SqlNull }>(
-            "SELECT review_id FROM prompts WHERE id = ?",
-            id,
+          first(
+            db.sql.exec<{ readonly review_id: string | SqlNull }>(
+              "SELECT review_id FROM prompts WHERE id = ?",
+              id,
+            ),
           )?.review_id,
         );
 
@@ -1058,14 +1124,16 @@ export const reviewTables = <PromptView>(
     );
 
     return Arr.filterMap(reviewIds, (id) => {
-      const prompts = db.all<{
-        readonly id: string;
-        readonly review_page: number;
-        readonly status: PromptRow["status"];
-      }>(
-        "SELECT id, review_page, status FROM prompts WHERE review_id = ? ORDER BY review_page",
-        id,
-      );
+      const prompts = db.sql
+        .exec<{
+          readonly id: string;
+          readonly review_page: number;
+          readonly status: PromptRow["status"];
+        }>(
+          "SELECT id, review_page, status FROM prompts WHERE review_id = ? ORDER BY review_page",
+          id,
+        )
+        .toArray();
 
       if (prompts.length === 0) return Result.failVoid;
 
@@ -1123,28 +1191,38 @@ export const reviewTables = <PromptView>(
 
   /**
    * What a note's page is made of: its image's digest and its ink's. Computed once and kept, so that
-   * comparing review pages never holds more than one page's ink.
+   * comparing review pages never holds more than one page's ink, and once kept reads none. Submission
+   * copies the ink inside SQL without reading it, so the digest is made here, on the first comparison.
    */
   const contentSha = (promptId: string): Option.Option<string> =>
     Option.gen(function* () {
       const row = yield* Option.fromUndefinedOr(
-        db.get<{
-          readonly content_sha256: string | SqlNull;
-          readonly image_sha256: string | SqlNull;
-          readonly ink_json: string | SqlNull;
-        }>(
-          `SELECT p.content_sha256, b.sha256 AS image_sha256, p.ink_json
+        first(
+          db.sql.exec<{
+            readonly content_sha256: string | SqlNull;
+            readonly image_sha256: string | SqlNull;
+          }>(
+            `SELECT p.content_sha256, b.sha256 AS image_sha256
              FROM prompts p LEFT JOIN blobs b ON b.id = p.image_blob_id WHERE p.id = ?`,
-          promptId,
+            promptId,
+          ),
         ),
       );
 
       if (row.content_sha256 !== null) return row.content_sha256;
 
       const imageSha = yield* Option.fromNullOr(row.image_sha256);
-      const content = sha256(`${imageSha}\n${sha256(row.ink_json ?? "")}`);
 
-      db.run("UPDATE prompts SET content_sha256 = ? WHERE id = ?", content, promptId);
+      const ink = first(
+        db.sql.exec<{ readonly ink_json: string | SqlNull }>(
+          "SELECT ink_json FROM prompts WHERE id = ?",
+          promptId,
+        ),
+      )?.ink_json;
+
+      const content = sha256(`${imageSha}\n${sha256(ink ?? "")}`);
+
+      db.sql.exec("UPDATE prompts SET content_sha256 = ? WHERE id = ?", content, promptId);
 
       return content;
     });
@@ -1153,18 +1231,20 @@ export const reviewTables = <PromptView>(
   const earlierReview = (review: ReviewRow): Option.Option<string> =>
     Option.map(
       Option.fromUndefinedOr(
-        db.get<{ readonly id: string }>(
-          `SELECT id FROM reviews
+        first(
+          db.sql.exec<{ readonly id: string }>(
+            `SELECT id FROM reviews
             WHERE device_id = ? AND document_id = ? AND revision = ? AND state = 'submitted' AND id <> ?
               AND (submitted_at < ? OR (submitted_at = ? AND rowid < (SELECT rowid FROM reviews WHERE id = ?)))
             ORDER BY submitted_at DESC, rowid DESC LIMIT 1`,
-          review.device_id,
-          review.document_id,
-          review.revision,
-          review.id,
-          review.submitted_at ?? 0,
-          review.submitted_at ?? 0,
-          review.id,
+            review.device_id,
+            review.document_id,
+            review.revision,
+            review.id,
+            review.submitted_at ?? 0,
+            review.submitted_at ?? 0,
+            review.id,
+          ),
         ),
       ),
       ({ id }) => id,
@@ -1187,8 +1267,9 @@ export const reviewTables = <PromptView>(
     page: number,
     sha: Option.Option<string>,
   ): Option.Option<{ readonly kind: "changed" | "unchanged" | "new"; readonly since: string }> => {
-    const prior = db.get<{ readonly id: string; readonly prompt_id: string | SqlNull }>(
-      `SELECT r.id,
+    const prior = first(
+      db.sql.exec<{ readonly id: string; readonly prompt_id: string | SqlNull }>(
+        `SELECT r.id,
               (SELECT p.id FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS prompt_id
          FROM reviews r
         WHERE r.device_id = ? AND r.document_id = ? AND r.revision = ? AND r.state = 'submitted'
@@ -1197,16 +1278,17 @@ export const reviewTables = <PromptView>(
           AND (EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?)
                OR EXISTS (SELECT 1 FROM json_each(r.cleared_json) c WHERE json_extract(c.value, '$.page') = ?))
         ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1`,
-      page,
-      review.device_id,
-      review.document_id,
-      review.revision,
-      review.id,
-      review.submitted_at ?? 0,
-      review.submitted_at ?? 0,
-      review.id,
-      page,
-      page,
+        page,
+        review.device_id,
+        review.document_id,
+        review.revision,
+        review.id,
+        review.submitted_at ?? 0,
+        review.submitted_at ?? 0,
+        review.id,
+        page,
+        page,
+      ),
     );
 
     if (prior === undefined) {
@@ -1254,10 +1336,12 @@ export const reviewTables = <PromptView>(
       const earlier = earlierReview(review);
 
       const pages = Arr.map(
-        db.all<{ readonly id: string; readonly review_page: number }>(
-          "SELECT id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
-          id,
-        ),
+        db.sql
+          .exec<{ readonly id: string; readonly review_page: number }>(
+            "SELECT id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
+            id,
+          )
+          .toArray(),
         (prompt) => ({
           ...prompt,
           since: sinceEarlier(review, prompt.review_page, contentSha(prompt.id)),
@@ -1346,10 +1430,12 @@ export const reviewTables = <PromptView>(
     const cursor = Option.map(
       scope.after,
       (id) =>
-        db.get<{ readonly seq: number; readonly rowid: number }>(
-          `SELECT coalesce(submitted_seq, 0) AS seq, rowid FROM reviews
+        first(
+          db.sql.exec<{ readonly seq: number; readonly rowid: number }>(
+            `SELECT coalesce(submitted_seq, 0) AS seq, rowid FROM reviews
           WHERE id = ? AND state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'`,
-          id,
+            id,
+          ),
         ) ?? notFound("Review"),
     );
 
@@ -1372,18 +1458,21 @@ export const reviewTables = <PromptView>(
       }),
     ];
 
-    const rows = db.all<ReviewRow>(
-      `SELECT r.* ${clause} ORDER BY coalesce(r.submitted_seq, 0), r.rowid LIMIT ?`,
-      ...params,
-      ERASURES_PER_ANSWER,
-    );
+    const rows = db.sql
+      .exec<ReviewRow>(
+        `SELECT r.* ${clause} ORDER BY coalesce(r.submitted_seq, 0), r.rowid LIMIT ?`,
+        ...params,
+        ERASURES_PER_ANSWER,
+      )
+      .toArray();
 
     const total =
-      db.get<{ readonly n: number }>(`SELECT count(*) AS n ${clause}`, ...params)?.n ?? 0;
+      first(db.sql.exec<{ readonly n: number }>(`SELECT count(*) AS n ${clause}`, ...params))?.n ??
+      0;
 
     if (scope.status !== "all") {
       Arr.forEach(rows, (review) =>
-        db.run(
+        db.sql.exec(
           "UPDATE reviews SET erasures_seen_at = ? WHERE id = ? AND erasures_seen_at IS NULL",
           now(),
           review.id,

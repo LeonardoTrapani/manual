@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem, Option, Order, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Order, Predicate, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
+import type { PlatformError } from "effect/PlatformError";
 import * as Str from "effect/String";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { canonicalJson } from "../src/core/ids.ts";
@@ -19,9 +21,11 @@ import {
   SubmitAnswer,
 } from "./fixtures/reviews.ts";
 import { Canvas } from "./fixtures/synth.ts";
+import { MIGRATION_RECORDS } from "./fixtures/sqlite.ts";
 import { rewriteBackup } from "./fixtures/backupZip.ts";
 import { readZipIndependent } from "./fixtures/zipRead.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
+import { first } from "../src/core/sql.ts";
 
 /**
  * Reviews across versions of Manual: a database from before them, a backup with them, and a backup
@@ -43,6 +47,12 @@ const Published = Schema.Struct({ documentId: Schema.String, revision: Schema.In
 
 const Noted = Schema.Struct({
   annotations: Schema.Array(Schema.Struct({ id: Schema.String })),
+  reviews: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
+
+/** Notes as an agent reads them, with their ink: text, length only, or unreadable. */
+const NotedInk = Schema.Struct({
+  annotations: Schema.Array(Schema.Struct({ id: Schema.String, ink: Schema.Unknown })),
   reviews: Schema.Array(Schema.Struct({ id: Schema.String })),
 });
 
@@ -75,19 +85,102 @@ const run = <A, E>(
     Effect.runPromise,
   );
 
-/** Puts the database of a Manual of version 7 where a new Manual will open it. */
-const versionSevenDatabase = (dataDir: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const sql = yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`);
+/** Puts the database a Manual dumped, as `read` gives it, where a new Manual will open it. */
+const databaseOf =
+  (read: (fs: FileSystem.FileSystem) => Effect.Effect<string, PlatformError>) =>
+  (dataDir: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* read(fs);
 
-    yield* fs.makeDirectory(dataDir, { recursive: true });
+      yield* fs.makeDirectory(dataDir, { recursive: true });
 
-    const db = new DatabaseSync(`${dataDir}/manual.sqlite`);
+      const db = new DatabaseSync(`${dataDir}/manual.sqlite`);
 
-    db.exec(sql);
-    db.close();
-  }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+      db.exec(sql);
+      db.close();
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+
+/** The database of a Manual of version 7, before reviews. */
+const versionSevenDatabase = databaseOf((fs) => fs.readFileString(`${FIXTURES}/workspace-v7.sql`));
+
+/** The database of the PDF release (version 13): PDF reviews, a local PDF, an erased page, long ink. */
+const versionThirteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
+);
+
+/**
+ * The database of the PDF review fixes (version 14): besides version 13's, an unread erasure-only
+ * review, damaged ink, pairing failures and a plugin version.
+ */
+const versionFourteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v14.sql`),
+);
+
+/**
+ * The database of c96ba77 (version 15): besides version 14's, reviews submitted in another order
+ * than begun, numbered in the order they were submitted in, and an erasure an agent read.
+ */
+const versionFifteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v15.sql`),
+);
+
+/** Each submitted review by its place in the order they were submitted in. */
+const submissionOf = (h: Harness) =>
+  Arr.map(
+    h.app.db.sql
+      .exec<{ readonly client_id: string; readonly submitted_seq: number }>(
+        "SELECT client_id, submitted_seq FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+      )
+      .toArray(),
+    ({ client_id, submitted_seq }) => [client_id, submitted_seq] as const,
+  );
+
+/** Erasure-only reviews the agent has not seen: what wakes it. */
+const UNSEEN_ERASURES = `SELECT id FROM reviews
+  WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
+    AND erasures_seen_at IS NULL ORDER BY id`;
+
+const unseenErasuresOf = (h: Harness) =>
+  Arr.map(h.app.db.sql.exec<{ readonly id: string }>(UNSEEN_ERASURES).toArray(), ({ id }) => id);
+
+/** Erasure-only reviews an agent has read: they wake it no more. */
+const seenErasuresOf = (h: Harness) =>
+  Arr.map(
+    h.app.db.sql
+      .exec<{ readonly id: string }>(
+        `SELECT id FROM reviews
+          WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
+            AND erasures_seen_at IS NOT NULL ORDER BY id`,
+      )
+      .toArray(),
+    ({ id }) => id,
+  );
+
+/** What a backup carries of a space, by content: blobs by their digest, not their id. */
+const KEPT = {
+  prompts: `SELECT p.id, p.session_id, p.document_id, p.revision, p.kind, p.meta_json, p.ink_json,
+                   p.status, p.review_id, p.review_page, i.sha256 AS image, g.sha256 AS page
+              FROM prompts p LEFT JOIN blobs i ON i.id = p.image_blob_id
+                             LEFT JOIN blobs g ON g.id = p.page_blob_id
+             ORDER BY p.id`,
+  reviews: `SELECT id, state, document_id, session_id, revision, file_sha256, page_count,
+                   pages_map_json, expected_json, unreadable_json, cleared_json, submitted_at
+              FROM reviews ORDER BY id`,
+  pdfFiles: `SELECT f.document_id, f.revision, f.sha256, f.byte_length, f.page_count, f.filename,
+                    c.part, b.sha256 AS chunk
+               FROM pdf_files f JOIN pdf_chunks c USING (document_id, revision)
+                                JOIN blobs b ON b.id = c.blob_id
+              ORDER BY f.document_id, f.revision, c.part`,
+  localFiles: "SELECT document_id, sha256, page_count FROM local_files ORDER BY document_id",
+  revisions:
+    "SELECT document_id, revision, source_json, resolves_json FROM revisions ORDER BY document_id, revision",
+} as const;
+
+const keptOf = (h: Harness) =>
+  Arr.map(Rec.values(KEPT), (query) =>
+    Arr.map(h.app.db.sql.exec(query).toArray(), (row) => ({ ...row })),
+  );
 
 /** A Manual that is closed again when the test ends. */
 const started = (options: Parameters<typeof startHarness>[0] = {}) =>
@@ -110,14 +203,16 @@ const called = <S extends Schema.Top & Schema.Decoder<unknown>>(
 
 const reviewColumns = (h: Harness) =>
   Schema.decodeUnknownEffect(ReviewColumns)(
-    h.app.db.all("SELECT id, review_id, review_page FROM prompts ORDER BY id"),
+    h.app.db.sql.exec("SELECT id, review_id, review_page FROM prompts ORDER BY id").toArray(),
   );
 
 const tableNames = (h: Harness) =>
   Arr.map(
-    h.app.db.all<{ readonly name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'review%' ORDER BY name",
-    ),
+    h.app.db.sql
+      .exec<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'review%' ORDER BY name",
+      )
+      .toArray(),
     ({ name }) => name,
   );
 
@@ -213,11 +308,11 @@ describe("reviews across versions of Manual", () => {
       Effect.gen(function* () {
         const h = yield* started({ seed: versionSevenDatabase });
 
-        const version = h.app.db.get<{ readonly v: number }>(
-          "SELECT max(version) AS v FROM schema_version",
+        const version = first(
+          h.app.db.sql.exec<{ readonly v: number }>("SELECT max(version) AS v FROM schema_version"),
         );
 
-        assert.equal(version?.v, 15);
+        assert.equal(version?.v, MIGRATION_RECORDS.length);
         assert.deepEqual(tableNames(h), [
           "review_files",
           "review_pages",
@@ -268,10 +363,12 @@ describe("reviews across versions of Manual", () => {
 
         assert.equal(status, 200);
         assert.deepEqual(
-          Arr.map(target.app.db.all("SELECT id, state FROM reviews"), (row) => ({ ...row })),
+          Arr.map(target.app.db.sql.exec("SELECT id, state FROM reviews").toArray(), (row) => ({
+            ...row,
+          })),
           [{ id: review.id, state: "submitted" }],
         );
-        assert.equal(target.app.db.all("SELECT * FROM review_pages").length, 0);
+        assert.equal(target.app.db.sql.exec("SELECT * FROM review_pages").toArray().length, 0);
 
         const restored = yield* reviewColumns(target);
         assert.deepEqual(
@@ -328,7 +425,7 @@ describe("reviews across versions of Manual", () => {
           columns,
           Arr.map(V7_NOTES, (id) => ({ id, review_id: null, review_page: null })),
         );
-        assert.equal(h.app.db.all("SELECT * FROM reviews").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT * FROM reviews").toArray().length, 0);
 
         const notes = yield* called(h, "manual_annotations", {}, Noted);
 
@@ -337,6 +434,192 @@ describe("reviews across versions of Manual", () => {
           V7_OPEN,
         );
         assert.deepEqual(notes.reviews, []);
+      }),
+    ));
+
+  it("backs up a space upgraded from the PDF release and restores its PDF reviews whole", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionThirteenDatabase });
+        const kept = keptOf(source);
+        const [prompts, reviews, pdfFiles, localFiles] = kept;
+
+        // The upgraded space holds what the PDF release wrote: something to carry.
+        assert.ok(
+          Arr.some(
+            prompts ?? [],
+            ({ ink_json }) => Predicate.isString(ink_json) && ink_json.length > 20_000,
+          ),
+        );
+        assert.ok(Arr.some(reviews ?? [], ({ cleared_json }) => cleared_json !== "[]"));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(pdfFiles ?? []));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(localFiles ?? []));
+
+        const shown = yield* called(source, "manual_annotations", { status: "all" }, Noted);
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const status = yield* restore(target, zip);
+
+        assert.equal(status, 200);
+        assert.deepEqual(keptOf(target), kept);
+
+        const restored = yield* called(target, "manual_annotations", { status: "all" }, Noted);
+
+        assert.deepEqual(restored, shown);
+      }),
+    ));
+
+  it("backs up a space upgraded from the review fixes and restores its reviews, erasures and long ink", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionFourteenDatabase });
+        const [prompts, reviews, pdfFiles, localFiles] = keptOf(source);
+        const unseen = unseenErasuresOf(source);
+
+        // The upgraded space holds what the review fixes wrote: something to carry.
+        assert.ok(
+          Arr.some(
+            prompts ?? [],
+            ({ ink_json }) => Predicate.isString(ink_json) && ink_json.length > 20_000,
+          ),
+        );
+        assert.ok(Arr.some(reviews ?? [], ({ expected_json }) => expected_json === "[]"));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(unseen), "an unread erasure-only review");
+        assert.ok(Arr.isReadonlyArrayNonEmpty(pdfFiles ?? []));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(localFiles ?? []));
+
+        const shown = yield* called(source, "manual_annotations", { status: "all" }, NotedInk);
+        const inks = Arr.map(shown.annotations, ({ ink }) => ink);
+
+        assert.ok(
+          Arr.some(inks, (ink) => Predicate.hasProperty(ink, "unreadable")),
+          "damaged ink answered, not refused",
+        );
+        assert.ok(
+          Arr.some(inks, (ink) => Predicate.hasProperty(ink, "omitted")),
+          "long ink by its length",
+        );
+
+        // A backup refuses ink that is not JSON (backup.ts, as at fc13716): mend it to carry the rest.
+        source.app.db.sql.exec(
+          `UPDATE prompts SET ink_json = '{"strokes":[]}' WHERE ink_json IS NOT NULL AND NOT json_valid(ink_json)`,
+        );
+
+        const kept = keptOf(source);
+        const mended = yield* called(source, "manual_annotations", { status: "all" }, NotedInk);
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const status = yield* restore(target, zip);
+
+        assert.equal(status, 200);
+        assert.deepEqual(keptOf(target), kept);
+        assert.deepEqual(unseenErasuresOf(target), unseen, "the erasure still unread");
+
+        const restored = yield* called(target, "manual_annotations", { status: "all" }, NotedInk);
+
+        assert.deepEqual(restored, mended);
+      }),
+    ));
+
+  it("restores a space upgraded from c96ba77 in the order its reviews were submitted in and its erasures read or not, and an older backup by their times", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionFifteenDatabase });
+
+        // A backup refuses ink that is not JSON (backup.ts, as at fc13716): mend it to carry the rest.
+        source.app.db.sql.exec(
+          `UPDATE prompts SET ink_json = '{"strokes":[]}' WHERE ink_json IS NOT NULL AND NOT json_valid(ink_json)`,
+        );
+
+        const order = submissionOf(source);
+        const clientIds = Arr.map(order, ([clientId]) => clientId);
+
+        // Begun first, submitted last: the order is not the rows'.
+        assert.ok(
+          clientIds.indexOf("v15-begun-second") < clientIds.indexOf("v15-begun-first"),
+          Arr.join(clientIds, ", "),
+        );
+        assert.deepEqual(
+          Arr.map(order, ([, seq]) => seq),
+          Arr.range(1, order.length),
+        );
+
+        // One erasure an agent read, and one it did not: two reviews, each in its own set.
+        const unseen = unseenErasuresOf(source);
+        const seen = seenErasuresOf(source);
+
+        assert.equal(unseen.length, 1);
+        assert.equal(seen.length, 1);
+        assert.notDeepEqual(unseen, seen);
+
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const restored = yield* restore(target, zip);
+
+        assert.equal(restored, 200);
+        assert.deepEqual(submissionOf(target), order, "the order kept, place for place");
+        assert.deepEqual(unseenErasuresOf(target), unseen, "a read erasure wakes no agent again");
+        assert.deepEqual(seenErasuresOf(target), seen);
+        assert.deepEqual(
+          Arr.map(target.app.db.sql.exec("SELECT last FROM review_sequence").toArray(), (row) => ({
+            ...row,
+          })),
+          [{ last: order.length }],
+          "the counter past every place",
+        );
+
+        // A backup from before reviews kept their place: the times they were submitted at decide.
+        const entries = readZipIndependent(zip);
+        const reviews = yield* ndjsonRows(entries, "data/reviews.ndjson");
+
+        assert.ok(Arr.every(reviews, (row) => "submitted_seq" in row && "erasures_seen_at" in row));
+
+        // A time that is not one is refused, as for the other times of a review.
+        const misdated = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson(
+            Arr.map(reviews, (row) =>
+              row["erasures_seen_at"] === null ? row : { ...row, erasures_seen_at: "read" },
+            ),
+          ),
+        });
+
+        const misdatedTarget = yield* started();
+        const refusedMisdated = yield* restore(misdatedTarget, misdated);
+
+        assert.equal(refusedMisdated, 422);
+
+        // One review's time moved past every other's: it comes last, whatever its place was.
+        const latest = Math.max(...Arr.map(reviews, (row) => Number(row["submitted_at"])));
+
+        const older = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson(
+            Arr.map(reviews, (row) => {
+              const { submitted_seq: _, erasures_seen_at: __, ...rest } = row;
+
+              return row["client_id"] === "v15-local-1"
+                ? { ...rest, submitted_at: latest + 1000 }
+                : rest;
+            }),
+          ),
+        });
+
+        const byTime = Arr.map(
+          [...Arr.filter(clientIds, (clientId) => clientId !== "v15-local-1"), "v15-local-1"],
+          (clientId, index) => [clientId, index + 1] as const,
+        );
+
+        const fromOlder = yield* started();
+
+        const restoredOlder = yield* restore(fromOlder, older);
+
+        assert.equal(restoredOlder, 200);
+        assert.deepEqual(submissionOf(fromOlder), byTime);
+        // Such a backup never said which erasures were read: all of them come back unread.
+        assert.deepEqual(seenErasuresOf(fromOlder), []);
+        assert.deepEqual(unseenErasuresOf(fromOlder), Arr.sort([...unseen, ...seen], Order.String));
       }),
     ));
 
@@ -375,9 +658,9 @@ describe("reviews across versions of Manual", () => {
         assert.equal(status, 200);
         assert.deepEqual(
           Arr.map(
-            target.app.db.all(
-              "SELECT thread_id, wake_pending, wake_owner, agent_state FROM sessions",
-            ),
+            target.app.db.sql
+              .exec("SELECT thread_id, wake_pending, wake_owner, agent_state FROM sessions")
+              .toArray(),
             (row) => ({ ...row }),
           ),
           Arr.map(sessions, () => ({

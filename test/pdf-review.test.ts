@@ -416,9 +416,11 @@ describe("a review of a PDF", () => {
           [],
         );
 
-        const [event] = h.app.db.all<{ readonly name: string; readonly data_json: string }>(
-          "SELECT name, data_json FROM events ORDER BY seq DESC LIMIT 1",
-        );
+        const [event] = h.app.db.sql
+          .exec<{ readonly name: string; readonly data_json: string }>(
+            "SELECT name, data_json FROM events ORDER BY seq DESC LIMIT 1",
+          )
+          .toArray();
 
         const data = yield* Schema.decodeEffect(
           Schema.fromJsonString(
@@ -486,18 +488,21 @@ describe("a review of a PDF", () => {
         // 50 more like it, each submitted after the one before.
         const ids = Arr.map(Arr.range(1, 50), (index) => `${erasing.id}x${index}`);
 
-        h.app.db.exec("CREATE TEMP TABLE erasure_copy AS SELECT * FROM reviews WHERE 0");
+        h.app.db.sql.exec("CREATE TEMP TABLE erasure_copy AS SELECT * FROM reviews WHERE 0");
         Arr.forEach(ids, (id, index) => {
-          h.app.db.run("DELETE FROM erasure_copy");
-          h.app.db.run("INSERT INTO erasure_copy SELECT * FROM reviews WHERE id = ?", erasing.id);
-          h.app.db.run(
+          h.app.db.sql.exec("DELETE FROM erasure_copy");
+          h.app.db.sql.exec(
+            "INSERT INTO erasure_copy SELECT * FROM reviews WHERE id = ?",
+            erasing.id,
+          );
+          h.app.db.sql.exec(
             `UPDATE erasure_copy SET id = ?, client_id = ?,
                submitted_seq = (SELECT last FROM review_sequence) + 1`,
             id,
             `many-erase-${index + 1}`,
           );
-          h.app.db.run("UPDATE review_sequence SET last = last + 1");
-          h.app.db.run("INSERT INTO reviews SELECT * FROM erasure_copy");
+          h.app.db.sql.exec("UPDATE review_sequence SET last = last + 1");
+          h.app.db.sql.exec("INSERT INTO reviews SELECT * FROM erasure_copy");
         });
 
         const Page = Schema.Struct({
@@ -596,10 +601,9 @@ describe("a review of a PDF", () => {
 
         assert.equal(done.status, 201, done.text);
 
-        const open = h.app.db.all(
-          "SELECT 1 FROM prompts WHERE review_id = ? AND status != 'resolved'",
-          sent.id,
-        );
+        const open = h.app.db.sql
+          .exec("SELECT 1 FROM prompts WHERE review_id = ? AND status != 'resolved'", sent.id)
+          .toArray();
 
         assert.equal(open.length, 0);
       }),
@@ -827,7 +831,7 @@ describe("a review of a PDF", () => {
 
         assert.equal(status, 422, answer);
         assert.ok(Str.includes("digest_mismatch")(answer), answer);
-        assert.equal(target.app.db.all("SELECT 1 FROM pdf_files").length, 0);
+        assert.equal(target.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 0);
       }),
     ));
 
@@ -846,25 +850,78 @@ describe("a review of a PDF", () => {
         );
 
         assert.deepEqual(refused, [422, "invalid_review"]);
-        assert.equal(h.app.db.all("SELECT 1 FROM local_files").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM local_files").toArray().length, 0);
 
         // A row from before the check: the backup leaves it out, and still restores.
         yield* review(
           announced("good-digest", [0], { ...local, fileSha256: Str.repeat(64)("d") }),
           [0],
         );
-        h.app.db.run("UPDATE local_files SET sha256 = 'bad'");
+        h.app.db.sql.exec("UPDATE local_files SET sha256 = 'bad'");
 
         const zip = yield* backupZip(h);
         const { status, text, target } = yield* restoredInto(zip);
 
         assert.equal(status, 200, text);
-        assert.equal(target.app.db.all("SELECT 1 FROM local_files").length, 0);
+        assert.equal(target.app.db.sql.exec("SELECT 1 FROM local_files").toArray().length, 0);
         assert.equal(
-          target.app.db.all("SELECT 1 FROM documents WHERE kind = 'local'").length,
+          target.app.db.sql.exec("SELECT 1 FROM documents WHERE kind = 'local'").toArray().length,
           1,
           "the local document stays",
         );
+      }),
+    ));
+
+  it("lists erasures in the order they were submitted in, over either MCP version", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 43 });
+        const uploaded = yield* uploadPdf({ title: "Erasure order", projectKey: "locus" }, pdf);
+        const of = { documentId: uploaded.documentId, revision: 1, fileSha256: uploaded.sha256 };
+
+        yield* review(announced("erasure-order-marked", [0, 1], of), [0, 1]);
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        const begun = (clientId: string, page: number) =>
+          Effect.flatMap(begin(announced(clientId, [], { ...of, cleared: [{ page }] })), (answer) =>
+            parsed(answer, ReviewAnswer),
+          );
+
+        // Page 0's erasure is begun first and submitted last.
+        const { review: erasingFirst } = yield* begun("erasure-order-a", 0);
+        const { review: erasingSecond } = yield* begun("erasure-order-b", 1);
+
+        yield* routes().submit(erasingSecond.id);
+        yield* routes().submit(erasingFirst.id);
+
+        const args = { status: "all" };
+
+        const legacy = yield* Effect.flatMap(
+          Effect.promise(() => tool(h, "manual_annotations", args)),
+          ({ data }) => Schema.decodeUnknownEffect(Erasures)(data),
+        );
+
+        const modern = yield* Effect.flatMap(
+          modernPost(
+            h.url,
+            h.agentToken,
+          )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+          ({ text }) =>
+            Effect.flatMap(
+              Schema.decodeEffect(Schema.fromJsonString(ModernResult))(text),
+              (answer) =>
+                Schema.decodeEffect(Schema.fromJsonString(Erasures))(
+                  answer.result.content[0]?.text ?? "",
+                ),
+            ),
+        );
+
+        for (const { erasures } of [legacy, modern]) {
+          assert.deepEqual(
+            Arr.map(erasures ?? [], (erasure) => erasure.reviewId),
+            [erasingSecond.id, erasingFirst.id],
+          );
+        }
       }),
     ));
 
@@ -901,13 +958,17 @@ describe("a review of a PDF", () => {
 
         yield* submitted(second);
         yield* submitted(first);
-        h.app.db.run("UPDATE reviews SET submitted_at = 1765000000000 WHERE state = 'submitted'");
+        h.app.db.sql.exec(
+          "UPDATE reviews SET submitted_at = 1765000000000 WHERE state = 'submitted'",
+        );
 
         const orderOf = (on: Harness) =>
           Arr.map(
-            on.app.db.all<{ readonly client_id: string }>(
-              "SELECT client_id FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
-            ),
+            on.app.db.sql
+              .exec<{ readonly client_id: string }>(
+                "SELECT client_id FROM reviews WHERE state = 'submitted' ORDER BY submitted_seq",
+              )
+              .toArray(),
             (row) => row.client_id,
           );
 
@@ -1009,10 +1070,12 @@ describe("a review of a PDF", () => {
         assert.equal(localDoc.kind, "local");
 
         // Restored reviews have places in the submission order, which the counter is past.
-        const order = target.app.db.get<{ readonly unnumbered: number; readonly behind: number }>(
-          `SELECT (SELECT count(*) FROM reviews WHERE state = 'submitted' AND submitted_seq IS NULL) AS unnumbered,
+        const [order] = target.app.db.sql
+          .exec<{ readonly unnumbered: number; readonly behind: number }>(
+            `SELECT (SELECT count(*) FROM reviews WHERE state = 'submitted' AND submitted_seq IS NULL) AS unnumbered,
                   (SELECT count(*) FROM reviews WHERE submitted_seq > (SELECT last FROM review_sequence)) AS behind`,
-        );
+          )
+          .toArray();
 
         assert.deepEqual({ ...order }, { unnumbered: 0, behind: 0 });
 

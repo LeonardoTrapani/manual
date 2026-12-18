@@ -5,10 +5,10 @@ import { Effect, FileSystem, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 import { ManualConfig } from "../src/core/config.ts";
-import { Database, type Db, type SqlValue } from "../src/core/db.ts";
+import { Database, type SpaceSql, type SqlBinding, type SqlRow } from "../src/core/sql.ts";
 import { sha256 } from "../src/core/ids.ts";
 import { Repository } from "../src/core/store.ts";
-import { nodeDatabaseLayer } from "./fixtures/node/db.ts";
+import { cursor, nodeDatabaseLayer } from "./fixtures/sqlite.ts";
 
 /**
  * Status, submission, resolution and expiry of whole-plan reviews must not materialize staged
@@ -45,23 +45,22 @@ const makeInstrumentedLayer = () => {
     stats.maxStaleReviewsQueryRows = 0;
   };
 
-  const record = <T>(sql: string, rows: ReadonlyArray<T>) => {
+  /** One row a query's caller read, `seen` being what that query read so far. */
+  const record = (sql: string, row: SqlRow, seen: { ink: number; rows: number }) => {
     if (!stats.active) return;
 
-    let queryInk = 0;
+    const ink = Option.match(Schema.decodeUnknownOption(RowWithInk)(row), {
+      onNone: () => 0,
+      onSome: ({ ink_json }) => ink_json.length,
+    });
 
-    for (const row of rows) {
-      queryInk += Option.match(Schema.decodeUnknownOption(RowWithInk)(row), {
-        onNone: () => 0,
-        onSome: ({ ink_json }) => ink_json.length,
-      });
-    }
-
-    stats.inkBytesLoaded += queryInk;
-    stats.maxInkBytesPerQuery = Math.max(stats.maxInkBytesPerQuery, queryInk);
+    seen.ink += ink;
+    seen.rows += 1;
+    stats.inkBytesLoaded += ink;
+    stats.maxInkBytesPerQuery = Math.max(stats.maxInkBytesPerQuery, seen.ink);
 
     if (Str.includes("FROM reviews WHERE state = 'uploading'")(sql)) {
-      stats.maxStaleReviewsQueryRows = Math.max(stats.maxStaleReviewsQueryRows, rows.length);
+      stats.maxStaleReviewsQueryRows = Math.max(stats.maxStaleReviewsQueryRows, seen.rows);
     }
   };
 
@@ -76,25 +75,16 @@ const makeInstrumentedLayer = () => {
 
   const instrumentedDb = Layer.effect(
     Database,
-    Effect.map(Database, (inner): Db => ({
-      all: <T>(sql: string, ...params: ReadonlyArray<SqlValue>) => {
-        const rows = inner.all<T>(sql, ...params);
+    Effect.map(Database, (inner): SpaceSql => ({
+      transactionSync: inner.transactionSync,
+      sql: {
+        exec: <T extends SqlRow>(sql: string, ...params: ReadonlyArray<SqlBinding>) => {
+          const read = inner.sql.exec<T>(sql, ...params);
+          const seen = { ink: 0, rows: 0 };
 
-        record(sql, rows);
-
-        return rows;
+          return cursor(read.toArray(), read.rowsWritten, (row) => record(sql, row, seen));
+        },
       },
-      get: <T>(sql: string, ...params: ReadonlyArray<SqlValue>) => {
-        const row = inner.get<T>(sql, ...params);
-
-        if (row !== undefined) record(sql, [row]);
-
-        return row;
-      },
-      run: (sql, ...params) => inner.run(sql, ...params),
-      exec: (sql) => inner.exec(sql),
-      tx: (fn) => inner.tx(fn),
-      close: () => inner.close(),
     })),
   ).pipe(Layer.provide(rawDb));
 
@@ -192,7 +182,7 @@ describe("whole-plan review bounded memory", () => {
       const activeId = stageReview("active-review-c");
 
       // Age the two stale reviews past the 7-day expiry threshold.
-      db.run(
+      db.sql.exec(
         "UPDATE reviews SET updated_at = updated_at - ? WHERE id IN (?, ?)",
         8 * DAY_MS,
         staleA,
@@ -240,17 +230,58 @@ describe("whole-plan review bounded memory", () => {
       // Verify ink_json was still copied intact into prompts by SQL.
       stats.active = false;
 
-      const storedInks = db.all<{ readonly review_page: number; readonly ink_json: string }>(
-        "SELECT review_page, ink_json FROM prompts WHERE review_id = ? ORDER BY review_page",
-        activeId,
-      );
+      const storedInks = db.sql
+        .exec<{ readonly review_page: number; readonly ink_json: string }>(
+          "SELECT review_page, ink_json FROM prompts WHERE review_id = ? ORDER BY review_page",
+          activeId,
+        )
+        .toArray();
 
       assert.deepEqual(
         Arr.map(storedInks, ({ ink_json, review_page }) => [review_page, ink_json]),
         Arr.map(pages, (page) => [page, largeInkFor(`active-review-c-p${page}`)]),
       );
 
-      // 4. Resolving the review must not load ink_json.
+      // 4. Comparing a later review with this one reads each page's ink once, to make its digest,
+      // one page at a time; once the digests are kept, comparing again reads no ink at all.
+      const laterId = stageReview("later-review-d");
+
+      store.reviews.submit(paired.deviceId, laterId);
+
+      const laterPages = db.sql
+        .exec<{ readonly id: string; readonly review_id: string; readonly review_page: number }>(
+          "SELECT id, review_id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
+          laterId,
+        )
+        .toArray();
+
+      stats.active = true;
+      reset();
+
+      const compared = store.reviews.reading(laterPages);
+
+      assert.ok(
+        stats.maxInkBytesPerQuery <= INK_PAYLOAD_BYTES,
+        `a comparison query loaded ${stats.maxInkBytesPerQuery} bytes of ink_json`,
+      );
+      assert.ok(
+        Arr.every(laterPages, ({ id }) =>
+          Str.includes(`changed since ${activeId}`)(compared.labels.get(id) ?? ""),
+        ),
+      );
+
+      reset();
+
+      const again = store.reviews.reading(laterPages);
+
+      assert.equal(
+        stats.inkBytesLoaded,
+        0,
+        `a cached comparison loaded ${stats.inkBytesLoaded} bytes of ink_json`,
+      );
+      assert.deepEqual([...again.labels], [...compared.labels]);
+
+      // 5. Resolving the review must not load ink_json.
       store.markSeen(Arr.map(submitted.review.prompts, ({ id }) => id));
       stats.active = true;
       reset();
@@ -275,7 +306,7 @@ describe("whole-plan review bounded memory", () => {
         `resolve loaded ${stats.inkBytesLoaded} bytes of ink_json`,
       );
 
-      // 5. Expiry must not load ink_json and must process stale reviews one at a time.
+      // 6. Expiry must not load ink_json and must process stale reviews one at a time.
       reset();
       const expiredBlobs = store.reviews.expireStale();
 
@@ -291,7 +322,7 @@ describe("whole-plan review bounded memory", () => {
       );
       assert.equal(store.reviews.get(paired.deviceId, staleA).state, "expired");
       assert.equal(store.reviews.get(paired.deviceId, staleB).state, "expired");
-      assert.equal(db.all("SELECT page FROM review_pages").length, 0);
+      assert.equal(db.sql.exec("SELECT page FROM review_pages").toArray().length, 0);
     }).pipe(Effect.scoped, Effect.provide(services), Effect.runPromise);
   });
 });

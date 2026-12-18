@@ -185,6 +185,11 @@ pnpm exec alchemy deploy --stage prod        # prints the Worker's https://….w
   account, verification, jwks, oauthClient, oauthConsent, oauthAccessToken, oauthRefreshToken and the
   plugin's others) and Manual's `user_spaces` (`apps/cloud/migrations/auth/`). Migrations only add; no
   deploy drops a table or deletes a row.
+- Each workspace's SQLite is migrated the next time it opens, from the files in `src/core/migrations/`
+  that the deploy embeds (`Cloudflare.SqlMigrations`), each file with its row in `__alchemy_migrations`
+  in one transaction. A workspace from before keeps its `schema_version` table, read once to record
+  the files it already ran and written after each new one, so an older deploy can still open it.
+  Never edit or renumber a deployed file: add the next one.
 - `BETTER_AUTH_SECRET`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` become Worker secrets
   (`secret_text`), not plain variables. Keep `BETTER_AUTH_SECRET` fixed: changing it signs everyone out.
 - Outside a terminal, Alchemy takes `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Give the token
@@ -278,7 +283,9 @@ The T3 connector was removed in 0.1.0-alpha.2. `/v1/connector/*` and the operato
   official SDK) use Dynamic Client Registration (`POST /api/auth/oauth2/register`).
 - Every client uses PKCE `S256`, public (`token_endpoint_auth_method: "none"`, what MCP clients
   register) or not. The `client_credentials` grant is not offered: every token acts for a signed-in person.
-- One request with images runs at a time per space (60 s at most); the others wait. Cold review-PDF
+- One request with images runs at a time per space (60 s at most): an upload, an image or a drawn
+  section for the tablet, or an agent reading notes with `manual_annotations`. The others wait; every
+  other MCP call answers meanwhile. Cold review-PDF
   preparation (`/revisions/.../review`, up to 120 s) runs outside that lock, single-flight per
   `(document, revision)` and one plan at a time per space (both because measuring is CPU-bound on one
   thread and because of Cloudflare's 128 MB per-isolate memory limit); a second plan opened meanwhile

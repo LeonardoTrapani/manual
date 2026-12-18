@@ -164,10 +164,12 @@ describe("a whole-plan review", () => {
     called("manual_annotations", args, ReviewedNotes);
 
   const count = (table: "prompts" | "reviews" | "review_pages" | "blobs") =>
-    h.app.db.all(`SELECT * FROM ${table}`).length;
+    h.app.db.sql.exec(`SELECT * FROM ${table}`).toArray().length;
 
   const eventsNamed = (name: string) =>
-    h.app.db.all<{ readonly data_json: string }>("SELECT * FROM events WHERE name = ?", name);
+    h.app.db.sql
+      .exec<{ readonly data_json: string }>("SELECT * FROM events WHERE name = ?", name)
+      .toArray();
 
   /** Everything the agent and the other screens of the tablet can see. */
   const visible = (file: ReviewFile) =>
@@ -184,7 +186,7 @@ describe("a whole-plan review", () => {
         Arr.map(answers, (answer) => ("data" in answer ? answer.data : answer.body)),
         count("prompts"),
         eventsNamed("annotation.created").length,
-        h.app.db.all("SELECT * FROM deliveries"),
+        h.app.db.sql.exec("SELECT * FROM deliveries").toArray(),
       ]),
     );
 
@@ -477,9 +479,9 @@ describe("a whole-plan review", () => {
         assert.deepEqual([count("reviews"), count("prompts"), count("review_pages")], [1, 3, 0]);
         assert.equal(eventsNamed("annotation.created").length, 1);
 
-        const images = h.app.db.all(
-          "SELECT id FROM blobs WHERE id NOT IN (SELECT blob_id FROM renders)",
-        );
+        const images = h.app.db.sql
+          .exec("SELECT id FROM blobs WHERE id NOT IN (SELECT blob_id FROM renders)")
+          .toArray();
 
         assert.equal(images.length, 3, "one image per page");
 
@@ -711,7 +713,7 @@ describe("a whole-plan review", () => {
         const images = count("blobs");
 
         const age = (ms: number) =>
-          h.app.db.run("UPDATE reviews SET updated_at = updated_at - ?", ms);
+          h.app.db.sql.exec("UPDATE reviews SET updated_at = updated_at - ?", ms);
 
         const state = Effect.flatMap(tablet().get(review.id), (answer) =>
           parsed(answer, ReviewAnswer),

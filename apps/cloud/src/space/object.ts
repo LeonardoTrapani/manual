@@ -1,9 +1,9 @@
 // The Durable Object around a space: bindings in, Effects out.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { Config, Context, Effect, FiberSet, Layer, Option, Result, Scope } from "effect";
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
+import { type BaseRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
+import { Config, Context, Effect, Layer, Option, Result, Scope } from "effect";
 import * as Arr from "effect/Array";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppError } from "manual/src/core/errors.ts";
@@ -12,11 +12,11 @@ import { parseAllowedOrigins } from "manual/src/mcp/eventEgress.ts";
 import { DevPublicUrl, optionalConfig, PluginUrl } from "../config.ts";
 import { Images } from "../images.ts";
 import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
-
 import { Renderer, type RenderJob } from "../renderer/contract.ts";
 import type { SpaceId } from "../spaceId.ts";
 import { Space } from "./contract.ts";
 import { SpaceHost } from "./host.ts";
+import { applied, spaceMigrations } from "./migrations.ts";
 
 const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
   Config.withDefault(""),
@@ -35,7 +35,10 @@ const eventOrigins = Config.String("MANUAL_EVENT_ORIGINS").pipe(
 const destroyFailure = (cause: unknown) =>
   new AppError({ status: 503, code: "destroy_failed", message: "Could not delete space", cause });
 
-const deleteAllSpaceR2Objects = (bucket: R2Bucket, space: SpaceId): Effect.Effect<void, AppError> =>
+const deleteAllSpaceR2Objects = (
+  bucket: Cloudflare.R2.ReadWriteBucketClient,
+  space: SpaceId,
+): Effect.Effect<void, AppError, RuntimeContext> =>
   Effect.gen(function* () {
     const prefix = `spaces/${space}/`;
     let cursor: Option.Option<string> = Option.none();
@@ -43,39 +46,35 @@ const deleteAllSpaceR2Objects = (bucket: R2Bucket, space: SpaceId): Effect.Effec
     for (;;) {
       const currentCursor = cursor;
 
-      const page = yield* Effect.tryPromise({
-        try: () =>
-          bucket.list(
-            Option.match(currentCursor, {
-              onNone: () => ({ prefix }),
-              onSome: (value) => ({ prefix, cursor: value }),
-            }),
-          ),
-        catch: destroyFailure,
-      });
+      const page = yield* bucket.list(
+        Option.match(currentCursor, {
+          onNone: () => ({ prefix }),
+          onSome: (value) => ({ prefix, cursor: value }),
+        }),
+      );
 
       if (page.objects.length > 0) {
         const keys = Arr.map(page.objects, (object) => object.key);
 
-        yield* Effect.tryPromise({
-          try: () => bucket.delete(keys),
-          catch: destroyFailure,
-        });
+        yield* bucket.delete(keys);
       }
 
       if (!page.truncated) break;
 
       cursor = Option.some(page.cursor);
     }
-  });
+  }).pipe(Effect.mapError(destroyFailure));
 
 const destroyDurableStorage = (
   storage: DurableObjectStorage,
-  bucket: R2Bucket,
+  bucket: Cloudflare.R2.ReadWriteBucketClient,
+  runtime: BaseRuntimeContext,
   space: SpaceId,
 ): Effect.Effect<void, AppError> =>
   Effect.gen(function* () {
-    yield* deleteAllSpaceR2Objects(bucket, space);
+    yield* deleteAllSpaceR2Objects(bucket, space).pipe(
+      Effect.provideService(RuntimeContext, runtime),
+    );
 
     yield* Effect.tryPromise({
       try: () => storage.deleteAlarm(),
@@ -94,7 +93,11 @@ const bindings = Effect.all(
       Effect.provideContext(Cloudflare.R2.ReadWriteBucket(Images), binding),
     ),
     renderer: Cloudflare.Workers.bindWorker(Renderer),
+    // The renderer's stub finds its service binding in this record at each call, which its type
+    // does not say (Alchemy's bindWorker): its calls are given it, as Alchemy's bucket binding does.
+    env: Cloudflare.Workers.WorkerEnvironment,
     state: Cloudflare.DurableObjectState,
+    migrations: spaceMigrations,
     origins: eventOrigins,
     pluginUrl: Effect.orDie(optionalConfig(PluginUrl, "MANUAL_PLUGIN_URL")),
     publicOrigin: Effect.orDie(optionalConfig(DevPublicUrl, "MANUAL_PUBLIC_URL")),
@@ -103,20 +106,29 @@ const bindings = Effect.all(
 );
 
 export default Space.make(
-  Effect.map(bindings, ({ images, origins, pluginUrl, publicOrigin, renderer, state }) =>
+  Effect.map(bindings, (bound) =>
     Effect.gen(function* () {
-      const runPromise = yield* FiberSet.makeRuntimePromise<RuntimeContext>();
-      const bucket = yield* images.raw;
+      const { env, images, migrations, origins, pluginUrl, publicOrigin, renderer, state } = bound;
+      // The space outlives every event: its R2 calls run in the context it opened in.
+      const runtime = yield* RuntimeContext;
       const scope = yield* Scope.make();
       const { storage } = state.raw;
 
       const services = yield* SpaceHost.layer({
         storage,
+        migrations: yield* applied(migrations),
         alarm: storage,
-        bucket,
-        render: (job: RenderJob) => runPromise(renderer.render(job)),
-        drawPdfPages: (job: PdfPagesJob) => runPromise(renderer.drawPdfPages(job)),
-        destroyStorage: (space) => destroyDurableStorage(storage, bucket, space),
+        bucket: images,
+        runtime,
+        render: (job: RenderJob) =>
+          renderer
+            .render(job)
+            .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
+        drawPdfPages: (job: PdfPagesJob) =>
+          renderer
+            .drawPdfPages(job)
+            .pipe(Effect.provideService(Cloudflare.Workers.WorkerEnvironment, env)),
+        destroyStorage: (space) => destroyDurableStorage(storage, images, runtime, space),
         eventOrigins: origins,
         pluginUrl,
         publicOrigin,

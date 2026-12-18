@@ -182,10 +182,12 @@ describe("PDF documents handed over by link", () => {
         assert.ok(samePdf(original.bytes, v1), "the tablet gets the uploaded bytes");
 
         // Stored in pieces of at most 4 MiB, each a blob.
-        const pieces = h.app.db.all<{ readonly size: number }>(
-          "SELECT length(b.bytes) AS size FROM pdf_chunks c JOIN blobs b ON b.id = c.blob_id WHERE c.document_id = ? ORDER BY c.part",
-          first.documentId,
-        );
+        const pieces = h.app.db.sql
+          .exec<{ readonly size: number }>(
+            "SELECT length(b.bytes) AS size FROM pdf_chunks c JOIN blobs b ON b.id = c.blob_id WHERE c.document_id = ? ORDER BY c.part",
+            first.documentId,
+          )
+          .toArray();
 
         assert.deepEqual(
           Arr.map(pieces, ({ size }) => size),
@@ -304,20 +306,23 @@ describe("PDF documents handed over by link", () => {
         );
 
         // Nothing of them is stored, and the link still works.
-        assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
-        assert.equal(h.app.db.all("SELECT 1 FROM blobs WHERE mime = 'application/pdf'").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 0);
+        assert.equal(
+          h.app.db.sql.exec("SELECT 1 FROM blobs WHERE mime = 'application/pdf'").toArray().length,
+          0,
+        );
         assert.equal((yield* put(url, pdf)).status, 201);
 
         // Once.
         const reused = yield* Effect.flatMap(put(url, pdf), codeOf);
 
         assert.deepEqual(reused, [401, "unauthorized"]);
-        assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 1);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 1);
 
         // Expired, unknown, or issued to a credential that is revoked since.
         const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
 
-        h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        h.app.db.sql.exec("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
         const expired = yield* Effect.flatMap(put(expiring.upload.url, pdf), codeOf);
 
         assert.deepEqual(expired, [401, "unauthorized"]);
@@ -327,15 +332,19 @@ describe("PDF documents handed over by link", () => {
 
         const revoking = yield* linkFor({ title: "Revoked", projectKey: "locus" });
 
-        const agentId = h.app.db.all<{ readonly credential_id: string }>(
-          "SELECT credential_id FROM file_links WHERE used_at IS NULL AND expires_at > 1",
-        );
+        const agentId = h.app.db.sql
+          .exec<{ readonly credential_id: string }>(
+            "SELECT credential_id FROM file_links WHERE used_at IS NULL AND expires_at > 1",
+          )
+          .toArray();
 
-        Arr.forEach(agentId, ({ credential_id }) => h.app.store.revokeCredential(credential_id));
+        Arr.forEach(agentId, ({ credential_id }) => {
+          h.app.store.revokeCredential(credential_id);
+        });
         const revoked = yield* Effect.flatMap(put(revoking.upload.url, pdf), codeOf);
 
         assert.deepEqual(revoked, [401, "unauthorized"]);
-        assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 1);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 1);
       }),
     ));
 
@@ -360,7 +369,7 @@ describe("PDF documents handed over by link", () => {
           Effect.map(Schema.decodeUnknownEffect(RestoreLink)(data), (link) => link.upload.url),
         );
 
-        h.app.db.run(
+        h.app.db.sql.exec(
           "UPDATE file_links SET used_at = 1 WHERE token_hash = ?",
           sha256(
             Str.slice(Str.lastIndexOf("/")(restoreUrl).pipe(Option.getOrElse(() => 0)) + 1)(
@@ -374,7 +383,7 @@ describe("PDF documents handed over by link", () => {
         assert.equal((yield* put(used.upload.url, pdf)).status, 201);
         const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
 
-        h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        h.app.db.sql.exec("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
         const unknown = `${used.upload.url}x`;
 
         const expiredPage = yield* opened(expiring.upload.url, browser);
@@ -545,9 +554,11 @@ describe("PDF documents handed over by link", () => {
         assert.equal(sent.status, 201, textOf(sent));
         assert.match(textOf(sent), /<h1>Sent<\/h1>/u);
 
-        const stored = h.app.db.all<{ readonly sha256: string; readonly page_count: number }>(
-          "SELECT sha256, page_count FROM pdf_files",
-        );
+        const stored = h.app.db.sql
+          .exec<{ readonly sha256: string; readonly page_count: number }>(
+            "SELECT sha256, page_count FROM pdf_files",
+          )
+          .toArray();
 
         assert.deepEqual(
           Arr.map(stored, (row) => [row.sha256, row.page_count]),
@@ -645,7 +656,9 @@ describe("PDF documents handed over by link", () => {
               Stream.tap((mib) =>
                 mib === 20
                   ? Effect.sync(() => {
-                      h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+                      h.app.db.sql.exec(
+                        "UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL",
+                      );
                     })
                   : Effect.void,
               ),
@@ -692,9 +705,11 @@ describe("PDF documents handed over by link", () => {
 
         assert.deepEqual(agentCode, [401, "unauthorized"]);
 
-        const stored = h.app.db.get<{ readonly n: number }>(
-          "SELECT COUNT(*) AS n FROM file_links WHERE used_at IS NOT NULL",
-        );
+        const [stored] = h.app.db.sql
+          .exec<{ readonly n: number }>(
+            "SELECT COUNT(*) AS n FROM file_links WHERE used_at IS NOT NULL",
+          )
+          .toArray();
 
         assert.equal(stored?.n, 0, "no expired link was spent");
       }),
@@ -862,7 +877,7 @@ describe("PDF documents handed over by link", () => {
         assert.deepEqual(foreignPut, [403, "origin_not_allowed"]);
         assert.equal(foreign.status, 403);
         assert.match(textOf(foreign), /sent from another website/u);
-        assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 0);
 
         // Its own page's origin, and a raw PUT without any Origin, are taken.
         const own = yield* send(
@@ -876,7 +891,9 @@ describe("PDF documents handed over by link", () => {
 
         assert.equal(own.status, 201, textOf(own));
 
-        const stored = h.app.db.all<{ readonly sha256: string }>("SELECT sha256 FROM pdf_files");
+        const stored = h.app.db.sql
+          .exec<{ readonly sha256: string }>("SELECT sha256 FROM pdf_files")
+          .toArray();
 
         assert.deepEqual(
           Arr.map(stored, (row) => row.sha256),
@@ -923,7 +940,7 @@ describe("PDF documents handed over by link", () => {
         const refusal = yield* Schema.decodeUnknownEffect(ToolRefusal)(data);
 
         assert.equal(refusal.error, "invalid_arguments");
-        assert.equal(h.app.db.all("SELECT 1 FROM file_links").length, 0);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM file_links").toArray().length, 0);
       }),
     ));
 });
