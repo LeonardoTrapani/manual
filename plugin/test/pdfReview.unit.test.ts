@@ -216,30 +216,33 @@ for (const mode of ["omit", "ignore"]) {
   });
 }
 
-it("reports a refused erasure once and leaves unsent image pages available", async (t) => {
-  const plan = await openTestPlan("plan");
-  t.after(() => plan.close());
-  const { server, controller } = plan;
-  plan.draw(2);
-  assert.equal((await controller.sendReview()).outcome, "sent");
-  plan.clearPage(2);
-  plan.draw(3);
-  server.reviewBeginFault = () => ({
-    status: 422,
-    code: "invalid_cleared",
-    message: "No prior marks on this device.",
+for (const refusal of [
+  { status: 422, code: "invalid_cleared", message: "No prior marks on this device." },
+  { status: 400, code: "invalid_request", message: "Invalid request body" },
+  { status: 409, code: "conflict", message: "Request conflict" },
+  { status: 422, code: "invalid_request", message: "Invalid request body" },
+]) {
+  it(`reports a refused erasure once and keeps unsent ink after ${refusal.status} ${refusal.code}`, async (t) => {
+    const plan = await openTestPlan("plan");
+    t.after(() => plan.close());
+    const { server, controller } = plan;
+    plan.draw(2);
+    assert.equal((await controller.sendReview()).outcome, "sent");
+    plan.clearPage(2);
+    plan.draw(3);
+    server.reviewBeginFault = () => refusal;
+    const result = await controller.sendReview();
+    assert.equal(result.outcome, "error");
+    assert.equal(result.message, "Not sent: " + refusal.message);
+    assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+    server.reviewBeginFault = null;
+    await controller.flushOutbox(true);
+    assert.equal(server.reviewBodies.length, 1);
+    assert.equal((await controller.sendReview()).outcome, "sent");
+    assert.doesNotMatch(server.reviewBodies[1], /"cleared"/);
+    assert.deepEqual(server.submittedReviews[1].expected, [3]);
   });
-  const result = await controller.sendReview();
-  assert.equal(result.outcome, "error");
-  assert.match(result.message, /Not sent: No prior marks/);
-  assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
-  server.reviewBeginFault = null;
-  await controller.flushOutbox(true);
-  assert.equal(server.reviewBodies.length, 1);
-  assert.equal((await controller.sendReview()).outcome, "sent");
-  assert.doesNotMatch(server.reviewBodies[1], /"cleared"/);
-  assert.deepEqual(server.submittedReviews[1].expected, [3]);
-});
+}
 
 it("never labels an ignored erasure-only submission as sent", async (t) => {
   const plan = await openTestPlan("plan");
@@ -350,13 +353,65 @@ it("rechecks erasure support for offline drafts and persists a new id for a chan
 
   server.offline = false;
   server.reviewBeginFault = () => "drop_after_commit";
+  const sendingIds = new Set();
+
+  const unsubscribe = controller.subscribe(({ reviewNotice, reviewOutbox }) => {
+    const [active] = reviewOutbox;
+
+    if (active?.state === "sending" && reviewNotice?.clientId === active.clientId) {
+      sendingIds.add(active.clientId);
+    }
+  });
+
   await controller.flushOutbox(true);
+  unsubscribe();
   const replacement = controller.getSnapshot().reviewOutbox[0];
   assert.ok(replacement);
   assert.notEqual(replacement.clientId, original);
+  assert.ok(sendingIds.has(replacement.clientId));
+  assert.equal(controller.getSnapshot().reviewNotice?.clientId, replacement.clientId);
+  assert.deepEqual(controller.getSnapshot().reviewNotice?.clearedPages, []);
   assert.doesNotMatch(server.reviewBodies[1], /"cleared"/);
   server.reviewBeginFault = null;
   await (await plan.restart()).flushOutbox(true);
   assert.equal(server.reviewBodies[1], server.reviewBodies[2]);
   assert.deepEqual(server.submittedReviews[1].expected, [3]);
 });
+
+for (const trigger of ["poll", "retry"]) {
+  it(`treats a queued erasure as information after rollback on ${trigger}`, async (t) => {
+    const plan = await openTestPlan("plan");
+    t.after(() => plan.close());
+    const { controller, server } = plan;
+    plan.draw(2);
+    assert.equal((await controller.sendReview()).outcome, "sent");
+    server.offline = true;
+    plan.clearPage(2);
+    assert.equal((await controller.sendReview()).outcome, "queued_offline");
+
+    server.registerRevision({
+      documentId: PLAN_ID,
+      title: "Open plan",
+      sessionId: "ses_open",
+      revision: 1,
+      latestRevision: 1,
+      pdfBytes: plan.pdf,
+    });
+
+    server.offline = false;
+    plan.advance(60000);
+
+    if (trigger === "poll") {
+      await controller.pollOnce();
+    } else {
+      await controller.flushOutbox(true);
+    }
+
+    const snap = controller.getSnapshot();
+    assert.equal(snap.reviewNotice?.outcome, "nothing_to_send");
+    assert.equal(snap.reviewNotice?.message, "No new marks to share.");
+    assert.deepEqual(snap.reviewOutbox, []);
+    assert.deepEqual(snap.reviewRefusals, []);
+    assert.equal(server.reviewBodies.length, 1);
+  });
+}

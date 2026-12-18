@@ -564,7 +564,9 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
-    this.reviewOutbox = new ReviewOutboxManager(api, storage, now, () => this.emit());
+    this.reviewOutbox = new ReviewOutboxManager(api, storage, now, (item, previousClientId) =>
+      this.reviewSender.onSending(item, previousClientId),
+    );
     this.reviewSender = new ReviewSender({
       host,
       storage,
@@ -2639,6 +2641,8 @@ export class ManualController {
       });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (reviewRes.noNewMarks[0]) {
+      this.reviewSender.reportNoNewMarks(reviewRes.noNewMarks[0], allHeld);
     } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
@@ -2801,6 +2805,8 @@ export class ManualController {
       );
     } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
+    } else if (reviewFlush.noNewMarks[0] && !hasUndismissedFinalNotice) {
+      this.reviewSender.reportNoNewMarks(reviewFlush.noNewMarks[0], allHeld);
     } else if (allHeld.length > 0) {
       this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }

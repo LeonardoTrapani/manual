@@ -254,7 +254,6 @@ export class ReviewSender {
   private dismissedQueuedPrompts = new Set<string>();
   private queuedPromptShownOrder = new Map<string, number>();
   private queuedPromptSeq = 0;
-  private queuedNoticeClientId: string | null = null;
   private running = false;
   private sendingPages?: number[];
   private clearingPages?: number[];
@@ -283,15 +282,11 @@ export class ReviewSender {
       return true;
     }
 
-    if (
-      this.notice.outcome === "queued_offline" &&
-      this.queuedNoticeClientId !== null &&
-      newlyHeldItems.some((item) => item.clientId === this.queuedNoticeClientId)
-    ) {
-      return true;
-    }
+    const { outcome, clientId } = this.notice;
 
-    return false;
+    return (
+      outcome === "queued_offline" && newlyHeldItems.some((item) => item.clientId === clientId)
+    );
   }
 
   /** The file a confirmation is waiting for, which must not be evicted meanwhile. */
@@ -309,13 +304,11 @@ export class ReviewSender {
     this.dismissedQueuedPrompts.clear();
     this.queuedPromptShownOrder.clear();
     this.queuedPromptSeq = 0;
-    this.queuedNoticeClientId = null;
   }
 
   clearNotice(): void {
     const wasStandaloneError = this.notice?.outcome === "error" && this.prompt === null;
     this.notice = null;
-    this.queuedNoticeClientId = null;
 
     if (wasStandaloneError) {
       this.refusals = [];
@@ -405,7 +398,6 @@ export class ReviewSender {
 
     if (this.notice?.outcome === "needs_confirmation") {
       this.notice = null;
-      this.queuedNoticeClientId = null;
     }
 
     return dismissedClientId;
@@ -509,7 +501,6 @@ export class ReviewSender {
     this.queuedPromptShownOrder.set(item.clientId, this.queuedPromptSeq);
     this.progress = null;
     this.prompt = prompt;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "needs_confirmation",
@@ -549,6 +540,25 @@ export class ReviewSender {
     return { outcome: "needs_confirmation", message, pages: [...prompt.readyPages], prompt };
   }
 
+  onSending(item: ReviewOutboxItem, previousClientId: string): void {
+    if (this.notice?.clientId === previousClientId && previousClientId !== item.clientId) {
+      this.notice = { ...this.notice, clientId: item.clientId, clearedPages: [] };
+    }
+
+    this.deps.emit();
+  }
+
+  reportNoNewMarks(item: ReviewOutboxItem, held: HeldReviewDetail[]): ReviewActionResult {
+    this.clearingPages = undefined;
+
+    return this.finish("nothing_to_send", "No new marks to share.", {
+      banner: "info",
+      title: item.title,
+      revision: item.revision,
+      held,
+    });
+  }
+
   /** Updates the review notice and banner when a queued review is delivered asynchronously. */
   reportDeliveredQueuedReview(
     item: ReviewOutboxItem,
@@ -558,7 +568,6 @@ export class ReviewSender {
     const message = `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`;
 
     this.progress = null;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "sent",
@@ -609,7 +618,6 @@ export class ReviewSender {
         : formatRefusalsBanner(this.refusals);
 
     this.progress = null;
-    this.queuedNoticeClientId = null;
 
     const notice: ReviewNotice = {
       outcome: "error",
@@ -705,8 +713,6 @@ export class ReviewSender {
     const pages = extras.pages?.slice() ?? [];
 
     this.progress = null;
-    this.queuedNoticeClientId =
-      outcome === "queued_offline" && extras.outboxItem ? extras.outboxItem.clientId : null;
 
     const notice: ReviewNotice = {
       outcome,
@@ -1140,6 +1146,11 @@ export class ReviewSender {
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    if (flush.noNewMarks.includes(item)) {
+      return this.reportNoNewMarks(item, allHeld);
+    }
+
     const delivered = flush.sent.find((s) => s.item === item || s.item.clientId === item.clientId);
 
     if (delivered) {
@@ -1372,6 +1383,12 @@ export class ReviewSender {
           pages,
           held: allHeld,
         });
+      }
+
+      const unchanged = matchSamePathOrHash(flush.noNewMarks);
+
+      if (unchanged) {
+        return this.reportNoNewMarks(unchanged, allHeld);
       }
 
       const held = matchSamePathOrHash(flush.needsConfirmation);
@@ -1676,6 +1693,11 @@ export class ReviewSender {
     this.showProgress("sending", 0, pages.length);
     const flush = await this.flush();
     const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
+
+    if (flush.noNewMarks.includes(outboxItem)) {
+      return this.reportNoNewMarks(outboxItem, allHeld);
+    }
+
     const delivered = flush.sent.find((s) => s.item === outboxItem || s.item.clientId === clientId);
 
     if (delivered) {

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { Option } from "effect";
+import { Effect, Option, Schema } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 import { createSha256 } from "../src/core/ids.ts";
 import { pdfPickerPage, type PdfPickerView } from "../src/files/pdfPicker.ts";
+import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { startHarness, tool } from "./helpers.ts";
 
 const title = 'Guide <script>" &';
 
@@ -60,13 +63,50 @@ it("protects the secret link and permits only the exact inline stylesheet on eve
   }
 });
 
-it("explains invalid and incomplete PDFs without file format diagnostics", () => {
-  for (const [message, expected] of [
-    ["This is not a PDF: its first 1024 bytes have no %PDF- header", "This file is not a PDF."],
-    ["The PDF is cut short: its last 2048 bytes have no %%EOF marker", "The PDF is incomplete."],
-  ] as const) {
-    const { html } = pdfPickerPage({ kind: "refused", message, retry: true });
-    assert.ok(Str.includes(expected)(html));
-    assert.doesNotMatch(html, /bytes|%PDF-|%%EOF/u);
-  }
+it("renders the route’s refusal verbatim with HTML escaping", () => {
+  const message = "A guide named <%PDF- header> is already in your workspace.";
+  const { html } = pdfPickerPage({ kind: "refused", message, retry: false });
+  assert.match(html, /A guide named &lt;%PDF- header&gt; is already in your workspace\./u);
 });
+
+it("explains PDF refusals on the upload page without file format diagnostics", () =>
+  Effect.gen(function* () {
+    const harness = yield* Effect.acquireRelease(
+      Effect.promise(() => startHarness()),
+      (h) => Effect.promise(() => h.close()),
+    );
+
+    const { data } = yield* Effect.promise(() =>
+      tool(harness, "manual_upload_pdf", { title: "Test guide", projectKey: "locus" }),
+    );
+
+    const { picker } = yield* Schema.decodeUnknownEffect(
+      Schema.Struct({ picker: Schema.Struct({ url: Schema.String }) }),
+    )(data);
+
+    for (const [file, status, expected] of [
+      ["plain text", 415, /isn&#39;t a PDF/u],
+      ["%PDF-1.6", 422, /looks incomplete/u],
+      ["", 422, /file is empty/u],
+      [
+        new Uint8Array(syntheticPdf({ pages: 1, encrypted: true })),
+        422,
+        /protected by a password/u,
+      ],
+    ] as const) {
+      const form = new FormData();
+      form.set("file", new Blob([file], { type: "application/pdf" }), "guide.pdf");
+
+      const response = yield* HttpClient.execute(
+        HttpClientRequest.bodyFormData(HttpClientRequest.post(picker.url), form),
+      );
+
+      const html = yield* response.text;
+      assert.equal(response.status, status);
+      assert.match(html, expected);
+      assert.doesNotMatch(
+        html,
+        /bytes|%PDF-|%%EOF|not_a_pdf|pdf_incomplete|pdf_encrypted|pdf_empty/u,
+      );
+    }
+  }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise));
