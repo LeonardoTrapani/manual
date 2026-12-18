@@ -97,13 +97,24 @@ export function reviewStatus(snap: ControllerSnapshot, documentId: string): stri
   );
 }
 
-interface SectionProps extends Pick<PlansViewProps, "snap" | "onOpenSectionNote"> {
+interface SectionProps extends Pick<
+  PlansViewProps,
+  "snap" | "checkingSections" | "onOpenSectionNote"
+> {
   revision: RevisionView;
 }
 
-function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JSX.Element {
+function Sections({
+  snap,
+  revision,
+  checkingSections,
+  onOpenSectionNote,
+}: SectionProps): React.JSX.Element {
+  const disabled = checkingSections || snap.busy;
+
   return (
     <View>
+      {checkingSections ? <Text style={sharedStyles.mutedText}>Checking for updates…</Text> : null}
       {revision.sections.map((section) => {
         const annotation = getLatestSectionAnnotation(section, snap.activePrompts);
 
@@ -123,8 +134,8 @@ function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JS
                 ) : null}
               </View>
               <Pressable
-                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
-                disabled={snap.busy}
+                style={[sharedStyles.secondaryBtn, disabled && sharedStyles.disabledBtn]}
+                disabled={disabled}
                 onPress={() =>
                   onOpenSectionNote({
                     documentId: revision.documentId,
@@ -178,6 +189,7 @@ export function PlansView({
       {plans.map(({ documentId, revision, title, saved }) => {
         const current = rev?.documentId === documentId && rev.revision === revision;
         const visible = expanded === documentId && current;
+        const sectionsLabel = requested === documentId ? "Sections…" : "Sections";
         const earlier = [...saved].filter((v) => v < revision).sort((a, b) => b - a);
         const status = reviewStatus(snap, documentId);
 
@@ -210,7 +222,7 @@ export function PlansView({
                   }}
                 >
                   <Text style={sharedStyles.secondaryBtnText}>
-                    {visible ? "Hide sections" : "Sections"}
+                    {visible ? "Hide sections" : sectionsLabel}
                   </Text>
                 </Pressable>
               ) : null}
@@ -230,8 +242,13 @@ export function PlansView({
                 ))}
               </View>
             ) : null}
-            {visible && !checkingSections ? (
-              <Sections snap={snap} revision={rev} onOpenSectionNote={onOpenSectionNote} />
+            {visible ? (
+              <Sections
+                snap={snap}
+                checkingSections={checkingSections}
+                revision={rev}
+                onOpenSectionNote={onOpenSectionNote}
+              />
             ) : null}
           </View>
         );
