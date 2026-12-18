@@ -55,6 +55,13 @@ When `MANUAL_EVENT_ORIGINS` is non-empty, `initialize` (over MCP Streamable HTTP
 | `events/subscribe`   | Validates arguments/secret/origin, verifies the callback with a signed challenge, and stores or refreshes the subscription. |
 | `events/unsubscribe` | Idempotently removes the caller's matching subscription and deletes its signing secrets.                                    |
 
+**Payload changes.** A payload only ever gains optional fields, each added at the same time to the
+`payloadSchema` that `events/list` returns; no field is removed, renamed or made required. A consumer
+that validates payloads strictly (`additionalProperties: false`) should validate against the schema
+`events/list` returns now, not a copy saved earlier. `annotation.created` gained `reviewId`,
+`changedPages` and `changedPageCount` this way: a consumer holding the older schema rejects a review's
+event until it lists the events again.
+
 Events are for clients that `initialize` (MCP Streamable HTTP `2025-03-26`/`2025-06-18`/`2025-11-25`).
 A client speaking protocol `2026-07-28` gets the tools and the `manual` skill statelessly
 ([OVERVIEW.md](OVERVIEW.md#mcp-tools-agent-side)), with no `events` capability, no `events/*` methods
