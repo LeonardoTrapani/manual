@@ -22,7 +22,7 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, type Db, NUMBER_SUBMITTED_REVIEWS, type SqlNull } from "../core/db.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
@@ -2372,6 +2372,8 @@ export class WorkspaceBackup extends Context.Service<
                ${fromStaged("reviews")}`,
               restoreId,
             );
+            // Restored reviews take places in the submission order after every one given here.
+            db.exec(NUMBER_SUBMITTED_REVIEWS);
 
             db.run(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,

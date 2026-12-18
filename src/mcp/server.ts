@@ -7,6 +7,7 @@
 
 import { Cause, Context, Effect, Layer, Match, Option, Predicate, Result, Schema } from "effect";
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { Base64 } from "effect/encoding";
 
 import { Blobs } from "../core/blobs.ts";
@@ -572,18 +573,31 @@ const makeTools = (
           ];
     };
 
-    const read = yield* attempt(() =>
-      store.agentAnnotations({
-        sessionId: input.sessionId ?? undefined,
-        documentId: input.documentId ?? undefined,
-        reviewId: Option.fromNullishOr(input.reviewId),
-        after: Option.fromNullishOr(input.after),
-        status,
-        limit: Math.min(50, input.limit ?? 20),
-        fitting: (rows) =>
-          blobs.fitting(Arr.map(rows, (row) => Arr.map(imagesOf(row), (image) => image.id))),
-      }),
-    );
+    // `after` names an annotation to continue the notes, or an erasure (`rvw_…`, an answer's
+    // `erasuresNext`) to continue the erasures alone.
+    const after = Option.fromNullishOr(input.after);
+    const afterErasure = Option.filter(after, Str.startsWith("rvw_"));
+
+    const noNotes: ReturnType<typeof store.agentAnnotations> = {
+      annotations: [],
+      remaining: 0,
+      rows: [],
+    };
+
+    const read = Option.isSome(afterErasure)
+      ? noNotes
+      : yield* attempt(() =>
+          store.agentAnnotations({
+            sessionId: input.sessionId ?? undefined,
+            documentId: input.documentId ?? undefined,
+            reviewId: Option.fromNullishOr(input.reviewId),
+            after,
+            status,
+            limit: Math.min(50, input.limit ?? 20),
+            fitting: (rows) =>
+              blobs.fitting(Arr.map(rows, (row) => Arr.map(imagesOf(row), (image) => image.id))),
+          }),
+        );
 
     const reading = yield* attempt(() => store.reviews.reading(read.rows));
 
@@ -722,22 +736,45 @@ const makeTools = (
 
     const reviews = yield* attempt(() => store.reviews.summaries(rows));
 
-    // Erasures come with the first page of an answer: a page behind `after` repeats none.
+    // Erasures come with the first page of an answer, or behind an erasure: a page behind an
+    // annotation repeats none.
     const erased =
-      input.after === undefined || input.after === null
+      Option.isNone(after) || Option.isSome(afterErasure)
         ? yield* attempt(() =>
             store.reviews.erasures({
               sessionId: Option.fromNullishOr(input.sessionId),
               documentId: Option.fromNullishOr(input.documentId),
               reviewId: Option.fromNullishOr(input.reviewId),
               status,
+              after: afterErasure,
             }),
           )
-        : [];
+        : { found: [], remaining: 0, next: Option.none<string>() };
 
-    // Only when there are some: older readers of this answer know no such field.
-    const erasures = Arr.map(erased, ({ line: _line, ...erasure }) => erasure);
-    const withErasures = Arr.isReadonlyArrayNonEmpty(erasures) ? { erasures } : {};
+    // Only when there are some: older readers of this answer know no such fields.
+    const erasures = Arr.map(erased.found, ({ line: _line, ...erasure }) => erasure);
+
+    const listed = Arr.isReadonlyArrayNonEmpty(erasures) ? { erasures } : {};
+
+    const withErasures = Option.match(erased.next, {
+      onNone: () => listed,
+      onSome: (erasuresNext) => ({ ...listed, erasuresNext }),
+    });
+
+    const moreErasures =
+      erased.remaining === 0
+        ? []
+        : [
+            Option.match(erased.next, {
+              onNone: () =>
+                `${erased.remaining} more erasures: call manual_annotations again to read them.`,
+              onSome: (next) =>
+                `${erased.remaining} more erasures: pass after: "${next}" to read them.`,
+            }),
+          ];
+
+    // What is left: notes behind this answer, and erasures it did not hold.
+    const outstanding = remaining + erased.remaining;
 
     const warnings = yield* attempt(() => store.reviews.incompleteWarnings(rows, status));
 
@@ -747,8 +784,8 @@ const makeTools = (
         : Option.none();
 
     const summary = Option.match(nextCursor, {
-      onNone: () => ({ annotations, reviews, ...withErasures, remaining }),
-      onSome: (next) => ({ annotations, reviews, ...withErasures, remaining, next }),
+      onNone: () => ({ annotations, reviews, ...withErasures, remaining: outstanding }),
+      onSome: (next) => ({ annotations, reviews, ...withErasures, remaining: outstanding, next }),
     });
 
     const text = yield* jsonText(summary);
@@ -758,7 +795,8 @@ const makeTools = (
         { type: "text", text },
         ...Arr.map(warnings, (warning): Content => ({ type: "text", text: warning })),
         ...Arr.map(told.summaries, (line): Content => ({ type: "text", text: line })),
-        ...Arr.map(erased, ({ line }): Content => ({ type: "text", text: line })),
+        ...Arr.map(erased.found, ({ line }): Content => ({ type: "text", text: line })),
+        ...Arr.map(moreErasures, (line): Content => ({ type: "text", text: line })),
         ...legend,
         ...Arr.flatMap(images, (image) => image.content),
       ],

@@ -468,6 +468,84 @@ describe("a review of a PDF", () => {
       }),
     ));
 
+  it("counts the erasures an answer leaves out, and continues them in the order they were sent", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 41 });
+        const uploaded = yield* uploadPdf({ title: "Many erasures", projectKey: "locus" }, pdf);
+        const of = { documentId: uploaded.documentId, revision: 1, fileSha256: uploaded.sha256 };
+
+        yield* review(announced("many-marked", [0], of), [0]);
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        const { review: erasing } = yield* review(
+          announced("many-erase-00", [], { ...of, cleared: [{ page: 0 }] }),
+          [],
+        );
+
+        // 50 more like it, each submitted after the one before.
+        const ids = Arr.map(Arr.range(1, 50), (index) => `${erasing.id}x${index}`);
+
+        h.app.db.exec("CREATE TEMP TABLE erasure_copy AS SELECT * FROM reviews WHERE 0");
+        Arr.forEach(ids, (id, index) => {
+          h.app.db.run("DELETE FROM erasure_copy");
+          h.app.db.run("INSERT INTO erasure_copy SELECT * FROM reviews WHERE id = ?", erasing.id);
+          h.app.db.run(
+            `UPDATE erasure_copy SET id = ?, client_id = ?,
+               submitted_seq = (SELECT last FROM review_sequence) + 1`,
+            id,
+            `many-erase-${index + 1}`,
+          );
+          h.app.db.run("UPDATE review_sequence SET last = last + 1");
+          h.app.db.run("INSERT INTO reviews SELECT * FROM erasure_copy");
+        });
+
+        const Page = Schema.Struct({
+          erasures: Erasure.pipe(Schema.Array, Schema.optional),
+          erasuresNext: Schema.optional(Schema.String),
+          remaining: Schema.Int,
+        });
+
+        const page = (args: Readonly<Record<string, Schema.Json>>) =>
+          Effect.flatMap(
+            Effect.promise(() => tool(h, "manual_annotations", args)),
+            (answer) =>
+              Effect.map(
+                Schema.decodeUnknownEffect(Page, { onExcessProperty: "ignore" })(answer.data),
+                (decoded) => ({
+                  ids: Arr.map(decoded.erasures ?? [], (erasure) => erasure.reviewId),
+                  next: decoded.erasuresNext,
+                  remaining: decoded.remaining,
+                  text: textsOf(answer.result),
+                }),
+              ),
+          );
+
+        const everyId = [erasing.id, ...ids];
+        const first = yield* page({});
+        const second = yield* page({});
+
+        assert.deepEqual(first.ids, Arr.take(everyId, 50));
+        assert.equal(first.remaining, 1);
+        assert.equal(first.next, undefined);
+        assert.ok(Str.includes("1 more erasures: call manual_annotations again")(first.text));
+        assert.deepEqual([second.ids, second.remaining], [Arr.drop(everyId, 50), 0]);
+
+        // History continues behind the last erasure it gave.
+        const history = yield* page({ status: "all" });
+        const rest = yield* page({ status: "all", after: history.next ?? "" });
+
+        assert.deepEqual(
+          [history.ids, history.remaining, history.next],
+          [Arr.take(everyId, 50), 1, everyId[49]],
+        );
+        assert.deepEqual(
+          [rest.ids, rest.remaining, rest.next],
+          [Arr.drop(everyId, 50), 0, undefined],
+        );
+      }),
+    ));
+
   it("resolves a local PDF's review with a new PDF in its own session, once its pages were read", () =>
     run(
       Effect.gen(function* () {
@@ -876,6 +954,14 @@ describe("a review of a PDF", () => {
 
         assert.equal(pdfDoc.kind, "pdf");
         assert.equal(localDoc.kind, "local");
+
+        // Restored reviews have places in the submission order, which the counter is past.
+        const order = target.app.db.get<{ readonly unnumbered: number; readonly behind: number }>(
+          `SELECT (SELECT count(*) FROM reviews WHERE state = 'submitted' AND submitted_seq IS NULL) AS unnumbered,
+                  (SELECT count(*) FROM reviews WHERE submitted_seq > (SELECT last FROM review_sequence)) AS behind`,
+        );
+
+        assert.deepEqual({ ...order }, { unnumbered: 0, behind: 0 });
 
         const answer = yield* Effect.promise(() => tool(target, "manual_annotations", {}));
         const notes = yield* Schema.decodeUnknownEffect(Notes)(answer.data);
