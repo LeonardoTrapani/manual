@@ -33,7 +33,7 @@ interface Laid {
 
 const SCREEN_WIDTH = 702;
 
-const FONT = "Helvetica, Arial, sans-serif";
+const FONT = "Helvetica, Arial, DejaVu Sans, sans-serif";
 
 const WIREFRAME_DISCLAIMER = "Wireframe of the React tree, not device pixels";
 

@@ -10,6 +10,8 @@ import {
   Layer,
   Match,
   Path,
+  Option,
+  Schema,
   type Scope,
   Stream,
 } from "effect";
@@ -111,6 +113,74 @@ const startMiniServer = Effect.gen(function* () {
 });
 
 describe("SupernoteDevice simulator core", () => {
+  it("draws dark pixels along the pen path in the real plugin's queued review PNG", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make();
+        device.network.setOffline(true);
+        const pdf = yield* device.createDocument("Document/Manual/line.pdf", [{}]);
+        device.open(pdf);
+        yield* device.writeOn(0, [
+          {
+            id: "black",
+            thickness: 8,
+            points: [
+              { x: 100, y: 200 },
+              { x: 400, y: 200 },
+            ],
+          },
+        ]);
+        const sha256 = yield* device.sha256(pdf);
+        const { storage } = device;
+        const account = { origin: "https://manual.sim.local", deviceId: "nomad" };
+
+        const state = {
+          version: 1,
+          auth: { ...account, token: "synthetic", deviceName: "Nomad" },
+          reviewFiles: {
+            [sha256]: {
+              ...account,
+              sha256,
+              localPath: pdf,
+              title: "Line",
+              pageCount: 1,
+              revision: 1,
+              latestRevision: 1,
+              documentId: "doc_line",
+              metaRelPath: "reviews/meta.json",
+              fingerprintsRelPath: "reviews/fp.json",
+            },
+          },
+        };
+
+        const json = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(state);
+
+        yield* Effect.promise(() =>
+          storage.writePrivateText(storage.privateRoot, "state/manual-state.json", json),
+        );
+        yield* device.start();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText(/(?:saved|Queued) on this device/u);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = path.join(storage.privateRoot, "outbox");
+        const files = yield* fs.readDirectory(dir);
+        const file = Arr.findFirst(files, Str.endsWith("_p0.png"));
+        assert.ok(Option.isSome(file), device.text());
+        const bytes = yield* readFileBytes(path.join(dir, file.value));
+        const image = decodePng(bytes);
+
+        for (let x = 110; x <= 390; x += 10) {
+          const pixel = 4 * (200 * image.width + x);
+          assert.deepEqual(
+            [...image.data.slice(pixel, pixel + 4)],
+            [0, 0, 0, 255],
+            "black at " + x,
+          );
+        }
+      }),
+    ));
+
   it("renders notebooks, pressure strokes, designer HandwritingSheet, and saveCurrentNote flush", () =>
     runTest(
       Effect.gen(function* () {
