@@ -866,14 +866,22 @@ export const reviewTables = <PromptView>(
   ) => {
     const review = reviewRow(reviewId);
 
+    // A review is answered by its own document's next revision. A local PDF's has none Manual could
+    // revise: a new document in that review's own session answers it instead.
+    const answeredBy = (reviewed: string) =>
+      Option.match(documentId, {
+        onSome: (answer) => answer === reviewed,
+        onNone: () =>
+          db.get<{ readonly kind: string }>("SELECT kind FROM documents WHERE id = ?", reviewed)
+            ?.kind === "local",
+      });
+
     const prompts =
-      review !== undefined &&
-      review.session_id === sessionId &&
-      Option.isSome(documentId) &&
-      review.document_id === documentId.value
+      review !== undefined && review.session_id === sessionId && answeredBy(review.document_id)
         ? Arr.filter(
             promptsOf(reviewId),
-            (prompt) => prompt.session_id === sessionId && prompt.document_id === documentId.value,
+            (prompt) =>
+              prompt.session_id === sessionId && prompt.document_id === review.document_id,
           )
         : [];
 
@@ -882,7 +890,7 @@ export const reviewTables = <PromptView>(
         "invalid_resolves",
         Option.isSome(documentId)
           ? `Review ${reviewId} does not belong to document ${documentId.value} in session ${sessionId}`
-          : `Review ${reviewId} can only be resolved by an update to its own document`,
+          : `Review ${reviewId} can only be resolved by an update to its own document, or, for a local PDF, by a new document in the review's own session (pass its sessionId)`,
       );
     }
 
@@ -1073,23 +1081,49 @@ export const reviewTables = <PromptView>(
       () => review.document_id,
     );
 
-  /** One page compared with the same page of the earlier review. */
+  /**
+   * One page compared with its latest state before this review: the newest earlier review of the
+   * same device, document and revision that marked the page or erased it. Reviews are incremental,
+   * so that is not always the review just before: page 1 changed after a review of page 2 alone is
+   * changed since the review that marked it, and a page marked after it was erased is new again.
+   */
   const sinceEarlier = (
-    earlier: string,
+    review: ReviewRow,
     page: number,
     sha: Option.Option<string>,
-  ): "changed" | "unchanged" | "new" => {
-    const before = db.get<{ readonly id: string }>(
-      "SELECT id FROM prompts WHERE review_id = ? AND review_page = ?",
-      earlier,
+  ): Option.Option<{ readonly kind: "changed" | "unchanged" | "new"; readonly since: string }> => {
+    const prior = db.get<{ readonly id: string; readonly prompt_id: string | SqlNull }>(
+      `SELECT r.id,
+              (SELECT p.id FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?) AS prompt_id
+         FROM reviews r
+        WHERE r.device_id = ? AND r.document_id = ? AND r.revision = ? AND r.state = 'submitted'
+          AND r.id <> ?
+          AND (r.submitted_at < ? OR (r.submitted_at = ? AND r.rowid < (SELECT rowid FROM reviews WHERE id = ?)))
+          AND (EXISTS (SELECT 1 FROM prompts p WHERE p.review_id = r.id AND p.review_page = ?)
+               OR EXISTS (SELECT 1 FROM json_each(r.cleared_json) c WHERE json_extract(c.value, '$.page') = ?))
+        ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1`,
+      page,
+      review.device_id,
+      review.document_id,
+      review.revision,
+      review.id,
+      review.submitted_at ?? 0,
+      review.submitted_at ?? 0,
+      review.id,
+      page,
       page,
     );
 
-    if (before === undefined) return "new";
+    if (prior === undefined) {
+      return Option.map(earlierReview(review), (since) => ({ kind: "new" as const, since }));
+    }
 
-    return Option.isSome(sha) && Option.contains(contentSha(before.id), sha.value)
-      ? "unchanged"
-      : "changed";
+    // Erased there: marking it now is new ink, not a change.
+    if (prior.prompt_id === null) return Option.some({ kind: "new", since: prior.id });
+
+    const same = Option.isSome(sha) && Option.contains(contentSha(prior.prompt_id), sha.value);
+
+    return Option.some({ kind: same ? "unchanged" : "changed", since: prior.id });
   };
 
   const pageList = (pages: ReadonlyArray<number>) =>
@@ -1129,13 +1163,10 @@ export const reviewTables = <PromptView>(
           "SELECT id, review_page FROM prompts WHERE review_id = ? ORDER BY review_page",
           id,
         ),
-        (prompt) => {
-          const since = Option.map(earlier, (other) =>
-            sinceEarlier(other, prompt.review_page, contentSha(prompt.id)),
-          );
-
-          return { ...prompt, since };
-        },
+        (prompt) => ({
+          ...prompt,
+          since: sinceEarlier(review, prompt.review_page, contentSha(prompt.id)),
+        }),
       );
 
       const local = ports.documentKind(review.document_id) === "local";
@@ -1143,10 +1174,10 @@ export const reviewTables = <PromptView>(
       const head = `${local ? `"${title}" (local PDF)` : doc} · review ${id}`;
 
       for (const page of pages) {
-        const compared = Option.match(
-          Option.zipWith(page.since, earlier, (since, other) => ` · ${since} since ${other}`),
-          { onNone: () => "", onSome: (text) => text },
-        );
+        const compared = Option.match(page.since, {
+          onNone: () => "",
+          onSome: ({ kind, since }) => ` · ${kind} since ${since}`,
+        });
 
         labels.set(
           page.id,
@@ -1162,12 +1193,12 @@ export const reviewTables = <PromptView>(
         onSome: (other) => {
           const by = (kind: "changed" | "unchanged" | "new") =>
             Arr.filterMap(pages, (page) =>
-              Option.contains(page.since, kind)
+              Option.exists(page.since, (since) => since.kind === kind)
                 ? Result.succeed(page.review_page)
                 : Result.failVoid,
             );
 
-          return ` Compared with ${other}, the review this tablet sent before of the same revision: changed pages ${pageList(by("changed"))}; unchanged pages ${pageList(by("unchanged"))}; newly marked pages ${pageList(by("new"))}.`;
+          return ` Compared with each page's latest state in the reviews this tablet sent before of the same revision (the latest is ${other}): changed pages ${pageList(by("changed"))}; unchanged pages ${pageList(by("unchanged"))}; newly marked pages ${pageList(by("new"))}.`;
         },
       });
 

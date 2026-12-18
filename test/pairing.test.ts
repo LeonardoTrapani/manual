@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -176,15 +176,49 @@ describe("pairing", () => {
     ).then((agent) =>
       inWorker(
         Effect.gen(function* () {
-          const code = yield* newCodeFrom(agent, { newCode: true });
-          const locked = yield* Effect.flatMap(pairWith(code), refusal);
+          // Setup says until when, and gives no code that could not pair before then.
+          const locked = yield* setup(agent, { newCode: true });
+          const until = Option.getOrThrow(Option.fromNullOr(locked.pairingCode.lockedUntil));
 
-          assert.deepEqual(locked, [429, "pairing_locked"]);
+          assert.equal(locked.pairingCode.code, null);
+          assert.ok(Str.includes(`locked until ${until}`)(locked.nextStep));
+          assert.ok(Str.includes(until)(locked.pairingCode.use));
+          const now = yield* Clock.currentTimeMillis;
+
+          assert.ok(Date.parse(until) > now);
+
+          const refused = yield* Effect.flatMap(pairWith("0000-0000"), refusal);
+
+          assert.deepEqual(refused, [429, "pairing_locked"]);
         }),
         host,
       ),
     );
   });
+
+  it("counts concurrent guesses where they are judged: never more than the limit", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const db = yield* Database;
+
+        yield* setup(agent);
+
+        // All pass the first check while their bodies are read; the redemption checks again.
+        const guesses = yield* Effect.forEach(
+          Arr.range(1, 14),
+          () => Effect.flatMap(pairWith("0000-0000"), refusal),
+          { concurrency: "unbounded" },
+        );
+
+        const wrong = Arr.filter(guesses, ([status]) => status === 401).length;
+
+        assert.equal(wrong, 10);
+        assert.equal(guesses.length - wrong, 4);
+        assert.ok(Arr.every(guesses, ([status]) => status === 401 || status === 429));
+        assert.equal(db.all("SELECT 1 FROM pairing_failures").length, 10);
+      }),
+    ));
 
   it("tells the agent which plugin each tablet runs, from the version it reports", () =>
     inWorker(

@@ -150,8 +150,10 @@ which marks are handwriting, or what a mark means, ask one short question.
     `baseRevision` (its latest revision), `resolves` and `note`, and PUT the
     file as above. The tablet then has v2.
   - **Local PDF**: Manual has no file to revise. Answer in the thread, or, if
-    the user asks for it, upload the revised PDF as a new document with
-    `resolves` set to the review id.
+    the user asks for it, upload the revised PDF as a new document in the
+    review's own session: `manual_upload_pdf` with `title`, the review's
+    `sessionId` (from `manual_annotations`) and `resolves` set to the review
+    id.
   - **Plan**: `manual_list {"documentId"}` for the current source and
     `latestRevision`, edit, then `manual_update` with the **full** section
     list, `baseRevision`, and **every existing section `id` kept**.

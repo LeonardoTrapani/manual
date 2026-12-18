@@ -37,6 +37,7 @@ export const SetupResult = Schema.Struct({
     issuedAt: Schema.String,
     expiresAt: Schema.String,
     new: Schema.Boolean,
+    lockedUntil: Nullable,
     use: Schema.String,
   }),
   sampleDocument: Schema.NullOr(
@@ -63,6 +64,7 @@ export const SetupAnswer = Schema.Struct({
     issuedAt: Nullable,
     expiresAt: Nullable,
     new: Schema.Boolean,
+    lockedUntil: Nullable,
     use: Schema.String,
   }),
 });

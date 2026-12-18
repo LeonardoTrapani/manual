@@ -186,7 +186,11 @@ const pair = (services: Services, request: Request) =>
 
     const paired = yield* attempt(() =>
       store.redeemPairingCode(input.code, input.deviceName, reportedPluginVersion(request)),
-    ).pipe(Effect.tapError(() => attempt(() => store.pairingFailed())));
+    ).pipe(
+      Effect.tapError((error) =>
+        error.code === "invalid_pairing_code" ? attempt(() => store.pairingFailed()) : Effect.void,
+      ),
+    );
 
     yield* services.events.wake;
 

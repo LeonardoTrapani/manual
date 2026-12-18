@@ -127,16 +127,33 @@ describe("ink drawn for the agent", () => {
   });
 
   /** A review of `pages`, sent and submitted. */
-  const reviewed = (file: ReviewFile, clientId: string, pages: ReadonlyArray<PageUpload>) =>
+  /** A submitted review of `pages`, numbered from 0 unless `at` names their page numbers. */
+  const reviewed = (
+    file: ReviewFile,
+    clientId: string,
+    pages: ReadonlyArray<PageUpload>,
+    options: { readonly at?: ReadonlyArray<number>; readonly cleared?: ReadonlyArray<number> } = {},
+  ) =>
     Effect.gen(function* () {
-      const numbers = Arr.makeBy(pages.length, (index) => index);
-      const begun = yield* tablet().begin(announcement(file, clientId, numbers));
+      const numbers = options.at ?? Arr.map(pages, (_, index) => index);
+
+      const begun = yield* tablet().begin({
+        ...announcement(file, clientId, numbers),
+        cleared: Arr.map(options.cleared ?? [], (page) => ({ page })),
+      });
+
       const { review } = yield* parsed(begun, ReviewAnswer);
 
       yield* Effect.forEach(
         pages,
-        (page, index) =>
-          tablet().upload(review.id, index, { ...page, clientId: `${clientId}-p${index}` }),
+        (page, index) => {
+          const number = numbers[index] ?? index;
+
+          return tablet().upload(review.id, number, {
+            ...page,
+            clientId: `${clientId}-p${number}`,
+          });
+        },
         ONE,
       );
 
@@ -257,10 +274,47 @@ describe("ink drawn for the agent", () => {
         assert.ok(
           Arr.some(texts(content), (line) =>
             Str.includes(
-              `Compared with ${earlier.id}, the review this tablet sent before of the same revision: changed pages 2; unchanged pages 1; newly marked pages 3.`,
+              `Compared with each page's latest state in the reviews this tablet sent before of the same revision (the latest is ${earlier.id}): changed pages 2; unchanged pages 1; newly marked pages 3.`,
             )(line),
           ),
         );
+      }),
+    ));
+
+  it("compares each page with its own latest state: incremental reviews and erasures", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* launchPlan;
+        const first = { clientId: "", image: printedPage(10), ink: strokeAt(100) };
+        const second = { clientId: "", image: printedPage(20), ink: strokeAt(150) };
+        const firstChanged = { clientId: "", image: printedPage(10), ink: strokeAt(250) };
+
+        // Page 1, then page 2 alone, then page 1 changed: changed since the review that marked it.
+        const one = yield* reviewed(file, "incremental-1", [first], { at: [0] });
+        const two = yield* reviewed(file, "incremental-2", [second], { at: [1] });
+        const three = yield* reviewed(file, "incremental-3", [firstChanged], { at: [0] });
+
+        yield* annotations({ reviewId: one.id });
+        yield* annotations({ reviewId: two.id });
+
+        const changed = Arr.map(
+          labelled((yield* annotations({ reviewId: three.id })).content),
+          (l) => l.label,
+        );
+
+        assert.match(changed[0] ?? "", new RegExp(`· changed since ${one.id} `, "u"));
+
+        // Erased in a later review, then marked again: new since the review that erased it.
+        const erased = yield* reviewed(file, "incremental-4", [], { cleared: [0] });
+        const again = yield* reviewed(file, "incremental-5", [firstChanged], { at: [0] });
+
+        const marked = Arr.map(
+          labelled((yield* annotations({ reviewId: again.id })).content),
+          (l) => l.label,
+        );
+
+        assert.match(marked[0] ?? "", new RegExp(`· new since ${erased.id} `, "u"));
+        assert.notEqual(erased.id, three.id);
       }),
     ));
 

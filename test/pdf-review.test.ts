@@ -334,6 +334,65 @@ describe("a review of a PDF", () => {
       }),
     ));
 
+  it("resolves a local PDF's review with a new PDF in its own session, once its pages were read", () =>
+    run(
+      Effect.gen(function* () {
+        const local = {
+          source: "local",
+          title: "Pocket guide",
+          pageCount: 4,
+          fileSha256: Str.repeat(64)("e"),
+        } as const;
+
+        const { review: sent } = yield* review(announced("local-answer", [0, 2], local), [0, 2]);
+        const answer = syntheticPdf({ pages: 4, seed: 31 });
+
+        const putWith = (args: Readonly<Record<string, Schema.Json>>) =>
+          Effect.gen(function* () {
+            const { upload } = yield* called(h, "manual_upload_pdf", args, UploadLink);
+
+            const response = yield* HttpClient.execute(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(upload.url),
+                answer,
+                "application/pdf",
+              ),
+            );
+
+            return { status: response.status, text: yield* response.text };
+          });
+
+        const revised = { title: "Pocket guide, revised", resolves: [sent.id] };
+
+        // Unread pages still stop it, and another session is no answer to it.
+        const unread = yield* putWith({ ...revised, sessionId: sent.sessionId });
+
+        assert.equal(unread.status, 422, unread.text);
+        assert.ok(Str.includes("review_unread")(unread.text), unread.text);
+
+        yield* Effect.promise(() =>
+          tool(h, "manual_annotations", { reviewId: sent.id, includePageImages: true }),
+        );
+
+        const elsewhere = yield* putWith({ ...revised, projectKey: "locus" });
+
+        assert.equal(elsewhere.status, 422, elsewhere.text);
+        assert.ok(Str.includes("invalid_resolves")(elsewhere.text), elsewhere.text);
+
+        // As the skill says: a new document in the review's own session, resolving it.
+        const done = yield* putWith({ ...revised, sessionId: sent.sessionId });
+
+        assert.equal(done.status, 201, done.text);
+
+        const open = h.app.db.all(
+          "SELECT 1 FROM prompts WHERE review_id = ? AND status != 'resolved'",
+          sent.id,
+        );
+
+        assert.equal(open.length, 0);
+      }),
+    ));
+
   it("files a local PDF's review in a session of its own, by the file, and says what was shared", () =>
     run(
       Effect.gen(function* () {

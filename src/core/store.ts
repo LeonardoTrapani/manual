@@ -218,6 +218,22 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   /** True while too many pairing attempts failed lately: pairing waits, whatever the code. */
   const pairingLocked = () => recentPairingFailures(now()) >= PAIRING_MAX_FAILURES;
 
+  /**
+   * When the lock ends, while pairing is locked: when the failure that completes the limit leaves
+   * the window. None when pairing is open.
+   */
+  const pairingLockedUntil = () =>
+    Option.map(
+      Option.fromUndefinedOr(
+        db.get<{ readonly at: number }>(
+          "SELECT at FROM pairing_failures WHERE at > ? ORDER BY at DESC LIMIT 1 OFFSET ?",
+          now() - PAIRING_WINDOW_MS,
+          PAIRING_MAX_FAILURES - 1,
+        ),
+      ),
+      ({ at }) => DateTime.formatIso(DateTime.makeUnsafe(at + PAIRING_WINDOW_MS)),
+    );
+
   /** Counts a failed attempt; at the limit, revokes the outstanding code. True when now locked. */
   const pairingFailed = () =>
     db.tx(() => {
@@ -263,6 +279,16 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     db.tx(() => {
       const t = now();
       const hash = sha256(normalizePairingCode(code));
+
+      // Checked again here, where attempts are counted: requests that passed the first check while
+      // their bodies were read must not be judged after the limit was reached.
+      if (recentPairingFailures(t) >= PAIRING_MAX_FAILURES) {
+        throw new AppError({
+          status: 429,
+          code: "pairing_locked",
+          message: "Too many failed attempts. Create a new code later.",
+        });
+      }
 
       const row = db.get<{ expires_at: number; used_at: number | null }>(
         "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
@@ -1619,6 +1645,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     createPairingCode,
     activePairingCode,
     pairingLocked,
+    pairingLockedUntil,
     pairingFailed,
     notePluginVersion,
     pluginVersions,

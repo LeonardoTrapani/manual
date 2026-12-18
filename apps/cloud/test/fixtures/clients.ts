@@ -24,11 +24,12 @@ interface Sent {
   readonly method?: HttpMethod.HttpMethod;
   readonly token?: string;
   readonly body?: string | FormData;
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
-export const request = (url: string, { body, method = "GET", token }: Sent = {}) =>
+export const request = (url: string, { body, method = "GET", token, headers = {} }: Sent = {}) =>
   Effect.gen(function* () {
-    const bare = HttpClientRequest.make(method)(url);
+    const bare = HttpClientRequest.setHeaders(HttpClientRequest.make(method)(url), headers);
     const named = token === undefined ? bare : HttpClientRequest.bearerToken(bare, token);
 
     const whole = Match.value(body).pipe(
@@ -96,9 +97,9 @@ export const pairingCode = (url: string, space: string) =>
     Effect.map(({ code }) => code),
   );
 
-export const pair = (url: string, code: string) =>
+export const pair = (url: string, code: string, headers: Readonly<Record<string, string>> = {}) =>
   Effect.flatMap(jsonText({ code, deviceName: "Nomad" }), (body) =>
-    request(`${url}/v1/pair`, { method: "POST", body }),
+    request(`${url}/v1/pair`, { method: "POST", body, headers }),
   );
 
 export interface Provisioned {
