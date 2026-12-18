@@ -10,7 +10,10 @@ import * as Arr from "effect/Array";
 /** Bumped whenever the drawing changes, so that cached composites are made again. */
 export const COMPOSITE_VERSION = "ink-composite-1";
 
-/** The one ink colour, which no page content uses. */
+/**
+ * The ink colour. It is drawn over the unchanged page, which may hold red of its own (a chart, a
+ * highlight), so the agent is told to ask the user when a mark is unclear (src/mcp/server.ts).
+ */
 const INK_COLOUR = "#E00000";
 
 const INK_LIMITS = {
