@@ -260,17 +260,19 @@ export class PdfPageReader extends Context.Service<
 
     /**
      * Draws `pages` (1-based). When the engine stops on one of several pages, each is drawn on its
-     * own, so that the pages it can draw still come and the one it cannot is named.
+     * own, so that the pages it can draw still come and the one it cannot is named. With pages from
+     * the cache in the same answer (`cachedToo`), a page it cannot draw is named even when alone.
      */
     const draw = (
       documentId: string,
       revision: number,
       byteLength: number,
       pages: ReadonlyArray<number>,
+      cachedToo: boolean,
     ) =>
       drawOnce(documentId, revision, byteLength, pages).pipe(
         Effect.catchIf(
-          (error) => error.code === "pdf_too_complex" && pages.length > 1,
+          (error) => error.code === "pdf_too_complex" && (pages.length > 1 || cachedToo),
           (stopped) =>
             Effect.map(
               Effect.forEach(
@@ -295,9 +297,9 @@ export class PdfPageReader extends Context.Service<
                 undrawn: Arr.flatMap(each, (one) => one.undrawn),
               }),
             ).pipe(
-              // None drawn: the refusal as it came, which counts no pages.
+              // None drawn, nor cached: the refusal as it came, which counts no pages.
               Effect.filterOrFail(
-                (some) => Arr.isReadonlyArrayNonEmpty(some.drawn),
+                (some) => cachedToo || Arr.isReadonlyArrayNonEmpty(some.drawn),
                 () => stopped,
               ),
             ),
@@ -370,14 +372,23 @@ export class PdfPageReader extends Context.Service<
       // The page count is asked of the engine when the upload could not count the pages.
       const drawn =
         Arr.isReadonlyArrayNonEmpty(missing) || Option.isNone(known)
-          ? yield* Effect.asSome(draw(detail.id, file.revision, file.byte_length, missing))
+          ? yield* Effect.asSome(
+              draw(
+                detail.id,
+                file.revision,
+                file.byte_length,
+                missing,
+                missing.length < pages.length,
+              ),
+            )
           : Option.none<DrawnPdfPages>();
 
       const pageCount = Option.getOrElse(known, () =>
         Option.match(drawn, { onNone: () => 0, onSome: (some) => some.pageCount }),
       );
 
-      if (Arr.isReadonlyArrayNonEmpty(beyond(pageCount))) {
+      // A count of 0 is none: the engine drew no page of a file the upload could not count.
+      if (pageCount > 0 && Arr.isReadonlyArrayNonEmpty(beyond(pageCount))) {
         return yield* outOfRange(detail.id, file.revision, pageCount, beyond(pageCount));
       }
 

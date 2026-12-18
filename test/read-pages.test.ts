@@ -380,6 +380,29 @@ describe("manual_read_pages", () => {
         );
         assert.equal(imagesOf(read.content).length, 1);
 
+        // Asked again, page 2 comes from the cache and page 1 is named again, page by page.
+        const again = yield* readPages({
+          documentId: heavy.documentId,
+          revision: 1,
+          pages: [1, 2],
+        });
+
+        assert.ok(!again.isError);
+
+        const replayed = yield* Schema.decodeUnknownEffect(ReadPages, lenient)(again.data);
+
+        assert.deepEqual(
+          Arr.map(replayed.pages, (page) => [page.page, page.drawn]),
+          [
+            [1, false],
+            [2, true],
+          ],
+        );
+        assert.deepEqual(
+          Arr.map(imagesOf(again.content), (item) => item.data),
+          Arr.map(imagesOf(read.content), (item) => item.data),
+        );
+
         // The engine recovers: a small image page is drawn whole afterwards.
         const light = yield* uploadPdf(
           { title: "Small scan", projectKey: "locus" },
