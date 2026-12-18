@@ -166,3 +166,37 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
 
   return concat(parts);
 };
+
+export interface RawPdf {
+  /** Written in the trailer's dictionary after `/Root`. */
+  readonly trailer?: string;
+  /** Written after the end-of-file marker. */
+  readonly after?: string;
+  /** False for a file whose trailer no `startxref` follows. */
+  readonly startxref?: boolean;
+}
+
+/**
+ * A PDF of exactly `objects`, numbered from 1 (the first is the catalog), with a cross-reference
+ * table and a `startxref` that find each where it is written.
+ */
+export const rawPdf = (objects: ReadonlyArray<string>, options: RawPdf = {}): Uint8Array => {
+  const header = encoder.encode("%PDF-1.7\n");
+
+  const written = Arr.map(objects, (object, index) =>
+    encoder.encode(`${index + 1} 0 obj\n${object}\nendobj\n`),
+  );
+
+  const offsets = Arr.map(written, (_, index) =>
+    Arr.reduce(Arr.take(written, index), header.byteLength, (at, part) => at + part.byteLength),
+  );
+
+  const xrefAt = Arr.reduce(written, header.byteLength, (at, part) => at + part.byteLength);
+  const table = Str.replace("0000000000 00000 n", "0000000000 65535 f")(xrefOf([0, ...offsets], 0));
+
+  const tail = `${table}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${options.trailer ?? ""} >>\n${
+    options.startxref === false ? "" : `startxref\n${xrefAt}\n`
+  }%%EOF\n${options.after ?? ""}`;
+
+  return concat([header, ...written, encoder.encode(tail)]);
+};
