@@ -206,13 +206,15 @@ Without `kinds`, the list has plans only, so a plugin older than PDF documents n
 A PDF document (`kind: "pdf"`) is a PDF the agent handed over (`manual_upload_pdf`): each revision
 is that file, byte for byte, and has no sections. Its `review` route answers a `ReviewFile` with
 `"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount`, `"pages": []`, and
-`"pdf"` pointing at the file below. The server counts pages only in a plain PDF: one revision (no incremental update), no object or
-cross-reference streams, a direct `/Length` for every stream, and no key given twice in any
-dictionary. The count is the pages a reader reaches from the trailer's `/Root`, through the
-catalog's `/Pages` and every `/Kids`, each object where the cross-reference table puts it: every
-node's `/Type` and `/Kids` direct, and every `/Pages` node's direct `/Count` equal to the pages
-under it. Orphan pages and unused page trees are ignored, as PDF.js ignores them. For any other PDF
-`pageCount` is null, and the tablet's own count applies.
+`"pdf"` pointing at the file below. The server counts pages only in a plain PDF: one revision (no
+incremental update), no object or cross-reference streams, a direct `/Length` for every stream, no
+key given twice in any dictionary, one cross-reference subsection that starts at a free object 0, no
+`/Linearized` key, and no `startxref` but the one marker, not even in a comment, a string or a
+stream. The count is the pages a reader reaches from the trailer's `/Root`, through the catalog's
+`/Pages` and every `/Kids`, each object where the cross-reference table puts it: every node's
+`/Type` and `/Kids` direct, no node a stream, and every `/Pages` node's direct `/Count` equal to the
+pages under it. Orphan pages and unused page trees are ignored, as PDF.js ignores them. For any
+other PDF `pageCount` is null, and the tablet's own count applies.
 
 ```
 GET /v1/device/documents/{id}/revisions/{n}/original.pdf

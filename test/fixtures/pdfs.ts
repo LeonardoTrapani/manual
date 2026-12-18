@@ -187,11 +187,15 @@ export const rawPdf = (objects: ReadonlyArray<string>, options: RawPdf = {}): Ui
     encoder.encode(`${index + 1} 0 obj\n${object}\nendobj\n`),
   );
 
-  const offsets = Arr.map(written, (_, index) =>
-    Arr.reduce(Arr.take(written, index), header.byteLength, (at, part) => at + part.byteLength),
-  );
+  // Where each object starts, in one pass: after the header and every object before it.
+  const offsets: Array<number> = [];
+  let xrefAt = header.byteLength;
 
-  const xrefAt = Arr.reduce(written, header.byteLength, (at, part) => at + part.byteLength);
+  for (const part of written) {
+    offsets.push(xrefAt);
+    xrefAt += part.byteLength;
+  }
+
   const table = Str.replace("0000000000 00000 n", "0000000000 65535 f")(xrefOf([0, ...offsets], 0));
 
   const tail = `${table}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${options.trailer ?? ""} >>\n${
