@@ -29,6 +29,8 @@ const bundled = (directory: string) =>
         external: [/^node:/u, /^cloudflare:/u],
         platform: "browser",
         resolve: { conditionNames: ["workerd", "worker", "import", "default"] },
+        // The `manual` skill (manual/src/mcp/skillText.workerd.ts), a Text module as in production.
+        moduleTypes: { ".md": "text" },
         logLevel: "silent",
       }),
     ),

@@ -11,6 +11,7 @@ import { randomBase64 } from "manual/src/core/ids.ts";
 
 import type { SpaceId } from "../spaceId.ts";
 import type { ActiveAgentGrant } from "./betterAuth.ts";
+import { TURN_MARK } from "./favicon.ts";
 
 const escapeHtml = (value: string): string =>
   pipe(
@@ -144,7 +145,7 @@ const buildCsp = (nonce: string, options: Pick<PageResponseOptions, "omitFormAct
 
   if (options.omitFormAction !== true) directives.push("form-action 'self'");
 
-  directives.push("base-uri 'none'", "frame-ancestors 'none'");
+  directives.push("img-src 'self'", "base-uri 'none'", "frame-ancestors 'none'");
 
   return Arr.join(directives, "; ");
 };
@@ -158,13 +159,15 @@ const renderDocument = (title: string, body: string, options: PageResponseOption
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)} — Manual</title>
+  <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="32x32">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
   <style nonce="${nonce}">${PAGE_CSS}</style>
 </head>
 <body>
   <main class="manual-page">
     <div class="manual-brand">
       <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
-        <path fill-rule="evenodd" d="M2 5Q2 2 5 2H18C8 6 14 18 2 22Z M22 19Q22 22 19 22H6C16 18 10 6 22 2Z"/>
+        ${TURN_MARK}
       </svg>
       Manual
     </div>

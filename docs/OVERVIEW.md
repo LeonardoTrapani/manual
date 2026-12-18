@@ -59,7 +59,8 @@ keeps editing.
 
 Components in this repo: the portable core (TypeScript, Effect), Manual Cloud on Cloudflare with its
 [Alchemy](https://alchemy.run) stack ([CLOUD.md](CLOUD.md)), the portable `manual` agent skill
-([skills/manual/SKILL.md](../skills/manual/SKILL.md)), the device protocol ([PROTOCOL.md](PROTOCOL.md)),
+([skills/manual/SKILL.md](../skills/manual/SKILL.md), also served by `/mcp` through the MCP Skills
+extension as `skill://manual/SKILL.md`), the device protocol ([PROTOCOL.md](PROTOCOL.md)),
 the Supernote Nomad plugin ([plugin/README.md](../plugin/README.md)) and a simulated Supernote
 (`packages/supernote-simulator`).
 
@@ -97,7 +98,11 @@ alone.
 `POST /mcp` with an OAuth access token or `Authorization: Bearer mnl_agt_…` (Streamable HTTP, JSON
 responses, stateless; `GET /mcp` returns 405 unless the client opted in to the
 [inbox stream](EVENTS.md#opt-in-inbox-stream-manual-events-inbox)). Protocol versions `2025-11-25`,
-`2025-06-18` and `2025-03-26`; every request stands alone, with no `Mcp-Session-Id`.
+`2025-06-18` and `2025-03-26` through `initialize`; every request stands alone, with no
+`Mcp-Session-Id`. Protocol `2026-07-28` too, with no `initialize` (`src/mcp/modern.ts`): a request
+naming it in `params._meta` and `MCP-Protocol-Version` gets `server/discover`, the tools and the
+`manual` skill, never a session or the inbox; a header that does not mirror the body is 400 `-32020`,
+another version 400 `-32022`, another method 404 `-32601`.
 
 The endpoint is Manual's own on purpose. Effect's stateless HTTP transport
 (`McpServer.layerHttpRequestScoped`) accepts only protocols it marks stateless,
@@ -257,6 +262,9 @@ In the test process (`test/`):
   versions (one with T3 fields), and refused restores.
 - `cloudflare.test.ts`, `r2Blobs.test.ts`: the core over Durable-Object-shaped storage and R2.
 - `mcp-events.test.ts`, `webhook-events.test.ts`, `event-egress.test.ts`: events.
+- `skills.test.ts`: the `manual` skill over MCP (`skills/list`, `skills/get`, `resources/read`),
+  byte for byte the repository's SKILL.md, and the same clients as before for the rest.
+- `mcp-modern.test.ts`: protocol `2026-07-28` next to the legacy handshake (also on workerd).
 - `cli.test.ts`: the message of the removed `manual` command, and the skill's frontmatter.
 
 Export the synthetic scenario's inputs and the real renders of both revisions (plus measurements)

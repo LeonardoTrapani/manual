@@ -90,6 +90,70 @@ const get = (url: string, token: string) =>
   new Request(url, { headers: { authorization: `Bearer ${token}` } });
 
 describe("The gateway", () => {
+  void it("serves both favicon formats publicly and answers HEAD without a body", () =>
+    Effect.gen(function* () {
+      const gateway = yield* Gateway;
+
+      const icon = Effect.fn(function* (path: string, type: string) {
+        const url = `https://manual.example.com${path}`;
+        const response = yield* gateway.handle(new Request(url));
+        const head = yield* gateway.handle(new Request(url, { method: "HEAD" }));
+
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), type);
+        assert.equal(response.headers.get("cache-control"), "public, max-age=604800");
+        assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(response.headers.has("set-cookie"), false);
+        assert.equal(head.status, 200);
+        assert.equal(head.body, null);
+        assert.equal(head.headers.get("content-type"), type);
+        assert.equal(head.headers.get("cache-control"), response.headers.get("cache-control"));
+
+        return response;
+      });
+
+      const svg = yield* icon("/favicon.svg", "image/svg+xml");
+      const ico = yield* icon("/favicon.ico", "image/x-icon");
+      const markup = yield* Effect.promise(() => svg.text());
+      const bytes = yield* Effect.promise(() => ico.arrayBuffer());
+      const directory = new DataView(bytes);
+
+      assert.match(markup, /<svg .*<rect .*<path /su);
+      assert.equal(directory.getUint16(2, true), 1);
+      assert.equal(directory.getUint16(4, true), 1);
+      assert.equal(directory.getUint32(14, true), bytes.byteLength - 22);
+      assert.equal(directory.getUint32(18, true), 22);
+      assert.equal(directory.getUint32(22), 0x89504e47);
+    }).pipe(Effect.provide(platform), Effect.runPromise));
+
+  void it("links both icons and allows same-origin images on public and sign-in pages", () =>
+    Effect.gen(function* () {
+      const gateway = yield* Gateway;
+
+      const checkPage = Effect.fn(function* (path: string, formAction: string) {
+        const response = yield* gateway.handle(new Request(`https://manual.example.com${path}`));
+        const html = yield* Effect.promise(() => response.text());
+        const nonce = /<style nonce="([^"]+)">/u.exec(html)?.[1];
+
+        assert.ok(nonce);
+        assert.match(
+          html,
+          /<link rel="icon" href="\/favicon\.ico" type="image\/x-icon" sizes="32x32">/u,
+        );
+        assert.match(
+          html,
+          /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml" sizes="any">/u,
+        );
+        assert.equal(
+          response.headers.get("content-security-policy"),
+          `default-src 'none'; style-src 'nonce-${nonce}'; ${formAction}img-src 'self'; base-uri 'none'; frame-ancestors 'none'`,
+        );
+      });
+
+      yield* checkPage("/", "form-action 'self'; ");
+      yield* checkPage("/signin", "");
+    }).pipe(Effect.provide(platform), Effect.runPromise));
+
   it("serves the public homepage and legal pages without cookies or scripts", () =>
     Effect.gen(function* () {
       const gateway = yield* Gateway;
