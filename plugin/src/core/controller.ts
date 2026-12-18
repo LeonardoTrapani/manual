@@ -1632,6 +1632,7 @@ export class ManualController {
 
     if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
       const passiveId = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath,
         storage: this.storage,
@@ -1851,6 +1852,7 @@ export class ManualController {
 
     if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
       const idRes = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath: ctx.filePath,
         storage: this.storage,

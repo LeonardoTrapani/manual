@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "manual",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Publish documents to a Supernote tablet and read the handwritten notes that come back. Early access: anyone can sign up with Google while places last; each workspace is private. To use your own, change the url in mcp.json.",
   "homepage": "https://github.com/LeonardoTrapani/manual",
   "repository": "https://github.com/LeonardoTrapani/manual",

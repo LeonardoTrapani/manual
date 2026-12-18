@@ -98,14 +98,14 @@ describe("The Supernote plugin's version", () => {
           { concurrency: 2 },
         );
 
-        assert.equal(config["versionName"], "0.1.0-alpha.2");
+        assert.equal(config["versionName"], "0.1.0-alpha.3");
         Arr.forEach(others, (other) => {
           assert.equal(other["version"], config["versionName"]);
         });
 
         // The same id and a higher code make it an update. The installed 0.1.0 has code 1.
         assert.equal(config["pluginID"], "manualnomad00001");
-        assert.ok(Number(config["versionCode"]) > 1);
+        assert.equal(config["versionCode"], "4");
       }),
     ));
 });

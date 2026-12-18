@@ -764,13 +764,14 @@ export class ReviewSender {
       return this.finish(
         "not_a_plan",
         open
-          ? "Send review works on plan PDFs. On notebooks, use Send for a page or Lasso › Send for a selection."
-          : "Open a plan PDF before tapping Send review.",
+          ? "Send review works on PDFs. On notebooks, use Send for a page or Lasso › Send for a selection."
+          : "Open a PDF before tapping Send review.",
         { banner: "warn" },
       );
     }
 
     const identity = await identifyOpenReviewPdf({
+      host: this.deps.host,
       auth,
       filePath: open.filePath,
       storage: this.deps.storage,
@@ -883,7 +884,7 @@ export class ReviewSender {
 
     const reason: ReviewPromptReason[] = [];
 
-    if (binding.source === "local" && scan.readyPages.length) {
+    if (binding.source === "local" && (scan.readyPages.length || scan.unreadablePages.length)) {
       reason.push("local");
     }
 
@@ -1471,6 +1472,14 @@ export class ReviewSender {
     }
 
     if (scan.alreadySentPages.length > 0) {
+      if (binding.source === "local") {
+        return this.finish("already_sent", "These marked pages were already sent.", {
+          banner: "info",
+          title: binding.title,
+          pages: scan.alreadySentPages,
+        });
+      }
+
       return this.finish(
         "already_sent",
         nonReplaceableNote
@@ -1483,6 +1492,14 @@ export class ReviewSender {
           pages: scan.alreadySentPages,
           skippedPages,
         },
+      );
+    }
+
+    if (binding.source === "local") {
+      return this.finish(
+        "nothing_to_send",
+        "No new marks to share. Erasing local ink does not update earlier reviews.",
+        { banner: "info", title: binding.title, skippedPages },
       );
     }
 

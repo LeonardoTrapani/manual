@@ -40,7 +40,7 @@ export const PLAN_B_TITLE = "RETRY DRILL / SYNC PLAN";
 
 const POLL_PLAN_TITLE = "AUTO POLL / SYNC PLAN";
 
-const ASK_AGENT_LINE = "Ask your agent, “Read my notes and revise the plan.”";
+const DESTINATION = "→ My workspace";
 
 export interface RecoveryResult {
   readonly reviewId: string;
@@ -76,7 +76,7 @@ export const runInterruptedReview = (params: {
       evidence,
       planTitleMatch: PLAN_B_TITLE,
       versionLabel: "v1",
-      button: "Open plan PDF",
+      button: "Open ›",
     });
 
     yield* Effect.forEach(
@@ -96,12 +96,12 @@ export const runInterruptedReview = (params: {
     // The connection drops after the first page upload reached the server.
     network.cutAfter(1, { pathMatch: "/pages/", method: "POST" });
     yield* device.pressToolbarButton(103);
-    yield* device.waitForText("Review saved on this device", 60_000);
+    yield* device.waitForText("Queued on this device", 60_000);
     yield* evidence.ui(
       device,
       "queued",
       "Connection cut mid-upload: review saved on the device",
-      "Plugin shows 'Review saved on this device' when connection drops after first page upload",
+      "Plugin shows 'Queued on this device' when connection drops after first page upload",
     );
 
     yield* check(
@@ -144,6 +144,7 @@ export const runInterruptedReview = (params: {
         const restartLogStart = network.getLog().length;
 
         yield* device.start();
+        yield* device.tap("⚙");
         yield* device.waitForText("Outbox (1)", 30_000);
         yield* device.waitFor(
           () =>
@@ -225,23 +226,23 @@ export const runInterruptedReview = (params: {
     );
 
     yield* device.tap("Sheet");
-    yield* device.waitForText("Review sent", 10_000);
+    yield* device.waitForText("Sent", 10_000);
 
     const retryReceiptText = device.text();
 
     yield* check(
-      Str.includes(ASK_AGENT_LINE)(retryReceiptText),
-      "Retry now receipt shows the ask-your-agent line",
+      Str.includes(DESTINATION)(retryReceiptText),
+      "Retry now receipt shows the workspace destination",
     );
     yield* check(
-      !Str.includes("Waiting to send")(retryReceiptText),
-      "Retry now receipt leaves no 'Waiting to send' text behind",
+      !Str.includes("Queued on this device")(retryReceiptText),
+      "Retry now receipt leaves no 'Queued on this device' text behind",
     );
     yield* evidence.ui(
       device,
       "retry-receipt",
-      "Retry delivered: Review sent receipt",
-      "Retry now ends on Sheet with 'Review sent', the ask-your-agent line, and no 'Waiting to send' text",
+      "Retry delivered: Sent receipt",
+      "Retry now ends on Sheet with 'Sent', the workspace destination, and no 'Queued on this device' text",
     );
     yield* device.tap("Done");
 
@@ -370,7 +371,7 @@ export const runInterruptedReview = (params: {
     };
 
     // Automatic foreground poll delivery: queue a review offline while staying on Sheet, then
-    // reconnect and verify the automatic poll replaces "Waiting to send" with "Review sent".
+    // reconnect and verify the automatic poll replaces "Queued on this device" with "Sent".
     evidence.setScene("poll");
 
     const pollPlan = yield* reviewPlan(1, POLL_PLAN_TITLE);
@@ -381,43 +382,44 @@ export const runInterruptedReview = (params: {
       evidence,
       planTitleMatch: POLL_PLAN_TITLE,
       versionLabel: "v1",
-      button: "Open plan PDF",
+      button: "Open ›",
     });
 
     yield* device.writeFixtureOn(1, "plan-02", pollPdfPath);
 
     network.setOffline(true);
     yield* device.pressToolbarButton(103);
-    yield* device.waitForText("Review saved on this device", 60_000);
+    yield* device.waitForText("Queued on this device", 60_000);
     yield* check(
-      Str.includes("Waiting to send")(device.text()),
-      "offline review shows 'Waiting to send' before automatic poll delivers it",
+      Str.includes("Queued on this device")(device.text()),
+      "offline review shows 'Queued on this device' before automatic poll delivers it",
     );
 
     network.setOffline(false);
-    yield* device.waitForText("Review sent", 30_000);
+    yield* device.waitForText("Sent", 30_000);
 
     const pollReceiptText = device.text();
 
     yield* check(
-      Str.includes(ASK_AGENT_LINE)(pollReceiptText),
-      "automatic poll receipt shows the ask-your-agent line",
+      Str.includes(DESTINATION)(pollReceiptText),
+      "automatic poll receipt shows the workspace destination",
     );
     yield* check(
-      !Str.includes("Waiting to send")(pollReceiptText),
-      "automatic poll receipt clears 'Waiting to send'",
+      !Str.includes("Queued on this device")(pollReceiptText),
+      "automatic poll receipt clears 'Queued on this device'",
     );
     yield* check(
-      !Str.includes("Review saved on this device")(pollReceiptText),
-      "automatic poll receipt replaces 'Review saved on this device'",
+      !Str.includes("Retry")(pollReceiptText),
+      "automatic poll receipt removes the retry button",
     );
     yield* evidence.ui(
       device,
       "poll-receipt",
-      "Automatic poll delivered: Review sent receipt",
-      "Automatic foreground poll delivers the queued review and updates Sheet to 'Review sent' with the ask-your-agent line and no 'Waiting to send'",
+      "Automatic poll delivered: Sent receipt",
+      "Automatic foreground poll delivers the queued review and updates Sheet to 'Sent' with the workspace destination and no 'Queued on this device'",
     );
 
+    yield* device.tap("⚙");
     yield* device.tap(/^Outbox/u);
     yield* device.waitForText("No pending sends", 10_000);
 

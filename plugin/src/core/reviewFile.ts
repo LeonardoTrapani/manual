@@ -635,6 +635,7 @@ export async function identifyOpenReviewPdf(params: {
   privateRoot: string;
   persist: () => Promise<void>;
   now: () => number;
+  host: Pick<SupernoteHostBridge, "exists">;
   allowServerLookup: boolean;
   localFallback?: boolean;
   refreshLatestFromServer?: boolean;
@@ -674,7 +675,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
       previousRecord: createdRec,
     };
   }
@@ -685,7 +686,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
     };
   }
 
@@ -700,7 +701,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
     };
   }
 
@@ -708,12 +709,27 @@ export async function identifyOpenReviewPdf(params: {
     (file) => file.sha256 === sha256 && isSameOriginAndDevice(file, auth),
   );
 
-  const local =
+  let local =
     matches.find((file) => file.localPath === normalizedPath) ??
     matches.find(
       (file) => file.documentId === createdRec?.documentId && file.revision === createdRec.revision,
-    ) ??
-    (matches.length === 1 && !createdRec ? matches[0] : undefined);
+    );
+
+  // A digest identifies the PDF bytes, never the annotations in a separate .mark.
+  // Recover a moved legacy plan only when the old path is known to have disappeared.
+  if (!local && !createdRec && !writtenRec && matches.length) {
+    const previous = matches[0];
+
+    if (
+      matches.length !== 1 ||
+      previous.kind === "pdf" ||
+      (await params.host.exists(previous.localPath).catch(() => true)) !== false
+    ) {
+      return { status: "local", sha256 };
+    }
+
+    local = previous;
+  }
 
   if (local && isSameOriginAndDevice(local, params.auth)) {
     let dirty = false;

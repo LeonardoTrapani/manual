@@ -419,7 +419,7 @@ export function mapSupernotePenStyle(
     ? Math.max(8, Math.min(36, baseThickness >= 10 ? baseThickness * 0.45 : baseThickness * 3))
     : Math.max(2, Math.min(18, baseThickness >= 20 ? baseThickness * 0.16 : baseThickness));
 
-  return { color, alpha, width };
+  return { color: color | 0, alpha, width };
 }
 
 /** Bilinear resize matching Android Bitmap.createScaledBitmap(src, w, h, true). */

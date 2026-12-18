@@ -436,6 +436,8 @@ it("shows every local page and the private recipient before the send action", as
   assert.ok(
     ui.label("Pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27 → My workspace (private)"),
   );
+  assert.match(ui.text(), /file name, SHA-256 digest, page count, and listed page images with ink/);
   assert.match(ui.text(), /The original PDF stays on this device.*Send reviewCancel/);
+  assert.match(ui.text(), /Erasing local ink does not update earlier reviews/);
   assert.doesNotMatch(ui.text(), /v0|Sent/);
 });

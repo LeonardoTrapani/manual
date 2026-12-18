@@ -201,7 +201,7 @@ function Confirmation({
           : ""}
         {local
           ? canSend
-            ? "Only these page images and their ink will be sent. The original PDF stays on this device."
+            ? "Send the file name, SHA-256 digest, page count, and listed page images with ink. The original PDF stays on this device. Erasing local ink does not update earlier reviews."
             : "No pages ready to send."
           : "Your ink stays in the PDF."}
       </Text>

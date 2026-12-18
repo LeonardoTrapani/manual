@@ -99,7 +99,7 @@ const sameDraft = (before: Draft, after: Draft) =>
     after.mark,
   );
 
-interface Refusal {
+interface NoSubmission {
   readonly ws: Workspace;
   readonly device: SupernoteDevice;
   readonly pdfPath: string;
@@ -107,7 +107,7 @@ interface Refusal {
   readonly title: string;
   readonly name: string;
   readonly caption: string;
-  /** How many hash lookups the gesture may make (identity goes to the server for unknown files). */
+  /** How many hash lookups the gesture may make. */
   readonly lookups: number;
 }
 
@@ -142,7 +142,7 @@ const pressSendReview = (device: SupernoteDevice) =>
  * Presses Send review on an open file and expects the plugin to stop with `title`: nothing begun,
  * uploaded or submitted, and the PDF and its ink unchanged.
  */
-const expectRefused = (params: Refusal) =>
+const expectNoSubmission = (params: NoSubmission) =>
   Effect.gen(function* () {
     const { ws, device, pdfPath } = params;
     const { network } = ws;
@@ -158,7 +158,7 @@ const expectRefused = (params: Refusal) =>
       device,
       params.name,
       params.caption,
-      `Plugin refuses Send review with "${params.title}" and leaves the PDF and ink untouched`,
+      `Plugin pauses with "${params.title}" and leaves the PDF and ink untouched`,
     );
 
     const begun = countRequests(network, logStart, reviewRequests.isBegin);
@@ -179,7 +179,7 @@ const expectRefused = (params: Refusal) =>
     const after = yield* draftOf(device, pdfPath);
 
     yield* check(sameDraft(before, after), `${params.name}: the PDF or its ink changed`);
-    yield* device.tap("Done");
+    yield* device.tap(Str.includes("(private)")(params.title) ? "Cancel" : "Done");
 
     return { name: params.name, title: params.title, lookups };
   });
@@ -216,11 +216,11 @@ export const runReviewCases = (params: {
     evidence.setScene("cases");
 
     // Empty review: v2 as downloaded, without ink.
-    const emptyCase = yield* expectRefused({
+    const emptyCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: main.v2Path,
-      title: "No visible ink",
+      title: "No handwritten notes found",
       name: "empty",
       caption: "Send review on a PDF without ink",
       lookups: 1,
@@ -229,11 +229,11 @@ export const runReviewCases = (params: {
     results.push(emptyCase);
 
     // The same ink again: nothing new to send.
-    const repeatCase = yield* expectRefused({
+    const repeatCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: main.v1Path,
-      title: "Review already sent",
+      title: "were already sent",
       name: "repeat",
       caption: "Send review again without new ink",
       lookups: 1,
@@ -260,7 +260,7 @@ export const runReviewCases = (params: {
     );
 
     yield* check(
-      Str.includes("Ready to send · 1 page")(device.text()),
+      Str.includes("Page 7 → My workspace")(device.text()),
       "the confirmation lists only the changed page",
     );
 
@@ -280,12 +280,12 @@ export const runReviewCases = (params: {
     yield* pressSendReview(device);
     yield* device.waitForText("Send this review of v1?", 60_000);
     yield* device.tap("Send review");
-    yield* device.waitForText("Review sent", 60_000);
+    yield* device.waitForText("Sent", 60_000);
     yield* evidence.ui(
       device,
       "changed-sent",
       "Confirmed: only the changed page is sent",
-      "After confirmation, plugin sends only the 1 newly marked page (7) and shows 'Review sent'",
+      "After confirmation, plugin sends only the 1 newly marked page (7) and shows 'Sent'",
     );
 
     yield* check(
@@ -333,7 +333,7 @@ export const runReviewCases = (params: {
       otherPages: [page2Refs],
       label: "changed page 7",
     });
-    results.push({ name: "changed", title: "Review sent", lookups: 0 });
+    results.push({ name: "changed", title: "Sent", lookups: 0 });
     yield* device.tap("Done");
 
     // The downloaded plan PDF edited in place, then replaced by another file.
@@ -342,11 +342,11 @@ export const runReviewCases = (params: {
 
     yield* device.replaceFile(params.retriedPdfPath, edited);
 
-    const editedCase = yield* expectRefused({
+    const editedCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: params.retriedPdfPath,
-      title: "Review stopped",
+      title: "Not sent:",
       name: "edited",
       caption: "Send review on a plan PDF edited after download",
       lookups: 0,
@@ -356,11 +356,11 @@ export const runReviewCases = (params: {
 
     yield* device.replaceFile(params.retriedPdfPath, unrelatedPdf("Replaced by a sync"));
 
-    const replacedCase = yield* expectRefused({
+    const replacedCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: params.retriedPdfPath,
-      title: "Review stopped",
+      title: "Not sent:",
       name: "replaced",
       caption: "Send review on a plan PDF replaced by another file",
       lookups: 0,
@@ -368,7 +368,7 @@ export const runReviewCases = (params: {
 
     results.push(replacedCase);
 
-    // A PDF Manual never published: offline it cannot be checked, online the server says no.
+    // A PDF Manual never published: both online and offline it needs consent before sending anything.
     const unrelatedPath = yield* device.writeExternalFile(
       "Document/Other/Reading notes.pdf",
       unrelatedPdf("Reading notes, not a plan"),
@@ -378,28 +378,28 @@ export const runReviewCases = (params: {
 
     network.setOffline(true);
 
-    const unrelatedOfflineCase = yield* expectRefused({
+    const unrelatedOfflineCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: unrelatedPath,
-      title: "Can’t check this PDF offline",
+      title: "Page 1 → My workspace (private)",
       name: "unrelated-offline",
       caption: "Send review offline on a PDF Manual does not know",
-      lookups: 1,
+      lookups: 0,
     });
 
     results.push(unrelatedOfflineCase);
 
     network.setOffline(false);
 
-    const unrelatedCase = yield* expectRefused({
+    const unrelatedCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: unrelatedPath,
-      title: "This isn’t a Manual plan",
+      title: "Page 1 → My workspace (private)",
       name: "unrelated",
       caption: "Send review on a PDF Manual does not know",
-      lookups: 1,
+      lookups: 0,
     });
 
     results.push(unrelatedCase);
@@ -432,14 +432,14 @@ export const runReviewCases = (params: {
 
     yield* device.writeFixtureOn(1, "plan-02", otherPath);
 
-    const otherWorkspaceCase = yield* expectRefused({
+    const otherWorkspaceCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: otherPath,
-      title: "This isn’t a Manual plan",
+      title: "Page 2 → My workspace (private)",
       name: "other-workspace",
       caption: "Send review on another workspace's plan PDF",
-      lookups: 1,
+      lookups: 0,
     });
 
     results.push(otherWorkspaceCase);
@@ -454,7 +454,7 @@ export const runReviewCases = (params: {
 
     yield* unpaired.writeFixtureOn(1, "plan-02", copyPath);
 
-    const unpairedCase = yield* expectRefused({
+    const unpairedCase = yield* expectNoSubmission({
       ws,
       device: unpaired,
       pdfPath: copyPath,
@@ -477,14 +477,14 @@ export const runReviewCases = (params: {
       evidence,
       planTitleMatch: staleTitle,
       versionLabel: "v1",
-      button: "Open plan PDF",
+      button: "Open ›",
     });
 
     yield* device.writeFixtureOn(1, "plan-02", staleV1Path);
 
     network.setOffline(true);
     yield* pressSendReview(device);
-    yield* device.waitForText("Review saved on this device", 60_000);
+    yield* device.waitForText("Queued on this device", 60_000);
 
     const stalePlan2 = yield* reviewPlan(2, staleTitle);
 
@@ -520,6 +520,7 @@ export const runReviewCases = (params: {
       "held stale queued review is not submitted before confirmation",
     );
 
+    yield* device.tap("⚙");
     yield* device.tap(/^Outbox/u);
     yield* device.waitForText(
       "A newer version is available. Tap Retry now to open the next confirmation — this review won’t be sent until you confirm.",
@@ -550,23 +551,23 @@ export const runReviewCases = (params: {
       "Send review confirmation button is enabled immediately after Retry now opens the prompt",
     );
     yield* device.tap("Send review");
-    yield* device.waitForText("Review sent", 60_000);
+    yield* device.waitForText("Sent", 60_000);
 
     const staleSentText = device.text();
 
     yield* check(
-      Str.includes("Ask your agent, “Read my notes and revise the plan.”")(staleSentText),
-      "confirmed held stale review ends with the ask-your-agent line",
+      Str.includes("→ My workspace")(staleSentText),
+      "confirmed held stale review ends with the workspace destination",
     );
     yield* check(
-      !Str.includes("Waiting to send")(staleSentText),
-      "confirmed held stale review clears 'Waiting to send'",
+      !Str.includes("Queued on this device")(staleSentText),
+      "confirmed held stale review clears 'Queued on this device'",
     );
     yield* evidence.ui(
       device,
       "stale-queued-sent",
       "Held stale queued review confirmed and sent",
-      "Confirming the held stale review from Outbox delivers it and shows 'Review sent'",
+      "Confirming the held stale review from Outbox delivers it and shows 'Sent'",
     );
 
     const afterConfirm = yield* Effect.flatMap(routes.list(stalePublished.documentId), (answer) =>
@@ -587,7 +588,7 @@ export const runReviewCases = (params: {
     yield* params.revokeTablet;
     yield* device.writeFixtureOn(8, "plan-11", main.v1Path);
 
-    const revokedCase = yield* expectRefused({
+    const revokedCase = yield* expectNoSubmission({
       ws,
       device,
       pdfPath: main.v1Path,

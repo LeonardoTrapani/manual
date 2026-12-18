@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
@@ -1025,6 +1025,7 @@ describe("review: audit regression guards", () => {
 
       // Also verify a moved/renamed plan A (recorded via reviewFiles.localPath, not reviewCreatedPaths).
       const movedA = join(plan.storage.externalStorageDir, "Document", "Moved Plan A.pdf");
+      unlinkSync(plan.path);
       writeFileSync(movedA, plan.pdf);
       plan.host.currentFilePath = movedA;
       plan.host.docElementsByPage = {};
@@ -1223,8 +1224,7 @@ describe("review: audit regression guards", () => {
 
       // Even when two separate copies queue older ink A and newer ink B and A arrives after B,
       // the newer delivered ink stays remembered so resending unchanged latest ink is already_sent.
-      const copyB = join(plan.storage.externalStorageDir, "Document", "Separate Copy B.pdf");
-      writeFileSync(copyB, plan.pdf);
+      const copyB = await plan.downloadSecondCopy();
 
       plan.server.offline = true;
       plan.draw(3, 200);

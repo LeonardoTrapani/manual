@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it } from "node:test";
 
@@ -132,4 +132,39 @@ it("keeps local files private until confirmation and uploads just the listed pag
     server.requests.slice(before).every(({ path }) => path.startsWith("/v1/device/reviews")),
   );
   assert.deepEqual(readFileSync(path), bytes);
+});
+
+it("keeps a private copy separate from the registered plan even with an identical digest", async (t) => {
+  const plan = await openTestPlan();
+  t.after(() => plan.close());
+  const { host, server, controller, storage } = plan;
+  const copy = join(storage.externalStorageDir, "Document", "Private copy.pdf");
+  writeFileSync(copy, plan.pdf);
+  host.currentFilePath = copy;
+  plan.draw(2);
+  const before = server.requests.length;
+  await controller.refreshActivePage();
+  const result = await controller.sendReview();
+  assert.equal(result.outcome, "needs_confirmation");
+  assert.deepEqual(result.prompt?.reason, ["local"]);
+  assert.deepEqual(result.prompt?.readyPages, [2]);
+  assert.equal(server.requests.length, before);
+  controller.cancelReview();
+  host.currentFilePath = plan.path;
+  assert.equal((await controller.sendReview()).outcome, "sent");
+  const renamed = join(storage.externalStorageDir, "Document", "Renamed.pdf");
+  renameSync(plan.path, renamed);
+  host.currentFilePath = renamed;
+  plan.draw(3);
+  assert.equal((await controller.sendReview()).outcome, "sent");
+  host.currentFilePath = copy;
+  assert.equal((await controller.sendReview()).outcome, "needs_confirmation");
+  assert.equal((await controller.confirmReview()).outcome, "sent");
+  const count = server.requests.length;
+  plan.clearPage(2);
+  plan.clearPage(3);
+  const empty = await controller.sendReview();
+  assert.equal(empty.outcome, "nothing_to_send");
+  assert.match(empty.message, /Erasing local ink does not update earlier reviews/);
+  assert.equal(server.requests.length, count);
 });

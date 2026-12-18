@@ -181,6 +181,68 @@ describe("SupernoteDevice simulator core", () => {
       }),
     ));
 
+  it("shows exact local pages without disclosing a digest or uploading on cancel", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make();
+        const { storage, network } = device;
+        network.setOffline(true);
+        device.setIntervalsPaused(true);
+
+        const auth = {
+          token: "synthetic",
+          deviceName: "Nomad",
+          origin: "https://manual.sim.local",
+          deviceId: "nomad",
+        };
+
+        const state = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+          version: 1,
+          auth,
+        });
+
+        yield* Effect.promise(() =>
+          storage.writePrivateText(storage.privateRoot, "state/manual-state.json", state),
+        );
+
+        const path = yield* device.createDocument("Document/Reading notes.pdf", [
+          { size: { width: 1324, height: 1872 } },
+          {},
+          { size: { width: 1404, height: 993 } },
+        ]);
+
+        device.open(path);
+
+        for (const page of [0, 2]) {
+          yield* device.writeOn(page, [
+            {
+              id: String(page),
+              points: [
+                { x: 120, y: 180 },
+                { x: 160, y: 190 },
+              ],
+            },
+          ]);
+        }
+
+        yield* device.start();
+        yield* device.waitFor(
+          () =>
+            Arr.some(network.getLog(), (request) =>
+              Str.includes("/v1/device/documents?kinds=plan,pdf")(request.url),
+            ),
+          { label: "startup poll requests plans and PDFs" },
+        );
+        network.clearLog();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText("Pages 1, 3 → My workspace (private)");
+        assert.match(device.text(), /Reading notes.pdf/);
+        yield* device.emitLifeState(2);
+        yield* device.tap("Cancel");
+        assert.deepEqual(network.getLog(), []);
+      }),
+    ));
+
   it("renders notebooks, pressure strokes, designer HandwritingSheet, and saveCurrentNote flush", () =>
     runTest(
       Effect.gen(function* () {

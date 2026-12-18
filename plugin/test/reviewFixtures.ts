@@ -1092,6 +1092,7 @@ export interface OpenPlan {
   controller: ManualController;
   path: string;
   pdf: Buffer;
+  downloadSecondCopy(): Promise<string>;
   /** Draws one visible stroke on a page, replacing what was there. */
   draw(page: number, y?: number): void;
   clearPage(page: number): void;
@@ -1144,6 +1145,23 @@ export async function openTestPlan(): Promise<OpenPlan> {
     controller,
     path: opened.path,
     pdf,
+    async downloadSecondCopy() {
+      // A sync replaces the first file. Download a fresh copy using the real controller,
+      // then let the sync restore the first original. Both paths are registered by Manual.
+      writeFileSync(opened.path, makeFakePdfBytes("Replaced"));
+
+      try {
+        const second = await plan.controller.openPlanForReview({
+          documentId: PLAN_ID,
+          revision: 1,
+        });
+
+        return second.path;
+      } finally {
+        writeFileSync(opened.path, pdf);
+        host.currentFilePath = opened.path;
+      }
+    },
     draw(page, y = 200) {
       host.docElementsByPage[page] = [makeVisibleStroke(`p${page}-y${y}`, 1, y)];
     },

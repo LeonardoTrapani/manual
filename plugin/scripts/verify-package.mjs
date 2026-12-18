@@ -65,6 +65,10 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, "build", "outputs", "M
   // 1. Validate PluginConfig.json
   const rootCfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "PluginConfig.json"), "utf8"));
   const cfg = JSON.parse(unzipEntry(snplgPath, "PluginConfig.json").toString("utf8"));
+  const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "package.json"), "utf8"));
+  assert.equal(cfg.versionName, pkg.version);
+  assert.equal(cfg.versionName, rootCfg.versionName);
+  assert.equal(cfg.versionCode, rootCfg.versionCode);
   assert.equal(cfg.name, "Manual");
   assert.equal(cfg.pluginKey, "Manual");
   assert.ok(
@@ -141,6 +145,11 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, "build", "outputs", "M
     const npkEntries = listZipEntries(tmpNpk);
     assert.ok(npkEntries.includes("classes.dex"), "app.npk does not contain classes.dex");
     const dexBuf = unzipEntry(tmpNpk, "classes.dex");
+    assert.ok(bundleStr.includes(cfg.versionName), "bundle reports a different plugin version");
+    assert.ok(
+      dexBuf.includes(Buffer.from(cfg.versionName, "ascii")),
+      "native plugin version mismatch",
+    );
     assert.equal(
       dexBuf.subarray(0, 4).toString("ascii"),
       "dex\n",
