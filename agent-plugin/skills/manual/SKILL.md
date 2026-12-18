@@ -131,6 +131,12 @@ which marks are handwriting, or what a mark means, ask one short question.
   their ink since the user's earlier review of the same version. When nothing
   else came, the answer lists them in `erasures`. Treat an erased mark as
   withdrawn. A local PDF's erasures never reach you: the user tells you.
+- **Other pages of a PDF**: `manual_read_pages` with `documentId`, `revision`
+  and `pages` (1-based, at most 4 a call) shows any page of an uploaded PDF as
+  it was uploaded, without ink, labelled `Page 3 of 12 · "Field guide" v1`.
+  Read the notes first; use it for context (the page before a note, a page you
+  are about to change). It marks nothing seen. A local PDF or a document of
+  sections has no pages there.
 - If `remaining > 0`, call again (with `status: "pending"`, reading marks pages
   seen; with `status: "unresolved"` or `"all"`, pass the previous answer's
   `next` as `after` until `next` is absent).

@@ -1,10 +1,15 @@
 import { Effect } from "effect";
 
+import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
+
 import { Renderer, RenderFailed, type RenderJob } from "./contract.ts";
 import { COMPATIBILITY, OBSERVABILITY } from "../worker.ts";
 
 const notLoaded = (cause: unknown) =>
   RenderFailed.make({ message: "resvg could not be loaded", cause });
+
+const pdfiumNotLoaded = (cause: unknown) =>
+  RenderFailed.make({ message: "PDFium could not be loaded", cause });
 
 export default Renderer.make(
   {
@@ -23,11 +28,20 @@ export default Renderer.make(
       ),
     );
 
+    // Loaded on the first PDF page asked for: a Worker that only draws sections never compiles it.
+    const pdfium = yield* Effect.cached(
+      Effect.tryPromise({ try: () => import("./pdfium.ts"), catch: pdfiumNotLoaded }),
+    );
+
     return {
       // The space only learns that it failed; why is logged here.
       render: (job: RenderJob) =>
         Effect.flatMap(resvg, (module) => module.draw(job)).pipe(
           Effect.tapCause((cause) => Effect.logError("manual: render failed", cause)),
+        ),
+      drawPdfPages: (job: PdfPagesJob) =>
+        Effect.flatMap(pdfium, (module) => module.draw(job)).pipe(
+          Effect.tapCause((cause) => Effect.logError("manual: PDF pages not drawn", cause)),
         ),
     };
   }),

@@ -358,6 +358,14 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   returned annotations seen. Whenever an answer omits any page of a review it
   mentions (regardless of `unread`), the text names the missing pages and the
   exact `manual_annotations` call that fetches them.
+- Reading other pages of an uploaded PDF on the agent side (`manual_read_pages`
+  `{documentId, revision, pages}`): any page of that revision, as uploaded and
+  without ink, drawn from the stored original by PDFium and cached by
+  `(sha256, page, size, engine build)`. Refused with `local_document` (a PDF only
+  on the tablet), `not_a_pdf_document` (sections), `not_a_document` (a note,
+  review or session id), `revision_not_found`, `page_out_of_range`,
+  `pdf_too_large_to_read` (over 40 MiB) and, as every id of another workspace,
+  `not_found`. It never marks notes seen.
 - Resolving a review on the agent side (`manual_update` `resolves`): pass either
   the review id (`rvw_…`) or any of its annotation ids. If any annotation id in
   `resolves` belongs to a review, the same rules apply as for the review id: all

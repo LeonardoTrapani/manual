@@ -41,6 +41,7 @@
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/tsgo": "catalog:",
+    "@embedpdf/pdfium": "catalog:",
     "@enfect/oxlint": "catalog:",
     "@interfere/landmines": "catalog:",
     "@oxlint/plugins": "catalog:",

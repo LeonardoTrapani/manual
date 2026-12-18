@@ -13,6 +13,7 @@ import { nodeDatabaseLayer } from "./db.ts";
 import { nodeServer, NodeRequests } from "./http.ts";
 import { WebhookEvents } from "../../../src/mcp/events.ts";
 import { SetupEnvironment } from "../../../src/onboarding/mcp.ts";
+import { pdfiumPagesLayer } from "./pdfium.ts";
 import { resvgRasterizerLayer, type RenderConfig } from "./resvg.ts";
 
 // The portable core, the MCP endpoint and the HTTP handler over node:sqlite, node:http and resvg,
@@ -56,7 +57,7 @@ export const nodeApp = (config: AppConfig) => {
 
   const layer = NodeRequests.layer.pipe(
     Layer.provideMerge(ServiceLayer),
-    Layer.provideMerge(resvgRasterizerLayer(config.render)),
+    Layer.provideMerge(Layer.mergeAll(resvgRasterizerLayer(config.render), pdfiumPagesLayer)),
     Layer.provideMerge(platform),
   );
 

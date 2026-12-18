@@ -5,6 +5,7 @@
 import { FIGURE_LIMITS, TYPEFACES } from "../core/document.ts";
 import { FILE_TOOLS } from "../files/mcp.ts";
 import { SETUP_TOOLS } from "../onboarding/mcp.ts";
+import { READ_PAGES_TOOL } from "./pageReader.ts";
 
 /** The wire name of a figure's drawing items (the `figure.shapes` argument). */
 const FIGURE_ITEMS = "shapes";
@@ -178,6 +179,7 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: false, idempotentHint: true },
   },
+  READ_PAGES_TOOL,
   {
     name: "manual_publish",
     title: "Publish a document to the Nomad",

@@ -16,6 +16,7 @@
     "@better-auth/mcp": "catalog:",
     "@better-auth/oauth-provider": "catalog:",
     "@effect/platform-node": "catalog:",
+    "@embedpdf/pdfium": "catalog:",
     "@resvg/resvg-wasm": "catalog:",
     "alchemy": "catalog:",
     "better-auth": "catalog:",
