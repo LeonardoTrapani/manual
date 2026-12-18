@@ -59,7 +59,16 @@ interface AnnotationCreatedData {
   readonly revision: number | SqlNull;
   readonly sectionId: string | SqlNull;
   readonly pendingAnnotations: number;
+  /** The tablet's review this event reports; absent for a single note and in older events. */
+  readonly reviewId?: string;
+  /** The review's pages, 1-based and ascending: marked, unreadable and erased; at most 64. */
+  readonly changedPages?: ReadonlyArray<number>;
+  /** How many pages the review changed, also past the 64 that `changedPages` lists. */
+  readonly changedPageCount?: number;
 }
+
+/** The most pages an `annotation.created` event lists: the rest are counted only. */
+export const CHANGED_PAGES_IN_EVENT = 64;
 
 interface DocumentUpdatedData {
   readonly documentId: string;
@@ -162,6 +171,23 @@ export const EVENT_DEFINITIONS = [
         revision: { type: ["integer", "null"], minimum: 1 },
         sectionId: { type: ["string", "null"] },
         pendingAnnotations: { type: "integer", minimum: 0 },
+        reviewId: {
+          type: "string",
+          description: "The tablet review this event reports (rvw_…); absent for a single note.",
+        },
+        changedPages: {
+          type: "array",
+          items: { type: "integer", minimum: 1 },
+          maxItems: CHANGED_PAGES_IN_EVENT,
+          description:
+            "The review's pages, 1-based and ascending: marked, left out as unreadable, and erased.",
+        },
+        changedPageCount: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "How many pages the review changed; more than changedPages lists when over 64.",
+        },
       },
       required: [
         "annotationId",

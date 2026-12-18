@@ -68,16 +68,23 @@ event exists only after durable storage and never after a rolled-back write or c
 carry IDs and counts only — never note text, handwriting ink, images, document titles or document
 body text.
 
-| Event                | Filters (`inputSchema`)     | Payload (`payloadSchema`)                                                                                                        |
-| -------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `device.paired`      | `{}` (none)                 | `deviceId`, `pairedDeviceCount`                                                                                                  |
-| `annotation.created` | `sessionId?`, `documentId?` | `annotationId`, `sessionId`, `deviceId`, `kind` (`page` \| `lasso`), `documentId`, `revision`, `sectionId`, `pendingAnnotations` |
-| `document.updated`   | `sessionId?`, `documentId?` | `documentId`, `sessionId`, `revision`, `sectionCount`, `resolvedCount`, `merged`, `updatedByCredentialId`                        |
+| Event                | Filters (`inputSchema`)     | Payload (`payloadSchema`)                                                                                                                                                                             |
+| -------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `device.paired`      | `{}` (none)                 | `deviceId`, `pairedDeviceCount`                                                                                                                                                                       |
+| `annotation.created` | `sessionId?`, `documentId?` | `annotationId`, `sessionId`, `deviceId`, `kind` (`page` \| `lasso`), `documentId`, `revision`, `sectionId`, `pendingAnnotations`; for a review also `reviewId?`, `changedPages?`, `changedPageCount?` |
+| `document.updated`   | `sessionId?`, `documentId?` | `documentId`, `sessionId`, `revision`, `sectionCount`, `resolvedCount`, `merged`, `updatedByCredentialId`                                                                                             |
 
 - `annotation.created` comes once per review the tablet submits, naming its first page's
   annotation. A review that only says which pages the user erased has no annotation: its
   `annotationId` is the review's id (`rvw_…`). Either way, `manual_annotations` reads it, and
   `pendingAnnotations` counts it until then.
+- A review's `annotation.created` also carries `reviewId` (`rvw_…`), `changedPages` and
+  `changedPageCount`, next to its `documentId` and `revision`. `changedPages` lists the pages the
+  review changed, 1-based and ascending: those marked, those left out as unreadable, and those
+  erased. It lists at most 64; `changedPageCount` counts them all. They are numbers only. The event
+  is written in the transaction that accepts the review, so a submit the tablet repeats writes
+  none. These fields are optional in `payloadSchema`: an event for a single note, and events
+  written before them, have none, and subscribers that do not know them can ignore them.
 - `document.updated`'s `sectionCount` is `0` for a PDF document, which has pages, not sections.
   A PDF sent through an upload link is delivered as soon as the upload commits.
 
