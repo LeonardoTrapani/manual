@@ -1140,6 +1140,10 @@ export class ReviewSender {
     return null;
   }
 
+  reportMissingQueuedReview(): ReviewActionResult {
+    return this.finish("error", "This queued review is no longer in Outbox.", { banner: "warn" });
+  }
+
   private async confirmQueuedStale(
     pending: QueuedPendingConfirmation,
   ): Promise<ReviewActionResult> {
@@ -1147,7 +1151,7 @@ export class ReviewSender {
     const item = (state.reviewOutbox ?? []).find((x) => x.clientId === pending.clientId);
 
     if (!item) {
-      return this.finish("error", "This queued review is no longer in Outbox.", { banner: "warn" });
+      return this.reportMissingQueuedReview();
     }
 
     item.confirmedLatestRevision = Math.max(

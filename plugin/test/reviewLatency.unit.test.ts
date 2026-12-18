@@ -273,3 +273,61 @@ it("finishes a saved sheet when another flush has already recorded its receipt",
   assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
   assert.equal((await controller.sendReview(gesture)).outcome, "already_sent");
 });
+
+for (const outcome of ["refused", "emptied"]) {
+  it(`never shows queued after a competing poll ${outcome} the saved review`, async (t) => {
+    const plan = await openTestPlan("plan");
+    t.after(() => plan.close());
+    const { controller, server } = plan;
+    plan.draw(2);
+
+    if (outcome === "refused") {
+      server.reviewBeginFault = () => ({
+        status: 422,
+        code: "invalid_review",
+        message: "Invalid review pages",
+      });
+    } else {
+      assert.equal((await controller.sendReview()).outcome, "sent");
+      plan.clearPage(2);
+      // A rollback leaves the erasure-only review with no supported pages.
+      server.registerRevision({
+        documentId: PLAN_ID,
+        title: "Open plan",
+        sessionId: "ses_open",
+        revision: 1,
+        latestRevision: 1,
+        pdfBytes: plan.pdf,
+      });
+    }
+
+    let poll: Promise<void> | undefined;
+
+    const off = controller.subscribe(({ reviewProgress }) => {
+      if (reviewProgress?.step !== "saving") return;
+
+      off();
+      poll = controller.pollOnce();
+    });
+
+    assert.equal((await controller.sendReview(gesture)).outcome, "saved");
+    assert.ok(poll);
+    await poll;
+    await controller.flushOutbox(false);
+    const snap = controller.getSnapshot();
+    assert.deepEqual(snap.reviewOutbox, []);
+    assert.equal(server.submittedReviews.length, outcome === "refused" ? 0 : 1);
+    assert.notEqual(snap.reviewNotice?.outcome, "queued_offline");
+
+    if (outcome === "refused") {
+      assert.equal(snap.reviewNotice, null);
+      assert.equal(snap.banner?.kind, "error");
+      assert.match(snap.banner?.text, /Not sent: Invalid review pages/);
+      assert.equal(snap.reviewRefusals.length, 1);
+    } else {
+      assert.equal(snap.reviewNotice?.message, "This queued review is no longer in Outbox.");
+      assert.equal(snap.banner?.kind, "warn");
+      assert.deepEqual(snap.reviewRefusals, []);
+    }
+  });
+}

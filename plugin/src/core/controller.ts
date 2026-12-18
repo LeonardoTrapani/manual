@@ -3715,18 +3715,16 @@ export class ManualController {
       // Retain a single writer for capture, delivery, polling and pairing. A new
       // gesture can publish Checking immediately, even while this request waits.
       this.runSerialized(async () => {
-        if (!this.reviewDeliveryActive) {
-          this.reviewSender.pauseDelivery();
-          this.emit();
-
-          return;
-        }
-
         if (!this.state.reviewOutbox?.includes(item)) {
           // A serialized flush may have finished between capture and this handoff.
           const notice = this.reviewSender.notice;
 
-          if (notice?.outcome !== "saved" || notice.clientId !== item.clientId) return;
+          if (
+            notice?.clientId !== item.clientId ||
+            (notice.outcome !== "saved" && notice.outcome !== "queued_offline")
+          ) {
+            return;
+          }
 
           const receipt = this.reviews.find((review) =>
             isVerifiedSubmittedReview(item, review, item.reviewId),
@@ -3734,10 +3732,20 @@ export class ManualController {
 
           if (receipt) {
             this.reviewSender.reportDeliveredQueuedReview(item, { cleared: receipt.cleared });
+          } else if (notice.refused?.length || this.banner?.kind === "error") {
+            // Leave the competing poll's refusal visible.
+            this.reviewSender.clearNotice();
           } else {
-            this.reviewSender.pauseDelivery();
+            this.reviewSender.reportMissingQueuedReview();
           }
 
+          this.emit();
+
+          return;
+        }
+
+        if (!this.reviewDeliveryActive) {
+          this.reviewSender.pauseDelivery();
           this.emit();
 
           return;
