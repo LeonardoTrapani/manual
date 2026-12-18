@@ -23,6 +23,33 @@ function holdList(controller) {
   return { started: started.promise, release: gate.resolve };
 }
 
+it("refreshes the active page when joining an in-flight opening check", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller, host } = plan;
+  await controller.refreshActivePage();
+  const held = holdList(controller);
+  t.after(held.release);
+  const first = controller.pollOnce(reopen);
+  await held.started;
+  host.currentPage = 4;
+  const joined = controller.refreshOnOpen();
+  held.release();
+  await Promise.all([first, joined]);
+  assert.equal(controller.getSnapshot().activePage?.page, 4);
+});
+
+it("a permission-prompting poll cannot restart delivery after Unmount", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  controller.onForegroundSessionEnd();
+  const requests = server.requests.length;
+  await controller.pollOnce(reopen);
+  assert.equal(controller.reviewDeliveryActive, false);
+  assert.equal(server.requests.length, requests);
+});
+
 it("keeps the previous document usable during a held reopen check and never auto-opens v2", async (t) => {
   const plan = await openTestPlan("plan");
   t.after(() => plan.close());

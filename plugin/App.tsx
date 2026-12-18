@@ -47,11 +47,18 @@ function App(): React.JSX.Element {
   const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
+  const sessionGeneration = useRef(0);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
   useEffect(() => {
+    const startPanelSession = () => {
+      sessionGeneration.current++;
+      controller.onForegroundSessionStart();
+      setIsForeground(true);
+    };
+
     // A buffered host stop, if present, takes precedence when the queue attaches.
-    controller.onForegroundSessionStart();
+    startPanelSession();
     const unsubscribe = controller.subscribe(setSnap);
 
     // A cached section can still point at the previous note while a resume
@@ -72,8 +79,7 @@ function App(): React.JSX.Element {
       if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
-          controller.onForegroundSessionStart();
-          setIsForeground(true);
+          startPanelSession();
           await refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
@@ -84,7 +90,7 @@ function App(): React.JSX.Element {
         return;
       }
 
-      controller.onForegroundSessionStart();
+      startPanelSession();
 
       if (action.type === "open_settings") {
         setTab("settings");
@@ -99,7 +105,6 @@ function App(): React.JSX.Element {
           await controller.cancelReview();
         }
 
-        setIsForeground(true);
         setTab("home");
         controller.clearBanner();
         await refreshOnOpen();
@@ -109,7 +114,6 @@ function App(): React.JSX.Element {
       }
 
       if (action.type === "send_review") {
-        setIsForeground(true);
         controller.clearBanner();
         setTab("sheet");
         await controller.sendReview({ returnWhenSaved: true });
@@ -273,11 +277,14 @@ function App(): React.JSX.Element {
   const handleOpenPlan = (params: OpenPlanForReviewParams) => {
     if (openingPlan) return;
 
+    const generation = sessionGeneration.current;
     setOpeningPlan(true);
     controller
       .openPlanForReview(params)
-      // A successful Open already closed the view, even if the host omits Stop.
-      .then(endPanelSession)
+      .then(() => {
+        // The host may omit Stop or start a new session before close resolves.
+        if (generation === sessionGeneration.current) endPanelSession();
+      })
       .catch((err) => {
         controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
       })

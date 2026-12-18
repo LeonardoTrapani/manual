@@ -149,6 +149,8 @@ async function mount(t, extra, overrides = () => ({})) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
+    hostAction: (type) => React.act(async () => dispatch({ type })),
+    inForeground: () => controller.inForeground,
     life: async (state) => {
       await React.act(async () => dispatch({ type: "life_state", state }));
 
@@ -631,6 +633,68 @@ it("shows the small Home sync status with the document and an enabled Open butto
   await ui.press("Open ›");
   assert.deepEqual(ui.actions, ["open"]);
   assert.doesNotMatch(ui.text(), /Syncing…/);
+});
+
+async function mountPollingPanel(t, overrides = {}) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let polls = 0;
+
+  const ui = await mount(
+    t,
+    {
+      auth: { deviceId: "tablet", origin: "https://manual.test", token: "synthetic" },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewRefusals: [],
+      reviewOutbox: [],
+    },
+    () => ({
+      pollOnce: async (opts) => {
+        if (!opts) polls++;
+      },
+      sendGesture: async () => ({ outcome: "sent" }),
+      ...overrides,
+    }),
+  );
+
+  return {
+    ui,
+    tick: () => {
+      const before = polls;
+      t.mock.timers.tick(6_000);
+
+      return polls - before;
+    },
+  };
+}
+
+for (const type of ["send_page", "send_lasso", "open_settings"]) {
+  it(`restarts polling for ${type} after Open without Stop`, async (t) => {
+    const { ui, tick } = await mountPollingPanel(t);
+    assert.equal(tick(), 1);
+    await ui.press("Open ›");
+    assert.equal(ui.inForeground(), false);
+    assert.equal(tick(), 0);
+    await ui.hostAction(type);
+    assert.equal(ui.inForeground(), true);
+    assert.equal(tick(), 1);
+  });
+}
+
+it("keeps polling for a Send that arrived during a pending Open", async (t) => {
+  const opening = Promise.withResolvers();
+  const sendReview = t.mock.fn(async () => ({ outcome: "saved" }));
+
+  const { ui, tick } = await mountPollingPanel(t, {
+    openPlanForReview: () => opening.promise,
+    sendReview,
+  });
+
+  await ui.press("Open ›");
+  await ui.hostAction("send_review");
+  assert.equal(sendReview.mock.callCount(), 1);
+  await React.act(async () => opening.resolve());
+  assert.equal(tick(), 1);
+  assert.equal(ui.inForeground(), true);
 });
 
 for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {

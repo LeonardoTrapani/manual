@@ -2749,8 +2749,6 @@ export class ManualController {
 
     if (epoch !== this.pollEpoch || !this.inForeground) return;
 
-    if (this.pollPromiseIncludesPrompt && this.pollPromise) return this.pollPromise;
-
     await Promise.all([
       this.pollOnce({ permissionPrompt: "once_per_session" }),
       this.refreshActivePage(),
@@ -2761,8 +2759,6 @@ export class ManualController {
   async pollOnce(opts: PollOptions = {}): Promise<void> {
     const promptMode = opts.permissionPrompt ?? "never";
     const opening = promptMode === "once_per_session";
-
-    if (!this.inForeground && opening) this.onForegroundSessionStart();
 
     const epoch = this.pollEpoch;
     await this.init();
