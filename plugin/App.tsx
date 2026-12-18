@@ -244,10 +244,14 @@ function App(): React.JSX.Element {
     else if (snap.reviewNotice) controller.clearReviewNotice();
   };
 
-  const handleClose = () => {
-    dismissReview();
+  const endPanelSession = () => {
     setIsForeground(false);
     controller.onForegroundSessionEnd({ suspended: false });
+  };
+
+  const handleClose = () => {
+    dismissReview();
+    endPanelSession();
     PluginManager.closePluginView().catch(() => {});
   };
 
@@ -257,6 +261,8 @@ function App(): React.JSX.Element {
     setOpeningPlan(true);
     controller
       .openPlanForReview(params)
+      // A successful Open already closed the view, even if the host omits Stop.
+      .then(endPanelSession)
       .catch((err) => {
         controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
       })

@@ -624,8 +624,10 @@ it("shows the small Home sync status with the document and an enabled Open butto
   });
 
   assert.match(ui.text(), /ManualSyncing…⚙✕Field guidev1Open ›/);
+  await ui.press("⚙");
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+  await ui.press("Home");
   await ui.press("Open ›");
   assert.deepEqual(ui.actions, ["open"]);
-  await ui.press("⚙");
   assert.doesNotMatch(ui.text(), /Syncing…/);
 });
