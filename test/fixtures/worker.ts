@@ -13,7 +13,7 @@ import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
 import { pngOfSize } from "./memory.ts";
 import { memoryStorage, sqliteDatabaseLayer } from "./sqlite.ts";
-import { memoryAlarm, memoryBucket } from "./r2.ts";
+import { memoryAlarm, memoryBucket, testRuntime } from "./r2.ts";
 
 // Manual as a Worker composes it, without workerd: the portable handler, Durable-Object-shaped
 // storage and an R2-shaped bucket, driven with Web Requests.
@@ -69,6 +69,7 @@ const workerLayer = (host: WorkerHost) => {
 
   const blobs = R2Blobs.blobsLayer({
     bucket: host.bucket.binding,
+    runtime: testRuntime,
     prefix: "spaces/TEST/blobs/",
     alarm: host.alarm,
   }).pipe(Layer.provideMerge(sqliteDatabaseLayer(host.storage)));

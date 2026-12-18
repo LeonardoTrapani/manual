@@ -7,6 +7,7 @@ import { jsonText } from "manual/src/core/json.ts";
 import type { SqlBinding, SqlRow } from "manual/src/core/sql.ts";
 import { WorkspaceBackup } from "manual/src/files/backup.ts";
 import { pngOfSize } from "manual/test/fixtures/memory.ts";
+import { testRuntime } from "manual/test/fixtures/r2.ts";
 import { migrationsOf } from "manual/test/fixtures/sqlite.ts";
 import { credentials, inWorker, rpc, upload, workerHost } from "manual/test/fixtures/worker.ts";
 
@@ -138,6 +139,7 @@ describe("SpaceHost reconfigure mid-restore", () => {
         migrations: migrationsOf(storage),
         alarm,
         bucket: bucket.binding,
+        runtime: testRuntime,
         render: () => Effect.die("unused"),
       };
 
@@ -199,17 +201,16 @@ describe("SpaceHost reconfigure mid-restore", () => {
       const originalPut = bucket.binding.put;
 
       bucket.binding.put = (key, value, options) =>
-        originalPut(key, value, options).then((res) => {
-          Deferred.doneUnsafe(stagedBlob, Exit.void);
-
-          return res;
-        });
+        originalPut(key, value, options).pipe(
+          Effect.tap(() => Deferred.done(stagedBlob, Exit.void)),
+        );
 
       const ports: SpacePorts = {
         storage,
         migrations: migrationsOf(storage),
         alarm,
         bucket: bucket.binding,
+        runtime: testRuntime,
         render: () => Effect.die("unused"),
       };
 

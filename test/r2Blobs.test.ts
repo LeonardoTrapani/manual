@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import { Effect, Order, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { ANSWER_BYTES, R2Blobs } from "../src/cloudflare/r2Blobs.ts";
@@ -16,6 +17,7 @@ import {
   upload,
   workerHost,
 } from "./fixtures/worker.ts";
+import { testRuntime } from "./fixtures/r2.ts";
 
 /**
  * Images in R2 and their rows in SQLite cannot commit together. Whatever fails in between, a note is
@@ -310,7 +312,11 @@ describe("images in R2", () => {
         const note = Arr.take(Arr.fromIterable(host.bucket.objects.keys()), 1);
         const render = Arr.difference(Arr.fromIterable(host.bucket.objects.keys()), note);
 
-        yield* Effect.promise(() => host.bucket.binding.delete(render));
+        yield* Effect.provideService(
+          host.bucket.binding.delete(render),
+          RuntimeContext,
+          testRuntime,
+        );
 
         const redrawn = yield* section;
         const stored = yield* counts("blobs");

@@ -24,7 +24,7 @@ import {
   R2Blobs,
   type AlarmLike,
   type R2BlobsCoordination,
-  type R2BucketLike,
+  type R2BlobsOptions,
 } from "manual/src/cloudflare/r2Blobs.ts";
 import { ManualConfig } from "manual/src/core/config.ts";
 import { Database, type SpaceSql } from "manual/src/core/sql.ts";
@@ -62,7 +62,8 @@ export interface SpacePorts {
   /** The space's migration files, applied when it opens (`Database.layer`). */
   readonly migrations: Migrations;
   readonly alarm: AlarmLike;
-  readonly bucket: R2BucketLike;
+  readonly bucket: R2BlobsOptions["bucket"];
+  readonly runtime: R2BlobsOptions["runtime"];
   readonly render: Render;
   readonly destroyStorage?: (space: SpaceId) => Effect.Effect<void, AppError>;
   readonly eventOrigins?: ReadonlySet<string>;
@@ -103,6 +104,7 @@ const serviceLayer = (
 ) => {
   const blobs = R2Blobs.blobsLayer({
     bucket: ports.bucket,
+    runtime: ports.runtime,
     prefix: imagePrefix(id),
     alarm: ports.alarm,
     coordination: shared.blobCoordination,

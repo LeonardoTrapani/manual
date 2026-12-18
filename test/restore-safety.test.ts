@@ -576,11 +576,15 @@ describe("restore while other work runs", () => {
         const resumeDelete = Promise.withResolvers<void>();
         const originalDelete = host.bucket.binding.delete;
 
-        host.bucket.binding.delete = (keys) => {
-          deleteStarted.resolve(keys);
+        host.bucket.binding.delete = (keys) =>
+          Effect.andThen(
+            Effect.promise(() => {
+              deleteStarted.resolve(Arr.ensure(keys));
 
-          return resumeDelete.promise.then(() => originalDelete(keys));
-        };
+              return resumeDelete.promise;
+            }),
+            originalDelete(keys),
+          );
 
         yield* Effect.promise(() =>
           inWorker(

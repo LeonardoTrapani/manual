@@ -13,6 +13,8 @@
 // scope closes they are held: the sweep leaves them, however old, and nothing else may stage the same
 // id. The hold lives in memory, so a restore that dies with the object leaves ordinary orphans.
 
+import type { R2 } from "@alchemy.run/cloudflare";
+import { type BaseRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
 import {
   Clock,
   Context,
@@ -38,36 +40,6 @@ import { AppError, attempt } from "../core/errors.ts";
 import { canonicalJson } from "../core/ids.ts";
 import { LIMITS } from "../protocol/device.ts";
 
-/** R2 reports a missing object (or a refused conditional put) as null. */
-type R2Missing = null;
-
-/**
- * The part of a Worker's R2 bucket binding Manual uses: the Durable Object's own (Alchemy's
- * `ReadWriteBucket(...).raw`), or the tests' buckets. Alchemy's Effect client is not used: each of
- * its calls requires the `RuntimeContext` of the event running it, and the service calls these from
- * closures built once per space, where no event's context flows.
- */
-export interface R2BucketLike {
-  put: (
-    key: string,
-    value: Uint8Array,
-    options: {
-      readonly httpMetadata: { readonly contentType: string };
-      /** R2 refuses the object when its bytes do not have this digest. */
-      readonly sha256: string;
-    },
-  ) => Promise<{ readonly key: string } | R2Missing>;
-  get: (key: string) => Promise<R2ObjectLike | R2Missing>;
-  /** Whether the object is there, without its body. */
-  head: (key: string) => Promise<object | R2Missing>;
-  /** Deletes every key, those already gone included. */
-  delete: (keys: Array<string>) => Promise<void>;
-}
-
-interface R2ObjectLike {
-  arrayBuffer: () => Promise<ArrayBuffer>;
-}
-
 /** A Durable Object without a pending alarm says null. */
 type NoAlarm = null;
 
@@ -89,7 +61,13 @@ export const makeR2BlobsCoordination = (): R2BlobsCoordination => ({
 });
 
 export interface R2BlobsOptions {
-  readonly bucket: R2BucketLike;
+  /** The calls of Alchemy's bucket client Manual makes: the Durable Object's binding, or the tests'. */
+  readonly bucket: Pick<R2.ReadWriteBucketClient, "put" | "get" | "head" | "delete">;
+  /**
+   * The runtime context the client's calls run in: the space outlives every event, so its
+   * composition root captures the one it opened in, as it does the Worker's environment.
+   */
+  readonly runtime: BaseRuntimeContext;
   /** Everything this space stores is under it: no other space's keys can be named from here. */
   readonly prefix: string;
   readonly alarm: AlarmLike;
@@ -135,13 +113,6 @@ const unavailable = (cause: unknown) =>
     cause,
   });
 
-const notStored = (key: string) =>
-  new AppError({
-    status: 503,
-    code: "blob_store_unavailable",
-    message: `Blob store did not write ${key}`,
-  });
-
 const alarmFailed = (cause: unknown) =>
   new AppError({ status: 503, code: "alarm_unavailable", message: "Alarm failed", cause });
 
@@ -170,17 +141,16 @@ export class R2Blobs extends Context.Service<
     bucket,
     coordination,
     prefix,
+    runtime,
   }: R2BlobsOptions) {
     const db = yield* Database;
 
     /** One call to the bucket: a 503 once R2 keeps failing. */
-    const r2 = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: unavailable });
+    const r2 = <A>(call: Effect.Effect<A, R2.R2Error, RuntimeContext>) =>
+      call.pipe(Effect.provideService(RuntimeContext, runtime), Effect.mapError(unavailable));
 
     const remove = (keys: ReadonlyArray<string>) =>
-      Effect.retry(
-        r2(() => bucket.delete([...keys])),
-        RETRY,
-      );
+      Effect.retry(r2(bucket.delete([...keys])), RETRY);
 
     yield* attempt(() =>
       db.sql.exec(
@@ -215,11 +185,7 @@ export class R2Blobs extends Context.Service<
     const write = (key: string, image: UploadedImage, contentType: string) => {
       const options = { httpMetadata: { contentType }, sha256: image.sha256 };
 
-      return r2(() => bucket.put(key, image.bytes, options)).pipe(
-        // R2 answers null when it did not write the object: never report that as stored.
-        Effect.filterOrFail(Predicate.isNotNull, () => notStored(key)),
-        Effect.retry(RETRY),
-      );
+      return Effect.retry(r2(bucket.put(key, image.bytes, options)), RETRY);
     };
 
     const removeObjects = (ids: ReadonlyArray<string>) =>
@@ -324,10 +290,7 @@ export class R2Blobs extends Context.Service<
         (id) =>
           MutableHashSet.has(deleting, id)
             ? Effect.succeed(true)
-            : r2(() => bucket.head(keyOf(id))).pipe(
-                Effect.retry(RETRY),
-                Effect.map(Predicate.isNull),
-              ),
+            : r2(bucket.head(keyOf(id))).pipe(Effect.retry(RETRY), Effect.map(Predicate.isNull)),
         {
           concurrency: 8,
         },
@@ -336,13 +299,13 @@ export class R2Blobs extends Context.Service<
 
     const read = (key: string) =>
       Effect.gen(function* () {
-        const object = yield* r2(() => bucket.get(key));
+        const object = yield* r2(bucket.get(key));
 
         if (object === null) return Option.none<Uint8Array>();
 
-        const buffer = yield* r2(() => object.arrayBuffer());
+        const bytes = yield* r2(object.bytes());
 
-        return Option.some(new Uint8Array(buffer));
+        return Option.some(bytes);
       });
 
     const load = Effect.fn("Blobs.load")((blob: StoredBlob) =>

@@ -8,7 +8,7 @@ import { jsonText } from "manual/src/core/json.ts";
 import { compressBytes, concatBytes, crc32, utf8Bytes } from "manual/src/files/bytes.ts";
 import { ProjectKey } from "manual/src/protocol/device.ts";
 import { alchemyMigrations } from "manual/test/fixtures/alchemyMigrations.ts";
-import { memoryBucket } from "manual/test/fixtures/r2.ts";
+import { memoryBucket, testRuntime } from "manual/test/fixtures/r2.ts";
 
 import type { RenderJob } from "../../src/renderer/contract.ts";
 import { SpaceHost } from "../../src/space/host.ts";
@@ -93,6 +93,7 @@ export class WorkerdSpace {
         migrations: alchemyMigrations(storage, MIGRATIONS),
         alarm: storage,
         bucket: memoryBucket().binding,
+        runtime: testRuntime,
         render: blankSectionPng,
         eventOrigins: new Set([EVENT_ORIGIN]),
       }),

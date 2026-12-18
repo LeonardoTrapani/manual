@@ -3,12 +3,14 @@
 
 import assert from "node:assert/strict";
 import { crc32 } from "node:zlib";
+import type { R2 } from "@alchemy.run/cloudflare";
 import { NodeServices } from "@effect/platform-node";
 import { Effect, FileSystem, Layer, ManagedRuntime, Option, Path } from "effect";
 import * as Arr from "effect/Array";
+import type { PlatformError } from "effect/PlatformError";
 import * as Str from "effect/String";
 
-import { R2Blobs, type R2BucketLike } from "../../src/cloudflare/r2Blobs.ts";
+import { R2Blobs } from "../../src/cloudflare/r2Blobs.ts";
 import { storedBlob, uploadedImage, type BlobRow } from "../../src/core/blobs.ts";
 import { ManualConfig } from "../../src/core/config.ts";
 import { Database, first } from "../../src/core/sql.ts";
@@ -16,7 +18,16 @@ import { canonicalJson, sha256 } from "../../src/core/ids.ts";
 import { Repository } from "../../src/core/store.ts";
 import { WorkspaceBackup } from "../../src/files/backup.ts";
 import { memoryStorage, sqliteDatabaseLayer } from "./sqlite.ts";
-import { memoryAlarm } from "./r2.ts";
+import {
+  checkDigest,
+  memoryAlarm,
+  objectBodyOf,
+  objectOf,
+  putBytes,
+  putContentType,
+  r2Failure,
+  testRuntime,
+} from "./r2.ts";
 
 /** Deterministic PRNG (xorshift32) so PNGs are incompressible without importing node:crypto. */
 const fillPseudoRandom = (target: Uint8Array, seedStart: number): void => {
@@ -120,6 +131,11 @@ const incompressiblePng = (width: number, height: number, seed: number): Uint8Ar
 
 const nodeRuntime = ManagedRuntime.make(NodeServices.layer);
 
+/** The file system and paths the disk buckets work with. */
+const nodeContext = await nodeRuntime.runPromise(
+  Effect.context<FileSystem.FileSystem | Path.Path>(),
+);
+
 /** Object reads of every disk bucket: what a download made storage do. */
 const reads = { count: 0 };
 
@@ -130,64 +146,70 @@ const arrayBuffers = () => {
   return process.memoryUsage().arrayBuffers;
 };
 
-/** Disk-backed R2BucketLike so 77+ MiB of blobs live on disk rather than V8 heap. */
-const diskBucket = (dir: string): R2BucketLike => {
+/** Disk-backed bucket, of Alchemy's client's shape, so 77+ MiB of blobs live on disk rather than V8 heap. */
+const diskBucket = (dir: string) => {
   const fileFor = (key: string) =>
     Effect.map(Path.Path, (path) => path.join(dir, Str.replace(/[^A-Za-z0-9._-]/gu, "_")(key)));
 
-  return {
-    put: (key, value, options) => {
-      if (sha256(value) !== options.sha256) return Promise.reject(new Error("sha256 mismatch"));
+  /** One call on the disk: its failures are R2's. */
+  const onDisk = <A>(
+    call: Effect.Effect<A, R2.R2Error | PlatformError, FileSystem.FileSystem | Path.Path>,
+  ) =>
+    call.pipe(
+      Effect.catchTag("PlatformError", (error) => Effect.fail(r2Failure(error.message))),
+      Effect.provideContext(nodeContext),
+    );
 
-      return nodeRuntime.runPromise(
+  return {
+    put: (
+      key: string,
+      value: Parameters<R2.WriteBucketClient["put"]>[1],
+      options?: R2.PutOptions,
+    ) =>
+      onDisk(
         Effect.gen(function* () {
+          const bytes = yield* putBytes(value);
+
+          yield* checkDigest(bytes, Option.fromUndefinedOr(options));
+
           const fs = yield* FileSystem.FileSystem;
           const target = yield* fileFor(key);
 
           yield* fs.makeDirectory(dir, { recursive: true });
-          yield* fs.writeFile(target, value);
+          yield* fs.writeFile(target, bytes);
 
-          return { key };
+          return objectOf(key, bytes.byteLength, putContentType(Option.fromUndefinedOr(options)));
         }),
-      );
-    },
-    get: (key) => {
-      reads.count += 1;
-
-      return nodeRuntime.runPromise(
+      ),
+    get: (key: string) =>
+      onDisk(
         Effect.gen(function* () {
+          reads.count += 1;
+
           const fs = yield* FileSystem.FileSystem;
           const target = yield* fileFor(key);
           const buf = yield* Effect.option(fs.readFile(target));
 
-          if (Option.isNone(buf)) return null;
-
-          const data = buf.value;
-
-          return {
-            httpMetadata: { contentType: "image/png" },
-            arrayBuffer: () => Promise.resolve(new Uint8Array(data).buffer),
-          };
+          return Option.getOrNull(Option.map(buf, (data) => objectBodyOf(key, data, "image/png")));
         }),
-      );
-    },
-    head: (key) =>
-      nodeRuntime.runPromise(
+      ),
+    head: (key: string) =>
+      onDisk(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const target = yield* fileFor(key);
           const found = yield* Effect.orElseSucceed(fs.exists(target), () => false);
 
-          return found ? {} : null;
+          return found ? objectOf(key, 0, "image/png") : null;
         }),
       ),
-    delete: (keys) =>
-      nodeRuntime.runPromise(
+    delete: (keys: string | Array<string>) =>
+      onDisk(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
 
           yield* Effect.forEach(
-            keys,
+            Arr.ensure(keys),
             (key) =>
               Effect.gen(function* () {
                 const target = yield* fileFor(key);
@@ -206,9 +228,12 @@ const makeWorkspaceLayer = (bucketDir: string, spacePrefix: string) => {
   const alarm = memoryAlarm();
   const bucket = diskBucket(bucketDir);
 
-  const blobs = R2Blobs.blobsLayer({ bucket, prefix: spacePrefix, alarm }).pipe(
-    Layer.provideMerge(sqliteDatabaseLayer(storage)),
-  );
+  const blobs = R2Blobs.blobsLayer({
+    bucket,
+    runtime: testRuntime,
+    prefix: spacePrefix,
+    alarm,
+  }).pipe(Layer.provideMerge(sqliteDatabaseLayer(storage)));
 
   const config = Layer.succeed(ManualConfig, {
     publicBaseUrl: Option.none(),

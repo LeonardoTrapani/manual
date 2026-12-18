@@ -285,18 +285,41 @@ describe("R2 object store", () => {
     );
   });
 
-  it("fails when R2 answers null: the object was not written", () => {
+  it("answers 503 while R2 fails a put or a get, and keeps no object without its row", () => {
     const host = workerHost();
-
-    host.bucket.binding.put = () => Promise.resolve(null);
 
     return inWorker(
       Effect.gen(function* () {
         const blobs = yield* Blobs;
-        const failure = yield* blobs.stage(imageOfSize(64)).pipe(Effect.scoped, Effect.flip);
 
-        assert.deepEqual([failure.status, failure.code], [503, "blob_store_unavailable"]);
-        assert.match(failure.message, /did not write/u);
+        host.bucket.failNext("put", 3);
+        const down = yield* blobs.stage(imageOfSize(64)).pipe(Effect.scoped, Effect.flip);
+
+        assert.deepEqual([down.status, down.code], [503, "blob_store_unavailable"]);
+        assert.deepEqual([host.bucket.calls.put, host.bucket.objects.size], [3, 0]);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const staged = yield* blobs.stage(imageOfSize(64));
+
+            host.bucket.failNext("get", 3);
+            const unread = yield* Effect.flip(blobs.load(staged));
+
+            assert.deepEqual([unread.status, unread.code], [503, "blob_store_unavailable"]);
+            assert.equal(host.bucket.calls.get, 3);
+
+            const read = yield* blobs.load(staged);
+
+            assert.ok(Option.isSome(read));
+          }),
+        );
+
+        // Its request ended without a row: the object is deleted at once, not left as an orphan.
+        assert.equal(host.bucket.objects.size, 0);
+
+        const [blobRows] = yield* rows("blobs");
+
+        assert.equal(blobRows, 0);
       }),
       host,
     );

@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
 import { jsonText } from "manual/src/core/json.ts";
 import { memorySpace } from "manual/test/fixtures/sqlite.ts";
-import { memoryAlarm, memoryBucket } from "manual/test/fixtures/r2.ts";
+import { memoryAlarm, memoryBucket, testRuntime } from "manual/test/fixtures/r2.ts";
 import { Canvas } from "manual/test/fixtures/synth.ts";
 
 import { RenderFailed, type Render } from "../src/renderer/contract.ts";
@@ -92,6 +92,7 @@ const run = <A, E>(render: Render, program: Effect.Effect<A, E, SpaceHost>) =>
         ...memorySpace(),
         alarm: memoryAlarm(),
         bucket: memoryBucket().binding,
+        runtime: testRuntime,
         render,
       }).pipe(Layer.orDie),
     ),

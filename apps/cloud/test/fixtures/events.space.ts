@@ -4,6 +4,7 @@
 // deployment flag.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import { Config, Context, Effect, Layer, Option, Result, Scope } from "effect";
 import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Str from "effect/String";
@@ -71,8 +72,8 @@ export default Space.make(
   Effect.map(bindings, (bound) =>
     Effect.gen(function* () {
       const { env, fault, images, migrations, origins, receiverUrl, renderer, state } = bound;
+      const runtime = yield* RuntimeContext;
       const baseFetch = yield* FetchHttpClient.Fetch;
-      const bucket = yield* images.raw;
       const scope = yield* Scope.make();
       const { storage } = state.raw;
 
@@ -87,7 +88,8 @@ export default Space.make(
         storage: failingStorage(storage, fault),
         migrations: yield* applied(migrations),
         alarm: storage,
-        bucket,
+        bucket: images,
+        runtime,
         render: (job: RenderJob) =>
           renderer
             .render(job)
