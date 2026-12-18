@@ -159,7 +159,7 @@ export function PlansView({
   // Resolve the tap against the refreshed list. A check can replace the
   // active note, so loading sections before it finishes loses the selection.
   useEffect(() => {
-    if (!requested || checkingSections) return;
+    if (!requested || checkingSections || snap.busy) return;
 
     setRequested(null);
 
@@ -170,7 +170,7 @@ export function PlansView({
     if (rev?.documentId !== requested || rev.revision !== requestedRevision) {
       onSelectDocument(requested);
     }
-  }, [checkingSections, onSelectDocument, requested, requestedRevision, rev]);
+  }, [checkingSections, onSelectDocument, requested, requestedRevision, rev, snap.busy]);
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
@@ -201,8 +201,7 @@ export function PlansView({
               </Pressable>
               {snap.documents.find((doc) => doc.id === documentId)?.kind !== "pdf" ? (
                 <Pressable
-                  style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
-                  disabled={snap.busy}
+                  style={sharedStyles.secondaryBtn}
                   accessibilityState={{ expanded: visible }}
                   onPress={() => {
                     setRequested(visible ? null : documentId);

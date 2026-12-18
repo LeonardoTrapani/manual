@@ -743,3 +743,32 @@ it("loads the requested plan after the opening check refreshes a different note"
   assert.deepEqual(selected, ["doc_launch"]);
   assert.ok(ui.label("Offline drafts"));
 });
+
+it("remembers a Sections tap while a send is finishing without starting work early", async (t) => {
+  const selected = [];
+  let release;
+
+  const ui = await mount(
+    t,
+    {
+      busy: true,
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => {
+      release = () => update({ busy: false });
+
+      return { loadDocument: async (id) => selected.push(id) };
+    },
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  assert.ok(ui.label("Open ›").parent.props.disabled);
+  assert.ok(!ui.label("Sections").parent.props.disabled);
+  await ui.press("Sections");
+  assert.deepEqual(selected, []);
+  await React.act(async () => release());
+  assert.deepEqual(selected, ["doc_launch"]);
+});
