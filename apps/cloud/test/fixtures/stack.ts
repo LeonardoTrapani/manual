@@ -124,10 +124,7 @@ export const runningStack = (directory: string, options: StackOptions = {}) =>
       Stream.filter(Option.isSome),
       Stream.runHead,
       Effect.map(Option.flatten),
-      // A cold boot creates the auth database, migrates it and starts the Renderer before the
-      // Gateway: on a busy machine that alone took over two minutes, so 90 seconds failed tests
-      // that never got to run. Only the wait for the URL is longer; no assertion changes.
-      Effect.timeout("4 minutes"),
+      Effect.timeout("90 seconds"),
     );
 
     return Option.getOrThrow(url);
