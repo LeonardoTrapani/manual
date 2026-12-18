@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, Stream } from "effect";
+import { Effect, Option, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { PDF_PAGE_LIMITS, PDF_PAGE_RENDER } from "../src/render/pdfPages.ts";
@@ -101,6 +101,36 @@ describe("the PDFium engine", () => {
 
         assert.equal(second.drawn.length, 1);
         assert.equal(attempts.made, 2);
+      }),
+    ));
+
+  it("gives its one job slot back when a call is given up, so the next call draws", () =>
+    run(
+      Effect.gen(function* () {
+        const wasm = yield* compiledPdfium;
+        const engine = nodePdfiumEngine(wasm);
+        const pdf = diagramPdf({ pages: 1 });
+
+        // A transfer that never ends holds the engine until the caller gives up.
+        const stalled = {
+          pdf: Stream.toReadableStream(Stream.never),
+          byteLength: pdf.byteLength,
+          pages: [0],
+          longSide: PDF_PAGE_RENDER.longSide,
+        };
+
+        const given = yield* engine.draw(stalled).pipe(Effect.timeoutOption("300 millis"));
+
+        assert.ok(Option.isNone(given));
+
+        const next = yield* engine.draw(jobOf(pdf, [0])).pipe(
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.die("the given-up call kept the engine"),
+          }),
+        );
+
+        assert.equal(next.drawn.length, 1);
       }),
     ));
 });

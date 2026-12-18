@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 
-import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
+import { PDF_PAGE_LIMITS, type PdfPagesJob } from "manual/src/render/pdfPages.ts";
 
 import { Renderer, RenderFailed, type RenderJob } from "./contract.ts";
 import { COMPATIBILITY, OBSERVABILITY } from "../worker.ts";
@@ -18,6 +18,10 @@ export default Renderer.make(
     observability: OBSERVABILITY,
     // Reached only through the space's service binding.
     workersDev: false,
+    // A call is bounded at 30 s (PDF_PAGE_LIMITS.callMillis), and WebAssembly cannot be interrupted
+    // from inside the isolate: the platform ends an invocation that runs longer. The space answers
+    // render_timeout at 30 s whatever this one is doing.
+    limits: { cpuMs: PDF_PAGE_LIMITS.callMillis },
     // From this folder to the repository root, where pnpm keeps the font package.
     rules: [{ type: "Data", globs: ["../../../../**/*.ttf"] }],
   },
