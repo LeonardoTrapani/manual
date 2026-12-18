@@ -36,8 +36,8 @@ The alpha address is `https://manual.leotrapani.com/mcp`. Early access: anyone c
    creates your workspace. Then approve the agent on **Approve access**. Never paste a password into the agent chat:
    the code the agent gives you is a short **Device code** for the tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
-   code that lasts 10 minutes. On the hosted alpha the link is the
-   [v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
+   code that lasts 15 minutes. On the hosted alpha the link is the
+   [v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
 4. **[Install the plugin](#install-the-supernote-plugin).** You copy the file once; reviews after that need no Drive or
    cloud sync.
 5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted
@@ -75,11 +75,16 @@ loopback ([CLOUD.md](CLOUD.md#develop)).
 
 ## Install the Supernote plugin
 
-On the Supernote, check that **Settings > Apps > Plugins** is available. If it is missing, check for a firmware update
-([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
+Manual runs on the Supernote **Nomad** and **Manta** with firmware **3.30.45 or later**, the first with plugins;
+**3.32.46 or later** is recommended for its fixes. Check that **Settings > Apps > Plugins** is available; if it is
+missing, update the firmware ([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)). The A5 X and
+A6 X have plugins from 2.27.42, but Manual does not support them: it is untested there.
 
-You need the file `Manual.snplg`: download it from the
-[v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
+You need the file `Manual.snplg`, the asset of the
+[v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
+The plugin reports its version on every request, and `manual_setup` tells the agent which version each paired tablet
+runs, so it asks for a download only when a tablet runs an older one (or one from before 0.1.0-alpha.3, which reports
+none).
 The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
 runs your Manual, or [build it](#build-the-plugin). Plugins from outside Supernote's InkHub are not
 reviewed by Supernote, so do not install one from an unknown source.
@@ -93,8 +98,10 @@ Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and
 5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
 
 The Plugins menu has **Manual**, which opens the panel. Notebooks also have **Send**; PDFs have **Send review**, for
-plans, and **Send page**. **Send** is on the Lasso toolbar too.
-The panel has four tabs: **Sheet**, **Plans**, **Outbox** and **Settings**.
+Manual's documents, and **Send page**. **Send** is on the Lasso toolbar too.
+The panel has four tabs: **Home** (your latest document, with **Open ›** and its review status), **Documents**,
+**Sheet** and **Outbox**; **⚙** at the top opens **Settings**. While the panel is open it checks for new versions by
+itself. (Plugins before v0.1.0-alpha.3 had a **Plans** tab with **Refresh** instead.)
 
 Manual asks for permissions when it first needs them:
 
@@ -125,6 +132,10 @@ pnpm --dir plugin run verify:package
 The first build downloads its Android build files; you do not need the Android SDK. The result is
 `plugin/build/outputs/Manual.snplg`.
 
+Notes on the Supernote plugin SDK (`sn-plugin-lib` 0.2.5) for changes to the plugin: page indexes are zero-based, text
+selections are type 1 only, and freehand drawing is not guaranteed to be readable. Element coordinates are Android
+pixels: use `getPageSize` to scale them.
+
 [Install it](#install-the-supernote-plugin) on the Nomad. To link it from `manual_setup`, put the file at an
 `https://` address and set `MANUAL_PLUGIN_URL` ([CLOUD.md](CLOUD.md#deployment-variables)).
 
@@ -134,21 +145,20 @@ Use your pen to change "Remind me in 3 days" to "Remind me in 5 days". Your agen
 document, and the first keeps your handwriting. It sets no real reminder.
 
 **1. Find the sample.** A new Manual starts with one document, **Welcome to Manual**. If you had documents before this
-version, or removed the sample, there is none. Ask your agent to publish a page to practise on:
+version, or removed the sample, there is none. Ask your agent for a page to practise on:
 
 ```text
-Use Manual to publish a new document in the Notes project. Title: "Pen test". One section, titled
-"Reminder", with exactly this text: "Remind me in 3 days." Only publish the document; do not create
-a reminder.
+Make a one-page PDF titled "Pen test" with exactly this text: "Remind me in 3 days." Put it on Manual
+in the Notes project. Do not create a reminder.
 ```
 
-**2. Open it.** On the Nomad, go to **Plugins > Manual > Plans** and tap **Refresh**. Under the document's title, tap
-**Open plan PDF**. Manual saves the PDF in `Document/Manual` and opens it.
+**2. Open it.** On the Nomad, open any notebook or PDF and tap **Plugins > Manual**. **Home** shows the document with
+**v1** and **Open ›**: tap **Open ›**. Manual saves the PDF in `Document/Manual` and opens it.
 
 **3. Write.** Cross out the **3** and write **5** above it.
 
-**4. Send once.** Tap **Plugins > Send review** and wait for **Review sent**. Offline, you see **Review saved on this
-device** instead: open Manual again once you are online and it sends the review.
+**4. Send once.** Tap **Plugins > Send review**. Home then says **Review of v1 sent**. Offline, it says **Review of v1
+queued on this device** with **Retry**: open Manual again once you are online and it sends the review.
 
 Nothing is sent while you write. Most agents do not start by themselves either: only an agent that subscribed to
 [MCP Events](EVENTS.md) hears about it without you asking.
@@ -159,8 +169,8 @@ Nothing is sent while you write. Most agents do not start by themselves either: 
 Read my notes and revise the plan.
 ```
 
-**6. Check.** On the Nomad, open **Plugins > Manual > Plans** and tap **Refresh**. The document now shows **v2**: tap
-**Open v2 PDF**. The text should read "Remind me in 5 days."
+**6. Check.** On the Nomad, tap **Plugins > Manual**. Home now shows the document at **v2** and **Review of v1
+answered**: tap **Open ›**. The text should read "Remind me in 5 days."
 
 Version 1 stays in `Document/Manual` with your old ink untouched. If v2 needs another change, write on v2 and tap
 **Plugins > Send review** again.
@@ -169,8 +179,17 @@ That is the whole loop.
 
 ## Everyday use
 
+- **PDFs first.** Ask your agent to put a PDF on Manual. An agent with a file system sends the file itself (a raw
+  `PUT` of its bytes to a one-time link from `manual_upload_pdf`). Any other agent gives you that link: open it, choose
+  the PDF, tap **Send**. Agents never paste a PDF into a chat, fetch one from a web address or clone a repository for
+  it. On the Supernote, **Plugins > Manual** shows it on Home; mark it and tap **Plugins > Send review**. The agent answers with
+  the next version of the PDF, or with one short question when a mark is ambiguous.
+- **A PDF that is only on the Supernote.** Manual can review it too: it lists the marked pages and sends nothing until
+  you confirm, then only those pages as images with your ink, never the file.
+- **Documents your agent writes** come as ordinary PDFs too. Only an agent that cannot make a PDF composes one in
+  sections (`manual_publish`), a compatibility path.
 - **Whole plan or single section.** On a plan PDF, **Plugins > Send review** sends all pages with new ink. To write on
-  one section in a note, tap **Sections** in **Plans**, then **Open section note**.
+  one section in a note, tap **Sections** under it in **Documents**, then **Open section note**.
 - **Notebooks, other PDFs and selections.** On notebooks, **Send** sends the current page. On PDFs, **Send page** sends
   the current page. On both, select with the **Lasso** and tap **Lasso › Send** for a selection (with the full page for
   context).
@@ -182,28 +201,28 @@ That is the whole loop.
   send them at once. If a newer version of the plan has arrived, Manual asks you to confirm the review first. **Remove
   from outbox** stops the retries, but it cannot recall notes that may already have reached the server. Do not send a
   page again: that makes a second note.
-- **Status.** In **Outbox**, a plan review shows **Sent**, then **Read by agent**; **Plans** tells you when your agent
-  has answered it. A page or selection shows **Sent**, **Seen by agent**, then **Resolved in v2**.
+- **Status.** In **Outbox**, a review shows **Sent**, then **Read by agent**; Home and **Documents** tell you when your
+  agent has answered it. A page or selection shows **Sent**, **Seen by agent**, then **Resolved in v2**.
 - **Handwriting only edits documents.** The skill tells the agent not to run commands or change project
   files because of a drawing. Ask for those in typed text.
 
 ## Troubleshooting
 
-| What you see                                   | What to do                                                                                                           |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Build cannot find Java                         | Run the `export JAVA_HOME` line from [Build the plugin](#build-the-plugin) again in the same terminal.               |
-| Plugin missing from the list                   | Check the Nomad's version and that `Manual.snplg` is directly in **MyStyle**.                                        |
-| **Native module … is not loaded**              | Build again, run `verify:package`, then uninstall and reinstall the plugin.                                          |
-| HTTPS fails on the Nomad                       | Check the address in **Settings**: `https://` and the host, with nothing after it. Check that the Nomad is online.   |
-| Pairing code refused                           | It expired or was used. Ask your agent to set up Manual for a new one. After 10 failed tries, wait 10 minutes first. |
-| `manual_setup` shows no plugin link            | None is configured. [Build the plugin](#build-the-plugin), or ask whoever runs your Manual.                          |
-| There is no **Welcome to Manual**              | Only new workspaces get it, once. Publish a [page to practise on](#try-it-pen-test).                                 |
-| **Permission** messages                        | In the plugin, **Settings** lists each permission with a **Request** button. "Allowed this time" expires.            |
-| Plans is empty                                 | Tap **Refresh**. Then ask the agent to run `manual_list` and check that the document was published.                  |
-| Your agent has no Manual tools                 | Check that the MCP server is added and signed in. In Claude Code, `claude mcp list` should show `manual` connected.  |
-| Agent says there are no unread notes           | Reading marks notes as seen. Ask it to use `manual_annotations` with status `unresolved`.                            |
-| **Sent**, but nothing happens                  | Expected without MCP Events: ask your agent to read Manual.                                                          |
-| Outbox item is **blocked** after pairing again | Old items never move to a new pairing. Tap **Remove from outbox** and send from the original page.                   |
+| What you see                                      | What to do                                                                                                          |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Build cannot find Java                            | Run the `export JAVA_HOME` line from [Build the plugin](#build-the-plugin) again in the same terminal.              |
+| Plugin missing from the list                      | Check the Nomad's version and that `Manual.snplg` is directly in **MyStyle**.                                       |
+| **Native module … is not loaded**                 | Build again, run `verify:package`, then uninstall and reinstall the plugin.                                         |
+| HTTPS fails on the Nomad                          | Check the address in **Settings**: `https://` and the host, with nothing after it. Check that the Nomad is online.  |
+| Pairing code refused                              | It expired or was used. Tell your agent so: it asks Manual for a new code. After 10 failed tries, wait 10 minutes.  |
+| `manual_setup` shows no plugin link               | None is configured. [Build the plugin](#build-the-plugin), or ask whoever runs your Manual.                         |
+| There is no **Welcome to Manual**                 | Only new workspaces get it, once. Publish a [page to practise on](#try-it-pen-test).                                |
+| **Permission** messages                           | In the plugin, **Settings** lists each permission with a **Request** button. "Allowed this time" expires.           |
+| Home says "Your latest document will appear here" | Keep Manual open a moment: it checks by itself. Then ask the agent to run `manual_list` and check the upload.       |
+| Your agent has no Manual tools                    | Check that the MCP server is added and signed in. In Claude Code, `claude mcp list` should show `manual` connected. |
+| Agent says there are no unread notes              | Reading marks notes as seen. Ask it to use `manual_annotations` with status `unresolved`.                           |
+| **Sent**, but nothing happens                     | Expected without MCP Events: ask your agent to read Manual.                                                         |
+| Outbox item is **blocked** after pairing again    | Old items never move to a new pairing. Tap **Remove from outbox** and send from the original page.                  |
 
 ## Stop or remove
 

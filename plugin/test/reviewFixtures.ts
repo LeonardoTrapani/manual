@@ -207,6 +207,7 @@ export interface FakeContractServer {
   deviceId: string;
   revokedTokens: Set<string>;
   offline: boolean;
+  clearedResponse?: "omit" | "ignore";
   pdfResponseOverride:
     | ((rev: number, reqCount: number) => Buffer | { status: number } | null)
     | null;
@@ -224,7 +225,8 @@ export interface FakeContractServer {
   promptSubmitFault: (() => { status: number; code: string; message: string } | null) | null;
   /** A broken server: every lookup by hash answers with this plan, whatever was asked. */
   lookupAnswersWith: string | null;
-  requests: Array<{ method: string; path: string; hasBody: boolean }>;
+  requests: Array<{ method: string; path: string; hasBody: boolean; version?: string }>;
+  reviewBodies: string[];
   submittedReviews: Review[];
   pageUploads: RecordedPageUpload[];
   recordedPrompts: RecordedPromptSubmission[];
@@ -240,6 +242,8 @@ export interface FakeContractServer {
     latestRevision: number;
     pdfBytes: Buffer;
     pages?: ReviewPage[];
+    kind?: "plan" | "pdf";
+    pageCount?: number | null;
   }): ReviewFile;
   setLatestRevision(documentId: string, latestRevision: number): void;
   setRefreshPdfBytes(documentId: string, revision: number, pdfBytes: Buffer): void;
@@ -296,7 +300,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
   const submittedReviews: Review[] = [];
   const pageUploads: RecordedPageUpload[] = [];
   const recordedPrompts: RecordedPromptSubmission[] = [];
-  const requests: Array<{ method: string; path: string; hasBody: boolean }> = [];
+  const requests: FakeContractServer["requests"] = [];
 
   const initialDeviceId = "dev_initial_1";
   const initialToken = "mnl_dev_initial_token";
@@ -343,6 +347,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
     promptSubmitFault: null,
     lookupAnswersWith: null,
     requests,
+    reviewBodies: [],
     submittedReviews,
     pageUploads,
     recordedPrompts,
@@ -365,10 +370,11 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
       }
     },
     registerRevision(params) {
-      const pages = params.pages ?? make12PageMap();
+      const pages = params.kind === "pdf" ? [] : (params.pages ?? make12PageMap());
       const sha256 = sha256Buf(params.pdfBytes);
 
       const file: ReviewFile = {
+        kind: params.kind,
         documentId: params.documentId,
         sessionId: params.sessionId,
         title: params.title,
@@ -377,12 +383,17 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         createdAt: "2026-12-16T10:00:00Z",
         sha256,
         byteLength: params.pdfBytes.byteLength,
-        pageCount: pages.length,
-        pageWidth: 1404,
-        pageHeight: 1872,
+        pageCount: params.kind === "pdf" ? (params.pageCount ?? null) : pages.length,
         pages,
         pdf: `/v1/device/documents/${params.documentId}/revisions/${params.revision}/review.pdf`,
       };
+
+      if (params.kind === "pdf") {
+        file.filename = "guide.pdf";
+      } else {
+        file.pageWidth = 1404;
+        file.pageHeight = 1872;
+      }
 
       reviewFilesByKey.set(`${params.documentId}:${params.revision}`, {
         file,
@@ -443,7 +454,12 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
     const fullUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = fullUrl.pathname;
     const rawBody = await readBodyBuffer(req);
-    requests.push({ method, path: pathname + fullUrl.search, hasBody: rawBody.byteLength > 0 });
+    requests.push({
+      method,
+      path: pathname + fullUrl.search,
+      hasBody: rawBody.byteLength > 0,
+      version: String(req.headers["x-manual-plugin-version"]),
+    });
 
     if (method === "POST" && pathname === "/v1/pair") {
       // SAFETY: Synthetic test server parses JSON pairing body.
@@ -484,6 +500,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         string,
         {
           id: string;
+          kind?: ReviewFile["kind"];
           sessionId: string;
           title: string;
           latestRevision: number;
@@ -495,6 +512,7 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
       for (const entry of reviewFilesByKey.values()) {
         const f = entry.file;
         byDoc.set(f.documentId, {
+          kind: f.kind,
           id: f.documentId,
           sessionId: f.sessionId,
           title: f.title,
@@ -627,10 +645,16 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         return;
       }
 
+      stateObj.reviewBodies.push(rawBody.toString("utf8"));
+
       // SAFETY: Synthetic contract fake parses CreateReviewRequest JSON.
       const body = JSON.parse(rawBody.toString("utf8")) as {
         clientId: string;
         createdAt?: string;
+        source?: "local";
+        title?: string;
+        pageCount?: number;
+        cleared?: Array<{ page: number }>;
         documentId: string;
         revision: number;
         fileSha256: string;
@@ -638,9 +662,20 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         unreadable?: Array<{ page: number; reason: string }>;
       };
 
-      const rf = reviewFilesByHash.get(body.fileSha256);
+      const rf = reviewFilesByKey.get([body.documentId, body.revision].join(":"))?.file;
 
-      if (!rf || rf.documentId !== body.documentId || rf.revision !== body.revision) {
+      if (body.source === "local") {
+        if (!body.title || !body.pageCount || "documentId" in body || "revision" in body) {
+          sendError(res, 422, "invalid_review", "Invalid local PDF review");
+
+          return;
+        }
+      } else if (
+        !rf ||
+        rf.sha256 !== body.fileSha256 ||
+        (rf.kind === "pdf" &&
+          (!body.pageCount || (rf.pageCount !== null && body.pageCount !== rf.pageCount)))
+      ) {
         sendError(res, 409, "review_file_unknown", "Unknown review PDF hash for document/revision");
 
         return;
@@ -685,10 +720,17 @@ export async function startContractFakeServer(): Promise<FakeContractServer> {
         clientId: body.clientId,
         state: "uploading",
         documentId: body.documentId,
-        sessionId: rf.sessionId,
+        sessionId: rf?.sessionId ?? "ses_inbox",
+        source: body.source,
+        cleared:
+          stateObj.clearedResponse === "omit"
+            ? undefined
+            : stateObj.clearedResponse === "ignore"
+              ? []
+              : body.cleared,
         revision: body.revision,
         fileSha256: body.fileSha256,
-        pageCount: rf.pageCount,
+        pageCount: rf?.pageCount ?? body.pageCount,
         expected: expectedPages,
         received: [],
         missing: [...expectedPages],
@@ -1056,6 +1098,7 @@ export interface OpenPlan {
   controller: ManualController;
   path: string;
   pdf: Buffer;
+  downloadSecondCopy(): Promise<string>;
   /** Draws one visible stroke on a page, replacing what was there. */
   draw(page: number, y?: number): void;
   clearPage(page: number): void;
@@ -1069,7 +1112,7 @@ export interface OpenPlan {
 
 export const PLAN_ID = "doc_openplan";
 
-export async function openTestPlan(): Promise<OpenPlan> {
+export async function openTestPlan(kind?: "plan"): Promise<OpenPlan> {
   const dir = mkdtempSync(join(tmpdir(), "manual-review-"));
   const server = await startContractFakeServer();
   const storage = new NodeNativeStorage(join(dir, "files"), join(dir, "external"));
@@ -1086,6 +1129,7 @@ export async function openTestPlan(): Promise<OpenPlan> {
   }
 
   server.registerRevision({
+    kind,
     documentId: PLAN_ID,
     sessionId: "ses_open",
     title: "Open plan",
@@ -1108,6 +1152,23 @@ export async function openTestPlan(): Promise<OpenPlan> {
     controller,
     path: opened.path,
     pdf,
+    async downloadSecondCopy() {
+      // A sync replaces the first file. Download a fresh copy using the real controller,
+      // then let the sync restore the first original. Both paths are registered by Manual.
+      writeFileSync(opened.path, makeFakePdfBytes("Replaced"));
+
+      try {
+        const second = await plan.controller.openPlanForReview({
+          documentId: PLAN_ID,
+          revision: 1,
+        });
+
+        return second.path;
+      } finally {
+        writeFileSync(opened.path, pdf);
+        host.currentFilePath = opened.path;
+      }
+    },
     draw(page, y = 200) {
       host.docElementsByPage[page] = [makeVisibleStroke(`p${page}-y${y}`, 1, y)];
     },

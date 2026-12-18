@@ -171,7 +171,9 @@ function callPlanMcp<S extends Schema.Top & Schema.Decoder<unknown>>(
   args: JsonRecord,
   schema: S,
 ) {
-  return call(client, name, args, schema).pipe(
+  // Pixel comparisons can outlast an idle connection.
+  // Effect resumes via setImmediate so Node can drop a stale keep-alive socket first.
+  return Effect.andThen(Effect.yieldNow, call(client, name, args, schema)).pipe(
     Effect.mapError((cause) =>
       LongPlanError.make({ message: `MCP ${name} failed: ${String(cause)}` }),
     ),
@@ -354,7 +356,7 @@ export const runLongPlanScenario = (
             id: `longplan-open-v1-${target.fileTag}`,
             title: `Long plan: open section ${target.indexLabel}/12 (${target.sectionId}) v1`,
             actor: "tablet",
-            summary: `Opened section ${target.indexLabel} of the 12-section plan from Plans as its own .note file.`,
+            summary: `Opened section ${target.indexLabel} of the 12-section plan from Documents as its own .note file.`,
             imageFile: `longplan-${target.fileTag}-v1.png`,
             pngBytes: v1CanvasPng,
             assertions: [
@@ -395,6 +397,7 @@ export const runLongPlanScenario = (
               Effect.gen(function* () {
                 network.setOffline(true);
                 yield* device.tap("Send");
+                yield* device.tap("⚙");
                 yield* device.waitForText("Outbox (1)");
 
                 yield* device.tap(/^Outbox/u);

@@ -45,7 +45,10 @@ import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
 import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
 import {
+  assignReviewSequences,
   hydratePersistedRecentReview,
+  isReviewSequence,
+  isVerifiedSubmittedReview,
   normalizePersistedRecentReview,
   ReviewOutboxManager,
   toPersistedRecentReview,
@@ -183,6 +186,7 @@ export interface ControllerSnapshot {
   activePage: ActivePageContext | null;
   projects: ProjectItem[];
   documents: DocumentSummary[];
+  homeSync: "Syncing…" | "Offline" | "Sync failed" | null;
   activeDocumentDetail: DocumentDetail | null;
   activeRevisionView: RevisionView | null;
   previousRevisionView: RevisionView | null;
@@ -498,7 +502,7 @@ function formatSendPageRefusalMessage(error: ManualApiError): string {
   const detail = error.message.trim();
 
   if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
-    return "Not sent: the server refused this page. Tap Refresh and send again.";
+    return "Not sent: the server refused this page. Reopen Manual and send again.";
   }
 
   return `Not sent: ${detail}`;
@@ -533,6 +537,8 @@ export class ManualController {
   private stateLoadFailed = false;
   private initPromise: Promise<void> | null = null;
   private opChain: Promise<void> = Promise.resolve();
+  private pollEpoch = 0;
+  private homeSync: ControllerSnapshot["homeSync"] = null;
   private pollPromise: Promise<void> | null = null;
   private pollPromiseIncludesPrompt = false;
   private pollNetPromptedThisSession = false;
@@ -549,6 +555,8 @@ export class ManualController {
   private reviews: Review[] = [];
   private banner: ControllerSnapshot["banner"] = null;
   private busyCount = 0;
+  private reviewDeliveryActive = true;
+  private inForeground = true;
   private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
   private retryFlushPromise: Promise<void> | null = null;
 
@@ -563,8 +571,15 @@ export class ManualController {
     private readonly api: ManualApiClient,
     private readonly now: () => number = () => Date.now(),
   ) {
-    this.outbox = new OutboxManager(api, storage, now);
-    this.reviewOutbox = new ReviewOutboxManager(api, storage, now);
+    this.outbox = new OutboxManager(api, storage, now, () => this.inForeground);
+    this.reviewOutbox = new ReviewOutboxManager(
+      api,
+      storage,
+      now,
+      (item, previousClientId) => this.reviewSender.onSending(item, previousClientId),
+      () => this.reviewDeliveryActive,
+      () => this.inForeground,
+    );
     this.reviewSender = new ReviewSender({
       host,
       storage,
@@ -588,7 +603,7 @@ export class ManualController {
       },
       showBanner: (kind, text) => this.setBanner(kind, text),
       hasReviewPermissions: () => this.ensureReviewPermissions(),
-      refreshOpenFile: () => this.refreshActivePageUnlocked(),
+      refreshOpenFile: () => this.refreshActivePageUnlocked({ identifyForReview: false }),
       knownLatestRevision: (documentId) =>
         this.documents.find((d) => d.id === documentId)?.latestRevision ?? 0,
       setReviewFile: (file) => {
@@ -657,6 +672,7 @@ export class ManualController {
       activePage: this.activePage ? { ...this.activePage } : null,
       projects: [...this.projects],
       documents: [...this.documents],
+      homeSync: this.homeSync,
       activeDocumentDetail: this.activeDocumentDetail,
       activeRevisionView: this.activeRevisionView,
       previousRevisionView: this.previousRevisionView,
@@ -675,6 +691,7 @@ export class ManualController {
             ...prompt,
             reason: [...prompt.reason],
             readyPages: [...prompt.readyPages],
+            clearedPages: prompt.clearedPages?.slice(),
             skippedPages: [...prompt.skippedPages],
             unreadablePages: prompt.unreadablePages.map((u) => ({ ...u })),
           }
@@ -694,7 +711,9 @@ export class ManualController {
       reviewRefusals: this.reviewSender.refusals.map((r) => ({ ...r, pages: [...r.pages] })),
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
+        state: !this.reviewDeliveryActive && item.state === "sending" ? "pending" : item.state,
         pages: item.pages.map((p) => ({ ...p })),
+        cleared: item.cleared?.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
       })),
       reviews: [...this.reviews],
@@ -973,8 +992,8 @@ export class ManualController {
 
       const evictable = reviewFileEntries
         .filter(
-          ([sha, b]) =>
-            !protectedHashes.has(sha) &&
+          ([, b]) =>
+            !protectedHashes.has(b.sha256) &&
             b.localPath !== this.reviewFile?.path &&
             b.localPath !== this.activePage?.filePath,
         )
@@ -1284,11 +1303,26 @@ export class ManualController {
         reviewCreatedPaths: asRecordOrEmpty(parsed.reviewCreatedPaths),
         localWrittenPdfs: asRecordOrEmpty(parsed.localWrittenPdfs),
         reviewOutbox: Array.isArray(parsed.reviewOutbox) ? parsed.reviewOutbox : [],
+        reviewSequences: Object.fromEntries(
+          Object.entries(asRecordOrEmpty(parsed.reviewSequences)).filter(([, sequence]) =>
+            isReviewSequence(sequence),
+          ),
+        ),
         pendingPrivateDeletes: Array.isArray(parsed.pendingPrivateDeletes)
           ? parsed.pendingPrivateDeletes.filter((p) => Boolean(p))
           : [],
         recentReviews: normalizedRecent.map((n) => n.summary),
       };
+
+      const queue = this.state.reviewOutbox ?? [];
+
+      for (const item of queue) {
+        // An in-flight request did not survive process death. Preserve its IDs and
+        // submitAttempted flag so the next delivery checks the original receipt.
+        if (item.state === "sending") item.state = "pending";
+      }
+
+      await assignReviewSequences(this.state, queue, this.storage, this.privateRoot);
 
       this.reviews = normalizedRecent.map((n) =>
         hydratePersistedRecentReview(n.summary, activePrompts, n.legacyPrompts),
@@ -1433,6 +1467,7 @@ export class ManualController {
           await this.invalidateAccountDataKeepingOutbox();
         }
 
+        this.cancelPoll();
         this.state.auth = auth;
         this.state.lastAccount = { origin: auth.origin, deviceId: auth.deviceId };
 
@@ -1481,6 +1516,7 @@ export class ManualController {
         };
       }
 
+      this.cancelPoll();
       this.state.auth = null;
       this.projects = [];
       this.documents = [];
@@ -1525,7 +1561,9 @@ export class ManualController {
     return this.runSerialized(() => this.refreshActivePageUnlocked());
   }
 
-  private async refreshActivePageUnlocked(): Promise<ActivePageContext | null> {
+  private async refreshActivePageUnlocked({
+    identifyForReview = true,
+  } = {}): Promise<ActivePageContext | null> {
     const pathResp = await this.host.getCurrentFilePath();
     const pageResp = await this.host.getCurrentPageNum();
 
@@ -1628,8 +1666,10 @@ export class ManualController {
       binding,
     };
 
-    if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
+    // Send review verifies this same open path immediately, then checks the PDF again after capture.
+    if (identifyForReview && fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
       const passiveId = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath,
         storage: this.storage,
@@ -1849,6 +1889,7 @@ export class ManualController {
 
     if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
       const idRes = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath: ctx.filePath,
         storage: this.storage,
@@ -1888,7 +1929,7 @@ export class ManualController {
             sessionId: idRes.binding.sessionId,
             docTitle: idRes.binding.title,
             sectionTitle: pageEntry.sectionTitle,
-            pageCount: idRes.binding.pageCount,
+            pageCount: idRes.binding.pageCount ?? idRes.pages.length,
             fileSha256: idRes.sha256,
           };
         }
@@ -2617,7 +2658,9 @@ export class ManualController {
       await this.persist();
     }
 
-    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const promptActive =
+      this.reviewSender.isRunning() || this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
     const hasDroppedReviews = reviewRes.dropped.length > 0;
     const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
@@ -2629,9 +2672,14 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
+    } else if (reviewRes.noNewMarks[0]) {
+      this.reviewSender.reportNoNewMarks(reviewRes.noNewMarks[0], allHeld);
     } else if (res.sent.length > 0) {
       this.setBanner(
         "ok",
@@ -2667,56 +2715,125 @@ export class ManualController {
    * Resets per-session reopen permission tracking when the plugin leaves foreground
    * so reopening after an expired one-time permission session prompts cleanly once.
    */
-  onForegroundSessionEnd(): void {
+  onForegroundSessionEnd({ suspended = true } = {}): void {
     this.pollNetPromptedThisSession = false;
+    this.inForeground = false;
+    this.cancelPoll();
+
+    // Close and Stop allow the current durable send to finish. Only Unmount
+    // and Destroy also stop the remaining requests for that item.
+    if (suspended) {
+      this.reviewDeliveryActive = false;
+      this.reviewSender.pauseDelivery();
+    }
+
+    this.emit();
   }
 
-  /**
-   * Active foreground poll: serialized with gestures/re-pairing and coalesced across
-   * overlapping interval ticks so slow networks (>6s) never duplicate or clobber state.
-   */
-  async pollOnce(opts: PollOptions = {}): Promise<void> {
+  onForegroundSessionStart(): void {
+    this.inForeground = true;
+    this.reviewDeliveryActive = true;
+    this.emit();
+  }
+
+  private cancelPoll(): void {
+    this.pollEpoch++;
+    this.homeSync = null;
+    this.pollPromise = null;
+    this.pollPromiseIncludesPrompt = false;
+  }
+
+  async refreshOnOpen(): Promise<void> {
+    const epoch = this.pollEpoch;
     await this.init();
+
+    if (epoch !== this.pollEpoch || !this.inForeground) return;
+
+    await Promise.all([
+      this.pollOnce({ permissionPrompt: "once_per_session" }),
+      this.refreshActivePage(),
+    ]);
+  }
+
+  /** Coalesce duplicate opens and interval ticks within one foreground session. */
+  async pollOnce(opts: PollOptions = {}): Promise<void> {
     const promptMode = opts.permissionPrompt ?? "never";
+    const opening = promptMode === "once_per_session";
+
+    const epoch = this.pollEpoch;
+    await this.init();
+
+    if (epoch !== this.pollEpoch || !this.inForeground) return;
 
     while (this.pollPromise) {
-      if (
-        promptMode === "never" ||
-        (promptMode === "once_per_session" && this.pollPromiseIncludesPrompt)
-      ) {
+      if (promptMode === "never" || (opening && this.pollPromiseIncludesPrompt)) {
         return this.pollPromise;
       }
 
       await this.pollPromise.catch(() => {});
+
+      if (epoch !== this.pollEpoch) return;
     }
 
+    const auth = this.state.auth;
+
+    if (!auth || auth.revoked) return;
+
+    const current = () => epoch === this.pollEpoch && this.state.auth === auth;
     this.pollPromiseIncludesPrompt = promptMode !== "never";
-    this.pollPromise = this.runSerialized(() => this.doPollOnce(promptMode)).finally(() => {
-      this.pollPromise = null;
-      this.pollPromiseIncludesPrompt = false;
-    });
+
+    // Keep outbox writes serialized. The read-only Home request can wait for
+    // the network without locking Open or Send. Discard replies after close or pairing.
+    this.pollPromise = this.runSerialized(async () => {
+      if (!current() || auth.revoked) return;
+
+      const ready = await this.preparePoll(auth, promptMode, current);
+
+      if (!ready || !current()) return;
+
+      if (opening) return { update: this.updateDocuments(auth, current, true) };
+
+      await this.updateDocuments(auth, current, false);
+    })
+      .then((work) => work?.update)
+      .finally(() => {
+        if (!current()) return;
+
+        this.pollPromise = null;
+        this.pollPromiseIncludesPrompt = false;
+
+        if (this.homeSync === "Syncing…") {
+          this.homeSync = "Sync failed";
+          this.emit();
+        }
+      });
+
+    if (opening) {
+      this.homeSync = "Syncing…";
+      this.emit();
+    }
 
     return this.pollPromise;
   }
 
-  private async doPollOnce(promptMode: "never" | "once_per_session" | "always"): Promise<void> {
-    const auth = this.state.auth;
-
-    if (!auth || auth.revoked) {
-      return;
-    }
-
+  private async preparePoll(
+    auth: AuthState,
+    promptMode: "never" | "once_per_session" | "always",
+    current: () => boolean,
+  ): Promise<boolean> {
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
+
+    if (!current()) return false;
 
     if (currentNet > 0) {
       this.pollNetPromptedThisSession = false;
     } else {
       if (promptMode === "never") {
-        return;
+        return false;
       }
 
       if (promptMode === "once_per_session" && this.pollNetPromptedThisSession) {
-        return;
+        return false;
       }
 
       const granted = await this.host
@@ -2726,24 +2843,40 @@ export class ManualController {
         )
         .catch(() => 0);
 
+      if (!current()) return false;
+
       if (granted === 1 || granted === 2) {
         this.pollNetPromptedThisSession = false;
       } else {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "INTERNET permission is required to sync updates and the outbox. Tap Refresh or enable it in Settings.",
+          "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
         );
 
-        return;
+        return false;
       }
     }
 
     // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
-    const outboxFlush = await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+    const forceAll = promptMode === "once_per_session";
 
-    const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
-      this.persist(),
+    const outboxFlush = await this.outbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      {
+        forceAll,
+      },
+    );
+
+    if (!current()) return false;
+
+    const reviewFlush = await this.reviewOutbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      { forceAll },
     );
 
     for (const sentReview of reviewFlush.sent) {
@@ -2757,6 +2890,7 @@ export class ManualController {
     const allHeld = reviewFlush.needsConfirmation.map((h) => toHeldReviewDetail(h));
 
     const canPollPrompt =
+      current() &&
       this.busyCount === 0 &&
       this.reviewSender.canPollPromptHeldReview(reviewFlush.newlyNeedsConfirmation);
 
@@ -2764,7 +2898,9 @@ export class ManualController {
       ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation, { allHeld })
       : null;
 
-    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const promptActive =
+      this.reviewSender.isRunning() || this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+
     const hasDroppedReviews = reviewFlush.dropped.length > 0;
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
 
@@ -2777,7 +2913,10 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       if (hasUndismissedFinalNotice) {
         this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: true });
@@ -2791,122 +2930,164 @@ export class ManualController {
       );
     } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
+    } else if (reviewFlush.noNewMarks[0] && !hasUndismissedFinalNotice) {
+      this.reviewSender.reportNoNewMarks(reviewFlush.noNewMarks[0], allHeld);
     } else if (allHeld.length > 0) {
       this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: false });
     }
 
-    if (
-      !this.state.auth ||
-      this.state.auth.revoked ||
-      !isSameOriginAndDevice(auth, this.state.auth)
-    ) {
+    if (!current() || auth.revoked) {
       this.emit();
 
-      return;
+      return false;
     }
 
+    return true;
+  }
+
+  private async updateDocuments(
+    auth: AuthState,
+    current: () => boolean,
+    outsideQueue: boolean,
+  ): Promise<void> {
+    const apply = (work: () => Promise<void>) => (outsideQueue ? this.runSerialized(work) : work());
+
     try {
-      // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
-      const pendingPrompts = Object.values(this.state.activePrompts).filter(
-        (p) => p.status !== "resolved" && p.status !== "failed",
-      );
-
-      for (const p of pendingPrompts) {
-        try {
-          const updated = await this.api.getPrompt(auth, p.id);
-          this.state.activePrompts[updated.id] = updated;
-        } catch (err) {
-          if (err instanceof ManualApiError && err.isAuthRevoked) {
-            throw err;
-          }
-          // Transient per-prompt read failure: continue refreshing remaining state.
-        }
-      }
-
-      // 3. Refresh documents list.
       const docs = await this.api.listDocuments(auth);
-      this.documents = docs;
 
-      if (this.reviewFile) {
-        const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
+      await apply(async () => {
+        if (!current() || auth.revoked) return;
 
-        if (matchedDoc) {
-          this.reviewFile = {
-            ...this.reviewFile,
-            title: matchedDoc.title,
-            latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
-          };
-        }
-      }
-
-      // 4. Refresh session & active document scoped strictly to active page/session.
-      const binding = this.activePage?.binding ?? null;
-      const sessionId = binding?.sessionId;
-
-      if (sessionId) {
-        try {
-          this.activeSession = await this.api.getSession(auth, sessionId);
-
-          for (const p of this.activeSession.prompts) {
-            this.state.activePrompts[p.id] = p;
-          }
-        } catch (err) {
-          if (err instanceof ManualApiError && err.isAuthRevoked) {
-            throw err;
-          }
-        }
-      } else {
-        this.activeSession = null;
-      }
-
-      const activeDetail = this.activeDocumentDetail;
-
-      const existingActiveDoc =
-        activeDetail &&
-        docs.some((d) => d.id === activeDetail.id) &&
-        (!sessionId || activeDetail.sessionId === sessionId)
-          ? activeDetail.id
-          : undefined;
-
-      const targetDocId =
-        binding?.documentId ??
-        this.reviewFile?.documentId ??
-        (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
-        existingActiveDoc;
-
-      if (targetDocId) {
-        await this.loadDocumentUnlocked(
-          targetDocId,
-          binding?.revision ?? this.reviewFile?.revision,
-        );
-      } else {
-        this.activeDocumentDetail = null;
-        this.activeRevisionView = null;
-        this.previousRevisionView = null;
-        await this.persist();
-        this.emit();
-      }
+        this.homeSync = null;
+        await this.publishDocuments(auth, docs, current);
+      });
     } catch (err) {
-      if (err instanceof ManualApiError && err.isAuthRevoked) {
-        if (this.state.auth && isSameOriginAndDevice(auth, this.state.auth)) {
-          this.state.auth.revoked = true;
+      if (!current()) return;
+
+      const apiError = isErrorValue(err) && isManualApiError(err) ? err : null;
+
+      if (apiError?.isAuthRevoked) {
+        await apply(async () => {
+          if (!current()) return;
+
+          auth.revoked = true;
           await this.persist();
           this.setBanner(
             "error",
-            "Device revoked on the server. Pair again in Settings; any queued items must be re-sent from the original sheet.",
+            "Token revoked: pair again in Settings, then re-send any queued items from the original sheet.",
           );
+        });
+
+        return;
+      }
+
+      if (this.homeSync === "Syncing…") {
+        this.homeSync = apiError?.isNetworkError ? "Offline" : "Sync failed";
+        this.emit();
+
+        return;
+      }
+
+      if (!apiError) throw err;
+    }
+  }
+
+  private async publishDocuments(
+    auth: AuthState,
+    docs: DocumentSummary[],
+    current: () => boolean,
+  ): Promise<void> {
+    this.documents = docs;
+    this.emit();
+
+    if (current() && docs[0]) {
+      await this.refreshReviews(auth, docs[0].id);
+      this.emit();
+    }
+
+    // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
+    const pendingPrompts = Object.values(this.state.activePrompts).filter(
+      (p) => p.status !== "resolved" && p.status !== "failed",
+    );
+
+    for (const p of pendingPrompts) {
+      if (!current()) return;
+
+      try {
+        const updated = await this.api.getPrompt(auth, p.id);
+        this.state.activePrompts[updated.id] = updated;
+      } catch (err) {
+        if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+          throw err;
         }
-
-        return;
+        // Transient per-prompt read failure: continue refreshing remaining state.
       }
+    }
 
-      if (err instanceof ManualApiError) {
-        // Transient network / server error during background poll: keep existing state intact.
-        return;
+    if (!current()) return;
+
+    if (this.reviewFile) {
+      const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
+
+      if (matchedDoc) {
+        this.reviewFile = {
+          ...this.reviewFile,
+          title: matchedDoc.title,
+          latestRevision: Math.max(this.reviewFile.latestRevision, matchedDoc.latestRevision),
+        };
       }
+    }
 
-      // Propagate non-API errors (e.g., local storage/state errors) with a readable message.
-      throw err;
+    // 4. Refresh session & active document scoped strictly to active page/session.
+    const binding = this.activePage?.binding ?? null;
+    const sessionId = binding?.sessionId;
+
+    if (sessionId) {
+      try {
+        this.activeSession = await this.api.getSession(auth, sessionId);
+
+        for (const p of this.activeSession.prompts) {
+          this.state.activePrompts[p.id] = p;
+        }
+      } catch (err) {
+        if (isErrorValue(err) && isManualApiError(err) && err.isAuthRevoked) {
+          throw err;
+        }
+      }
+    } else {
+      this.activeSession = null;
+    }
+
+    if (!current()) return;
+
+    const activeDetail = this.activeDocumentDetail;
+
+    const existingActiveDoc =
+      activeDetail &&
+      docs.some((d) => d.id === activeDetail.id) &&
+      (!sessionId || activeDetail.sessionId === sessionId)
+        ? activeDetail.id
+        : undefined;
+
+    const targetDocId =
+      binding?.documentId ??
+      this.reviewFile?.documentId ??
+      (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
+      existingActiveDoc;
+
+    if (targetDocId && docs.find((doc) => doc.id === targetDocId)?.kind !== "pdf") {
+      await this.loadDocumentUnlocked(
+        targetDocId,
+        binding?.revision ?? this.reviewFile?.revision,
+        targetDocId === docs[0]?.id,
+        current,
+      );
+    } else {
+      this.activeDocumentDetail = null;
+      this.activeRevisionView = null;
+      this.previousRevisionView = null;
+      await this.persist();
+      this.emit();
     }
   }
 
@@ -2934,6 +3115,8 @@ export class ManualController {
   private async loadDocumentUnlocked(
     documentId: string,
     compareRevision?: number,
+    reviewsAlreadyFetched = false,
+    current: () => boolean = () => true,
   ): Promise<RevisionView | null> {
     const auth = this.state.auth;
 
@@ -2942,7 +3125,13 @@ export class ManualController {
     }
 
     const detail = await this.api.getDocument(auth, documentId);
+
+    if (!current()) return null;
+
     const latest = await this.api.getRevision(auth, documentId, "latest");
+
+    if (!current()) return null;
+
     this.activeDocumentDetail = detail;
     this.activeRevisionView = latest;
 
@@ -2969,7 +3158,9 @@ export class ManualController {
     }
 
     // Download & cache section PNGs for the latest revision (immutable by URL).
-    for (const section of latest.sections) {
+    for (const section of latest.sections ?? []) {
+      if (!current()) return null;
+
       try {
         await this.ensureSectionPngCachedUnlocked(
           documentId,
@@ -2988,6 +3179,8 @@ export class ManualController {
         .slice(0, 3);
 
       for (const ann of newestAnnotations) {
+        if (!current()) return null;
+
         if (!this.state.cachedPromptImages[ann.id]) {
           const rel = `history/prompt_${makeUniqueFileToken(ann.id, "prompt")}.png`;
 
@@ -3010,7 +3203,9 @@ export class ManualController {
 
     // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
-      for (const prevSection of this.previousRevisionView.sections) {
+      for (const prevSection of this.previousRevisionView.sections ?? []) {
+        if (!current()) return null;
+
         try {
           await this.ensureSectionPngCachedUnlocked(
             documentId,
@@ -3025,6 +3220,17 @@ export class ManualController {
       }
     }
 
+    if (!current()) return null;
+
+    if (!reviewsAlreadyFetched) await this.refreshReviews(auth, documentId);
+
+    await this.persist();
+    this.emit();
+
+    return latest;
+  }
+
+  private async refreshReviews(auth: AuthState, documentId: string): Promise<void> {
     // Refresh reviews list for the active document and merge with other plans' recent reviews.
     try {
       const freshDocReviews = await this.api.listReviews(auth, documentId);
@@ -3060,11 +3266,6 @@ export class ManualController {
 
       // Unreachable or too old a server: keep what is known.
     }
-
-    await this.persist();
-    this.emit();
-
-    return latest;
   }
 
   async ensureSectionPngCached(
@@ -3479,7 +3680,7 @@ export class ManualController {
       return doc.title;
     }
 
-    if (this.reviewFile?.documentId === documentId && this.reviewFile.title) {
+    if (this.reviewFile && this.reviewFile.documentId === documentId && this.reviewFile.title) {
       return this.reviewFile.title;
     }
 
@@ -3585,7 +3786,10 @@ export class ManualController {
 
         this.reviewFile = {
           path: result.path,
-          title: this.state.reviewFiles?.[result.sha256]?.title ?? "",
+          title:
+            Object.values(this.state.reviewFiles ?? {}).find(
+              (file) => file.localPath === result.path,
+            )?.title ?? "",
           documentId: result.documentId,
           revision: result.revision,
           latestRevision: result.latestRevision,
@@ -3615,14 +3819,78 @@ export class ManualController {
     });
   }
 
-  /** Send review gesture. A second call while one runs starts nothing. */
-  async sendReview(): Promise<ReviewActionResult> {
-    return this.reviewSender.send((work) => this.init().then(() => this.runSerialized(work)));
+  /** Send review gesture. A second call during capture starts nothing. */
+  async sendReview({ returnWhenSaved = false } = {}): Promise<ReviewActionResult> {
+    return this.reviewGesture("send", returnWhenSaved);
   }
 
   /** Sends what the open confirmation shows, or nothing if any of it changed. */
-  async confirmReview(): Promise<ReviewActionResult> {
-    return this.reviewSender.confirm((work) => this.init().then(() => this.runSerialized(work)));
+  async confirmReview({ returnWhenSaved = false } = {}): Promise<ReviewActionResult> {
+    return this.reviewGesture("confirm", returnWhenSaved);
+  }
+
+  private async reviewGesture(
+    action: "send" | "confirm",
+    returnWhenSaved: boolean,
+  ): Promise<ReviewActionResult> {
+    const result = await this.reviewSender[action](
+      (work) => this.init().then(() => this.runSerialized(work)),
+      returnWhenSaved,
+    );
+
+    const item = result.outboxItem;
+
+    if (returnWhenSaved && item && result.outcome === "saved") {
+      // Retain a single writer for capture, delivery, polling and pairing. A new
+      // gesture can publish Checking immediately, even while this request waits.
+      this.runSerialized(async () => {
+        if (!this.state.reviewOutbox?.includes(item)) {
+          // A serialized flush may have finished between capture and this handoff.
+          const notice = this.reviewSender.notice;
+
+          if (
+            notice?.clientId !== item.clientId ||
+            (notice.outcome !== "saved" && notice.outcome !== "queued_offline")
+          ) {
+            return;
+          }
+
+          const receipt = this.reviews.find((review) =>
+            isVerifiedSubmittedReview(item, review, item.reviewId),
+          );
+
+          if (receipt) {
+            this.reviewSender.reportDeliveredQueuedReview(item, { cleared: receipt.cleared });
+          } else if (notice.refusedAfterSave) {
+            // Leave the competing poll's refusal visible.
+            this.reviewSender.clearNotice();
+          } else {
+            this.reviewSender.reportMissingQueuedReview();
+          }
+
+          this.emit();
+
+          return;
+        }
+
+        if (!this.inForeground) {
+          this.reviewSender.pauseDelivery();
+          this.emit();
+
+          return;
+        }
+
+        await this.reviewSender.deliverSaved(item);
+        this.emit();
+      }).catch((err) => {
+        if (this.reviewSender.notice?.clientId === item.clientId) {
+          this.reviewSender.pauseDelivery();
+          this.setErrorBanner(getErrorMessage(err, "Could not send this review."));
+        }
+      });
+    }
+
+    return result;
   }
 
   async dismissReviewOutboxItem(clientId: string): Promise<void> {

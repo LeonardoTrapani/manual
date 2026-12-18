@@ -1,14 +1,15 @@
 // MCP tool for guided setup: manual_setup. Registered in src/mcp/tools.ts and src/mcp/server.ts
 // with a single line each.
 
-import { Clock, Context, Effect, Layer, Option } from "effect";
+import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { Database, type Db } from "../core/db.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
-import { jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
+import { PLUGIN_RELEASE } from "../protocol/device.ts";
+import { decodeArgs, jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
 import { findSample, publishSampleOnce } from "./sample.ts";
 
 const CONTROL_OR_SPACE = /[\u0000-\u001f\u007f\s]/u;
@@ -154,8 +155,18 @@ export const SETUP_TOOLS = [
     name: "manual_setup",
     title: "Set up Manual",
     description:
-      "Start here when the user asks to set up Manual, and call it again after each step they report. Takes no arguments. Returns the real state of the workspace (Supernote plugin link, paired tablets, sample document, a one-time pairing code with its expiry) and `nextStep`, the one thing to relay or do now. It is safe to repeat: every call adds a new code, and earlier codes still work until they are used or expire. Manual sees paired tablets only, so never tell the user that the plugin is installed.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      'Start here when the user asks to set up Manual (Supernote Nomad or Manta, firmware 3.30.45 or later), and call it again after each step they report. Returns the real state of the workspace (plugin link and the version each paired tablet reports, paired tablets, sample document, pairing code) and `nextStep`, the one thing to relay or do now. A workspace has one pairing code at a time, valid 15 minutes: a call gives a new code only when none is active, and otherwise says when the active one was issued and expires, so give the user the code from your earlier answer again (Manual keeps only its digest). Pass {"newCode": true} only when the user says the code expired, was lost or was refused, or to pair another tablet: it replaces the active code. When a paired tablet reports the current plugin, never ask for the plugin download again. Never say the plugin is installed unless a tablet reported it.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        newCode: {
+          type: "boolean",
+          description:
+            "Replace the active pairing code with a new one: only when the user lost it, it expired or was refused, or to pair another tablet.",
+        },
+      },
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: false, idempotentHint: false },
   },
 ] as const;
@@ -206,16 +217,41 @@ const installSteps = (pluginUrl: Option.Option<string>): ReadonlyArray<string> =
   "On the Supernote, open Settings > Apps > Plugins, tap Select Plugin Package, choose Manual.snplg, tap Install, and make sure Manual is enabled.",
 ];
 
-type Pairing = ReturnType<Store["createPairingCode"]>;
+/** The pairing code this answer gives: a new one, or the active one Manual can no longer show. */
+interface Pairing {
+  /** The code to type; none when the active code, given in an earlier answer, still works. */
+  readonly code: Option.Option<string>;
+  /** When the code of this answer, new or active, was issued and expires; none when there is none. */
+  readonly active: Option.Option<{ readonly issuedAt: string; readonly expiresAt: string }>;
+  /** Until when pairing is locked after too many wrong codes: no code works, none is given. */
+  readonly lockedUntil: Option.Option<string>;
+}
 
-const pairStep = ({ code, expiresAt }: Pairing, origin: Option.Option<string>) => {
+const issuedAtOf = (pairing: Pairing) =>
+  Option.getOrNull(Option.map(pairing.active, (a) => a.issuedAt));
+
+const expiresAtOf = (pairing: Pairing) =>
+  Option.getOrNull(Option.map(pairing.active, (a) => a.expiresAt));
+
+const pairStep = (pairing: Pairing, origin: Option.Option<string>) => {
   const server = Option.match(origin, {
     onNone: () =>
       "enter the https:// address where this Manual is reachable as the server URL (this server is not reachable from a tablet or this server does not know it: see docs/SETUP.md; http:// and local addresses are refused)",
     onSome: (url) => `check that the server URL is ${url}`,
   });
 
-  return `Open a notebook, tap Plugins > Manual > Settings, ${server}, enter the code ${code} and tap Pair. The code works once, until ${expiresAt} (UTC).`;
+  if (Option.isSome(pairing.lockedUntil)) {
+    return `Too many wrong pairing codes were tried, so pairing is locked until ${pairing.lockedUntil.value} UTC and no code works before then: ask the user to wait until then, and call manual_setup again for a new code.`;
+  }
+
+  const code = Option.match(pairing.code, {
+    onNone: () =>
+      `enter the pairing code you gave them earlier (issued ${issuedAtOf(pairing) ?? ""}, valid until ${expiresAtOf(pairing) ?? ""} UTC; if they no longer have it, call manual_setup with {"newCode": true})`,
+    onSome: (typed) =>
+      `enter the code ${typed} (it works once, until ${expiresAtOf(pairing) ?? ""} UTC, and replaces any code given before)`,
+  });
+
+  return `Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top); ${server}, ${code} and tap Pair.`;
 };
 
 const numbered = (steps: ReadonlyArray<string>) =>
@@ -226,20 +262,47 @@ const numbered = (steps: ReadonlyArray<string>) =>
 
 type Sample = Option.Option.Value<ReturnType<typeof findSample>>;
 
-const answerNote = (sample: Sample) =>
-  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "documentId": "${sample.documentId}", "status": "unresolved", "includePageImages": true}, apply what they wrote, and publish it with manual_update on documentId "${sample.documentId}", passing the ids of the annotations you addressed as "resolves" (manual_list with that documentId returns the current source). Then ask them to tap Refresh under Plugins > Manual > Plans and open version ${sample.latestRevision + 1} of "${sample.title}": tap Open v${sample.latestRevision + 1} PDF, or Open plan PDF if that is what its button says.`;
+/** Which plugin screens to describe: alpha.3's Home, or the older Plans tab a tablet still runs. */
+type PluginUi = "current" | "legacy";
 
-const tryPen = (sample: Sample) =>
-  `A Supernote is paired. Ask the user to open Plugins > Manual > Plans, tap Refresh, tap Open plan PDF under "${sample.title}", write on it by hand and tap Plugins > Send review. When they say it is sent, call manual_setup again.`;
+/**
+ * How the user opens a document's latest version on the tablet. The open panel checks for new
+ * versions by itself; only the plugin before 0.1.0-alpha.3 had a Plans tab to refresh by hand.
+ */
+const openLatest = (ui: PluginUi, title: string, revision: number) =>
+  ui === "current"
+    ? `open any notebook or PDF and tap Plugins > Manual: Home shows the latest document, "${title}  v${revision}  Open ›" (earlier ones are under Documents); tap Open ›`
+    : `open Plugins > Manual > Plans, tap Refresh, and tap Open v${revision} PDF under "${title}" (or Open plan PDF, if that is what its button says)`;
+
+/** How the user sends their handwriting, and what the tablet says afterwards. */
+const sendReview = (ui: PluginUi, revision: number) =>
+  ui === "current"
+    ? `write on it by hand and tap Plugins > Send review. Manual's Home then shows "Review of v${revision} sent" (or "queued on this device" with Retry while offline), and "answered" once you reply`
+    : "write on it by hand and tap Plugins > Send review";
+
+/** What the red in page images is, and what to do when it is unclear. */
+const RED_INK =
+  "red marks are the user's handwriting, which Manual draws over the page; the document itself may also contain red, so when it is unclear which marks are handwriting or what a mark means, ask the user one short question";
+
+const answerNote = (sample: Sample, ui: PluginUi) =>
+  `The user's handwriting on "${sample.title}" is waiting for you. Call manual_annotations with {"sessionId": "${sample.sessionId}", "documentId": "${sample.documentId}", "status": "unresolved", "includePageImages": true}: ${RED_INK}. Apply what they wrote and answer with the next version: the sample is a section document, so use manual_update on documentId "${sample.documentId}" (manual_list with that documentId returns the current source), passing the ids of the annotations you addressed as "resolves". Then ask them to ${openLatest(ui, sample.title, sample.latestRevision + 1)}.`;
+
+const tryPen = (sample: Sample, ui: PluginUi) =>
+  `A Supernote is paired. Ask the user to ${openLatest(ui, sample.title, sample.latestRevision)}, then ${sendReview(ui, sample.latestRevision)}. When they say it is sent, call manual_setup again.`;
 
 const publishFirst = (projectKey: string) =>
-  `Manual is ready. Ask the user what they want to read on the Supernote and publish it with manual_publish (projectKey "${projectKey}"; manual_list returns every project). When they say they sent notes, read them with manual_annotations.`;
+  `Manual is ready. Ask the user what they want to read on the Supernote. Hand it over as an ordinary PDF: one they have, or one you make with your own tools. Call manual_upload_pdf with projectKey "${projectKey}" (manual_list returns every project; when it has only this one, use it without asking, and never ask the user to choose or create a project); with a file system, PUT the file's bytes to its link, otherwise give the user the link to pick the file. Only if you cannot make a PDF, compose sections with manual_publish instead. When they say they sent notes, read them with manual_annotations.`;
 
-const seeAnswer = (sample: Sample) =>
-  `The answer to the user's note is version ${sample.latestRevision} of "${sample.title}": ask them to tap Refresh under Plugins > Manual > Plans and tap Open v${sample.latestRevision} PDF (or Open plan PDF, if that is what its button says), if they have not yet. `;
+const seeAnswer = (sample: Sample, ui: PluginUi) =>
+  `The answer to the user's note is version ${sample.latestRevision} of "${sample.title}": if they have not yet, ask them to ${openLatest(ui, sample.title, sample.latestRevision)}. `;
 
 /** What to do once a tablet is paired. The sample leads only while it is the only document. */
-const afterPairing = (sample: Option.Option<Sample>, documents: number, projectKey: string) => {
+const afterPairing = (
+  sample: Option.Option<Sample>,
+  documents: number,
+  projectKey: string,
+  ui: PluginUi,
+) => {
   const ready = { status: "ready", nextStep: publishFirst(projectKey) } as const;
 
   if (Option.isNone(sample)) return ready;
@@ -247,14 +310,14 @@ const afterPairing = (sample: Option.Option<Sample>, documents: number, projectK
   const { latestRevision, unresolvedNotes } = sample.value;
 
   if (unresolvedNotes > 0) {
-    return { status: "sample_note_waiting", nextStep: answerNote(sample.value) } as const;
+    return { status: "sample_note_waiting", nextStep: answerNote(sample.value, ui) } as const;
   }
 
   if (documents > 1) return ready;
 
   return latestRevision === 1
-    ? ({ status: "needs_sample_note", nextStep: tryPen(sample.value) } as const)
-    : ({ status: "ready", nextStep: `${seeAnswer(sample.value)}${ready.nextStep}` } as const);
+    ? ({ status: "needs_sample_note", nextStep: tryPen(sample.value, ui) } as const)
+    : ({ status: "ready", nextStep: `${seeAnswer(sample.value, ui)}${ready.nextStep}` } as const);
 };
 
 const NEEDS_PROJECT = {
@@ -264,24 +327,135 @@ const NEEDS_PROJECT = {
 } as const;
 
 /**
- * A new code on every call, never a replacement: only digests are stored, so an earlier code can not
- * be shown again, and revoking it would break the one the user may be typing. Expired rows go, so
- * repeated calls do not pile up.
+ * The pairing code of this answer. A workspace has one active code (src/core/store.ts). While it
+ * works, repeated calls give no new one (only its digest is stored, so it is described, not shown):
+ * a new code comes only when none is active and no tablet is paired yet, or when asked for. Expired
+ * rows go, so they do not pile up.
  */
-const issuePairing = (db: Db, store: Store, now: number) => {
+const issuePairing = (
+  db: Db,
+  store: Store,
+  now: number,
+  wanted: { readonly newCode: boolean; readonly tabletsPaired: boolean },
+): Pairing => {
   db.run("DELETE FROM pairing_codes WHERE expires_at < ?", now);
 
-  return store.createPairingCode();
+  const lockedUntil = store.pairingLockedUntil();
+
+  // Locked, every code was revoked, and a new one could not pair before the lock ends.
+  if (Option.isSome(lockedUntil))
+    return { code: Option.none(), active: Option.none(), lockedUntil };
+
+  const active = store.activePairingCode();
+
+  if (!wanted.newCode && (Option.isSome(active) || wanted.tabletsPaired)) {
+    return { code: Option.none(), active, lockedUntil };
+  }
+
+  const { code, issuedAt, expiresAt } = store.createPairingCode();
+
+  return {
+    code: Option.some(code),
+    active: Option.some({ issuedAt, expiresAt }),
+    lockedUntil,
+  };
 };
 
-const pairedTablets = (store: Store) =>
-  Arr.map(
+/** What the agent may do with this answer's pairing code. */
+const pairingUse = (pairing: Pairing) => {
+  if (Option.isSome(pairing.lockedUntil)) {
+    return `Pairing is locked after too many wrong codes until ${pairing.lockedUntil.value} (UTC): no code works before then. Call manual_setup again after it for a new code.`;
+  }
+
+  if (Option.isSome(pairing.code)) {
+    return "One tablet, once, until expiresAt. It replaces any code given before; repeated manual_setup calls keep it.";
+  }
+
+  return Option.match(pairing.active, {
+    onNone: () =>
+      'No code is active, and a paired tablet needs none. To pair another tablet or pair again, call manual_setup with {"newCode": true}.',
+    onSome: ({ issuedAt, expiresAt }) =>
+      `The code issued at ${issuedAt} still works until ${expiresAt} (UTC): give the user that code from your earlier answer again. Manual keeps only its digest, so it cannot show it. If they lost it, or it expired or was refused, call manual_setup with {"newCode": true}.`,
+  });
+};
+
+const pairedTablets = (store: Store) => {
+  const versions = store.pluginVersions();
+
+  return Arr.map(
     Arr.filter(
       store.listCredentials(),
       (credential) => credential.kind === "device" && credential.revokedAt === null,
     ),
-    ({ createdAt, lastUsedAt, name }) => ({ name, pairedAt: createdAt, lastUsedAt }),
+    ({ createdAt, id, lastUsedAt, name }) => {
+      const reported = Option.flatten(Option.fromUndefinedOr(versions.get(id)));
+
+      return {
+        name,
+        pairedAt: createdAt,
+        lastUsedAt,
+        /** What its plugin last reported; null for a plugin older than 0.1.0-alpha.3. */
+        pluginVersion: Option.getOrNull(reported),
+        pluginCurrent: Option.contains(reported, PLUGIN_RELEASE),
+      };
+    },
   );
+};
+
+type Tablet = ReturnType<typeof pairedTablets>[number];
+
+/** With a tablet paired, a new code asked for is for another tablet, or for pairing again. */
+const withAnotherTablet = <P extends { readonly status: string; readonly nextStep: string }>(
+  progress: P,
+  pairing: Pairing,
+  origin: Option.Option<string>,
+): P =>
+  Option.isSome(pairing.code)
+    ? {
+        ...progress,
+        nextStep: `To pair another tablet, or this one again: ${pairStep(pairing, origin)} A tablet without the Manual plugin needs plugin.installSteps first. Otherwise: ${progress.nextStep}`,
+      }
+    : progress;
+
+/** Some paired tablet runs the current plugin: then never ask for the download again. */
+const anyCurrent = (tablets: ReadonlyArray<Tablet>) =>
+  Arr.some(tablets, (tablet) => tablet.pluginCurrent);
+
+const olderNames = (tablets: ReadonlyArray<Tablet>) =>
+  Arr.join(
+    Arr.map(
+      Arr.filter(tablets, (tablet) => !tablet.pluginCurrent),
+      (tablet) => `"${tablet.name}" (${tablet.pluginVersion ?? "older than 0.1.0-alpha.3"})`,
+    ),
+    ", ",
+  );
+
+/** Asks for the current plugin first, only when no paired tablet runs it. */
+const withPluginUpdate = <P extends { readonly status: string; readonly nextStep: string }>(
+  progress: P,
+  tablets: ReadonlyArray<Tablet>,
+): P =>
+  anyCurrent(tablets)
+    ? progress
+    : {
+        ...progress,
+        nextStep: `The paired tablet runs a Manual plugin older than ${PLUGIN_RELEASE}, which cannot review PDFs: first ask the user to install Manual.snplg ${PLUGIN_RELEASE} (plugin.installSteps; no new pairing needed). Until they do, the old plugin's screens apply: ${progress.nextStep}`,
+      };
+
+/** What the paired tablets say of the plugin, so the agent asks for a download only when needed. */
+const pluginStatus = (tablets: ReadonlyArray<Tablet>) => {
+  if (tablets.length === 0) return "unknown (no tablet is paired)";
+
+  if (anyCurrent(tablets)) {
+    const older = olderNames(tablets);
+
+    return `current: a paired tablet reports ${PLUGIN_RELEASE}, so never ask for the download or install again${older === "" ? "" : ` (aside: ${older} still has an older plugin; mention it only if the user uses that tablet)`}`;
+  }
+
+  return `outdated on ${olderNames(tablets)}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays`;
+};
+
+const SetupArgs = Schema.Struct({ newCode: Schema.optionalKey(Schema.Boolean) });
 
 export class SetupTools extends Context.Service<
   SetupTools,
@@ -301,8 +475,13 @@ export class SetupTools extends Context.Service<
     // The service starts before it answers, so the sample is there for the first request.
     yield* Effect.sync(() => publishSampleOnce(db, store));
 
-    const setup = Effect.fn("SetupTools.setup")(function* (requestOrigin: string) {
+    const setup = Effect.fn("SetupTools.setup")(function* (
+      requestOrigin: string,
+      rawArgs: Option.Option<unknown>,
+    ) {
       const now = yield* Clock.currentTimeMillis;
+
+      const args = yield* decodeArgs(SetupArgs, rawArgs);
 
       const tabletOrigin = Option.flatMap(
         environment.tabletOrigin(requestOrigin),
@@ -311,15 +490,27 @@ export class SetupTools extends Context.Service<
 
       const pluginUrl = Option.flatMap(environment.pluginUrl, tabletReachableUrl);
 
-      const found = yield* attempt(() => ({
-        projects: store.listProjects(),
-        tablets: pairedTablets(store),
-        sample: findSample(db),
-        documents: store.listDocuments().length,
-        issued: issuePairing(db, store, now),
-      }));
+      const found = yield* attempt(() => {
+        const tablets = pairedTablets(store);
 
-      const pairing = { ...found.issued, code: environment.formatPairingCode(found.issued.code) };
+        return {
+          projects: store.listProjects(),
+          tablets,
+          sample: findSample(db),
+          documents: store.listDocuments().length,
+          issued: issuePairing(db, store, now, {
+            newCode: args.newCode === true,
+            tabletsPaired: tablets.length > 0,
+          }),
+        };
+      });
+
+      const pairing: Pairing = {
+        ...found.issued,
+        code: Option.map(found.issued.code, environment.formatPairingCode),
+      };
+
+      const ui: PluginUi = anyCurrent(found.tablets) ? "current" : "legacy";
       const steps = installSteps(pluginUrl);
       const project = Arr.head(found.projects);
 
@@ -327,7 +518,14 @@ export class SetupTools extends Context.Service<
         onNone: () => NEEDS_PROJECT,
         onSome: ({ key }) =>
           found.tablets.length > 0
-            ? afterPairing(found.sample, found.documents, key)
+            ? withPluginUpdate(
+                withAnotherTablet(
+                  afterPairing(found.sample, found.documents, key, ui),
+                  pairing,
+                  tabletOrigin,
+                ),
+                found.tablets,
+              )
             : {
                 status: "needs_pairing",
                 nextStep: `Relay these steps to the user. If the Manual plugin is already on the Supernote, only the last one is left.\n${numbered([...steps, pairStep(pairing, tabletOrigin)])}\nWhen they say it is paired, call manual_setup again.`,
@@ -343,22 +541,27 @@ export class SetupTools extends Context.Service<
           projects: found.projects,
         },
         plugin: {
-          installed: "unknown (Manual sees paired tablets only)",
+          current: PLUGIN_RELEASE,
+          installed: pluginStatus(found.tablets),
           downloadUrl: Option.getOrNull(pluginUrl),
           installSteps: steps,
         },
         pairedTablets: found.tablets,
         pairingCode: {
-          ...pairing,
-          use: "One tablet, once. With a tablet already paired, it is only for another one, or for pairing again after a reinstall.",
+          code: Option.getOrNull(pairing.code),
+          issuedAt: issuedAtOf(pairing),
+          expiresAt: expiresAtOf(pairing),
+          new: Option.isSome(pairing.code),
+          lockedUntil: Option.getOrNull(pairing.lockedUntil),
+          use: pairingUse(pairing),
         },
         sampleDocument: Option.getOrNull(found.sample),
       });
     });
 
     return {
-      dispatch: (name, _args, { baseUrl }) =>
-        name === "manual_setup" ? Option.some(setup(baseUrl)) : Option.none(),
+      dispatch: (name, args, { baseUrl }) =>
+        name === "manual_setup" ? Option.some(setup(baseUrl, args)) : Option.none(),
     };
   }),
 }) {

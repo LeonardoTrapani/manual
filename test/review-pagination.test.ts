@@ -124,6 +124,73 @@ const callMcp = (client: Client, name: string, args: Readonly<Record<string, Sch
 const decodeNotes = (data: Schema.Json) =>
   Schema.decodeUnknownEffect(PaginatedNotes, { onExcessProperty: "ignore" })(data);
 
+/** Manual over HTTP with these blobs, and otherwise as the test harness has it. */
+const servicesWith = (blobs: Layer.Layer<Blobs>) => {
+  const database = Layer.unwrap(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-s1-bytes-" });
+
+      return nodeDatabaseLayer(dir);
+    }),
+  );
+
+  const platform = Layer.mergeAll(
+    database,
+    Layer.succeed(ManualConfig, {
+      publicBaseUrl: Option.none(),
+      projects: [{ key: "locus", label: "Locus" }],
+    }),
+    FileLinkRouter.localLayer,
+    SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
+    WebhookEvents.disabledLayer,
+    blobs,
+    resvgRasterizerLayer({ fontFile: Option.none(), fontFamily: "Menlo" }),
+  ).pipe(Layer.provide(NodeServices.layer));
+
+  return NodeRequests.layer.pipe(
+    Layer.provideMerge(ManualApi.layer),
+    Layer.provideMerge(ServiceLayer),
+    Layer.provideMerge(platform),
+  );
+};
+
+/** Listens on a free port and pairs a tablet and an agent: the server's url and their tokens. */
+const served = Effect.gen(function* () {
+  const { listener } = yield* NodeRequests;
+  const store = yield* Repository;
+
+  const port = yield* Effect.acquireRelease(
+    Effect.callback<{ readonly server: ReturnType<typeof nodeServer>; readonly port: number }>(
+      (resume) => {
+        const server = nodeServer(listener);
+
+        server.listen(0, "127.0.0.1", () => {
+          const boundPort = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(
+            server.address(),
+          ).pipe(
+            Option.map(({ port }) => port),
+            Option.getOrElse(() => 0),
+          );
+
+          resume(Effect.succeed({ server, port: boundPort }));
+        });
+      },
+    ),
+    ({ server }) =>
+      Effect.callback<void>((resume) => {
+        server.close(() => resume(Effect.void));
+      }),
+  ).pipe(Effect.map((opened) => opened.port));
+
+  const { code } = store.createPairingCode();
+  const device = store.redeemPairingCode(code, "Nomad");
+  const agent = store.createAgentToken("Agent");
+  const url = `http://127.0.0.1:${port}`;
+
+  return { url, device, agent };
+});
+
 describe("S1: manual_annotations reviewId, after, next and incomplete-review warnings", () => {
   it("recovers every page of a 52-page review after losing a pending response, and validates filter ids", () =>
     Effect.gen(function* () {
@@ -374,15 +441,6 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
     const TOTAL_PAGES = 5;
     const MAX_PER_ANSWER = 2;
 
-    const database = Layer.unwrap(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "manual-s1-bytes-" });
-
-        return nodeDatabaseLayer(dir);
-      }),
-    );
-
     const boundedBlobs = Layer.succeed(Blobs, {
       stage: (image) => Effect.sync(() => stagedBlob(image, image.bytes)),
       stageWithId: (id, image) => Effect.sync(() => stagedBlobWithId(id, image, image.bytes)),
@@ -391,59 +449,14 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
       storedSize: () => Option.none(),
       // Simulates the workerd ANSWER_BYTES cap: at most 2 page images fit per MCP answer.
       fitting: (answers) => Math.min(answers.length, MAX_PER_ANSWER),
+      answerBytes: Option.none(),
       scheduleSweep: Effect.void,
     });
 
-    const platform = Layer.mergeAll(
-      database,
-      Layer.succeed(ManualConfig, {
-        publicBaseUrl: Option.none(),
-        projects: [{ key: "locus", label: "Locus" }],
-      }),
-      FileLinkRouter.localLayer,
-      SetupEnvironment.localLayer({ publicBaseUrl: Option.none(), pluginUrl: Option.none() }),
-      WebhookEvents.disabledLayer,
-      boundedBlobs,
-      resvgRasterizerLayer({ fontFile: Option.none(), fontFamily: "Menlo" }),
-    ).pipe(Layer.provide(NodeServices.layer));
-
-    const services = NodeRequests.layer.pipe(
-      Layer.provideMerge(ManualApi.layer),
-      Layer.provideMerge(ServiceLayer),
-      Layer.provideMerge(platform),
-    );
+    const services = servicesWith(boundedBlobs);
 
     return Effect.gen(function* () {
-      const { listener } = yield* NodeRequests;
-      const store = yield* Repository;
-
-      const port = yield* Effect.acquireRelease(
-        Effect.callback<{ readonly server: ReturnType<typeof nodeServer>; readonly port: number }>(
-          (resume) => {
-            const server = nodeServer(listener);
-
-            server.listen(0, "127.0.0.1", () => {
-              const boundPort = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(
-                server.address(),
-              ).pipe(
-                Option.map(({ port }) => port),
-                Option.getOrElse(() => 0),
-              );
-
-              resume(Effect.succeed({ server, port: boundPort }));
-            });
-          },
-        ),
-        ({ server }) =>
-          Effect.callback<void>((resume) => {
-            server.close(() => resume(Effect.void));
-          }),
-      ).pipe(Effect.map((opened) => opened.port));
-
-      const { code } = store.createPairingCode();
-      const device = store.redeemPairingCode(code, "Nomad");
-      const agent = store.createAgentToken("Agent");
-      const url = `http://127.0.0.1:${port}`;
+      const { agent, device, url } = yield* served;
 
       const client = yield* connectMcp(url, agent.token);
       const tablet = reviewRoutes(overHttp(url, device.token));
@@ -561,5 +574,92 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
       assert.equal(calls, 3);
       assert.deepEqual(recovered, [0, 1, 2, 3, 4]);
     }).pipe(Effect.scoped, Effect.provide([services, FetchHttpClient.layer]), Effect.runPromise);
+  });
+
+  it("budgets an answer by its images as sent, ink drawn, and leaves the notes that do not fit unread", () => {
+    // Every note fits by its stored size; the images as sent, with ink drawn, fit one at a time.
+    const budgeted = Layer.succeed(Blobs, {
+      stage: (image) => Effect.sync(() => stagedBlob(image, image.bytes)),
+      stageWithId: (id, image) => Effect.sync(() => stagedBlobWithId(id, image, image.bytes)),
+      missing: () => Effect.succeed([]),
+      load: (blob) => Effect.succeedSome(blob.inline),
+      storedSize: () => Option.none(),
+      fitting: Arr.length,
+      answerBytes: Option.some(1),
+      scheduleSweep: Effect.void,
+    });
+
+    return Effect.gen(function* () {
+      const { agent, device, url } = yield* served;
+      const client = yield* connectMcp(url, agent.token);
+      const tablet = reviewRoutes(overHttp(url, device.token));
+
+      const published = yield* callMcp(client, "manual_publish", {
+        projectKey: "locus",
+        title: "Three Inked Pages",
+        sections: Arr.makeBy(3, (index) => ({
+          id: `inked-${index}`,
+          title: `Section ${index}`,
+          body: `Body ${index}.`,
+        })),
+      });
+
+      const doc = yield* Schema.decodeUnknownEffect(Published, { onExcessProperty: "ignore" })(
+        published.data,
+      );
+
+      const file = yield* Effect.flatMap(tablet.file(doc.documentId, "latest"), (answer) =>
+        parsed(answer, FileAnswer),
+      ).pipe(Effect.map(({ reviewFile }) => reviewFile));
+
+      const pages = [0, 1, 2];
+
+      const begun = yield* Effect.flatMap(
+        tablet.begin(announcement(file, "review-3-inked", pages)),
+        (answer) => parsed(answer, ReviewAnswer),
+      );
+
+      yield* Effect.forEach(
+        pages,
+        (page) =>
+          tablet.upload(begun.review.id, page, {
+            clientId: `review-3-inked-p${page}`,
+            image: marked(page),
+            ink: `{"coordSpace":"android_px","strokes":[{"width":6,"segments":[[[40,${100 + page * 40}],[300,${100 + page * 40}]]]}]}`,
+          }),
+        ONE,
+      );
+
+      yield* tablet.submit(begun.review.id);
+
+      const pending = callMcp(client, "manual_annotations", { status: "pending" }).pipe(
+        Effect.flatMap(({ data }) => decodeNotes(data)),
+        Effect.map((notes) => [
+          Arr.map(notes.annotations, (note) => note.review?.page),
+          notes.remaining,
+        ]),
+      );
+
+      const answers = yield* Effect.forEach(pages, () => pending, ONE);
+
+      assert.deepEqual(answers, [
+        [[0], 2],
+        [[1], 1],
+        [[2], 0],
+      ]);
+
+      const history = yield* callMcp(client, "manual_annotations", {
+        reviewId: begun.review.id,
+        status: "all",
+      }).pipe(Effect.flatMap(({ data }) => decodeNotes(data)));
+
+      assert.equal(history.annotations.length, 1);
+      assert.equal(history.remaining, 2);
+      assert.equal(history.next, history.annotations[0]?.id);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([servicesWith(budgeted), FetchHttpClient.layer]),
+      Effect.runPromise,
+    );
   });
 });

@@ -2,14 +2,10 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
-import {
-  ManualController,
-  PREPARING_PLAN_PDF_MESSAGE,
-  type ControllerSnapshot,
-} from "./src/core/controller";
+import { ManualController, type ControllerSnapshot } from "./src/core/controller";
 import type { OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
-import { formatOriginHost } from "./src/core/origin";
+import { HomeView } from "./src/ui/HomeView";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
   attachSupernoteListeners,
@@ -18,13 +14,13 @@ import {
   createSupernoteHostBridge,
 } from "./src/runtime/supernoteBridge";
 import { OutboxView } from "./src/ui/OutboxView";
-import { availablePlans, PlansView } from "./src/ui/PlansView";
+import { PlansView } from "./src/ui/PlansView";
 import { ReviewRefusals } from "./src/ui/ReviewView";
 import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
 
-type MainTab = "sheet" | "plans" | "outbox" | "settings";
+type MainTab = "home" | "sheet" | "plans" | "outbox" | "settings";
 
 const FOREGROUND_POLL_MS = 6_000;
 
@@ -43,29 +39,58 @@ function App(): React.JSX.Element {
   const controller = controllerRef.current;
 
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
-  const [tab, setTab] = useState<MainTab>("sheet");
+
+  const [tab, setTab] = useState<MainTab>(
+    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
+  );
+
+  const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
+  const sessionGeneration = useRef(0);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
 
   useEffect(() => {
+    const startPanelSession = () => {
+      sessionGeneration.current++;
+      controller.onForegroundSessionStart();
+      setIsForeground(true);
+    };
+
+    // A buffered host stop, if present, takes precedence when the queue attaches.
+    startPanelSession();
     const unsubscribe = controller.subscribe(setSnap);
+
+    // A cached section can still point at the previous note while a resume
+    // refresh is queued behind a poll. Keep PDF actions independent of it.
+    const refreshOnOpen = async () => {
+      const check = controller.refreshOnOpen();
+
+      setOpeningCheck(check);
+
+      try {
+        await check;
+      } finally {
+        setOpeningCheck((current) => (current === check ? null : current));
+      }
+    };
 
     const handleAction = async (action: HostAction) => {
       if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
-          setIsForeground(true);
-          await controller.refreshActivePage();
-          await controller.pollOnce({ permissionPrompt: "once_per_session" });
+          startPanelSession();
+          await refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
-          controller.onForegroundSessionEnd();
+          controller.onForegroundSessionEnd({ suspended: action.state !== 3 });
         }
 
         return;
       }
+
+      startPanelSession();
 
       if (action.type === "open_settings") {
         setTab("settings");
@@ -76,17 +101,22 @@ function App(): React.JSX.Element {
       }
 
       if (action.type === "open_panel") {
-        setTab("sheet");
-        await controller.refreshActivePage();
-        await controller.pollOnce({ permissionPrompt: "once_per_session" });
+        if (controller.getSnapshot().reviewPrompt?.reason.includes("local")) {
+          await controller.cancelReview();
+        }
+
+        setTab("home");
+        controller.clearBanner();
+        await refreshOnOpen();
         setPermissions(await controller.checkPermissions());
 
         return;
       }
 
       if (action.type === "send_review") {
+        controller.clearBanner();
         setTab("sheet");
-        await controller.sendReview();
+        await controller.sendReview({ returnWhenSaved: true });
 
         return;
       }
@@ -131,14 +161,14 @@ function App(): React.JSX.Element {
       }
 
       setPermissions(await controller.checkPermissions());
-      await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: "once_per_session" });
+      await refreshOnOpen();
       setPermissions(await controller.checkPermissions());
     })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
     return () => {
       detachQueue();
       unsubscribe();
+      controller.onForegroundSessionEnd();
     };
   }, [controller]);
 
@@ -233,33 +263,57 @@ function App(): React.JSX.Element {
     else if (snap.reviewNotice) controller.clearReviewNotice();
   };
 
+  const endPanelSession = () => {
+    setIsForeground(false);
+    controller.onForegroundSessionEnd({ suspended: false });
+  };
+
   const handleClose = () => {
     dismissReview();
-    setIsForeground(false);
-    controller.onForegroundSessionEnd();
+    endPanelSession();
     PluginManager.closePluginView().catch(() => {});
   };
 
   const handleOpenPlan = (params: OpenPlanForReviewParams) => {
     if (openingPlan) return;
 
+    const generation = sessionGeneration.current;
     setOpeningPlan(true);
     controller
       .openPlanForReview(params)
+      .then(() => {
+        // The host may omit Stop or start a new session before close resolves.
+        if (generation === sessionGeneration.current) endPanelSession();
+      })
       .catch((err) => {
-        controller.setErrorBanner(getErrorMessage(err, "Could not open the plan PDF."));
+        controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
       })
       .finally(() => setOpeningPlan(false));
   };
 
-  const handleManualRefresh = async () => {
-    try {
-      await controller.refreshActivePage();
-      await controller.pollOnce({ permissionPrompt: "always" });
-      setPermissions(await controller.checkPermissions());
-    } catch (err) {
-      controller.setErrorBanner(getErrorMessage(err, "Could not refresh status."));
-    }
+  const retry = () => {
+    controller
+      .flushOutbox(true)
+      .then(() => {
+        const current = controller.getSnapshot();
+
+        if (current.reviewPrompt || current.reviewNotice) setTab("sheet");
+      })
+      .catch((err) => controller.setErrorBanner(getErrorMessage(err, "Could not retry.")));
+  };
+
+  const settings = () => {
+    if (tab === "sheet") dismissReview();
+    setTab("settings");
+    controller
+      .checkPermissions()
+      .then(setPermissions)
+      .catch(() => {});
+  };
+
+  const navigate = (key: MainTab) => {
+    if (tab === "sheet" && key !== tab) dismissReview();
+    setTab(key);
   };
 
   return (
@@ -267,56 +321,61 @@ function App(): React.JSX.Element {
       <StatusBar barStyle="dark-content" backgroundColor={EINK.bg} />
 
       <View style={styles.topBar}>
-        <View style={styles.titleBlock}>
+        <Pressable style={styles.titleBlock} onPress={() => navigate("home")}>
           <Text style={styles.brand}>Manual</Text>
-          <Text style={styles.hostLabel} numberOfLines={1}>
-            {snap.auth
-              ? snap.auth.revoked
-                ? "Token revoked"
-                : formatOriginHost(snap.auth.origin)
-              : "Not paired"}
+          {isForeground && !authRevoked && tab === "home" && snap.homeSync ? (
+            <Text style={styles.syncStatus}>{snap.homeSync}</Text>
+          ) : null}
+        </Pressable>
+        <Pressable accessibilityLabel="Settings" style={styles.headerBtn} onPress={settings}>
+          <Text style={styles.headerBtnText}>⚙</Text>
+        </Pressable>
+        <Pressable accessibilityLabel="Close" style={styles.headerBtn} onPress={handleClose}>
+          <Text style={styles.headerBtnText}>✕</Text>
+        </Pressable>
+      </View>
+      {authRevoked ? (
+        <Pressable
+          accessibilityRole="button"
+          style={[styles.banner, { minHeight: 52 }]}
+          onPress={settings}
+        >
+          <Text style={sharedStyles.sectionTitle} accessibilityLiveRegion="polite">
+            Token revoked
           </Text>
+          <Text style={sharedStyles.secondaryBtnText}>Pair again ›</Text>
+        </Pressable>
+      ) : null}
+      {tab === "settings" || tab === "outbox" || tab === "plans" || snap.reviewRefusals.length ? (
+        <View style={styles.navBar}>
+          <Pressable style={styles.navTab} onPress={() => navigate("home")}>
+            <Text style={styles.navTabText}>Home</Text>
+          </Pressable>
+          <Pressable style={styles.navTab} onPress={() => navigate("plans")}>
+            <Text style={styles.navTabText}>Documents</Text>
+          </Pressable>
+          <Pressable style={styles.navTab} onPress={() => navigate("sheet")}>
+            <Text style={styles.navTabText}>Sheet</Text>
+          </Pressable>
+          <Pressable style={styles.navTab} onPress={() => navigate("outbox")}>
+            <Text style={styles.navTabText}>{pending ? "Outbox (" + pending + ")" : "Outbox"}</Text>
+          </Pressable>
         </View>
-        <View style={sharedStyles.row}>
-          <Pressable style={styles.headerBtn} onPress={handleManualRefresh}>
-            <Text style={styles.headerBtnText}>Refresh</Text>
-          </Pressable>
-          <Pressable style={styles.closeBtn} onPress={handleClose}>
-            <Text style={styles.closeBtnText}>✕</Text>
-          </Pressable>
-        </View>
-      </View>
-
-      <View style={styles.navBar}>
-        {(
-          [
-            ["sheet", "Sheet"],
-            ["plans", `Plans (${availablePlans(snap).length})`],
-            ["outbox", pending > 0 ? `Outbox (${pending})` : "Outbox"],
-            ["settings", "Settings"],
-          ] as Array<[MainTab, string]>
-        ).map(([key, label]) => (
-          <Pressable
-            key={key}
-            style={[styles.navTab, tab === key && styles.navTabActive]}
-            onPress={() => {
-              if (tab === "sheet" && key !== tab) dismissReview();
-
-              setTab(key);
-            }}
-          >
-            <Text style={[styles.navTabText, tab === key && styles.navTabTextActive]}>{label}</Text>
-          </Pressable>
-        ))}
-      </View>
+      ) : null}
 
       {openingPlan ? (
         <View style={styles.banner}>
           <Text style={styles.bannerText} accessibilityLiveRegion="polite">
-            {PREPARING_PLAN_PDF_MESSAGE}
+            Opening PDF…
           </Text>
         </View>
-      ) : snap.banner ? (
+      ) : snap.banner &&
+        !(tab === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
+        !(
+          tab === "home" &&
+          snap.banner.kind === "ok" &&
+          !snap.banner.text.startsWith("Paired with")
+        ) ? (
         <View style={styles.banner}>
           <Text style={styles.bannerText}>
             {snap.reviewNotice?.title &&
@@ -337,23 +396,35 @@ function App(): React.JSX.Element {
 
       <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
+        {tab === "home" ? (
+          <HomeView
+            snap={snap}
+            onOpen={handleOpenPlan}
+            onSettings={settings}
+            onRetry={retry}
+            onOpenOutbox={() => navigate("outbox")}
+          />
+        ) : null}
+
         {tab === "sheet" ? (
           <SheetView
             snap={hideError ? { ...snap, reviewNotice: null } : snap}
             onOpenPlan={handleOpenPlan}
+            onRetryReview={retry}
+            onBackToPdf={handleClose}
             onConfirmReview={() => {
               controller
-                .confirmReview()
+                .confirmReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
-            onCancelReview={dismissReview}
+            onCancelReview={() => navigate("home")}
             onFinishReview={(destination) => {
               dismissReview();
-              setTab(destination);
+              setTab(destination === "sheet" ? "home" : destination);
             }}
             onSendReview={() => {
               controller
-                .sendReview()
+                .sendReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
             onSendPage={() => {
@@ -401,6 +472,7 @@ function App(): React.JSX.Element {
         {tab === "plans" ? (
           <PlansView
             snap={snap}
+            checkingSections={openingCheck !== null}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
                 controller.setErrorBanner(getErrorMessage(err, "Could not load plan."));
@@ -459,7 +531,7 @@ function App(): React.JSX.Element {
             onPair={async (origin, code, deviceName) => {
               await controller.pairDevice(origin, code, deviceName);
               setPermissions(await controller.checkPermissions());
-              setTab("sheet");
+              setTab("home");
             }}
             onUnpair={async () => {
               await controller.unpairDevice();
@@ -492,46 +564,16 @@ const styles = StyleSheet.create({
   },
   titleBlock: {
     flex: 1,
-    marginRight: 10,
-  },
-  brand: {
-    fontSize: 22,
-    fontWeight: "700",
-    color: EINK.fg,
-  },
-  hostLabel: {
-    fontSize: 12,
-    color: EINK.muted,
-    marginTop: 2,
-  },
-  headerBtn: {
-    borderWidth: 1.5,
-    borderColor: EINK.border,
-    borderRadius: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    minHeight: 40,
-    justifyContent: "center",
-  },
-  headerBtnText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: EINK.fg,
-  },
-  closeBtn: {
-    borderWidth: 1.5,
-    borderColor: EINK.border,
-    borderRadius: 6,
-    width: 40,
-    height: 40,
+    minHeight: 56,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 12,
+    paddingLeft: 8,
   },
-  closeBtnText: {
-    fontSize: 18,
-    fontWeight: "700",
-    color: EINK.fg,
-  },
+  syncStatus: { fontSize: 17, color: EINK.fg },
+  brand: { fontSize: 26, fontWeight: "700", color: EINK.fg },
+  headerBtn: { width: 58, minHeight: 56, alignItems: "center", justifyContent: "center" },
+  headerBtnText: { fontSize: 28, color: EINK.fg },
   navBar: {
     flexDirection: "row",
     borderBottomWidth: 1.5,
@@ -547,17 +589,13 @@ const styles = StyleSheet.create({
     borderRightWidth: 1,
     borderRightColor: EINK.hairline,
   },
-  navTabActive: {
-    backgroundColor: EINK.inverseBg,
-  },
+
   navTabText: {
     fontSize: 13,
     fontWeight: "700",
     color: EINK.fg,
   },
-  navTabTextActive: {
-    color: EINK.inverseFg,
-  },
+
   dismissBtn: {
     ...sharedStyles.secondaryBtn,
     minHeight: sharedStyles.primaryBtn.minHeight,

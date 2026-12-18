@@ -115,6 +115,7 @@ const makeHarness = (delayMs: number, maxConcurrentMeasurements?: number) => {
           ),
         ),
       sectionLayout: (input) => layoutSection(input, "monospace"),
+      inkCompositePng: ({ png }) => Effect.succeed(png),
     }),
   ).pipe(Layer.provide(NodeServices.layer));
 

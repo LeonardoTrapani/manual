@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   basenameOf,
@@ -10,6 +10,7 @@ import type { OpenPlanForReviewParams, RevisionView } from "../core/types";
 import { sharedStyles } from "./theme";
 
 interface PlansViewProps {
+  checkingSections: boolean;
   snap: ControllerSnapshot;
   onSelectDocument: (documentId: string) => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
@@ -66,23 +67,54 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
   return [...plans.values()];
 }
 
+export function waitingReview(snap: ControllerSnapshot, documentId: string) {
+  return snap.reviewOutbox.find(
+    (item) => item.documentId === documentId && item.state !== "blocked_origin_mismatch",
+  );
+}
+
 export function reviewStatus(snap: ControllerSnapshot, documentId: string): string | null {
+  const waiting = waitingReview(snap, documentId);
+
+  if (waiting) {
+    const name = "Review of v" + waiting.revision;
+
+    if (waiting.state === "needs_confirmation") return name + " needs confirmation";
+
+    if (waiting.state === "auth_required") return "Not sent: pair this device again";
+
+    if (waiting.state === "sending") return name + " sending";
+
+    return name + " queued on this device";
+  }
+
   const review = snap.reviews.find((r) => r.documentId === documentId && r.state === "submitted");
 
   if (!review) return null;
 
-  return review.resolvedRevision === null
-    ? `Review of v${review.revision} sent. Ask your agent, “Read my notes and revise the plan.”`
-    : `Your agent answered your review of v${review.revision} in v${review.resolvedRevision}.`;
+  return (
+    "Review of v" + review.revision + (review.resolvedRevision == null ? " sent" : " answered")
+  );
 }
 
-interface SectionProps extends Pick<PlansViewProps, "snap" | "onOpenSectionNote"> {
+interface SectionProps extends Pick<
+  PlansViewProps,
+  "snap" | "checkingSections" | "onOpenSectionNote"
+> {
   revision: RevisionView;
 }
 
-function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JSX.Element {
+function Sections({
+  snap,
+  revision,
+  checkingSections,
+  onOpenSectionNote,
+}: SectionProps): React.JSX.Element {
+  const disabled = checkingSections || snap.busy;
+
   return (
     <View>
+      {checkingSections ? <Text style={sharedStyles.mutedText}>Checking for updates…</Text> : null}
       {revision.sections.map((section) => {
         const annotation = getLatestSectionAnnotation(section, snap.activePrompts);
 
@@ -102,8 +134,8 @@ function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JS
                 ) : null}
               </View>
               <Pressable
-                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
-                disabled={snap.busy}
+                style={[sharedStyles.secondaryBtn, disabled && sharedStyles.disabledBtn]}
+                disabled={disabled}
                 onPress={() =>
                   onOpenSectionNote({
                     documentId: revision.documentId,
@@ -124,35 +156,40 @@ function Sections({ snap, revision, onOpenSectionNote }: SectionProps): React.JS
 
 export function PlansView({
   snap,
+  checkingSections,
   onSelectDocument,
   onOpenPlan,
   onOpenSectionNote,
 }: PlansViewProps): React.JSX.Element {
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [requested, setRequested] = useState<string | null>(null);
   const plans = availablePlans(snap);
   const rev = snap.activeRevisionView;
+  const requestedRevision = plans.find((plan) => plan.documentId === requested)?.revision;
+
+  // Resolve the tap against the refreshed list. A check can replace the
+  // active note, so loading sections before it finishes loses the selection.
+  useEffect(() => {
+    if (!requested || checkingSections || snap.busy) return;
+
+    setRequested(null);
+
+    if (requestedRevision === undefined) return;
+
+    setExpanded(requested);
+
+    if (rev?.documentId !== requested || rev.revision !== requestedRevision) {
+      onSelectDocument(requested);
+    }
+  }, [checkingSections, onSelectDocument, requested, requestedRevision, rev, snap.busy]);
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
-      {plans.length === 0 ? (
-        <View style={sharedStyles.card}>
-          <Text style={sharedStyles.sectionTitle}>No plans yet</Text>
-          <Text style={sharedStyles.bodyText}>
-            Ask your agent to publish a plan, then tap Refresh.
-          </Text>
-        </View>
-      ) : (
-        <View style={styles.intro}>
-          <Text style={sharedStyles.sectionTitle}>Review a plan</Text>
-          <Text style={sharedStyles.bodyText}>
-            Write on any pages in the PDF. Tap Plugins › Send review when you’re done.
-          </Text>
-        </View>
-      )}
-
+      {plans.length === 0 ? <Text style={sharedStyles.bodyText}>No documents yet</Text> : null}
       {plans.map(({ documentId, revision, title, saved }) => {
         const current = rev?.documentId === documentId && rev.revision === revision;
         const visible = expanded === documentId && current;
+        const sectionsLabel = requested === documentId ? "Sections…" : "Sections";
         const earlier = [...saved].filter((v) => v < revision).sort((a, b) => b - a);
         const status = reviewStatus(snap, documentId);
 
@@ -172,24 +209,23 @@ export function PlansView({
                 disabled={snap.busy}
                 onPress={() => onOpenPlan({ documentId, revision })}
               >
-                <Text style={sharedStyles.primaryBtnText}>
-                  {earlier.length ? `Open v${revision} PDF` : "Open plan PDF"}
-                </Text>
+                <Text style={sharedStyles.primaryBtnText}>Open ›</Text>
               </Pressable>
-              <Pressable
-                style={[sharedStyles.secondaryBtn, snap.busy && sharedStyles.disabledBtn]}
-                disabled={snap.busy}
-                accessibilityState={{ expanded: visible }}
-                onPress={() => {
-                  setExpanded(visible ? null : documentId);
+              {snap.documents.find((doc) => doc.id === documentId)?.kind !== "pdf" ? (
+                <Pressable
+                  style={sharedStyles.secondaryBtn}
+                  accessibilityState={{ expanded: visible }}
+                  onPress={() => {
+                    setRequested(visible ? null : documentId);
 
-                  if (!current) onSelectDocument(documentId);
-                }}
-              >
-                <Text style={sharedStyles.secondaryBtnText}>
-                  {visible ? "Hide sections" : "Sections"}
-                </Text>
-              </Pressable>
+                    if (visible) setExpanded(null);
+                  }}
+                >
+                  <Text style={sharedStyles.secondaryBtnText}>
+                    {visible ? "Hide sections" : sectionsLabel}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
             {earlier.length > 0 ? (
               <View style={sharedStyles.row}>
@@ -207,7 +243,12 @@ export function PlansView({
               </View>
             ) : null}
             {visible ? (
-              <Sections snap={snap} revision={rev} onOpenSectionNote={onOpenSectionNote} />
+              <Sections
+                snap={snap}
+                checkingSections={checkingSections}
+                revision={rev}
+                onOpenSectionNote={onOpenSectionNote}
+              />
             ) : null}
           </View>
         );
@@ -218,7 +259,7 @@ export function PlansView({
 
 const styles = StyleSheet.create({
   scroll: { padding: 16, paddingBottom: 32 },
-  intro: { marginBottom: 16 },
+
   plan: { gap: 10 },
   flex1: { flex: 1 },
 });

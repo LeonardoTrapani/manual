@@ -194,11 +194,11 @@ const ensurePluginVisible = (device: SupernoteDevice) =>
     }
 
     yield* device.waitFor(() => device.core.isPluginViewVisible(), {
-      label: "plugin view visible before Plans capture",
+      label: "plugin view visible before home capture",
     });
   });
 
-/** Presses the plan card's PDF button in Plans and waits until Supernote shows the PDF. */
+/** Presses Open on the latest document and waits until Supernote shows the PDF. */
 export const openPlanPdf = (params: {
   readonly device: SupernoteDevice;
   readonly evidence: ReviewEvidence;
@@ -211,14 +211,20 @@ export const openPlanPdf = (params: {
     const before = device.currentFile().filePath;
 
     yield* ensurePluginVisible(device);
-    yield* showPlanCard(params);
+    yield* device.emitLifeState(2);
+    yield* device.tap("Manual");
+    yield* device.waitForText(params.planTitleMatch);
+    yield* device.waitForText(params.versionLabel);
+
+    if (params.versionLabel === "v2") yield* device.waitForText("Review of v1 answered");
+
     yield* evidence.ui(
       device,
       `plans-${params.versionLabel}`,
-      `Plans tab with "${params.button}"`,
-      `Plans tab is open and visible with "${params.button}" ready for ${params.versionLabel}`,
+      `Home with "${params.button}"`,
+      `Home is visible with "${params.button}" ready for ${params.versionLabel}`,
     );
-    yield* device.tapWithin(params.planTitleMatch, params.button);
+    yield* device.tap(params.button);
 
     yield* device.waitFor(
       () =>
@@ -386,7 +392,13 @@ export const checkReceivedPage = (params: {
   readonly references: PageReferences;
   readonly otherPages: ReadonlyArray<PageReferences>;
   readonly label: string;
-}) => proveInkReceived(params).pipe(Effect.mapError(toScenarioError));
+}) =>
+  proveInkReceived(params).pipe(
+    Effect.mapError(toScenarioError),
+    // Each full-page comparison occupies the JS thread for seconds. Let the HTTP
+    // client process idle socket closures before the next page or MCP request.
+    Effect.tap(() => Effect.yieldNow),
+  );
 
 export interface MainPathResult {
   readonly documentId: string;
@@ -426,7 +438,7 @@ export const runMainPath = (params: {
       evidence,
       planTitleMatch: params.planTitleMatch,
       versionLabel: "v1",
-      button: "Open plan PDF",
+      button: "Open ›",
     });
 
     yield* check(
@@ -566,12 +578,13 @@ export const runMainPath = (params: {
       action: device.pressToolbarButton(103),
     });
 
-    yield* device.waitForText("Review sent", 60_000);
+    yield* device.waitForText("Sent", 60_000);
+    yield* device.waitForText("Pages 2, 6, 11 → My workspace");
     yield* evidence.ui(
       device,
       "receipt",
       "Receipt after one Send review",
-      "Receipt shows 'Review sent', agent revision prompt, 3 sent pages (2, 6, 11) and 1 skipped erased page (4)",
+      "Receipt shows Sent for pages 2, 6 and 11 in My workspace",
     );
 
     yield* check(countRequests(network, logStart, isBegin) === 1, "one review begun");
@@ -597,8 +610,11 @@ export const runMainPath = (params: {
       "no missing or unreadable pages",
     );
     yield* check(
-      Str.includes("Skipped because no ink remains · 1 page")(device.text()),
-      "receipt reports page 4 skipped",
+      Str.includes("Pages 2, 6, 11 → My workspace")(device.text()) &&
+        !Str.includes("Erased ·")(device.text()) &&
+        isDeepStrictEqual(review.received, MARKED_PAGES) &&
+        review.cleared.length === 0,
+      "The receipt and server omit page 4, erased before its first submission",
     );
 
     // The agent reads one complete set through MCP.
@@ -701,7 +717,7 @@ export const runMainPath = (params: {
       evidence,
       planTitleMatch: params.planTitleMatch,
       versionLabel: "v2",
-      button: "Open v2 PDF",
+      button: "Open ›",
     });
 
     yield* check(v2Path !== v1Path, "v2 is a new file");
@@ -745,7 +761,7 @@ export const runMainPath = (params: {
       { concurrency: 1 },
     );
 
-    // Reopen v1 via Plans and render page 2 with its original ink to prove v1 and its .mark survived.
+    // Reopen v1 via Documents and render page 2 with its original ink to prove v1 and its .mark survived.
     yield* ensurePluginVisible(device);
     yield* showPlanCard({
       device,

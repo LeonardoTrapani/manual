@@ -13,7 +13,9 @@ endpoint instead (see the [technical reference](OVERVIEW.md)). To set up a table
 ## 1. Pairing
 
 The user gets a code like `7K2M9Q-HA6S-JSAY` from their agent (`manual_setup`) or the operator
-(valid 10 minutes, single use, case-insensitive, dashes optional): send whatever the user types.
+(valid 15 minutes, single use, case-insensitive, dashes optional): send whatever the user types.
+A workspace has one active code: a new one revokes the earlier ones. The server keeps only each
+code's SHA-256, and counts failed attempts in its database, so a restart does not reset them.
 Tokens are opaque too.
 
 ```
@@ -24,6 +26,11 @@ POST /v1/pair
 401 invalid_pairing_code      wrong, used or expired
 429 pairing_locked            10 failures in 10 minutes: every outstanding code is revoked
 ```
+
+Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.3`) on `/v1/pair` and on
+every `/v1/device/*` request. The server keeps the latest well-formed value per device
+(`[0-9A-Za-z][0-9A-Za-z.+-]{0,39}`; anything else is ignored), and `manual_setup` shows it to the
+agent, which then asks for a plugin download only when a tablet runs an older version or sends none.
 
 Store the token on the device. Send it on every other request:
 `Authorization: Bearer mnl_dev_…`. A device token works only on `/v1/device/*`;
@@ -169,10 +176,10 @@ A document is an ordered list of sections with **stable ids**. Every agent edit
 creates a new immutable revision; old revisions stay readable.
 
 ```
-GET /v1/device/documents[?sessionId=ses_…]
+GET /v1/device/documents[?sessionId=ses_…][&kinds=plan,pdf]
 200 {"documents": [DocumentSummary]}      // newest updatedAt first; poll this to detect updates
 
-DocumentSummary = {"id", "sessionId", "title", "latestRevision", "createdAt", "updatedAt"}
+DocumentSummary = {"id", "sessionId", "title", "kind": "plan" | "pdf", "latestRevision", "createdAt", "updatedAt"}
 
 GET /v1/device/documents/{id}
 200 {"document": DocumentSummary & {"revisions": [
@@ -193,6 +200,25 @@ GET /v1/device/documents/{id}/revisions/{n | latest}
 GET /v1/device/documents/{id}/revisions/{n}/sections/{sectionId}.png
 200 image/png, 1404 px wide (Nomad portrait width), height grows with content.
     Immutable: cache forever by URL.
+```
+
+Without `kinds`, the list has plans only, so a plugin older than PDF documents never sees one.
+A PDF document (`kind: "pdf"`) is a PDF the agent handed over (`manual_upload_pdf`): each revision
+is that file, byte for byte, and has no sections. Its `review` route answers a `ReviewFile` with
+`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount`, `"pages": []`, and
+`"pdf"` pointing at the file below. The server counts pages only in a plain PDF: one revision (no
+incremental update), no object or cross-reference streams, a direct `/Length` for every stream, no
+key given twice in any dictionary, one cross-reference subsection that starts at a free object 0, no
+`/Linearized` key, and no `startxref` but the one marker, not even in a comment, a string or a
+stream. The count is the pages a reader reaches from the trailer's `/Root`, through the catalog's
+`/Pages` and every `/Kids`, each object where the cross-reference table puts it: every node's
+`/Type` and `/Kids` direct, no node a stream, and every `/Pages` node's direct `/Count` equal to the
+pages under it. Orphan pages and unused page trees are ignored, as PDF.js ignores them. For any
+other PDF `pageCount` is null, and the tablet's own count applies.
+
+```
+GET /v1/device/documents/{id}/revisions/{n}/original.pdf
+200 application/pdf, the uploaded bytes; Content-Length, ETag "<sha256>", X-Manual-SHA256
 ```
 
 Showing content on the Nomad:
@@ -248,15 +274,48 @@ ReviewPage = {"page", "sectionId", "sectionTitle", "sectionPage", "sectionPages"
 POST /v1/device/reviews
 {"clientId",                         // [A-Za-z0-9_-]{8,64}, once per Send review gesture
  "createdAt"?, "documentId", "revision", "fileSha256",
- "pages": [{"page", "clientId"}],    // 1..200, unique pages and clientIds, inside pageCount
+ "pageCount"?,                       // the tablet's count; required when the server's is null
+ "pages": [{"page", "clientId"}],    // 0..200, unique pages and clientIds, inside pageCount
+ "cleared"?: [{"page"}],             // pages inked in this device's earlier review of the same
+                                     // revision that have no ink now; they upload nothing
+                                     // (422 invalid_cleared for a page with no ink to erase)
  "unreadable"?: [{"page", "reason"}]} // marked pages left out; reason [a-z_]{1,40}
+
+A local PDF (one that did not come from Manual) is reviewed with {"source": "local", "title",
+"pageCount", "fileSha256", "pages", "cleared"?} and no documentId or revision. Only the pages
+the user confirmed are uploaded, as images; the file never is, and its sha256 only finds the
+same file again. The server keeps one document (kind "local") per device and file, in a
+session of its own in the first project, and renames it when the title changes.
+
+A review names at least one page in `pages` or `cleared`. For a PDF document, `fileSha256` is
+the uploaded file's and `pageCount`, when sent, must match the server's (`409
+page_count_mismatch`). Page images of a PDF or local review may have any positive size.
+
+A page in `cleared` must have ink to erase: among this device's submitted reviews of the same
+document and revision, the newest that marked the page or erased it must have marked it. Otherwise
+the review is refused with `422 invalid_cleared`, before anything is stored:
+
+```
+
+{"error": {"code": "invalid_cleared",
+"message": "Page 2 had no earlier marks from this tablet to erase",
+"details": {"pages": [1]}}} // 0-based; the message counts from 1
+
+```
+
+The tablet sends the review again without `cleared` (or without those pages), under a new
+`clientId`. A review with only `cleared` pages is submitted with no page uploads: it creates no
+prompt, but it gives one `annotation.created` event whose `annotationId` is the review's id
+(`rvw_…`), and it counts as one unread note in `manual_list`, the MCP inbox and the event's
+`pendingAnnotations` until an agent reads it with `manual_annotations` (field `erasures`).
 
 Page upload: meta {"clientId", "page": {"width", "height"}}, image (PNG), ink? (JSON in the
 image's pixel space). The image and ink limits of section 3 apply.
 
 Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "expired",
+  "source": "manual" | "local", "title",
   "documentId", "sessionId", "revision", "fileSha256", "pageCount",
-  "expected", "received", "missing", "unreadable",
+  "expected", "received", "missing", "unreadable", "cleared": [{"page"}],
   "prompts": [Prompt],               // [] until submitted, then one per page, in page order
   "resolvedRevision": null | n,      // set when every prompt is resolved
   "createdAt", "submittedAt": null | "…"}
@@ -319,17 +378,53 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
 
 ## 8. Errors
 
-| HTTP | code                                                                                                                                                  | when                                                                                                                                                                                                                                                                                                            |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                                                                                    | malformed body / ink is not JSON                                                                                                                                                                                                                                                                                |
-| 401  | `unauthorized`, `invalid_pairing_code`                                                                                                                | missing/revoked token, bad code                                                                                                                                                                                                                                                                                 |
-| 403  | `project_not_allowed`, `https_required`                                                                                                               | project key not in allowlist; plain HTTP (Manual Cloud)                                                                                                                                                                                                                                                         |
-| 404  | `not_found`                                                                                                                                           | unknown prompt/session/document/revision/section/route, review or review file of another device or workspace                                                                                                                                                                                                    |
-| 409  | `idempotency_conflict`, `page_project_conflict`                                                                                                       | clientId reused for different content; bound page, different `projectKey`                                                                                                                                                                                                                                       |
-| 409  | `review_file_unknown`, `review_incomplete`, `review_submitted`, `review_already_resolved`                                                             | hash is not a review PDF of that revision; submit before every page (`details.missing`); a page the submitted review does not have; review already resolved by an earlier revision (`details.resolvedRevision`)                                                                                                 |
-| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                                                                               | body > 24 MB, image > 10 MB, ink > 512 KB                                                                                                                                                                                                                                                                       |
-| 415  | `multipart_required`, `unsupported_image`                                                                                                             | not multipart / not a PNG                                                                                                                                                                                                                                                                                       |
-| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request`, `invalid_review`, `invalid_resolves`, `review_unread` | validation (`invalid_pairing_request` also for a pairing body that is not a JSON object; `invalid_resolves` when a resolve id does not belong to the session or a review does not belong to the updated document; `review_unread` when resolving a review or any of its annotations before every page was read) |
-| 429  | `pairing_locked`                                                                                                                                      | pairing brute-force lock                                                                                                                                                                                                                                                                                        |
-| 500  | `internal`                                                                                                                                            | bug; retry later                                                                                                                                                                                                                                                                                                |
-| 503  | `blob_store_unavailable`, `alarm_unavailable`, `render_unavailable`, `request_timeout`, `space_unavailable`                                           | Manual Cloud only: a short outage; retry with the same `clientId`                                                                                                                                                                                                                                               |
+| HTTP | code                                                                                                                                                                                            | when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | `invalid_json`, `invalid_multipart`, `bad_request`                                                                                                                                              | malformed body / ink is not JSON                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 401  | `unauthorized`, `invalid_pairing_code`                                                                                                                                                          | missing/revoked token, bad code                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| 403  | `project_not_allowed`, `https_required`                                                                                                                                                         | project key not in allowlist; plain HTTP (Manual Cloud)                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| 404  | `not_found`                                                                                                                                                                                     | unknown prompt/session/document/revision/section/route, review or review file of another device or workspace                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| 409  | `idempotency_conflict`, `page_project_conflict`                                                                                                                                                 | clientId reused for different content; bound page, different `projectKey`                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 409  | `review_file_unknown`, `page_count_mismatch`, `review_incomplete`, `review_submitted`, `review_already_resolved`                                                                                | hash is not a review PDF (or uploaded PDF) of that revision; `pageCount` differs from the server's count of that PDF; submit before every page (`details.missing`); a page the submitted review does not have; review already resolved by an earlier revision (`details.resolvedRevision`)                                                                                                                                                                                                                                         |
+| 413  | `payload_too_large`, `image_too_large`, `ink_too_large`                                                                                                                                         | body > 24 MB, image > 10 MB, ink > 512 KB                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 415  | `multipart_required`, `unsupported_image`                                                                                                                                                       | not multipart / not a PNG                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 422  | `invalid_meta`, `missing_meta`, `missing_image`, `project_required`, `invalid_pairing_request`, `invalid_review`, `invalid_cleared`, `page_count_required`, `invalid_resolves`, `review_unread` | validation (`invalid_cleared` when a page in `cleared` has no earlier ink from this device, `details.pages`; `invalid_pairing_request` also for a pairing body that is not a JSON object; `page_count_required` when the server could not count an uploaded PDF's pages and the review sent no `pageCount`; `invalid_resolves` when a resolve id does not belong to the session or a review does not belong to the updated document; `review_unread` when resolving a review or any of its annotations before every page was read) |
+| 429  | `pairing_locked`                                                                                                                                                                                | pairing brute-force lock                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 500  | `internal`                                                                                                                                                                                      | bug; retry later                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 503  | `blob_store_unavailable`, `alarm_unavailable`, `render_unavailable`, `request_timeout`, `space_unavailable`                                                                                     | Manual Cloud only: a short outage; retry with the same `clientId`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+
+### PDF upload links
+
+A link from `manual_upload_pdf` takes the PDF once: a `PUT` of the bytes with
+`Content-Type: application/pdf` (answered in JSON), or the picker page's
+`multipart/form-data` `POST` (answered as a page). The picker and any client match the refusal by
+its `code`, which stays stable; the message is plain words for a person and may change.
+
+A dead link (unknown, expired, revoked, or used once already, whatever its kind) answers the same
+way before its kind or the method is looked at, so nothing tells a used link from an expired one.
+A link that expires or is spent while its upload is read answers this way too.
+A `GET`, or the picker's `multipart/form-data` `POST`, whose `Accept` prefers `text/html` to
+`application/json` by its quality weights (a person in a browser) gets a plain 401 "Link
+unavailable" page. Each type takes the weight of its most specific matching range, and a range
+whose parameters Manual does not serve, such as a charset other than UTF-8, matches nothing. The
+page says: "This link has expired or was already used. Ask your agent for a new link." It
+carries the picker's security headers. Every other request keeps the JSON `401 unauthorized`: no
+`Accept`, `*/*` (a tie goes to JSON), `text/html;q=0`, and any `PUT`. On Manual Cloud the same holds
+for a link that names no space or a space that does not exist.
+
+| HTTP | code                     | when                                                                             |
+| ---- | ------------------------ | -------------------------------------------------------------------------------- |
+| 400  | `bad_form`               | the form is malformed or has no multipart boundary                               |
+| 401  | `unauthorized`           | the link is unknown, expired, revoked or already used                            |
+| 403  | `origin_not_allowed`     | a form sent from another website's page (a request without `Origin` is allowed)  |
+| 405  | `method_not_allowed`     | a method other than GET, PUT or POST                                             |
+| 409  | `revision_conflict`      | the document has a newer revision than the link was made for                     |
+| 413  | `pdf_too_large`          | more than 50 MiB, counted as the bytes arrive                                    |
+| 415  | `unsupported_media_type` | a PUT that is not `application/pdf`, or a POST that is not `multipart/form-data` |
+| 415  | `not_a_pdf`              | no `%PDF-` header in the first 1024 bytes                                        |
+| 422  | `pdf_empty`              | no bytes                                                                         |
+| 422  | `pdf_missing`            | the form has no file                                                             |
+| 422  | `pdf_incomplete`         | no `%%EOF` in the last 2048 bytes                                                |
+| 422  | `pdf_encrypted`          | the PDF is encrypted or password-protected                                       |
+| 422  | `not_a_pdf_document`     | the link's document is a plan of sections                                        |
+| 422  | `invalid_title`          | the link's title is not 1 to 200 characters                                      |

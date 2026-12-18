@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
 import { formatOutboxState } from "../core/outbox";
+import { waitsForEarlierReview } from "../core/reviewOutbox";
 import type { ReviewOutboxItem } from "../core/types";
 import { pageRanges } from "./ReviewView";
 import { recentSends } from "./recentSends";
@@ -26,10 +27,16 @@ const reviewState = {
 
 interface QueuedReviewProps extends Pick<OutboxViewProps, "onRemoveReview"> {
   review: ReviewOutboxItem;
+  waiting: boolean;
   busy: boolean;
 }
 
-function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): React.JSX.Element {
+function QueuedReview({
+  review,
+  waiting,
+  busy,
+  onRemoveReview,
+}: QueuedReviewProps): React.JSX.Element {
   const [removing, setRemoving] = useState(false);
   const count = review.pages.length;
 
@@ -37,7 +44,8 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
     <View style={styles.review}>
       <View style={sharedStyles.rowBetween}>
         <Text style={sharedStyles.eyebrow}>
-          Review · v{review.revision} · {count} {count === 1 ? "page" : "pages"}
+          Review{review.source === "local" ? "" : " · v" + review.revision} · {count}{" "}
+          {count === 1 ? "page" : "pages"}
         </Text>
         {review.state === "needs_confirmation" ? (
           <Text style={sharedStyles.bodyText}>Awaiting confirmation</Text>
@@ -48,6 +56,11 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
         )}
       </View>
       <Text style={sharedStyles.sectionTitle}>{review.title}</Text>
+      {review.cleared?.length ? (
+        <Text style={sharedStyles.bodyText}>
+          Erased · {pageRanges(review.cleared.map((p) => p.page)).join(", ")}
+        </Text>
+      ) : null}
       {review.state === "needs_confirmation" ? (
         <Text style={sharedStyles.bodyText}>
           v{review.revision}
@@ -55,7 +68,11 @@ function QueuedReview({ review, busy, onRemoveReview }: QueuedReviewProps): Reac
           {pageRanges(review.pages.map((item) => item.page)).join(", ")}
         </Text>
       ) : null}
-      <Text style={sharedStyles.bodyText}>{reviewState[review.state]}</Text>
+      <Text style={sharedStyles.bodyText}>
+        {waiting
+          ? "Waiting for an earlier review of this page to finish."
+          : reviewState[review.state]}
+      </Text>
       {review.state === "sending" ? null : removing ? (
         <View style={styles.confirm}>
           <Text style={sharedStyles.bodyText}>
@@ -139,6 +156,7 @@ export function OutboxView({
           <QueuedReview
             key={review.clientId}
             review={review}
+            waiting={review.state === "pending" && waitsForEarlierReview(snap.reviewOutbox, review)}
             busy={snap.busy}
             onRemoveReview={onRemoveReview}
           />

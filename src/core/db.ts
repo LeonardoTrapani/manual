@@ -61,6 +61,32 @@ export class Database extends Context.Service<Database, Db>()("manual/core/db/Da
   static readonly layer = (open: Effect.Effect<SqlPort>) => Layer.effect(this, this.make(open));
 }
 
+/** Gives the submitted reviews `which` picks places after every number given before, in `order`. */
+const numberSubmitted = (which: string, order: string) => `
+  UPDATE reviews SET submitted_seq = numbered.seq
+    FROM (SELECT rowid AS rid,
+                 (SELECT last FROM review_sequence) + row_number() OVER (ORDER BY ${order}) AS seq
+            FROM reviews WHERE state = 'submitted' AND ${which}) AS numbered
+   WHERE reviews.rowid = numbered.rid;
+  UPDATE review_sequence SET last = max(last, (SELECT coalesce(max(submitted_seq), 0) FROM reviews));
+`;
+
+/**
+ * Numbers the submitted reviews that have no place in the submission order yet (all of them once,
+ * at the migration), in the order they were submitted, after every number given before.
+ */
+const NUMBER_SUBMITTED_REVIEWS = numberSubmitted("submitted_seq IS NULL", "submitted_at, rowid");
+
+/**
+ * Numbers the reviews a restore just wrote, the only ones in a workspace that was empty, after every
+ * number given before. A backup that keeps each review's place gives back its order exactly; one
+ * from before it kept them leaves `submitted_seq` empty, and the times of submission decide.
+ */
+export const NUMBER_RESTORED_REVIEWS = numberSubmitted(
+  "1",
+  "submitted_seq IS NULL, submitted_seq, submitted_at, rowid",
+);
+
 const MIGRATIONS: ReadonlyArray<string> = [
   `
   CREATE TABLE credentials (
@@ -438,6 +464,99 @@ const MIGRATIONS: ReadonlyArray<string> = [
   `
   UPDATE oauth_grants SET revoked_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
    WHERE id LIKE 'grt!_%' ESCAPE '!' AND revoked_at IS NULL;
+  `,
+  // A page image with the tablet's strokes drawn over it for the agent, cached by what it is made of
+  // (src/mcp/inkComposites.ts), and what a note's image and ink are, to compare review pages.
+  `
+  CREATE TABLE ink_composites (
+    key TEXT PRIMARY KEY,
+    blob_id TEXT NOT NULL REFERENCES blobs(id),
+    created_at INTEGER NOT NULL
+  );
+  ALTER TABLE prompts ADD COLUMN content_sha256 TEXT;
+  `,
+  // PDF documents: what a document is, and the bytes of each PDF revision as they were uploaded, in
+  // pieces (src/core/pdfs.ts). File links learn the pdf-upload kind: their table is rebuilt with the
+  // wider check, rows kept (it is created outside the migrations, by src/files/links.ts).
+  `
+  ALTER TABLE documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'plan' CHECK (kind IN ('plan', 'pdf', 'local'));
+  CREATE TABLE pdf_files (
+    document_id TEXT NOT NULL REFERENCES documents(id),
+    revision INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    page_count INTEGER,
+    filename TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (document_id, revision)
+  );
+  CREATE TABLE pdf_chunks (
+    document_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    part INTEGER NOT NULL,
+    blob_id TEXT NOT NULL REFERENCES blobs(id),
+    PRIMARY KEY (document_id, revision, part)
+  );
+  CREATE TABLE IF NOT EXISTS file_links (
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore')),
+    credential_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE file_links_next (
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('pdf', 'archive', 'backup', 'restore', 'pdf-upload')),
+    credential_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  INSERT INTO file_links_next (token_hash, kind, credential_id, payload_json, expires_at, used_at, created_at)
+    SELECT token_hash, kind, credential_id, payload_json, expires_at, used_at, created_at FROM file_links;
+  DROP TABLE file_links;
+  ALTER TABLE file_links_next RENAME TO file_links;
+  CREATE INDEX file_links_expires ON file_links(expires_at);
+  `,
+  // Reviews of PDFs: the pages a tablet says were erased since its earlier review, and the PDFs only
+  // a tablet has, known by their digest (src/core/store.ts localDocument).
+  `
+  ALTER TABLE reviews ADD COLUMN cleared_json TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE reviews ADD COLUMN erasures_seen_at INTEGER;
+  CREATE TABLE local_files (
+    document_id TEXT PRIMARY KEY REFERENCES documents(id),
+    device_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX local_files_device_sha ON local_files(device_id, sha256);
+  `,
+  // 13: pairing failures persist (a restart or an evicted Durable Object no longer forgets them),
+  // and each device's last reported plugin version (X-Manual-Plugin-Version).
+  `
+  CREATE TABLE pairing_failures (at INTEGER NOT NULL);
+  CREATE INDEX pairing_failures_at ON pairing_failures(at);
+  ALTER TABLE credentials ADD COLUMN plugin_version TEXT;
+  ALTER TABLE credentials ADD COLUMN plugin_version_at INTEGER;
+  `,
+  // 14: reviews that only say which pages were erased are unread until an agent reads them
+  // (src/core/reviews.ts UNSEEN_ERASURES), so the inbox and unread counts look them up.
+  `
+  CREATE INDEX reviews_unseen_erasures ON reviews(session_id)
+    WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]' AND erasures_seen_at IS NULL;
+  `,
+  // 15: the order reviews were submitted in (src/core/reviews.ts SUBMITTED_SEQUENCE), from a
+  // counter that only grows: the inbox tells of an erasure submitted after the last one it told of,
+  // whichever was begun first.
+  `
+  ALTER TABLE reviews ADD COLUMN submitted_seq INTEGER;
+  CREATE TABLE review_sequence (one INTEGER PRIMARY KEY CHECK (one = 1), last INTEGER NOT NULL);
+  INSERT INTO review_sequence (one, last) VALUES (1, 0);
+  ${NUMBER_SUBMITTED_REVIEWS}
   `,
 ];
 

@@ -22,13 +22,13 @@ import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
 import { Blobs, type UploadedImage, uploadedImage } from "../core/blobs.ts";
-import { Database, type Db, type SqlNull } from "../core/db.ts";
+import { Database, type Db, NUMBER_RESTORED_REVIEWS, type SqlNull } from "../core/db.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
-import { SAMPLE_DOCUMENT } from "../onboarding/sample.ts";
-import { LIMITS } from "../protocol/device.ts";
+import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../onboarding/sample.ts";
+import { LIMITS, SHA256_HEX } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
 import { crc32, utf8Bytes } from "./bytes.ts";
 import {
@@ -89,7 +89,8 @@ const REQUIRED_TABLES = [
   "blobs",
 ] as const;
 
-const TABLES = [...REQUIRED_TABLES, "reviews"] as const;
+/** Tables a backup may leave out: older backups predate them. */
+const TABLES = [...REQUIRED_TABLES, "reviews", "pdf_files", "local_files"] as const;
 
 type TableName = (typeof TABLES)[number];
 
@@ -98,15 +99,18 @@ const DATA_PATHS = Arr.map(REQUIRED_TABLES, (table) => `data/${table}.ndjson`);
 
 /** A metadata part: `data/<table>.ndjson`, then `data/<table>.2.ndjson` and on. */
 const DATA_PART =
-  /^data\/(sessions|page_bindings|documents|revisions|renders|prompts|blobs|reviews)(?:\.([2-9]|[1-9][0-9]{1,4}))?\.ndjson$/u;
+  /^data\/(sessions|page_bindings|documents|revisions|renders|prompts|blobs|reviews|pdf_files|local_files)(?:\.([2-9]|[1-9][0-9]{1,4}))?\.ndjson$/u;
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 
 const INK_PATH = /^ink\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.json$/u;
 
-const BLOB_PATH = /^blobs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.png$/u;
+/** An image (`.png`) or one piece of an uploaded PDF (`.pdf`). */
+const BLOB_PATH = /^blobs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.(png|pdf)$/u;
 
-const SHA256_HEX = /^[0-9a-f]{64}$/u;
+const PNG_MIME = "image/png";
+
+const PDF_MIME = "application/pdf";
 
 const isAllowedBackupPath = (path: string): boolean =>
   path === "manifest.json" || DATA_PART.test(path) || INK_PATH.test(path) || BLOB_PATH.test(path);
@@ -139,6 +143,8 @@ const BackupCountsSchema = Schema.Struct({
   blobs: NonNegInt,
   ink: NonNegInt,
   reviews: Schema.optionalKey(NonNegInt),
+  pdfFiles: Schema.optionalKey(NonNegInt),
+  localFiles: Schema.optionalKey(NonNegInt),
 });
 
 const BackupManifestSchema = Schema.Struct({
@@ -169,10 +175,14 @@ const PageBindingRecordSchema = Schema.Struct({
   created_at: Schema.Finite,
 });
 
+const DocumentKindSchema = Schema.Literals(["plan", "pdf", "local"]);
+
 const DocumentRecordSchema = Schema.Struct({
   id: IdString,
   session_id: IdString,
   title: Schema.String,
+  /** Left out by backups made before PDF documents: those are all plans. */
+  kind: Schema.optionalKey(DocumentKindSchema),
   latest_revision: PosInt,
   created_at: Schema.Finite,
   updated_at: Schema.Finite,
@@ -225,11 +235,33 @@ const PromptRecordSchema = Schema.Struct({
 
 const BlobRecordSchema = Schema.Struct({
   id: IdString,
-  mime: Schema.Literal("image/png"),
+  mime: Schema.Literals([PNG_MIME, PDF_MIME]),
   sha256: Schema.String.check(Schema.isPattern(SHA256_HEX)),
-  width: PosInt,
-  height: PosInt,
+  /** A PDF piece has no size of its own: 0 by 0. */
+  width: NonNegInt,
+  height: NonNegInt,
   bytes: PosInt,
+  created_at: Schema.Finite,
+});
+
+/** An uploaded PDF revision, with its stored pieces in order. */
+const PdfFileRecordSchema = Schema.Struct({
+  document_id: IdString,
+  revision: PosInt,
+  sha256: Schema.String.check(Schema.isPattern(SHA256_HEX)),
+  byte_length: PosInt,
+  page_count: Schema.NullOr(PosInt),
+  filename: Schema.String,
+  created_at: Schema.Finite,
+  chunks: Schema.Array(IdString).check(Schema.isMinLength(1)),
+});
+
+/** A PDF that stays on the user's tablet: only the pages they confirmed were ever sent. */
+const LocalFileRecordSchema = Schema.Struct({
+  document_id: IdString,
+  device_id: Schema.String,
+  sha256: Schema.String.check(Schema.isPattern(SHA256_HEX)),
+  page_count: PosInt,
   created_at: Schema.Finite,
 });
 
@@ -247,6 +279,10 @@ type PromptRecord = typeof PromptRecordSchema.Type;
 
 type BlobRecord = typeof BlobRecordSchema.Type;
 
+type PdfFileRecord = typeof PdfFileRecordSchema.Type;
+
+type LocalFileRecord = typeof LocalFileRecordSchema.Type;
+
 // ------------------------------------------------------------------ empty workspace check
 
 interface CountRow {
@@ -258,8 +294,9 @@ const countOf = (db: Db, sql: string, ...params: ReadonlyArray<string | number>)
 
 const SAMPLE_AUTHOR = "sample";
 
-const SAMPLE_SOURCE_CANONICAL = canonicalJson(
-  normalizeSource(SAMPLE_DOCUMENT.title, SAMPLE_DOCUMENT.sections),
+/** The sample as this or an earlier release published it: an untouched one is still the sample. */
+const SAMPLE_SOURCE_CANONICALS = Arr.map(SAMPLE_SOURCES, (sample) =>
+  canonicalJson(normalizeSource(sample.title, sample.sections)),
 );
 
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -354,7 +391,7 @@ const workspaceRestoreState = (db: Db): WorkspaceRestoreState => {
 
   const revCanonical = canonicalizeJson(rev.source_json);
 
-  if (Option.isNone(revCanonical) || revCanonical.value !== SAMPLE_SOURCE_CANONICAL) {
+  if (Option.isNone(revCanonical) || !Arr.contains(SAMPLE_SOURCE_CANONICALS, revCanonical.value)) {
     return { kind: "non_empty" };
   }
 
@@ -402,6 +439,8 @@ const REFERENCED_BLOBS_WHERE = `
     SELECT page_blob_id FROM prompts WHERE page_blob_id IS NOT NULL
     UNION
     SELECT blob_id FROM renders
+    UNION
+    SELECT blob_id FROM pdf_chunks
   )
 `;
 
@@ -473,7 +512,7 @@ const queryDocumentPage = (
   maxBytes: number,
 ): ReadonlyArray<DocumentRecord> =>
   db.all<DocumentRecord>(
-    "SELECT id, session_id, title, latest_revision, created_at, updated_at FROM documents ORDER BY created_at, id LIMIT ? OFFSET ?",
+    "SELECT id, session_id, title, kind, latest_revision, created_at, updated_at FROM documents ORDER BY created_at, id LIMIT ? OFFSET ?",
     rowCap(limit, maxBytes),
     offset,
   );
@@ -525,6 +564,53 @@ const queryRenderPage = (
     rowCap(limit, maxBytes),
     offset,
   );
+
+const decodeChunkIds = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+
+const queryPdfFilePage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<PdfFileRecord> =>
+  Arr.map(
+    db.all<Omit<PdfFileRecord, "chunks"> & { readonly chunks_json: string }>(
+      `SELECT f.document_id, f.revision, f.sha256, f.byte_length, f.page_count, f.filename, f.created_at,
+              (SELECT json_group_array(c.blob_id) FROM
+                 (SELECT blob_id FROM pdf_chunks
+                   WHERE document_id = f.document_id AND revision = f.revision ORDER BY part) c
+              ) AS chunks_json
+         FROM pdf_files f ORDER BY f.document_id, f.revision LIMIT ? OFFSET ?`,
+      rowCap(limit, maxBytes),
+      offset,
+    ),
+    ({ chunks_json, ...row }): PdfFileRecord => ({
+      ...row,
+      chunks: Option.getOrElse(decodeChunkIds(chunks_json), (): ReadonlyArray<string> => []),
+    }),
+  );
+
+const queryLocalFilePage = (
+  db: Db,
+  offset: number,
+  limit: number,
+  maxBytes: number,
+): ReadonlyArray<LocalFileRecord> =>
+  db.all<LocalFileRecord>(
+    `SELECT document_id, device_id, sha256, page_count, created_at FROM local_files
+      WHERE ${RESTORABLE_LOCAL_FILE} ORDER BY created_at, document_id LIMIT ? OFFSET ?`,
+    rowCap(limit, maxBytes),
+    offset,
+  );
+
+/**
+ * A local file row a restore takes: its digest is 64 lowercase hex digits. Reviews now refuse any
+ * other, but a row written before they did would make the whole backup unrestorable, so the backup
+ * leaves it out. It only ties a tablet's file to its document; its document stays.
+ */
+const RESTORABLE_LOCAL_FILE = "length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'";
 
 const queryPromptPage = (
   db: Db,
@@ -813,6 +899,7 @@ const restoreInterrupted = (message: string) =>
 interface StagedBlobMeta {
   readonly sha256: string;
   readonly bytes: number;
+  readonly mime: typeof PNG_MIME | typeof PDF_MIME;
   readonly width: number;
   readonly height: number;
   readonly inlineStaged: boolean;
@@ -826,7 +913,11 @@ const SourceEnvelope = Schema.Struct({
 
 const StringArraySchema = Schema.Array(Schema.String);
 
-const validateRevisionSource = (row: RevisionRecord): Effect.Effect<void, AppError> =>
+/**
+ * Checks a revision's text and notes. True when the revision has no sections: a PDF document's,
+ * whose content is the file itself, which only such a document may have.
+ */
+const validateRevisionSource = (row: RevisionRecord): Effect.Effect<boolean, AppError> =>
   Effect.gen(function* () {
     const rawSource = yield* parseJson(row.source_json).pipe(
       Effect.mapError((cause) =>
@@ -850,9 +941,20 @@ const validateRevisionSource = (row: RevisionRecord): Effect.Effect<void, AppErr
       ),
     );
 
-    yield* attempt(
-      () => (parseTypeface(envelope), normalizeSource(envelope.title, envelope.sections)),
-    );
+    const sectionless = Arr.isArray(envelope.sections) && envelope.sections.length === 0;
+
+    if (sectionless) {
+      if (!Predicate.isString(envelope.title) || Str.isEmpty(Str.trim(envelope.title))) {
+        return yield* restoreError(
+          "invalid_backup",
+          `Revision ${row.document_id}#${row.revision} has no title`,
+        );
+      }
+    } else {
+      yield* attempt(
+        () => (parseTypeface(envelope), normalizeSource(envelope.title, envelope.sections)),
+      );
+    }
 
     const rawResolves = yield* parseJson(row.resolves_json).pipe(
       Effect.mapError((cause) =>
@@ -875,6 +977,8 @@ const validateRevisionSource = (row: RevisionRecord): Effect.Effect<void, AppErr
         ),
       ),
     );
+
+    return sectionless;
   });
 
 const validatePromptMetaJson = (row: PromptRecord): Effect.Effect<void, AppError> =>
@@ -949,7 +1053,7 @@ export class WorkspaceBackup extends Context.Service<
         ),
         (row): BlobRecord => ({
           id: row.id,
-          mime: "image/png",
+          mime: row.mime === PDF_MIME ? PDF_MIME : PNG_MIME,
           sha256: row.sha256,
           width: row.width,
           height: row.height,
@@ -992,6 +1096,14 @@ export class WorkspaceBackup extends Context.Service<
         table: "reviews",
         fetch: (offset, limit, maxBytes) => reviewRecords(db, offset, limit, maxBytes),
       },
+      {
+        table: "pdf_files",
+        fetch: (offset, limit, maxBytes) => queryPdfFilePage(db, offset, limit, maxBytes),
+      },
+      {
+        table: "local_files",
+        fetch: (offset, limit, maxBytes) => queryLocalFilePage(db, offset, limit, maxBytes),
+      },
     ];
 
     const measureTables = () =>
@@ -1024,6 +1136,11 @@ export class WorkspaceBackup extends Context.Service<
         blobs: blobRows.length,
         ink: countOf(db, "SELECT count(*) AS n FROM prompts WHERE ink_json IS NOT NULL"),
         reviews: countOf(db, "SELECT count(*) AS n FROM reviews WHERE state = 'submitted'"),
+        pdfFiles: countOf(db, "SELECT count(*) AS n FROM pdf_files"),
+        localFiles: countOf(
+          db,
+          `SELECT count(*) AS n FROM local_files WHERE ${RESTORABLE_LOCAL_FILE}`,
+        ),
       };
 
       const metadataBytes = Arr.reduce(measureTables(), 0, (sum, part) => sum + part.bytes);
@@ -1075,7 +1192,7 @@ export class WorkspaceBackup extends Context.Service<
         const blobEntries = Arr.map(blobRows, (row) => ({
           id: row.id,
           mime: row.mime,
-          path: `blobs/${row.id}.png`,
+          path: `blobs/${row.id}.${row.mime === PDF_MIME ? "pdf" : "png"}`,
           sha256: row.sha256,
           bytes: blobByteSize(row),
         }));
@@ -1097,6 +1214,8 @@ export class WorkspaceBackup extends Context.Service<
           blobs: rowsOf("blobs"),
           ink: inkEntries.length,
           reviews: rowsOf("reviews"),
+          pdfFiles: rowsOf("pdf_files"),
+          localFiles: rowsOf("local_files"),
         };
 
         const manifestEntries = [
@@ -1264,6 +1383,7 @@ export class WorkspaceBackup extends Context.Service<
         const stagedBlobs = new Map<string, StagedBlobMeta>();
         const stagedInkIds = new Set<string>();
         const stagedRows = new Map<TableName, number>();
+        const sectionlessRevisions = new Set<string>();
 
         /**
          * Validates each row of a metadata part as it arrives and stages it in SQLite: memory holds
@@ -1333,7 +1453,13 @@ export class WorkspaceBackup extends Context.Service<
             case "documents":
               return stageLines(table, entry, DocumentRecordSchema);
             case "revisions":
-              return stageLines(table, entry, RevisionRecordSchema, validateRevisionSource);
+              return stageLines(table, entry, RevisionRecordSchema, (row) =>
+                validateRevisionSource(row).pipe(
+                  Effect.map((sectionless) => {
+                    if (sectionless) sectionlessRevisions.add(`${row.document_id}#${row.revision}`);
+                  }),
+                ),
+              );
             case "renders":
               return stageLines(table, entry, RenderRecordSchema);
             case "prompts":
@@ -1342,6 +1468,10 @@ export class WorkspaceBackup extends Context.Service<
               return stageLines(table, entry, BlobRecordSchema);
             case "reviews":
               return stageLines(table, entry, ReviewRecord);
+            case "pdf_files":
+              return stageLines(table, entry, PdfFileRecordSchema);
+            case "local_files":
+              return stageLines(table, entry, LocalFileRecordSchema);
           }
         };
 
@@ -1563,15 +1693,23 @@ export class WorkspaceBackup extends Context.Service<
 
             if (blobMatch !== null) {
               const blobId = blobMatch[1] ?? "";
-              const info = pngInfo(entry.bytes);
+              const isPdfPiece = blobMatch[2] === "pdf";
+
+              const info = isPdfPiece ? Option.some({ width: 0, height: 0 }) : pngInfo(entry.bytes);
 
               if (Option.isNone(info)) {
                 return yield* restoreError("invalid_backup", `${entry.path} is not a valid PNG`);
               }
 
+              if (stagedBlobs.has(blobId)) {
+                return yield* restoreError("invalid_backup", `Duplicate blob file for ${blobId}`);
+              }
+
+              const mime = isPdfPiece ? PDF_MIME : PNG_MIME;
+
               const staged = yield* stageImage(
                 blobId,
-                uploadedImage({ bytes: entry.bytes, ...info.value }),
+                uploadedImage({ bytes: entry.bytes, ...info.value, mime }),
               );
 
               const inlineStaged = staged.inline.byteLength > 0;
@@ -1588,6 +1726,7 @@ export class WorkspaceBackup extends Context.Service<
               }
 
               stagedBlobs.set(blobId, {
+                mime,
                 sha256: entry.sha256,
                 bytes: entry.size,
                 width: info.value.width,
@@ -1678,7 +1817,9 @@ export class WorkspaceBackup extends Context.Service<
           counts.prompts !== staged("prompts") ||
           counts.blobs !== staged("blobs") ||
           counts.ink !== stagedInkIds.size ||
-          (counts.reviews ?? 0) !== staged("reviews")
+          (counts.reviews ?? 0) !== staged("reviews") ||
+          (counts.pdfFiles ?? 0) !== staged("pdf_files") ||
+          (counts.localFiles ?? 0) !== staged("local_files")
         ) {
           return yield* restoreError(
             "count_mismatch",
@@ -1694,7 +1835,9 @@ export class WorkspaceBackup extends Context.Service<
             : Effect.sync(() => sessionIds.add(row.id)),
         );
 
+        /** Images, which renders and notes may name; PDF pieces only belong to their file. */
         const blobIds = new Set<string>();
+        const pdfBlobIds = new Set<string>();
 
         if (staged("blobs") !== stagedBlobs.size) {
           return yield* restoreError("invalid_backup", "Blob metadata does not match blob files");
@@ -1710,6 +1853,8 @@ export class WorkspaceBackup extends Context.Service<
 
             if (
               file === undefined ||
+              file.mime !== row.mime ||
+              (row.mime === PNG_MIME && (row.width < 1 || row.height < 1)) ||
               file.sha256 !== row.sha256 ||
               file.bytes !== row.bytes ||
               file.width !== row.width ||
@@ -1717,11 +1862,12 @@ export class WorkspaceBackup extends Context.Service<
             ) {
               return yield* restoreError(
                 "digest_mismatch",
-                `Blob ${row.id} metadata does not match PNG bytes`,
+                `Blob ${row.id} metadata does not match its file`,
               );
             }
 
-            blobIds.add(row.id);
+            if (row.mime === PDF_MIME) pdfBlobIds.add(row.id);
+            else blobIds.add(row.id);
           }),
         );
 
@@ -1737,6 +1883,7 @@ export class WorkspaceBackup extends Context.Service<
         );
 
         const documentIds = new Set<string>();
+        const documentKinds = new Map<string, typeof DocumentKindSchema.Type>();
 
         yield* eachStaged("documents", DocumentRecordSchema, (row) =>
           Effect.gen(function* () {
@@ -1752,10 +1899,12 @@ export class WorkspaceBackup extends Context.Service<
             }
 
             documentIds.add(row.id);
+            documentKinds.set(row.id, row.kind ?? "plan");
           }),
         );
 
         const revisionKeys = new Set<string>();
+        const pdfDocumentRevisions: Array<string> = [];
         const revisionRequestHashes = new Set<string>();
 
         yield* eachStaged("revisions", RevisionRecordSchema, (row) =>
@@ -1774,6 +1923,19 @@ export class WorkspaceBackup extends Context.Service<
             }
 
             revisionKeys.add(key);
+
+            const isPlan = documentKinds.get(row.document_id) === "plan";
+
+            if (documentKinds.get(row.document_id) === "pdf") pdfDocumentRevisions.push(key);
+
+            if (isPlan === sectionlessRevisions.has(key)) {
+              return yield* restoreError(
+                "invalid_backup",
+                isPlan
+                  ? `Revision ${key} of a plan has no sections`
+                  : `Revision ${key} of a PDF document has sections`,
+              );
+            }
 
             if (row.request_hash !== undefined && row.request_hash !== null) {
               const hashKey = `${row.document_id}#${row.request_hash}`;
@@ -1816,6 +1978,143 @@ export class WorkspaceBackup extends Context.Service<
                 `Render references unknown blob ${row.blob_id}`,
               );
             }
+          }),
+        );
+
+        /** One staged piece's bytes: inline in the staging table, or where the blobs live. */
+        const stagedPiece = (id: string) =>
+          Effect.gen(function* () {
+            const inline = stagedBlobs.get(id)?.inlineStaged === true;
+
+            const bytes = inline
+              ? yield* attempt(() =>
+                  Option.fromUndefinedOr(
+                    db.get<{ readonly bytes: Uint8Array }>(
+                      "SELECT bytes FROM restore_staged_blobs WHERE restore_id = ? AND id = ?",
+                      restoreId,
+                      id,
+                    )?.bytes,
+                  ),
+                )
+              : yield* blobs.load({ id, mime: PDF_MIME, inline: new Uint8Array(0) });
+
+            return yield* Option.match(bytes, {
+              onNone: () =>
+                restoreInterrupted(`Staged PDF piece ${id} is gone; upload the backup again`),
+              onSome: Effect.succeed,
+            });
+          });
+
+        /** The SHA-256 of a PDF's pieces streamed in order, one piece in memory at a time. */
+        const pdfDigest = (pieces: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            const hash = createSha256();
+
+            yield* Effect.forEach(
+              pieces,
+              (id) => Effect.map(stagedPiece(id), (bytes) => hash.update(bytes)),
+              { concurrency: 1, discard: true },
+            );
+
+            return hash.digest("hex");
+          });
+
+        const pdfRevisions = new Set<string>();
+        const claimedPieces = new Set<string>();
+
+        yield* eachStaged("pdf_files", PdfFileRecordSchema, (row) =>
+          Effect.gen(function* () {
+            const key = `${row.document_id}#${row.revision}`;
+
+            if (!revisionKeys.has(key) || documentKinds.get(row.document_id) !== "pdf") {
+              return yield* restoreError(
+                "invalid_backup",
+                `PDF file ${key} is not of a PDF document's revision`,
+              );
+            }
+
+            if (pdfRevisions.has(key)) {
+              return yield* restoreError("invalid_backup", `Duplicate PDF file ${key}`);
+            }
+
+            pdfRevisions.add(key);
+
+            const unclaimed = Arr.findFirst(
+              row.chunks,
+              (piece) => !pdfBlobIds.has(piece) || claimedPieces.has(piece),
+            );
+
+            if (Option.isSome(unclaimed) || new Set(row.chunks).size !== row.chunks.length) {
+              return yield* restoreError(
+                "invalid_backup",
+                `PDF file ${key} names a missing or shared piece`,
+              );
+            }
+
+            Arr.forEach(row.chunks, (piece) => claimedPieces.add(piece));
+
+            const total = Arr.reduce(
+              row.chunks,
+              0,
+              (sum, piece) => sum + (stagedBlobs.get(piece)?.bytes ?? 0),
+            );
+
+            if (total !== row.byte_length) {
+              return yield* restoreError(
+                "digest_mismatch",
+                `PDF file ${key} pieces add up to ${total} bytes, not ${row.byte_length}`,
+              );
+            }
+
+            // The pieces, in their order, must be the file its digest names: reordered pieces
+            // add up to the same length but would be served as corrupt bytes under that digest.
+            const digest = yield* pdfDigest(row.chunks);
+
+            if (digest !== row.sha256) {
+              return yield* restoreError(
+                "digest_mismatch",
+                `PDF file ${key}: its pieces in order do not match its SHA-256`,
+              );
+            }
+          }),
+        );
+
+        if (claimedPieces.size !== pdfBlobIds.size) {
+          return yield* restoreError("invalid_backup", "Archive contains unreferenced PDF pieces");
+        }
+
+        const fileless = Arr.findFirst(pdfDocumentRevisions, (key) => !pdfRevisions.has(key));
+
+        if (Option.isSome(fileless)) {
+          return yield* restoreError(
+            "invalid_backup",
+            `PDF revision ${fileless.value} has no file`,
+          );
+        }
+
+        const localDocuments = new Set<string>();
+        const localFiles = new Set<string>();
+
+        yield* eachStaged("local_files", LocalFileRecordSchema, (row) =>
+          Effect.gen(function* () {
+            const fileKey = `${row.device_id}#${row.sha256}`;
+
+            if (documentKinds.get(row.document_id) !== "local") {
+              return yield* restoreError(
+                "invalid_backup",
+                `Local file ${row.document_id} is not of a local document`,
+              );
+            }
+
+            if (localDocuments.has(row.document_id) || localFiles.has(fileKey)) {
+              return yield* restoreError(
+                "invalid_backup",
+                `Duplicate local file ${row.document_id}`,
+              );
+            }
+
+            localDocuments.add(row.document_id);
+            localFiles.add(fileKey);
           }),
         );
 
@@ -1908,6 +2207,8 @@ export class WorkspaceBackup extends Context.Service<
           ["prompts", counts.prompts],
           ["blobs", counts.blobs],
           ["reviews", counts.reviews ?? 0],
+          ["pdf_files", counts.pdfFiles ?? 0],
+          ["local_files", counts.localFiles ?? 0],
         ];
 
         const expectedTotalMetadata = Arr.reduce(
@@ -2016,8 +2317,9 @@ export class WorkspaceBackup extends Context.Service<
             );
 
             db.run(
-              `INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at)
-               SELECT ${fields(["id", "session_id", "title", "latest_revision", "created_at", "updated_at"])}
+              `INSERT INTO documents (id, session_id, title, kind, latest_revision, created_at, updated_at)
+               SELECT ${fields(["id", "session_id", "title"])}, coalesce(${field("kind")}, 'plan'),
+                      ${fields(["latest_revision", "created_at", "updated_at"])}
                ${fromStaged("documents")}`,
               restoreId,
             );
@@ -2026,6 +2328,29 @@ export class WorkspaceBackup extends Context.Service<
               `INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at, request_hash)
                SELECT ${fields(["document_id", "revision", "base_revision", "source_json", "note", "resolves_json", "merged", "created_at", "request_hash"])}
                ${fromStaged("revisions")}`,
+              restoreId,
+            );
+
+            db.run(
+              `INSERT INTO pdf_files (document_id, revision, sha256, byte_length, page_count, filename, created_at)
+               SELECT ${fields(["document_id", "revision", "sha256", "byte_length", "page_count", "filename", "created_at"])}
+               ${fromStaged("pdf_files")}`,
+              restoreId,
+            );
+
+            db.run(
+              `INSERT INTO pdf_chunks (document_id, revision, part, blob_id)
+               SELECT ${fields(["document_id", "revision"])}, c.key, c.value
+                 FROM restore_staged_rows r, json_each(r.json, '$.chunks') c
+                WHERE r.restore_id = ? AND r.tbl = 'pdf_files'
+                ORDER BY r.ord, c.key`,
+              restoreId,
+            );
+
+            db.run(
+              `INSERT INTO local_files (document_id, device_id, sha256, page_count, created_at)
+               SELECT ${fields(["document_id", "device_id", "sha256", "page_count", "created_at"])}
+               ${fromStaged("local_files")}`,
               restoreId,
             );
 
@@ -2040,11 +2365,16 @@ export class WorkspaceBackup extends Context.Service<
               `INSERT INTO reviews
                  (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
                   file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-                  device_created_at, created_at, updated_at, submitted_at)
-               SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json", "device_created_at", "created_at", "updated_at", "submitted_at"])}
+                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq)
+               SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json"])},
+                      coalesce(${field("cleared_json")}, '[]'),
+                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq"])}
                ${fromStaged("reviews")}`,
               restoreId,
             );
+            // Restored reviews take places in the submission order after every one given here, in
+            // the order the backup kept.
+            db.exec(NUMBER_RESTORED_REVIEWS);
 
             db.run(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,

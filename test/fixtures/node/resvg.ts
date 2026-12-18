@@ -3,12 +3,14 @@
 
 import { Resvg, type ResvgRenderOptions } from "@resvg/resvg-js";
 import { Effect, Layer, Option } from "effect";
+import { Base64 } from "effect/encoding";
 import * as Rec from "effect/Record";
 
 import { attempt } from "../../../src/core/errors.ts";
 import { SERIF_FAMILY } from "../../../src/render/fontFamilies.ts";
 import { FONT_FILES } from "../../../src/render/fontFiles.ts";
-import { Rasterizer } from "../../../src/render/rasterizer.ts";
+import { compositeSvg } from "../../../src/render/inkOverlay.ts";
+import { Rasterizer, type InkCompositeInput } from "../../../src/render/rasterizer.ts";
 import { layoutSection, type SectionRenderInput } from "../../../src/render/render.ts";
 
 export interface RenderConfig {
@@ -69,6 +71,15 @@ export const renderSectionPng = (input: SectionRenderInput, config: RenderConfig
   return new Resvg(svg, options).render().asPng();
 };
 
+/** The page with its ink, drawn whole: no text, so no font. */
+export const renderInkCompositePng = ({ paths, png, size }: InkCompositeInput): Uint8Array =>
+  new Resvg(compositeSvg(size, `data:image/png;base64,${Base64.encode(png)}`, paths), {
+    font: { loadSystemFonts: false },
+    background: "#ffffff",
+  })
+    .render()
+    .asPng();
+
 /** Sections drawn by resvg with the configured font. */
 export const resvgRasterizerLayer = (config: RenderConfig) =>
   Layer.succeed(Rasterizer, {
@@ -76,4 +87,7 @@ export const resvgRasterizerLayer = (config: RenderConfig) =>
       attempt(() => renderSectionPng(input, config)),
     ),
     sectionLayout: (input: SectionRenderInput) => layoutSection(input, fontFamilyOf(input, config)),
+    inkCompositePng: Effect.fn("Rasterizer.inkCompositePng")((input: InkCompositeInput) =>
+      attempt(() => renderInkCompositePng(input)),
+    ),
   });

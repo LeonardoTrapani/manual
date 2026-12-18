@@ -1,7 +1,7 @@
 // What the HTTP surfaces share (the service in handler.ts, the gateway in apps/cloud): bounded bodies,
 // JSON answers and one error shape.
 
-import { Cause, Effect, Option } from "effect";
+import { Cause, Clock, Effect, Option } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -38,15 +38,66 @@ const tooLarge = (limit: number) =>
 export const unreadable = (cause: unknown) =>
   new AppError({ status: 400, code: "bad_body", message: "Body could not be read", cause });
 
-/** Stops reading a body: what is left is drained or dropped by the platform. */
-const release = (source: { readonly cancel: () => Promise<void> }) =>
-  Effect.tryPromise({ try: () => source.cancel(), catch: unreadable }).pipe(Effect.ignore);
+/**
+ * What is read and dropped of a body's rest before an early answer goes. A body cancelled while its
+ * sender is still writing makes workerd reset the connection, and the sender then sees the reset
+ * instead of the answer. Past these bounds the body is cancelled anyway: it is not worth reading.
+ */
+const DRAIN_BYTES = 16 * 1024 * 1024;
+
+/** How long a body's rest may hold an answer, its cancel included. */
+const DRAIN_MILLIS = 5000;
+
+/** Reads and drops what is left of a body, up to `budget` bytes. */
+const drained = (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  budget: number,
+): Effect.Effect<void, AppError> =>
+  Effect.tryPromise({ try: () => reader.read(), catch: unreadable }).pipe(
+    Effect.flatMap((read) =>
+      read.done || read.value.byteLength >= budget
+        ? Effect.void
+        : drained(reader, budget - read.value.byteLength),
+    ),
+  );
+
+/**
+ * Stops reading a body: a bounded rest is drained first, then it is cancelled. The cancel is always
+ * asked for, but waited on only until the drain's deadline: a sender whose side never finishes
+ * cancelling must not hold the answer.
+ */
+export const settle = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
+  Effect.gen(function* () {
+    const started = yield* Clock.currentTimeMillis;
+
+    yield* drained(reader, DRAIN_BYTES).pipe(Effect.timeout(DRAIN_MILLIS), Effect.ignore);
+
+    const now = yield* Clock.currentTimeMillis;
+
+    // Asked for as the wait starts, whatever is left of the deadline (none, after a full drain).
+    yield* Effect.tryPromise({ try: () => reader.cancel(), catch: unreadable }).pipe(
+      Effect.timeout(Math.max(0, started + DRAIN_MILLIS - now)),
+      Effect.ignore,
+    );
+  }).pipe(Effect.ignore);
+
+/** Stops reading a body no one has a reader of, judged when it runs: by then one may have taken it. */
+const release = (body: ReadableStream<Uint8Array>) =>
+  Effect.suspend(() => {
+    if (body.locked) return Effect.void;
+
+    const reader = body.getReader();
+
+    return settle(reader).pipe(Effect.ensuring(Effect.sync(() => reader.releaseLock())));
+  });
 
 /** Releases a body no one read, as when the request was refused before needing it. */
 export const releaseUnread = (request: Request) =>
-  Option.fromNullOr(request.body).pipe(
-    Option.filter(() => !request.bodyUsed),
-    Option.match({ onNone: () => Effect.void, onSome: release }),
+  Effect.suspend(() =>
+    Option.fromNullOr(request.body).pipe(
+      Option.filter(() => !request.bodyUsed),
+      Option.match({ onNone: () => Effect.void, onSome: release }),
+    ),
   );
 
 /** What was read so far: the first `size` bytes of `buffer`, which may have room to spare. */
@@ -90,7 +141,7 @@ const collect = (
       if (next.done) return Effect.succeed(sofar.buffer.subarray(0, sofar.size));
 
       if (sofar.size + next.value.byteLength > limit) {
-        return Effect.andThen(release(reader), Effect.fail(tooLarge(limit)));
+        return Effect.andThen(settle(reader), Effect.fail(tooLarge(limit)));
       }
 
       return collect(reader, limit, extend(sofar, next.value, limit));

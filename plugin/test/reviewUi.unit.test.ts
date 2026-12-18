@@ -4,7 +4,9 @@ import { createRequire } from "node:module";
 import { it } from "node:test";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
+import { ManualApiError } from "../build/test-dist/core/apiClient.js";
 import * as core from "../build/test-dist/core/controller.js";
+import { openTestPlan } from "./reviewFixtures.ts";
 
 const simulator = createRequire(
   new URL("../../packages/supernote-simulator/package.json", import.meta.url),
@@ -46,7 +48,7 @@ function loadView(name, controller) {
         { get: (obj, prop) => obj[prop] ?? prop },
       );
 
-    if (id === "sn-plugin-lib") return {};
+    if (id === "sn-plugin-lib") return { PluginManager: controller.panel };
 
     if (key === "controller")
       return {
@@ -58,7 +60,7 @@ function loadView(name, controller) {
         },
       };
 
-    if (key === "eventBus") return { hostActionQueue: { attach: () => () => {} } };
+    if (key === "eventBus") return { hostActionQueue: controller.events };
 
     if (key === "supernoteBridge") return new Proxy({}, { get: () => () => ({}) });
 
@@ -89,7 +91,7 @@ const held = ["Plan C", "Plan E"].map((title, i) => ({
   state: "needs_confirmation",
 }));
 
-async function mount(t, extra) {
+async function mount(t, extra, overrides = () => ({})) {
   const controller = new core.ManualController({}, {}, {});
 
   let snap = {
@@ -101,6 +103,8 @@ async function mount(t, extra) {
   };
 
   let emit;
+  const actions = [];
+  let dispatch;
 
   const update = (patch) => {
     snap = { ...snap, ...patch };
@@ -108,6 +112,13 @@ async function mount(t, extra) {
   };
 
   Object.assign(controller, {
+    events: {
+      attach(handler) {
+        dispatch = handler;
+
+        return () => {};
+      },
+    },
     getSnapshot: () => snap,
     subscribe: (fn) => {
       emit = fn;
@@ -116,6 +127,8 @@ async function mount(t, extra) {
       return () => {};
     },
     init: async () => {},
+    panel: { closePluginView: async () => actions.push("close") },
+    openPlanForReview: async () => actions.push("open"),
     checkPermissions: async () => ({}),
     refreshActivePage: async () => {},
     pollOnce: async () => {},
@@ -127,6 +140,7 @@ async function mount(t, extra) {
         reviewRefusals: snap.reviewNotice?.outcome === "error" ? [] : snap.reviewRefusals,
       }),
     flushOutbox: async () => update({ reviewOutbox: [] }),
+    ...overrides(update),
   });
   const App = loadView("App", controller).default;
   let tree;
@@ -137,6 +151,23 @@ async function mount(t, extra) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
+    hostAction: (type) => React.act(async () => dispatch({ type })),
+    inForeground: () => controller.inForeground,
+    life: async (state) => {
+      await React.act(async () => dispatch({ type: "life_state", state }));
+
+      return controller.reviewDeliveryActive;
+    },
+    remount: async () => {
+      await React.act(async () => tree.unmount());
+      assert.equal(controller.reviewDeliveryActive, false);
+
+      await React.act(async () => {
+        tree = renderer.create(React.createElement(App));
+      });
+
+      return controller.reviewDeliveryActive;
+    },
     text: () => text(tree.root),
     label: (value) => tree.root.findAllByType("Text").find((node) => text(node) === value),
     press: async (label) =>
@@ -146,6 +177,7 @@ async function mount(t, extra) {
         await button.props.onPress();
       }),
     snapshot: () => snap,
+    actions,
   };
 }
 
@@ -162,7 +194,7 @@ it("keeps every refusal and hold alongside the reviewed plan's receipt", async (
   await ui.press("Dismiss refusals");
   assert.equal(ui.snapshot().reviewRefusals.length, 0);
   assert.doesNotMatch(ui.text(), /Plan A/);
-  assert.match(ui.text(), /Review sent/);
+  assert.match(ui.text(), /Page 2 → My workspaceSent/);
 });
 
 it("shows refusals during confirmation for another plan", async (t) => {
@@ -232,6 +264,7 @@ it("labels recent sends with each review's own plan", async (t) => {
   }));
 
   const ui = await mount(t, { documents, activePrompts, reviews, reviewRefusals: [] });
+  await ui.press("⚙");
   await ui.press("Outbox (2)");
   assert.match(ui.text(), /Review · Plan A v1 · 1 page.*Review · Plan B v2 · 1 page/);
 });
@@ -269,6 +302,28 @@ it("shows awaiting confirmation as plain status text in the Outbox", async (t) =
   assert.ok(status);
   assert.equal(status.parent.type, "View");
   assert.ok(!status.parent.props.style.borderWidth && !status.props.style.borderWidth);
+});
+
+it("explains when an earlier erasure holds a redraw in Outbox", async (t) => {
+  const review = { title: "Plan", documentId: "doc_one", revision: 1 };
+
+  const ui = await mount(t, {
+    reviewOutbox: [
+      {
+        ...review,
+        clientId: "erase",
+        state: "sending",
+        sequence: 1,
+        pages: [],
+        cleared: [{ page: 1 }],
+      },
+      { ...review, clientId: "redraw", state: "pending", sequence: 2, pages: [{ page: 1 }] },
+    ],
+  });
+
+  await ui.press("Outbox (2)");
+  assert.ok(ui.label("Waiting for an earlier review of this page to finish."));
+  assert.doesNotMatch(ui.text(), /when you’re online/);
 });
 
 it("uses version language for section history and bindings", () => {
@@ -388,4 +443,489 @@ it("renders core messages for erased waiting reviews, outbox notices, refusals, 
   assert.equal(refusedUi.snapshot().banner, null);
   await refusedUi.press("Dismiss refusals");
   assert.doesNotMatch(refusedUi.text(), /Not sent: Plan archived\./);
+});
+
+it("opens on the latest document and reports an answer only after resolution", async (t) => {
+  const snapshot = {
+    auth: { token: "fake" },
+    reviewRefusals: [],
+    reviewOutbox: [],
+    documents: [
+      { id: "doc1", title: "Field guide", latestRevision: 2, kind: "pdf" },
+      { id: "doc2", title: "Older plan", latestRevision: 3 },
+    ],
+    reviews: [{ documentId: "doc1", revision: 1, state: "submitted", resolvedRevision: 2 }],
+  };
+
+  const home = await mount(t, snapshot);
+  assert.match(home.text(), /Field guidev2Open ›Review of v1 answered/);
+  assert.doesNotMatch(home.text(), /Older plan|Plans|Refresh|Sections|Outbox|Project/);
+  await home.press("⚙");
+  assert.ok(home.label("Documents"));
+
+  const queued = await mount(t, {
+    ...snapshot,
+    reviewOutbox: [{ documentId: "doc1", revision: 2, pages: [], state: "pending" }],
+  });
+
+  assert.match(queued.text(), /Review of v2 queued on this deviceRetry/);
+  assert.doesNotMatch(queued.text(), /answered/);
+  await queued.press("Retry");
+  assert.equal(queued.snapshot().reviewOutbox.length, 0);
+});
+
+it("shows every local page and the private recipient before the send action", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewOutbox: [],
+    reviewPrompt: {
+      title: "My notes.pdf",
+      reason: ["local"],
+      readyPages: Array.from({ length: 14 }, (_, i) => i * 2),
+      unreadablePages: [],
+      skippedPages: [],
+    },
+  });
+
+  assert.ok(
+    ui.label("Pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27 → My workspace (private)"),
+  );
+  assert.match(ui.text(), /file name, SHA-256 digest, page count, and listed page images with ink/);
+  assert.match(ui.text(), /The original PDF stays on this device.*Send reviewCancel/);
+  assert.match(ui.text(), /Erasing local ink does not update earlier reviews/);
+  assert.doesNotMatch(ui.text(), /v0|Sent/);
+});
+
+it("routes a held review on Home to Outbox and reserves Retry for pending work", async (t) => {
+  const item = { ...held[0], documentId: "doc1", pages: [{ page: 4 }] };
+
+  const home = {
+    auth: { token: "fake" },
+    reviewRefusals: [],
+    documents: [{ id: "doc1", title: "Field guide", latestRevision: 5 }],
+  };
+
+  const ui = await mount(t, { ...home, reviewOutbox: [item] });
+  assert.match(ui.text(), /Review of v3 needs confirmation/);
+  assert.equal(ui.label("Retry"), undefined);
+  await ui.press("Open Outbox");
+  assert.match(ui.text(), /Awaiting confirmation/);
+  assert.ok(ui.label("Retry now"));
+
+  const pending = await mount(t, { ...home, reviewOutbox: [{ ...item, state: "pending" }] });
+  assert.ok(pending.label("Retry"));
+  assert.equal(pending.label("Open Outbox"), undefined);
+  await pending.press("Retry");
+  assert.deepEqual(pending.snapshot().reviewOutbox, []);
+});
+
+it("shows Sending only while the matching queued item is sending", async (t) => {
+  const notice = { outcome: "queued_offline", title: "Plan", clientId: "one", pages: [3] };
+
+  const queued = await mount(t, {
+    busy: true,
+    reviewNotice: notice,
+    reviewRefusals: [],
+    reviewOutbox: [
+      { clientId: "other", state: "sending", pages: [] },
+      { clientId: "one", state: "pending", pages: [] },
+    ],
+  });
+
+  assert.ok(queued.label("Queued on this device"));
+  assert.equal(queued.label("Sending"), undefined);
+
+  const sending = await mount(t, {
+    busy: false,
+    reviewNotice: notice,
+    reviewRefusals: [],
+    reviewOutbox: [{ clientId: "one", state: "sending", pages: [] }],
+  });
+
+  assert.ok(sending.label("Sending"));
+  assert.equal(sending.label("Queued on this device"), undefined);
+});
+
+it("offers Back to PDF only after saving, and closes without reopening the document", async (t) => {
+  for (const [step, text] of [
+    ["checking", "Checking…"],
+    ["capturing", "Collecting…"],
+    ["saving", "Saving…"],
+  ]) {
+    const ui = await mount(t, {
+      reviewRefusals: [],
+      reviewProgress: { step, pages: step === "checking" ? undefined : [1], done: 0, total: 1 },
+    });
+
+    assert.ok(ui.label(text));
+    assert.match(ui.text(), /My workspace/);
+    assert.equal(ui.label("Back to PDF"), undefined);
+    assert.equal(ui.label("Sent"), undefined);
+  }
+
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: {
+      outcome: "saved",
+      clientId: "review",
+      title: "Guide",
+      revision: 1,
+      pages: [1, 3, 5],
+    },
+    reviewOutbox: [
+      {
+        clientId: "review",
+        state: "sending",
+        pages: [{ uploaded: true }, { uploaded: false }, { uploaded: false }],
+      },
+    ],
+  });
+
+  assert.match(
+    ui.text(),
+    /Guide · v1Pages 2, 4, 6 → My workspaceSending page 2 of 3Saved on this device\./,
+  );
+  assert.equal(ui.label("Sent"), undefined);
+  assert.equal(ui.label("Retry"), undefined);
+  await ui.press("Back to PDF");
+  assert.deepEqual(ui.actions, ["close"]);
+  assert.equal(ui.snapshot().reviewNotice, null);
+  assert.equal(ui.snapshot().reviewOutbox.length, 1);
+});
+
+it("keeps Retry and Back to PDF available while delivery is paused", async (t) => {
+  const ui = await mount(t, {
+    reviewRefusals: [],
+    reviewNotice: { outcome: "queued_offline", clientId: "review", title: "Guide", pages: [0] },
+    reviewOutbox: [{ clientId: "review", state: "pending", pages: [{}] }],
+  });
+
+  assert.ok(ui.label("Queued on this device"));
+  assert.ok(ui.label("Retry"));
+  assert.ok(ui.label("Back to PDF"));
+  assert.equal(ui.label("Sending"), undefined);
+});
+
+it("resumes delivery when the panel remounts with the same controller", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.remount(), true);
+});
+
+it("keeps the active delivery alive on host Stop only until Unmount or Destroy", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.life(3), true);
+  assert.equal(await ui.life(4), false);
+  assert.equal(await ui.life(2), true);
+  assert.equal(await ui.life(5), false);
+});
+
+it("shows the small Home sync status with the document and an enabled Open button", async (t) => {
+  const ui = await mount(t, {
+    auth: { deviceId: "test" },
+    documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+    reviewRefusals: [],
+    reviewOutbox: [],
+    homeSync: "Syncing…",
+  });
+
+  assert.match(ui.text(), /ManualSyncing…⚙✕Field guidev1Open ›/);
+  await ui.press("⚙");
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+  await ui.press("Home");
+  await ui.press("Open ›");
+  assert.deepEqual(ui.actions, ["open"]);
+  assert.doesNotMatch(ui.text(), /Syncing…/);
+});
+
+async function mountPollingPanel(t, overrides = {}) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let polls = 0;
+
+  const ui = await mount(
+    t,
+    {
+      auth: { deviceId: "tablet", origin: "https://manual.test", token: "synthetic" },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewRefusals: [],
+      reviewOutbox: [],
+    },
+    () => ({
+      pollOnce: async (opts) => {
+        if (!opts) polls++;
+      },
+      sendGesture: async () => ({ outcome: "sent" }),
+      ...overrides,
+    }),
+  );
+
+  return {
+    ui,
+    tick: () => {
+      const before = polls;
+      t.mock.timers.tick(6_000);
+
+      return polls - before;
+    },
+  };
+}
+
+for (const type of ["send_page", "send_lasso", "open_settings"]) {
+  it(`restarts polling for ${type} after Open without Stop`, async (t) => {
+    const { ui, tick } = await mountPollingPanel(t);
+    assert.equal(tick(), 1);
+    await ui.press("Open ›");
+    assert.equal(ui.inForeground(), false);
+    assert.equal(tick(), 0);
+    await ui.hostAction(type);
+    assert.equal(ui.inForeground(), true);
+    assert.equal(tick(), 1);
+  });
+}
+
+it("keeps polling for a Send that arrived during a pending Open", async (t) => {
+  const opening = Promise.withResolvers();
+  const sendReview = t.mock.fn(async () => ({ outcome: "saved" }));
+
+  const { ui, tick } = await mountPollingPanel(t, {
+    openPlanForReview: () => opening.promise,
+    sendReview,
+  });
+
+  await ui.press("Open ›");
+  await ui.hostAction("send_review");
+  assert.equal(sendReview.mock.callCount(), 1);
+  await React.act(async () => opening.resolve());
+  assert.equal(tick(), 1);
+  assert.equal(ui.inForeground(), true);
+});
+
+for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
+  it(`keeps Token revoked and a working re-pair action on ${tab} without an outbox`, async (t) => {
+    const ui = await mount(t, {
+      initialized: true,
+      homeSync: "Syncing…",
+      auth: { origin: "https://manual.test", deviceId: "tablet", revoked: true },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewOutbox: [],
+      reviewRefusals: [],
+      reviewNotice:
+        tab === "PDF"
+          ? { outcome: "auth_required", pages: [1], title: "Field guide", revision: 1 }
+          : null,
+      banner: null,
+    });
+
+    if (tab !== "Home" && tab !== "PDF") {
+      await ui.press("⚙");
+
+      if (tab !== "Settings") await ui.press(tab);
+    }
+
+    assert.ok(ui.label("Token revoked"));
+    assert.doesNotMatch(ui.text(), /Syncing…/);
+    await ui.press("Token revokedPair again ›");
+    assert.ok(ui.label("Re-pair or switch server"));
+  });
+}
+
+for (const failure of ["offline", "503"]) {
+  it(`does not show Token revoked when a poll fails (${failure})`, async (t) => {
+    const plan = await openTestPlan();
+
+    t.after(() => plan.close());
+
+    if (failure === "offline") {
+      plan.server.offline = true;
+    } else {
+      t.mock.method(plan.controller.api, "listDocuments", async () => {
+        throw new ManualApiError({ status: 503, code: "unavailable", message: "Unavailable" });
+      });
+    }
+
+    await plan.controller.pollOnce();
+    const ui = await mount(t, plan.controller.getSnapshot());
+    assert.equal(ui.snapshot().auth.revoked, false);
+    assert.doesNotMatch(ui.text(), /Token revoked/);
+  });
+}
+
+it("clears Token revoked after a fresh pairing replaces the revoked login", async (t) => {
+  const plan = await openTestPlan();
+  const { controller, server } = plan;
+
+  t.after(() => plan.close());
+  server.revokeCurrentToken();
+  await controller.pollOnce();
+  const revoked = controller.getSnapshot();
+  let refresh;
+
+  const ui = await mount(t, revoked, (update) => {
+    refresh = () => update(controller.getSnapshot());
+
+    return {};
+  });
+
+  assert.ok(ui.label("Token revoked"));
+  assert.match(revoked.banner.text, /^Token revoked: pair again in Settings/);
+  server.pairCode("AGAIN-3");
+  await controller.pairDevice(server.origin, "AGAIN-3");
+  await React.act(async () => refresh());
+  assert.notEqual(ui.snapshot().auth.deviceId, revoked.auth.deviceId);
+  assert.doesNotMatch(ui.text(), /Token revoked/);
+});
+
+it("keeps expanded sections readable but disables opening notes during a resume check", async (t) => {
+  const check = Promise.withResolvers();
+  let hold = false;
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: 1 }],
+      activeRevisionView: {
+        documentId: "doc_notes",
+        revision: 1,
+        sections: [{ id: "player", title: "Audio player", annotations: [] }],
+      },
+    },
+    () => ({
+      refreshActivePage: async () => {
+        if (hold) await check.promise;
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Audio player"));
+  await ui.life(3);
+  hold = true;
+  await ui.life(2);
+  assert.ok(ui.label("Hide sections"));
+  assert.ok(ui.label("Audio player"));
+  assert.ok(ui.label("Checking for updates…"));
+  assert.equal(ui.label("Open section note").parent.props.disabled, true);
+  await React.act(async () => check.resolve());
+  assert.equal(ui.label("Checking for updates…"), undefined);
+  assert.equal(ui.label("Open section note").parent.props.disabled, false);
+  await ui.press("Hide sections");
+  assert.ok(ui.label("Sections"));
+  assert.equal(ui.label("Audio player"), undefined);
+});
+
+it("waits for the opening check before offering a cached section note", async (t) => {
+  const check = Promise.withResolvers();
+  const opened = [];
+
+  const plan = (revision) => ({
+    documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: revision }],
+    activeRevisionView: {
+      documentId: "doc_notes",
+      revision,
+      sections: [{ id: "player", title: "Audio player", annotations: [] }],
+    },
+  });
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      ...plan(1),
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update(plan(2));
+      },
+      openSectionForAnnotation: async (params) => opened.push(params.revision),
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Open ›"));
+  assert.equal(Boolean(ui.label("Open section note")), false);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(opened, []);
+  await ui.press("Open section note");
+  assert.deepEqual(opened, [2]);
+});
+
+it("loads the requested plan after the opening check refreshes a different note", async (t) => {
+  const check = Promise.withResolvers();
+  const selected = [];
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update({ activeRevisionView: { documentId: "doc_other", revision: 1 } });
+      },
+      loadDocument: async (documentId) => {
+        selected.push(documentId);
+        update({
+          activeRevisionView: {
+            documentId,
+            revision: 1,
+            sections: [{ id: "drafts", title: "Offline drafts", annotations: [] }],
+          },
+        });
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.deepEqual(selected, []);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(selected, ["doc_launch"]);
+  assert.ok(ui.label("Offline drafts"));
+});
+
+it("remembers a Sections tap while a send is finishing without starting work early", async (t) => {
+  const selected = [];
+  let release;
+
+  const ui = await mount(
+    t,
+    {
+      busy: true,
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => {
+      release = () => update({ busy: false });
+
+      return { loadDocument: async (id) => selected.push(id) };
+    },
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  assert.ok(ui.label("Open ›").parent.props.disabled);
+  assert.ok(!ui.label("Sections").parent.props.disabled);
+  await ui.press("Sections");
+  assert.ok(ui.label("Sections…"));
+  assert.deepEqual(selected, []);
+  await React.act(async () => release());
+  assert.deepEqual(selected, ["doc_launch"]);
 });

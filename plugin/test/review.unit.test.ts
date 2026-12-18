@@ -314,20 +314,23 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     assert.equal(controller.getSnapshot().reviewFile, null);
     assert.equal(controller.getSnapshot().reviewOutbox.length, 0);
 
-    // Row 3: unknown hash, server says 404 -> not_a_plan
+    // Rows 3 and 4: private local PDF. No ink, no lookup, even offline.
     const foreignPdf = join(storage.externalStorageDir, "Document", "Book.pdf");
     writeFileSync(foreignPdf, makeFakePdfBytes("Random ebook not from Manual"));
     host.currentFilePath = foreignPdf;
+    const before = server.requests.length;
     const notPlanRes = await controller.sendReview();
-    assert.equal(notPlanRes.outcome, "not_a_plan");
+    assert.equal(notPlanRes.outcome, "nothing_to_send");
+    assert.equal(server.requests.length, before);
 
-    // Row 4: unknown hash, offline -> cannot_identify_offline
     server.offline = true;
     const offlineUnknownRes = await controller.sendReview();
     server.offline = false;
-    assert.equal(offlineUnknownRes.outcome, "cannot_identify_offline");
+    assert.equal(offlineUnknownRes.outcome, "nothing_to_send");
+    assert.equal(server.requests.length, before);
 
-    // Row 5a: revoked token -> auth_required
+    // Row 5a: revoked token -> auth_required on a known Manual document.
+    host.currentFilePath = renamedPath;
     server.revokeCurrentToken();
     const revokedRes = await controller.sendReview();
     assert.equal(revokedRes.outcome, "auth_required");

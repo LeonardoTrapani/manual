@@ -4,7 +4,10 @@
 // stateless endpoint, and pulling works for everyone: an event only says when to pull.
 //
 // Nothing is delivered through an event, so nothing is lost with one: a stream that opens says
-// whether there are unread notes newer than the last event the client received.
+// whether there are unread notes newer than the last event the client received. Unread notes are
+// unread annotations and reviews that only say which pages were erased (UNSEEN_ERASURES): an event's
+// id names the newest of each, as `<annotation rowid>` or `<annotation rowid>-q<submitted_seq>`, the
+// erasure's place in the order reviews were submitted in (a review begun first may come later).
 
 import {
   Clock,
@@ -25,6 +28,7 @@ import { Database, type SqlNull } from "../core/db.ts";
 import { attempt } from "../core/errors.ts";
 import { newId } from "../core/ids.ts";
 import { jsonText } from "../core/json.ts";
+import { UNSEEN_ERASURES } from "../core/reviews.ts";
 
 export const INBOX_URI = "manual://inbox";
 
@@ -48,8 +52,42 @@ interface InboxRow {
 }
 
 interface LatestRow {
-  readonly latest: number | SqlNull;
+  readonly note: number | SqlNull;
+  readonly erasure: number | SqlNull;
 }
+
+/**
+ * The newest unread annotation (its rowid) and erasure-only review (its submitted_seq) a stream told
+ * of; 0 for none.
+ */
+export interface InboxCursor {
+  readonly note: number;
+  readonly erasure: number;
+}
+
+const NO_CURSOR: InboxCursor = { note: 0, erasure: 0 };
+
+const CURSOR = /^(\d{1,15})(?:-(q?)(\d{1,15}))?$/u;
+
+/**
+ * A `Last-Event-ID`: an id this stream sent, or one from an older Manual. Only `-q<n>` is a place
+ * in the order of submissions; a bare `-<n>` was a review's rowid, which says nothing of that order,
+ * so its erasure part starts again from 0: an erasure is told once more rather than never.
+ */
+export const parseInboxCursor = (raw: Option.Option<string>): InboxCursor =>
+  Option.match(
+    Option.flatMapNullishOr(raw, (text) => CURSOR.exec(text)),
+    {
+      onNone: () => NO_CURSOR,
+      onSome: (match) => ({
+        note: Number(match[1]),
+        erasure: match[2] === "q" ? Number(match[3] ?? "0") : 0,
+      }),
+    },
+  );
+
+const formatCursor = ({ erasure, note }: InboxCursor) =>
+  erasure === 0 ? `${note}` : `${note}-q${erasure}`;
 
 interface SessionRow {
   readonly subscribed: number;
@@ -58,14 +96,14 @@ interface SessionRow {
 /** A moment at which a stream looks at the inbox. */
 type Look = "beat" | "change";
 
-const updated = (latest: number) =>
+const updated = (latest: InboxCursor) =>
   Effect.map(
     jsonText({
       jsonrpc: "2.0",
       method: "notifications/resources/updated",
       params: { uri: INBOX_URI },
     }),
-    (data) => `id: ${latest}\nevent: message\ndata: ${data}\n\n`,
+    (data) => `id: ${formatCursor(latest)}\nevent: message\ndata: ${data}\n\n`,
   );
 
 export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
@@ -154,14 +192,21 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
         Effect.withSpan("Inbox.end"),
       );
 
-    /** One page of the sessions with unread notes, oldest note first. Reading marks nothing seen. */
+    /**
+     * One page of the sessions with unread notes, oldest session first, after the session `after`
+     * names (its rowid). Reading marks nothing seen.
+     */
     const read = Effect.fn("Inbox.read")((after: number) =>
       attempt(() => {
         const rows = db.all<InboxRow>(
-          `SELECT min(p.rowid) AS cursor, p.session_id, s.project_key, count(*) AS unread
-           FROM prompts p JOIN sessions s ON s.id = p.session_id
-           WHERE p.${UNREAD} GROUP BY p.session_id HAVING min(p.rowid) > ?
-           ORDER BY min(p.rowid) LIMIT ?`,
+          `SELECT s.rowid AS cursor, s.id AS session_id, s.project_key,
+                  (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.${UNREAD})
+                    + (SELECT count(*) FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}) AS unread
+           FROM sessions s
+           WHERE s.rowid > ?
+             AND (EXISTS (SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.${UNREAD})
+                  OR EXISTS (SELECT 1 FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}))
+           ORDER BY s.rowid LIMIT ?`,
           after,
           PAGE + 1,
         );
@@ -178,21 +223,25 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
           Option.filter(Arr.last(shown), () => rows.length > shown.length),
           {
             onNone: () => ({ sessions }),
-            onSome: ({ cursor }) => ({ sessions, next: `${INBOX_URI}?after=${cursor}` }),
+            onSome: ({ cursor }) => ({ sessions, next: `${INBOX_URI}?after=s${cursor}` }),
           },
         );
       }),
     );
 
-    const latestUnread = attempt(
-      () =>
-        db.get<LatestRow>(`SELECT max(rowid) AS latest FROM prompts WHERE ${UNREAD}`)?.latest ?? 0,
-    );
+    const latestUnread = attempt((): InboxCursor => {
+      const row = db.get<LatestRow>(
+        `SELECT (SELECT max(rowid) FROM prompts WHERE ${UNREAD}) AS note,
+                (SELECT max(submitted_seq) FROM reviews WHERE ${UNSEEN_ERASURES}) AS erasure`,
+      );
+
+      return { note: row?.note ?? 0, erasure: row?.erasure ?? 0 };
+    });
 
     /** What a look adds to a stream: text, nothing, or (none) its end. */
     const look = Effect.fnUntraced(function* (
       stream: { readonly agentId: string; readonly id: string; readonly connection: string },
-      last: number,
+      last: InboxCursor,
       moment: Look,
     ) {
       const session = yield* sessionOf(stream.agentId, stream.id);
@@ -202,19 +251,24 @@ export class Inbox extends Context.Service<Inbox>()("manual/mcp/inbox", {
         return [last, [Option.none<string>()]] as const;
       }
 
-      const latest = session.value.subscribed === 1 ? yield* latestUnread : 0;
+      const latest = session.value.subscribed === 1 ? yield* latestUnread : NO_CURSOR;
 
-      if (latest > last) {
-        const text = yield* updated(latest);
+      if (latest.note > last.note || latest.erasure > last.erasure) {
+        const told = {
+          note: Math.max(latest.note, last.note),
+          erasure: Math.max(latest.erasure, last.erasure),
+        };
 
-        return [latest, [Option.some(text)]] as const;
+        const text = yield* updated(told);
+
+        return [told, [Option.some(text)]] as const;
       }
 
       return [last, moment === "beat" ? [Option.some(": keep-alive\n\n")] : []] as const;
     });
 
     /** The session's SSE stream. `since` is the last event the client says it received. */
-    const stream = (agentId: string, id: string, since: number) =>
+    const stream = (agentId: string, id: string, since: InboxCursor) =>
       Stream.unwrap(
         Effect.gen(function* () {
           const connection = yield* Effect.sync(() => newId("str"));

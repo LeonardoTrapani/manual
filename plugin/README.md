@@ -6,10 +6,21 @@ React `19.0.0`, and pinned `sn-plugin-lib@0.2.5`, following [docs/PROTOCOL.md](.
 **Setting up a tablet? Follow the [Nomad quick start](../docs/NOMAD.md).** This page is the technical
 reference.
 
-It presents a high-contrast monochrome e-ink UI in English (_"The drawing is the
-prompt."_) that sends handwritten pages or lasso selections over HTTPS on explicit user
-gestures, polls agent progress and published revisions, and materializes returned document sections
-into dedicated, annotatable `.note` files without ever overwriting user originals.
+Open **Manual** and tap **Open ›** beside the latest document. Each revision has its own PDF
+in `Document/Manual/`. Earlier revisions and their ink stay in place. Write in the PDF, then tap
+**Send review**. Manual sends page images with ink to your paired workspace. When previously
+sent ink is erased, the next review identifies the cleared pages without sending blank images
+if the server supports erasures.
+
+For a PDF from outside Manual, check the exact pages and recipient before confirming. This includes
+a plan PDF copied via USB or downloaded from the web, even if Manual has its own identical copy.
+Only files opened through Manual are registered for one-tap reviews. The original
+PDF stays on the tablet. Manual sends the filename, file digest, page count, marked page images
+and their ink only after confirmation. Erasing marks in local PDFs leaves earlier reviews unchanged. Use **⚙ › Documents** to revisit earlier versions, or
+**⚙ › Outbox** to check queued reviews. Notebook **Send** and **Lasso › Send** remain separate.
+
+Nomad and Manta require Chauvet 3.30.45 or later. We recommend 3.32.46 or later. A5 X and A6 X
+are untested and unsupported.
 
 ## Architecture
 
@@ -147,7 +158,7 @@ following Supernote firmware behaviors must be verified directly on physical Nom
    **Send** in notebooks, and **Send review** and **Send page** in PDFs. Test each action from both
    a cold plugin process and an already-warm session.
 4. **Custom PNG templates in `createNote` / `insertNotePage`**: open a published section (including
-   a tall section > 1872 px) via **Plans › Sections › Open section note**. Confirm Supernote renders
+   a tall section > 1872 px) via **⚙ › Documents › Sections › Open section note**. Confirm Supernote renders
    the tiled PNGs from
    `MyStyle/Manual/` cleanly inside `Note/Manual/<docId>/<sectionId>_r<rev>.note` without error
    `802`, and that drawing on it and tapping **Send** sends the combined template + ink.
@@ -158,14 +169,15 @@ following Supernote firmware behaviors must be verified directly on physical Nom
 6. **HTTPS to Manual Cloud**: pair against your Manual's `https://` address with a code from
    `manual_setup`, confirm TLS certificate verification succeeds on Nomad Android, and test
    offline send -> reconnect retry -> revocation (`pnpm operator revoke <space> <id>`).
-7. **Whole-plan PDF review (firmware behaviors requiring physical device verification)**:
-   - In **Plans**, tap **Open plan PDF**, write on several pages, then tap **Send review**.
-   - Real PDF ink coordinates when zoomed, cropped, or in landscape (plugin fails closed if the page
-     shape deviates from 3:4 by more than 1 % or coordinates fall outside the page).
+7. **PDF review (firmware behaviors requiring physical device verification)**:
+   - In **Manual**, tap **Open ›**, write on several pages, then tap **Send review**.
+   - Real PDF ink coordinates when zoomed, cropped, or in landscape on mixed-size PDFs.
+     Only generated plans require a 3:4 page ratio. Test local PDFs with the SDK’s page size, mark
+     list, stroke access and page capture on the same document path.
    - Erased stroke representation on PDF pages (`eraseLineTrailNums` / `flagDraw`), the `.mark`
      sidecar's naming, and whether annotating a PDF ever rewrites the PDF file itself (plugin checks
      the PDF's SHA-256 and fails closed with `file_changed` if its bytes change).
    - Whether `getElementCounts` counts erased strokes or elements that `getElements` leaves out. The
      plugin asks for confirmation (`incomplete_elements`) when the list is shorter than the count.
    - Whether `plugin.permission.FILE:WRITE` covers subfolders of `Document/` (`Document/Manual/`)
-     when creating downloaded plan PDFs without overwriting existing files.
+     when creating downloaded PDFs without overwriting existing files.

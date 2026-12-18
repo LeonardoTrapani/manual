@@ -100,12 +100,13 @@ public final class OriginGuard {
         if (bytes == null || bytes.length < PDF_MAGIC.length) {
             return false;
         }
-        for (int i = 0; i < PDF_MAGIC.length; i++) {
-            if (bytes[i] != PDF_MAGIC[i]) {
-                return false;
-            }
+        // Preserve originals with a preamble, using the same window as the upload validator.
+        for (int i = 0; i <= Math.min(1024, bytes.length) - PDF_MAGIC.length; i++) {
+            int j = 0;
+            while (j < PDF_MAGIC.length && bytes[i + j] == PDF_MAGIC[j]) j++;
+            if (j == PDF_MAGIC.length) return true;
         }
-        return true;
+        return false;
     }
 
     public static boolean isValidSha256Hex(String hex) {

@@ -108,17 +108,17 @@ export class HeadlessReactHost {
 
     const flush = () => this.flush();
 
-    const ObservedRoot = (): React.JSX.Element => {
-      React.useEffect(() => {
-        notify();
-      });
-
-      return React.createElement(Component);
-    };
+    // State updates inside the plugin do not re-render its parent. Observe commits of the
+    // entire subtree so waitForText wakes even when the network is offline or held at a gate.
+    const tree = React.createElement(
+      React.Profiler,
+      { id: "Manual", onRender: notify },
+      React.createElement(Component),
+    );
 
     return Effect.gen(function* () {
       yield* runAct(() => {
-        const created = TestRenderer.create(React.createElement(ObservedRoot));
+        const created = TestRenderer.create(tree);
         setRenderer(Option.some(created));
       });
       yield* flush();

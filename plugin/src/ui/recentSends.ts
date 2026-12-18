@@ -23,6 +23,7 @@ function singleSend(prompt: PromptRecord): RecentSend {
 
 function reviewSend(snap: History, review: Review, read: Set<string>): RecentSend {
   const title =
+    review.title ||
     snap.documents.find((doc) => doc.id === review.documentId)?.title ||
     snap.localPlans.find((plan) => plan.documentId === review.documentId)?.title;
 
@@ -35,7 +36,10 @@ function reviewSend(snap: History, review: Review, read: Set<string>): RecentSen
 
   return {
     id: review.id,
-    title: `Review · ${title ? title + " " : ""}v${review.revision} · ${pages}`,
+    title:
+      review.source === "local"
+        ? `Review · ${title ?? "PDF"} · ${pages}`
+        : `Review · ${title ? title + " " : ""}v${review.revision} · ${pages}`,
     label: allRead ? "Read by agent" : "Sent",
   };
 }

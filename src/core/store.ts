@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Layer, Option, Predicate } from "effect";
+import { Clock, Context, DateTime, Effect, Layer, Option, Predicate, Schema } from "effect";
 import * as Arr from "effect/Array";
 import type { StagedBlob, StoredBlob } from "./blobs.ts";
 import { ManualConfig, type ProjectConfig, type ServiceConfig } from "./config.ts";
@@ -24,9 +24,22 @@ import {
   normalizePairingCode,
   sha256,
 } from "./ids.ts";
-import { reviewTables } from "./reviews.ts";
+import { PLUGIN_VERSION } from "../protocol/device.ts";
+import { pdfTables } from "./pdfs.ts";
+import { reviewTables, UNSEEN_ERASURES } from "./reviews.ts";
 
-const PAIRING_TTL_MS = 10 * 60_000;
+/**
+ * Pairing. A code is 8 Crockford characters (40 bits), stored only as its SHA-256, used once, and
+ * the workspace's only one: a new code revokes the earlier ones. It lives 15 minutes, long enough
+ * to install the plugin and type it. Failed attempts are kept in SQLite, so a restart forgets none:
+ * 10 in 10 minutes lock pairing (429) for the rest of the window and revoke the code, so guessing
+ * one has at most a 10 in 2^40 chance.
+ */
+const PAIRING_TTL_MS = 15 * 60_000;
+
+const PAIRING_WINDOW_MS = 10 * 60_000;
+
+const PAIRING_MAX_FAILURES = 10;
 
 type CredentialKind = "device" | "agent";
 
@@ -119,10 +132,20 @@ export type PromptSummaryRow = Pick<
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
 
+/** A plan of sections the server renders, a PDF an agent handed over, or a tablet's own PDF. */
+export type DocumentKind = "plan" | "pdf" | "local";
+
+/** What a device lists unless it asks for other kinds. */
+export const LISTED_KINDS: ReadonlyArray<DocumentKind> = ["plan", "pdf"];
+
+/** What an agent lists: a local PDF's document too, which its reviews' notes belong to. */
+export const ALL_KINDS: ReadonlyArray<DocumentKind> = ["plan", "pdf", "local"];
+
 interface DocumentRow {
   id: string;
   session_id: string;
   title: string;
+  kind: DocumentKind;
   latest_revision: number;
   created_at: number;
   updated_at: number;
@@ -152,6 +175,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const createPairingCode = () => {
     const code = newPairingCode();
     const t = now();
+
+    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
     db.run(
       "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
       sha256(normalizePairingCode(code)),
@@ -159,17 +184,111 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       t,
     );
 
-    return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
+    return {
+      code,
+      issuedAt: DateTime.formatIso(DateTime.makeUnsafe(t)),
+      expiresAt: DateTime.formatIso(DateTime.makeUnsafe(t + PAIRING_TTL_MS)),
+    };
   };
 
-  /** Invalidates every outstanding pairing code (used after too many failed attempts). */
-  const revokePairingCodes = () =>
-    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
+  /**
+   * The workspace's one unused, unexpired pairing code, if any: when it was issued and when it
+   * expires. Only its digest is stored, so the code itself cannot be shown again.
+   */
+  const activePairingCode = () =>
+    Option.map(
+      Option.fromNullishOr(
+        db.get<{ created_at: number; expires_at: number }>(
+          "SELECT created_at, expires_at FROM pairing_codes WHERE used_at IS NULL AND expires_at >= ? ORDER BY created_at DESC LIMIT 1",
+          now(),
+        ),
+      ),
+      (row) => ({
+        issuedAt: DateTime.formatIso(DateTime.makeUnsafe(row.created_at)),
+        expiresAt: DateTime.formatIso(DateTime.makeUnsafe(row.expires_at)),
+      }),
+    );
 
-  const redeemPairingCode = (code: string, deviceName: string) =>
+  const recentPairingFailures = (t: number) =>
+    db.get<{ n: number }>(
+      "SELECT count(*) AS n FROM pairing_failures WHERE at > ?",
+      t - PAIRING_WINDOW_MS,
+    )?.n ?? 0;
+
+  /** True while too many pairing attempts failed lately: pairing waits, whatever the code. */
+  const pairingLocked = () => recentPairingFailures(now()) >= PAIRING_MAX_FAILURES;
+
+  /**
+   * When the lock ends, while pairing is locked: when the failure that completes the limit leaves
+   * the window. None when pairing is open.
+   */
+  const pairingLockedUntil = () =>
+    Option.map(
+      Option.fromUndefinedOr(
+        db.get<{ readonly at: number }>(
+          "SELECT at FROM pairing_failures WHERE at > ? ORDER BY at DESC LIMIT 1 OFFSET ?",
+          now() - PAIRING_WINDOW_MS,
+          PAIRING_MAX_FAILURES - 1,
+        ),
+      ),
+      ({ at }) => DateTime.formatIso(DateTime.makeUnsafe(at + PAIRING_WINDOW_MS)),
+    );
+
+  /** Counts a failed attempt; at the limit, revokes the outstanding code. True when now locked. */
+  const pairingFailed = () =>
+    db.tx(() => {
+      const t = now();
+
+      db.run("DELETE FROM pairing_failures WHERE at <= ?", t - PAIRING_WINDOW_MS);
+      db.run("INSERT INTO pairing_failures (at) VALUES (?)", t);
+
+      const locked = recentPairingFailures(t) >= PAIRING_MAX_FAILURES;
+
+      if (locked) db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
+
+      return locked;
+    });
+
+  /**
+   * Remembers the plugin version a device reports, writing only when it changed. A missing or odd
+   * header changes nothing: an old plugin sends none.
+   */
+  const notePluginVersion = (deviceId: string, version: Option.Option<string>) =>
+    Option.match(
+      Option.filter(version, (value) => PLUGIN_VERSION.test(value)),
+      {
+        onNone: () => undefined,
+        onSome: (value) => {
+          db.run(
+            `UPDATE credentials SET plugin_version = ?, plugin_version_at = ?
+            WHERE id = ? AND kind = 'device' AND plugin_version IS NOT ?`,
+            value,
+            now(),
+            deviceId,
+            value,
+          );
+        },
+      },
+    );
+
+  const redeemPairingCode = (
+    code: string,
+    deviceName: string,
+    pluginVersion: Option.Option<string> = Option.none(),
+  ) =>
     db.tx(() => {
       const t = now();
       const hash = sha256(normalizePairingCode(code));
+
+      // Checked again here, where attempts are counted: requests that passed the first check while
+      // their bodies were read must not be judged after the limit was reached.
+      if (recentPairingFailures(t) >= PAIRING_MAX_FAILURES) {
+        throw new AppError({
+          status: 429,
+          code: "pairing_locked",
+          message: "Too many failed attempts. Create a new code later.",
+        });
+      }
 
       const row = db.get<{ expires_at: number; used_at: number | null }>(
         "SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
@@ -206,6 +325,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         documentId: Option.none(),
         data: { deviceId: id, pairedDeviceCount },
       });
+
+      notePluginVersion(id, pluginVersion);
 
       return { deviceId: id, token };
     });
@@ -288,6 +409,17 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return [...staticCreds, ...oauthGrants];
   };
 
+  /** The plugin version each paired device last reported, by credential id; none for old plugins. */
+  const pluginVersions = () =>
+    new Map(
+      Arr.map(
+        db.all<{ id: string; plugin_version: string | SqlNull }>(
+          "SELECT id, plugin_version FROM credentials WHERE kind = 'device'",
+        ),
+        (row) => [row.id, Option.fromNullOr(row.plugin_version)] as const,
+      ),
+    );
+
   const revokeCredential = (id: string) =>
     db.tx(() => {
       const t = now();
@@ -331,6 +463,40 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
   const getBlob = (id: string) =>
     db.get<StoredBlob>("SELECT id, mime, bytes AS inline FROM blobs WHERE id = ?", id);
+
+  /** An image's row with what it is: its digest and size. */
+  const blobInfo = (id: string) =>
+    db.get<
+      StoredBlob & {
+        readonly sha256: string;
+        readonly width: number | SqlNull;
+        readonly height: number | SqlNull;
+      }
+    >("SELECT id, mime, sha256, width, height, bytes AS inline FROM blobs WHERE id = ?", id);
+
+  /** The composite (src/mcp/inkComposites.ts) made under this key, if it was made. */
+  const inkComposite = (key: string) => {
+    const row = db.get<{ blob_id: string }>(
+      "SELECT blob_id FROM ink_composites WHERE key = ?",
+      key,
+    );
+
+    return row === undefined ? undefined : getBlob(row.blob_id);
+  };
+
+  /** Caches a composite, in place of one whose bytes were lost. */
+  const putInkComposite = (key: string, blob: StagedBlob) =>
+    db.tx(() => {
+      const previous = inkComposite(key);
+      db.run(
+        "INSERT OR REPLACE INTO ink_composites (key, blob_id, created_at) VALUES (?, ?, ?)",
+        key,
+        putBlob(blob),
+        now(),
+      );
+
+      if (previous !== undefined) db.run("DELETE FROM blobs WHERE id = ?", previous.id);
+    });
 
   // ---------------------------------------------------------------- documents (read)
 
@@ -573,13 +739,21 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const documentSummary = (d: DocumentRow) => ({
     id: d.id,
     sessionId: d.session_id,
+    kind: d.kind,
     title: d.title,
     latestRevision: d.latest_revision,
     createdAt: iso(d.created_at),
     updatedAt: iso(d.updated_at),
   });
 
-  const sessionView = (id: string) => {
+  /** `kind IN (…)` for these kinds, with one parameter each. */
+  const kindIn = (kinds: ReadonlyArray<DocumentKind>) =>
+    `kind IN (${Arr.join(
+      Arr.map(kinds, () => "?"),
+      ", ",
+    )})`;
+
+  const sessionView = (id: string, kinds: ReadonlyArray<DocumentKind> = LISTED_KINDS) => {
     const s = getSessionRow(id) ?? notFound("Session");
 
     const prompts = db.all<PromptRow>(
@@ -588,8 +762,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     );
 
     const docs = db.all<DocumentRow>(
-      "SELECT * FROM documents WHERE session_id = ? ORDER BY created_at",
+      `SELECT * FROM documents WHERE session_id = ? AND ${kindIn(kinds)} ORDER BY created_at`,
       id,
+      ...kinds,
     );
 
     return {
@@ -604,14 +779,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     };
   };
 
-  const listDocuments = (sessionId?: string) =>
+  const listDocuments = (sessionId?: string, kinds: ReadonlyArray<DocumentKind> = LISTED_KINDS) =>
     Arr.map(
       sessionId !== undefined && sessionId !== ""
         ? db.all<DocumentRow>(
-            "SELECT * FROM documents WHERE session_id = ? ORDER BY updated_at DESC",
+            `SELECT * FROM documents WHERE session_id = ? AND ${kindIn(kinds)} ORDER BY updated_at DESC`,
             sessionId,
+            ...kinds,
           )
-        : db.all<DocumentRow>("SELECT * FROM documents ORDER BY updated_at DESC LIMIT 200"),
+        : db.all<DocumentRow>(
+            `SELECT * FROM documents WHERE ${kindIn(kinds)} ORDER BY updated_at DESC LIMIT 200`,
+            ...kinds,
+          ),
       documentSummary,
     );
 
@@ -645,11 +824,101 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId,
     );
 
+  /**
+   * The document standing for a PDF only this tablet has: one per file (by its digest), in a session
+   * of its own like a blank page's, in the workspace's first allowlisted project. Its title follows
+   * the name the user last confirmed.
+   */
+  const localDocument = (
+    deviceId: string,
+    file: { readonly sha256: string; readonly title: string; readonly pageCount: number },
+  ) => {
+    const known = db.get<{ readonly document_id: string }>(
+      "SELECT document_id FROM local_files WHERE device_id = ? AND sha256 = ?",
+      deviceId,
+      file.sha256,
+    );
+
+    const t = now();
+    const source = canonicalJson({ title: file.title, sections: [] });
+
+    if (known !== undefined) {
+      const doc = getDocumentRow(known.document_id) ?? notFound("Document");
+
+      if (doc.title !== file.title) {
+        db.run(
+          "UPDATE documents SET title = ?, updated_at = ? WHERE id = ?",
+          file.title,
+          t,
+          doc.id,
+        );
+        db.run(
+          "UPDATE revisions SET source_json = ? WHERE document_id = ? AND revision = 1",
+          source,
+          doc.id,
+        );
+      }
+
+      return doc;
+    }
+
+    const p =
+      config.projects[0] ??
+      unprocessable(
+        "project_required",
+        "Reviews of local PDFs go to the workspace's first allowlisted project, and it has none",
+      );
+
+    const sessionId = newId("ses");
+    const id = newId("doc");
+
+    db.run(
+      "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      sessionId,
+      p.key,
+      `Nomad: ${p.label} [${sessionId}]`,
+      deviceId,
+      t,
+      t,
+    );
+    db.run(
+      "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at, kind) VALUES (?, ?, ?, 1, ?, ?, 'local')",
+      id,
+      sessionId,
+      file.title,
+      t,
+      t,
+    );
+    db.run(
+      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, 1, NULL, ?, NULL, '[]', 0, ?)",
+      id,
+      source,
+      t,
+    );
+    db.run(
+      "INSERT INTO local_files (document_id, device_id, sha256, page_count, created_at) VALUES (?, ?, ?, ?, ?)",
+      id,
+      deviceId,
+      file.sha256,
+      file.pageCount,
+      t,
+    );
+
+    return getDocumentRow(id) ?? notFound("Document");
+  };
+
   const reviews = reviewTables(db, now, {
     requireRevision,
     putBlob,
     promptView,
     unreadCount: (sessionId) => unreadCount(sessionId),
+    documentKind: (documentId) => (getDocumentRow(documentId) ?? notFound("Document")).kind,
+    pdfFile: (documentId, revision) =>
+      Option.map(Option.fromUndefinedOr(pdfs.fileRow(documentId, revision)), (row) => ({
+        sha256: row.sha256,
+        pageCount: row.page_count,
+      })),
+    localDocument,
   });
 
   // ---------------------------------------------------------------- agent side
@@ -660,6 +929,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
     return Predicate.isNotNullish(section.figure) ? { ...shown, figure: section.figure } : shown;
   };
+
+  const storedInk = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json));
 
   const annotationView = (p: PromptRow) => {
     const meta = JSON.parse(p.meta_json) as { page: unknown; rect: unknown; text: string | null };
@@ -687,13 +958,18 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       };
     }
 
-    let ink: unknown = null;
-
-    if (p.ink_json !== null && p.ink_json !== "")
-      ink =
-        p.ink_json.length <= 20_000
-          ? JSON.parse(p.ink_json)
-          : { omitted: true, bytes: p.ink_json.length };
+    // Stored ink that is not JSON (written by a faulty tablet or damaged since) is named, not
+    // thrown: the note and the rest of the answer still reach the agent.
+    const ink: unknown = Option.match(
+      Option.filter(Option.fromNullOr(p.ink_json), (json) => json !== ""),
+      {
+        onNone: () => null,
+        onSome: (json) =>
+          json.length > 20_000
+            ? { omitted: true, bytes: json.length }
+            : Option.getOrElse(storedInk(json), () => ({ unreadable: true, bytes: json.length })),
+      },
+    );
 
     const view = {
       id: p.id,
@@ -954,6 +1230,45 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return getSessionRow(id) ?? notFound("Session");
   };
 
+  /** Refuses a session target a new document cannot go to: unknown, or not allowlisted. */
+  const checkSession = (sessionId: Option.Option<string>, projectKey: Option.Option<string>) => {
+    if (Option.isSome(sessionId)) {
+      getSessionRow(sessionId.value) ?? notFound("Session");
+
+      return;
+    }
+
+    if (Option.isNone(projectKey)) {
+      unprocessable(
+        "session_required",
+        "Pass sessionId, or projectKey to publish in an allowlisted project",
+      );
+
+      return;
+    }
+
+    if (project(projectKey.value) === undefined) {
+      forbidden("project_not_allowed", `Project ${projectKey.value} is not in the allowlist`);
+    }
+  };
+
+  const pdfs = pdfTables(db, now, {
+    putBlob,
+    checkSession,
+    sessionFor: (sessionId, projectKey, agentId) => {
+      checkSession(sessionId, projectKey);
+
+      return Option.match(sessionId, {
+        onSome: (id) => id,
+        onNone: () =>
+          bindAgentSession({ projectKey: Option.getOrElse(projectKey, () => ""), agentId }).id,
+      });
+    },
+    expandResolves: reviews.expandResolves,
+    applyResolves,
+    pendingIn,
+  });
+
   const publish = (input: {
     readonly sessionId?: string | undefined;
     readonly binding?: AgentBinding | undefined;
@@ -1057,6 +1372,14 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   }): UpdateResult =>
     db.tx(() => {
       const doc = getDocumentRow(input.documentId) ?? notFound("Document");
+
+      if (doc.kind !== "plan") {
+        unprocessable(
+          "pdf_document",
+          `Document ${doc.id} is a PDF: hand over its next revision with manual_upload_pdf (documentId and baseRevision)`,
+        );
+      }
+
       const baseRow = getRevisionRow(doc.id, input.baseRevision) ?? notFound("Base revision");
       const base = sourceOf(baseRow);
       const requestedTypeface = parseTypeface(input);
@@ -1182,7 +1505,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     Arr.map(
       db.all<SessionRow & { pending: number; seen: number }>(
         `SELECT s.*,
-           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered')) AS pending,
+           (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status IN ('received', 'delivered'))
+             + (SELECT count(*) FROM reviews r WHERE r.session_id = s.id AND ${UNSEEN_ERASURES}) AS pending,
            (SELECT count(*) FROM prompts p WHERE p.session_id = s.id AND p.status = 'seen') AS seen
          FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
       ),
@@ -1193,8 +1517,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         pendingAnnotations: s.pending,
         /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
         seenUnresolvedAnnotations: s.seen,
-        documents: Arr.map(listDocuments(s.id), (d) => ({
+        documents: Arr.map(listDocuments(s.id, ALL_KINDS), (d) => ({
           documentId: d.id,
+          kind: d.kind,
           title: d.title,
           latestRevision: d.latestRevision,
         })),
@@ -1213,17 +1538,41 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       resolvedRevision: p.resolved_revision,
     }));
 
-    return {
+    const shared = {
       documentId: doc.id,
       sessionId: doc.session_id,
+      kind: doc.kind,
       title: source.title,
-      typeface: typefaceOf(source),
       revision: row.revision,
       latestRevision: doc.latest_revision,
-      source,
       revisions: revisionList(doc.id),
       annotations: anns,
     };
+
+    if (doc.kind === "local") {
+      return {
+        ...shared,
+        local: {
+          note: "A PDF only on the user's tablet: Manual has the pages they marked and confirmed, never the file. Answer in a session message or a new document.",
+        },
+      };
+    }
+
+    if (doc.kind === "pdf") {
+      const file = pdfs.file(doc.id, row.revision);
+
+      return {
+        ...shared,
+        pdf: {
+          sha256: file.sha256,
+          byteLength: file.byteLength,
+          pageCount: file.pageCount,
+          filename: file.filename,
+        },
+      };
+    }
+
+    return { ...shared, typeface: typefaceOf(source), source };
   };
 
   // ---------------------------------------------------------------- device document views
@@ -1235,6 +1584,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return {
       documentId: doc.id,
       sessionId: doc.session_id,
+      kind: doc.kind,
       title: source.title,
       typeface: typefaceOf(source),
       revision: row.revision,
@@ -1287,9 +1637,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return p?.session_id === sessionId ? getBlob(p.image_blob_id) : undefined;
   };
 
+  /** Unread notes of a session: unread annotations, and reviews that only erased pages. */
   const unreadCount = (sessionId: string) =>
     db.get<{ n: number }>(
-      "SELECT count(*) AS n FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered')",
+      `SELECT (SELECT count(*) FROM prompts WHERE session_id = ? AND status IN ('received', 'delivered'))
+            + (SELECT count(*) FROM reviews WHERE session_id = ? AND ${UNSEEN_ERASURES}) AS n`,
+      sessionId,
       sessionId,
     )?.n ?? 0;
 
@@ -1301,7 +1654,12 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     listProjects,
     unreadCount,
     createPairingCode,
-    revokePairingCodes,
+    activePairingCode,
+    pairingLocked,
+    pairingLockedUntil,
+    pairingFailed,
+    notePluginVersion,
+    pluginVersions,
     redeemPairingCode,
     createAgentToken,
     authenticate,
@@ -1321,9 +1679,13 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     putRender,
     annotationImage,
     reviews,
+    pdfs,
     agentAnnotations,
     markSeen,
     getBlob,
+    blobInfo,
+    inkComposite,
+    putInkComposite,
     publish,
     update,
     listSessions,

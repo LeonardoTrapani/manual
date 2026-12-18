@@ -74,6 +74,13 @@ body text.
 | `annotation.created` | `sessionId?`, `documentId?` | `annotationId`, `sessionId`, `deviceId`, `kind` (`page` \| `lasso`), `documentId`, `revision`, `sectionId`, `pendingAnnotations` |
 | `document.updated`   | `sessionId?`, `documentId?` | `documentId`, `sessionId`, `revision`, `sectionCount`, `resolvedCount`, `merged`, `updatedByCredentialId`                        |
 
+- `annotation.created` comes once per review the tablet submits, naming its first page's
+  annotation. A review that only says which pages the user erased has no annotation: its
+  `annotationId` is the review's id (`rvw_…`). Either way, `manual_annotations` reads it, and
+  `pendingAnnotations` counts it until then.
+- `document.updated`'s `sectionCount` is `0` for a PDF document, which has pages, not sections.
+  A PDF sent through an upload link is delivered as soon as the upload commits.
+
 #### Loop risk on `document.updated`
 
 If an automated agent subscribes to `document.updated` and responds by calling `manual_update` or
@@ -195,8 +202,9 @@ With the header, `initialize` offers `resources: { subscribe: true }` and return
 `Mcp-Session-Id`, and `GET /mcp` opens the event stream. Without it there is no session and no
 inbox (the only resource is the `manual` skill, `skill://manual/SKILL.md`), and `GET /mcp` answers 405.
 
-`manual://inbox` is JSON: the sessions with unread notes, oldest first, 100 at a time. `next`, when
-present, is the URI of the next page. Reading it marks nothing as seen.
+`manual://inbox` is JSON: the sessions with unread notes, oldest session first, 100 at a time.
+`next`, when present, is the URI of the next page. Reading it marks nothing as seen. A review that
+only says which pages the user erased counts as one unread note until `manual_annotations` reads it.
 
 ```json
 { "sessions": [{ "sessionId": "ses_…", "project": "locus", "pendingAnnotations": 2 }] }
@@ -208,6 +216,8 @@ present, is the URI of the next page. Reading it marks nothing as seen.
 - After a disconnection the client opens the stream again. If there are unread notes newer than the
   last event it received (`Last-Event-ID`), it gets an event at once. The subscription survives a
   restart of Manual.
+- An event id is opaque. An id saved from an older Manual is still taken: at worst it brings one
+  event more, never one fewer.
 - A session belongs to the agent token that started it. Another token gets 404 `session_not_found`,
   and a revoked one hears nothing more, also on an open stream: it ends at once. A browser page of
   another origin gets 403.

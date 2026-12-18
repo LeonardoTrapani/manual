@@ -10,6 +10,8 @@ import {
   Layer,
   Match,
   Path,
+  Option,
+  Schema,
   type Scope,
   Stream,
 } from "effect";
@@ -111,6 +113,209 @@ const startMiniServer = Effect.gen(function* () {
 });
 
 describe("SupernoteDevice simulator core", () => {
+  it("draws dark pixels along the pen path in the real plugin's queued review PNG", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make();
+        device.network.setOffline(true);
+        const pdf = yield* device.createDocument("Document/Manual/line.pdf", [{}]);
+        device.open(pdf);
+        yield* device.writeOn(0, [
+          {
+            id: "black",
+            thickness: 8,
+            points: [
+              { x: 100, y: 200 },
+              { x: 400, y: 200 },
+            ],
+          },
+        ]);
+        const sha256 = yield* device.sha256(pdf);
+        const { storage } = device;
+        const account = { origin: "https://manual.sim.local", deviceId: "nomad" };
+
+        const state = {
+          version: 1,
+          auth: { ...account, token: "synthetic", deviceName: "Nomad" },
+          reviewFiles: {
+            [sha256]: {
+              ...account,
+              sha256,
+              localPath: pdf,
+              title: "Line",
+              pageCount: 1,
+              revision: 1,
+              latestRevision: 1,
+              documentId: "doc_line",
+              metaRelPath: "reviews/meta.json",
+              fingerprintsRelPath: "reviews/fp.json",
+            },
+          },
+        };
+
+        const json = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(state);
+
+        yield* Effect.promise(() =>
+          storage.writePrivateText(storage.privateRoot, "state/manual-state.json", json),
+        );
+        yield* device.start();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText(/(?:saved|Queued) on this device/u);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = path.join(storage.privateRoot, "outbox");
+        const files = yield* fs.readDirectory(dir);
+        const file = Arr.findFirst(files, Str.endsWith("_p0.png"));
+        assert.ok(Option.isSome(file), device.text());
+        const bytes = yield* readFileBytes(path.join(dir, file.value));
+        const image = decodePng(bytes);
+
+        for (let x = 110; x <= 390; x += 10) {
+          const pixel = 4 * (200 * image.width + x);
+          assert.deepEqual(
+            [...image.data.slice(pixel, pixel + 4)],
+            [0, 0, 0, 255],
+            "black at " + x,
+          );
+        }
+      }),
+    ));
+
+  it("models legacy unsigned black as a white stroke after getInt saturation", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make({ legacyUnsignedInk: true });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { storage } = device;
+        const base = path.join(storage.privateRoot, "gray.png");
+        yield* fs.makeDirectory(storage.privateRoot, { recursive: true });
+        yield* fs.writeFile(base, encodePng(createBlankRgba(200, 100, 150)));
+
+        const composite = yield* Effect.promise(() =>
+          storage.compositeDocInkPng(
+            base,
+            [
+              {
+                segments: [
+                  [
+                    [20, 50],
+                    [180, 50],
+                  ],
+                ],
+                width: 6,
+                color: -16777216,
+                alpha: 255,
+              },
+            ],
+            200,
+            100,
+            storage.privateRoot,
+            "capture/legacy.png",
+          ),
+        );
+
+        const bytes = yield* readFileBytes(composite.path);
+        assert.equal(countDarkPixels(bytes), 0);
+        const image = decodePng(bytes);
+        let white = 0;
+
+        for (let x = 20; x < 180; x++) {
+          const pixel = 4 * (50 * image.width + x);
+
+          if (
+            (image.data[pixel] ?? 0) >= 250 &&
+            (image.data[pixel + 1] ?? 0) >= 250 &&
+            (image.data[pixel + 2] ?? 0) >= 250
+          )
+            white += 1;
+        }
+
+        assert.ok(white >= 152, "at least 95% of the stroke path must be white on gray");
+      }),
+    ));
+
+  it("shows exact local pages without disclosing a digest or uploading on cancel", () =>
+    runTest(
+      Effect.gen(function* () {
+        const device = yield* SupernoteDevice.make();
+        const { storage, network } = device;
+        network.setOffline(true);
+        device.setIntervalsPaused(true);
+
+        const auth = {
+          token: "synthetic",
+          deviceName: "Nomad",
+          origin: "https://manual.sim.local",
+          deviceId: "nomad",
+        };
+
+        const state = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+          version: 1,
+          auth,
+        });
+
+        yield* Effect.promise(() =>
+          storage.writePrivateText(storage.privateRoot, "state/manual-state.json", state),
+        );
+
+        const path = yield* device.createDocument("Document/Reading notes.pdf", [
+          { size: { width: 1324, height: 1872 } },
+          {},
+          { size: { width: 1404, height: 993 } },
+        ]);
+
+        device.open(path);
+
+        for (const page of [0, 2]) {
+          yield* device.writeOn(page, [
+            {
+              id: String(page),
+              points: [
+                { x: 120, y: 180 },
+                { x: 160, y: 190 },
+              ],
+            },
+          ]);
+        }
+
+        yield* device.start();
+        yield* device.waitFor(
+          () =>
+            Arr.some(network.getLog(), (request) =>
+              Str.includes("/v1/device/documents?kinds=plan,pdf")(request.url),
+            ),
+          { label: "startup poll requests plans and PDFs" },
+        );
+        network.clearLog();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText("Pages 1, 3 → My workspace (private)");
+        assert.match(device.text(), /Reading notes.pdf/);
+        assert.deepEqual(network.getLog(), []);
+        yield* device.emitLifeState(2);
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "foreground poll" });
+        assert.match(device.text(), /Pages 1, 3/);
+        network.clearLog();
+        yield* device.tap("Cancel");
+        assert.deepEqual(network.getLog(), []);
+
+        yield* device.pressToolbarButton("Manual");
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "home after cancel" });
+        network.clearLog();
+        yield* device.pressToolbarButton("Send review");
+        yield* device.waitForText("Pages 1, 3 → My workspace (private)");
+        yield* device.emitLifeState(3);
+        yield* device.pressToolbarButton("Manual");
+        yield* device.waitForText("Your latest document will appear here.");
+        assert.doesNotMatch(device.text(), /Reading notes|Pages 1, 3/);
+        yield* device.waitFor(() => network.getLog().length > 0, { label: "home poll" });
+
+        for (const request of network.getLog()) {
+          assert.match(request.url, /\/v1\/device\/documents\?kinds=plan,pdf$/u);
+        }
+      }),
+    ));
+
   it("renders notebooks, pressure strokes, designer HandwritingSheet, and saveCurrentNote flush", () =>
     runTest(
       Effect.gen(function* () {
@@ -270,7 +475,7 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.waitForText("Local state is corrupted");
         yield* device.tap("Dismiss");
         yield* device.tap("Settings");
-        yield* device.waitForText("Couldn’t load saved settings. Tap Refresh to try again.");
+        yield* device.waitForText("Couldn’t load saved settings. Reopen Manual to try again.");
         assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
         yield* device.type("https://manual.example.com", "https://manual.sim.local");
         assert.equal(device.ui.findTextInputs()[1]?.placeholder, "HA6S-JSAY");
@@ -307,7 +512,7 @@ describe("SupernoteDevice simulator core", () => {
           Arr.filter(device.ui.findPressables(), (button) => button.label === "Request").length;
 
         assert.equal(requests(), 1);
-        yield* device.tapWithin("Save plan PDFs and notes (FILE:WRITE)", "Request");
+        yield* device.tapWithin("Save PDFs and notes (FILE:WRITE)", "Request");
         yield* device.waitForText("Allowed this time");
         assert.equal(requests(), 0);
 
