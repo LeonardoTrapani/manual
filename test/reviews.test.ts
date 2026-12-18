@@ -271,6 +271,10 @@ describe("a whole-plan review", () => {
           revision: 1,
           sectionId: LONG_PLAN.sections[1]?.id,
           pendingAnnotations: 3,
+          // The review, and its pages 1-based: the three marked, and the one left out unreadable.
+          reviewId: review.id,
+          changedPages: [2, 6, 8, 11],
+          changedPageCount: 4,
         });
 
         const uri = yield* Queue.take(heard).pipe(Effect.timeout("5 seconds"));

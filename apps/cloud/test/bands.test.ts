@@ -10,7 +10,7 @@ import { pngInfo } from "manual/src/render/png.ts";
 import { layoutSection } from "manual/src/render/render.ts";
 
 import { BAND_ROWS, CLOUD_LIMITS, FONT_FAMILY } from "../src/renderer/limits.ts";
-import { encodePng, pngRows } from "../src/renderer/png.ts";
+import { encodePng, pngRows } from "manual/src/render/pngStream.ts";
 import figureSection from "./fixtures/figureSection.json" with { type: "json" };
 
 /**

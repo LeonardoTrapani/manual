@@ -12,7 +12,10 @@ import { ReviewPdfOptions } from "../../../src/files/reviewPdf.ts";
 import { nodeDatabaseLayer } from "./db.ts";
 import { nodeServer, NodeRequests } from "./http.ts";
 import { WebhookEvents } from "../../../src/mcp/events.ts";
+import { PdfReadDeadline } from "../../../src/mcp/pageReader.ts";
+import { PdfPageRenderer } from "../../../src/render/pdfPages.ts";
 import { SetupEnvironment } from "../../../src/onboarding/mcp.ts";
+import { pdfiumPagesLayer } from "./pdfium.ts";
 import { resvgRasterizerLayer, type RenderConfig } from "./resvg.ts";
 
 // The portable core, the MCP endpoint and the HTTP handler over node:sqlite, node:http and resvg,
@@ -26,6 +29,11 @@ export interface AppConfig extends ServiceConfig {
   readonly dataDir: string;
   readonly pluginUrl: Option.Option<string>;
   readonly render: RenderConfig;
+  /** Another PDF engine than PDFium, and a shorter budget per manual_read_pages call. */
+  readonly readPages?: {
+    readonly renderer?: Layer.Layer<PdfPageRenderer>;
+    readonly deadlineMillis?: number;
+  };
 }
 
 /** A configuration on a free loopback port, with no public URL or plugin link unless given. */
@@ -52,11 +60,20 @@ export const nodeApp = (config: AppConfig) => {
     Layer.succeed(ReviewPdfOptions, { maxConcurrentMeasurements: 1 }),
     SetupEnvironment.localLayer(config),
     WebhookEvents.disabledLayer,
+    Layer.succeed(
+      PdfReadDeadline,
+      config.readPages?.deadlineMillis ?? PdfReadDeadline.defaultValue(),
+    ),
   );
 
   const layer = NodeRequests.layer.pipe(
     Layer.provideMerge(ServiceLayer),
-    Layer.provideMerge(resvgRasterizerLayer(config.render)),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        resvgRasterizerLayer(config.render),
+        config.readPages?.renderer ?? pdfiumPagesLayer,
+      ),
+    ),
     Layer.provideMerge(platform),
   );
 

@@ -211,7 +211,23 @@ describe("What an agent is told, with or without the skill", () => {
           assert.ok(!Str.includes("Refresh")(text));
           assert.ok(!Str.includes("Open plan PDF")(text));
           assert.ok(!Str.includes("always the user's ink")(text));
+          assert.ok(!Str.includes("then has v2")(text), "no promise that v2 arrives by itself");
+          assert.ok(!Str.includes("checks for new versions by itself")(text));
         }
+
+        // The tablet fetches a new version when the user syncs Manual: say so, and how to retry.
+        has(
+          repo.text,
+          "does not download v2 by itself",
+          "let it sync, and tap **Open** next to\n    v2",
+          "tap **Retry** only if needed, and do not send it again",
+          "not in the foreground",
+        );
+        has(
+          instructions,
+          "Nothing downloads to the tablet by itself",
+          "lets it sync and taps Open",
+        );
 
         has(repo.text, "**Home** shows the latest", "Open ›", "Review of\nv1 sent");
         has(repo.text, '{"newCode": true}', "one pairing code at a time");
@@ -236,6 +252,9 @@ describe("What an agent is told, with or without the skill", () => {
           "Never put a PDF's bytes",
           "exactly one project key",
           "never ask the user to choose or create a project",
+          "does not download a new revision by itself",
+          "let it sync, and tap Open next to the new version",
+          "taps Retry only if needed, and does not send it again",
         );
         has(
           described("manual_publish"),

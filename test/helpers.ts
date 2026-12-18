@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
-import { appConfig, nodeApp, type App } from "./fixtures/node/app.ts";
+import { appConfig, nodeApp, type App, type AppConfig } from "./fixtures/node/app.ts";
 
 export const PROJECTS = [
   { key: "locus", label: "Locus" },
@@ -29,17 +29,24 @@ export const startHarness = async (
     seed?: (dataDir: string) => Promise<void>;
     /** Keep the sample document a new workspace starts with. Without it, the workspace has no documents. */
     sample?: boolean;
+    /** Another PDF engine, and a shorter budget per manual_read_pages call. */
+    readPages?: AppConfig["readPages"];
   } = {},
 ): Promise<Harness> => {
   const dir = mkdtempSync(join(tmpdir(), "manual-test-"));
 
-  const config = appConfig({
+  const base = appConfig({
     dataDir: join(dir, "data"),
     projects: opts.projects ?? PROJECTS,
     render: {
       fontFile: Option.fromUndefinedOr(opts.render?.fontFile),
       fontFamily: opts.render?.fontFamily ?? "monospace",
     },
+  });
+
+  const config = Option.match(Option.fromUndefinedOr(opts.readPages), {
+    onNone: () => base,
+    onSome: (readPages): AppConfig => ({ ...base, readPages }),
   });
 
   // SAFETY: boot() sets app and url, and pairing the tokens, before the harness is returned.

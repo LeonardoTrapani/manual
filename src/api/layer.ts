@@ -15,13 +15,14 @@ import { PdfFiles } from "../files/pdfFiles.ts";
 import { ReviewPdf } from "../files/reviewPdf.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { InkComposites } from "../mcp/inkComposites.ts";
+import { PdfPageReader } from "../mcp/pageReader.ts";
 import { McpEndpoint } from "../mcp/server.ts";
 import { SetupTools } from "../onboarding/mcp.ts";
 import { ManualApi } from "./handler.ts";
 
 export const ServiceLayer = ManualApi.layer.pipe(
   Layer.provideMerge(McpEndpoint.layer),
-  Layer.provideMerge(InkComposites.layer),
+  Layer.provideMerge(Layer.mergeAll(InkComposites.layer, PdfPageReader.layer)),
   Layer.provideMerge(Layer.mergeAll(FileTools.layer, SetupTools.layer)),
   Layer.provideMerge(FileLinks.layer),
   Layer.provideMerge(

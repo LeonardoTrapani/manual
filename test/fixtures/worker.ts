@@ -14,6 +14,7 @@ import { SetupEnvironment } from "../../src/onboarding/mcp.ts";
 import { Rasterizer } from "../../src/render/rasterizer.ts";
 import { layoutSection } from "../../src/render/render.ts";
 import { durableObjectStorage, pngOfSize } from "./memory.ts";
+import { pdfiumPagesLayer } from "./node/pdfium.ts";
 import { memoryAlarm, memoryBucket } from "./r2.ts";
 
 // Manual as a Worker composes it, without workerd: the portable handler, Durable-Object-shaped
@@ -79,7 +80,7 @@ const workerLayer = (host: WorkerHost) => {
       : WebhookEvents.layer({ ...host.events, alarm: host.alarm }).pipe(Layer.provide(blobs));
 
   return ServiceLayer.pipe(
-    Layer.provideMerge(BlankRasterizer),
+    Layer.provideMerge(Layer.mergeAll(BlankRasterizer, pdfiumPagesLayer)),
     Layer.provideMerge(Layer.mergeAll(platform, blobs, events)),
   );
 };

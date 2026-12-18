@@ -11,6 +11,21 @@ Mozilla Public License 2.0, as its `package.json` declares; the npm package carr
 <https://www.mozilla.org/MPL/2.0/>. Source: <https://github.com/yisibl/resvg-js>. The MPL covers those files only. Whoever
 distributes the bundle must say where their source is, as here.
 
+## PDFium (`@embedpdf/pdfium` 2.15.1)
+
+The renderer Worker draws PDF pages (`manual_read_pages`) with PDFium compiled to WebAssembly
+(`pdfium.wasm`) and its Emscripten JavaScript, unmodified, as published on npm. PDFium is © the
+PDFium Authors under the BSD 3-Clause licence (the "Copyright 2014 PDFium Authors" notice) and the
+Apache License 2.0, both in the package's `LICENSE.pdfium`. The third-party libraries PDFium builds
+in (FreeType, OpenJPEG, libpng, zlib, a JPEG decoder and Little CMS, as its sources ship them) are
+under FreeType's FTL (chosen over its GPLv2 option), BSD-2-Clause, libpng, zlib, IJG/BSD and MIT
+terms. The wrapper is © 2024 CloudPDF, Ji Chang, under the MIT licence (the package's `LICENSE`). Nothing in it is under the GPL or AGPL; MuPDF
+(AGPL) is not used. Source: <https://github.com/embedpdf/embed-pdf-viewer/tree/main/packages/pdfium>
+and <https://pdfium.googlesource.com/pdfium/>. Size: 4.6 MB of WebAssembly (2.1 MB compressed). The
+renderer Worker with it is 9.04 MB raw and 3.95 MB gzipped (about 1.75 MB gzipped without it): under
+Cloudflare's Worker size limit of 10 MB after compression on Workers Paid, and over the 3 MB of the Free
+plan, where the renderer does not fit.
+
 ## Source Serif 4, regular and bold (version 4.005)
 
 SIL Open Font License 1.1: the unmodified static TTFs (`SourceSerif4-Regular.ttf` and

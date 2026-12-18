@@ -498,6 +498,43 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       if (previous !== undefined) db.run("DELETE FROM blobs WHERE id = ?", previous.id);
     });
 
+  /**
+   * Caches a drawing under `key`, which starts with `family` then `generation`: the family keeps at
+   * most `keep` drawings of this generation, the oldest leave first, and none of another one. A
+   * drawing that leaves takes its blob with it.
+   */
+  const putCappedComposite = (
+    key: string,
+    blob: StagedBlob,
+    cap: { readonly family: string; readonly generation: string; readonly keep: number },
+  ) =>
+    db.tx(() => {
+      putInkComposite(key, blob);
+
+      const current = `${cap.family}${cap.generation}`;
+
+      const leaving = db.all<{ readonly key: string; readonly blob_id: string }>(
+        `SELECT key, blob_id FROM ink_composites
+          WHERE substr(key, 1, length(?)) = ? AND substr(key, 1, length(?)) != ?
+         UNION ALL
+         SELECT key, blob_id FROM (
+           SELECT key, blob_id FROM ink_composites WHERE substr(key, 1, length(?)) = ?
+            ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
+        cap.family,
+        cap.family,
+        current,
+        current,
+        current,
+        current,
+        cap.keep,
+      );
+
+      for (const gone of leaving) {
+        db.run("DELETE FROM ink_composites WHERE key = ?", gone.key);
+        db.run("DELETE FROM blobs WHERE id = ?", gone.blob_id);
+      }
+    });
+
   // ---------------------------------------------------------------- documents (read)
 
   const getDocumentRow = (id: string) =>
@@ -1686,6 +1723,7 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     blobInfo,
     inkComposite,
     putInkComposite,
+    putCappedComposite,
     publish,
     update,
     listSessions,
