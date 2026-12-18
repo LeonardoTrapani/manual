@@ -687,6 +687,96 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("answers the loser of two uploads on one link as a dead link, and tells it no revision", () =>
+    run(
+      Effect.gen(function* () {
+        const boundary = "racing-boundary";
+        const encoder = new TextEncoder();
+
+        /** A form whose PUT twin, on the same link, is sent and stored while the form is read. */
+        const raced = (accept: string) =>
+          Effect.gen(function* () {
+            const created = yield* Effect.flatMap(
+              linkFor({ title: "Raced", projectKey: "locus" }),
+              (link) =>
+                Effect.flatMap(put(link.upload.url, syntheticPdf({ pages: 1 })), (sent) =>
+                  decoded(Uploaded, sent),
+                ),
+            );
+
+            const next = yield* linkFor({ documentId: created.documentId, baseRevision: 1 });
+            const client = yield* HttpClient.HttpClient;
+            const winner = { status: 0 };
+
+            const form = Stream.concat(
+              Stream.make(
+                encoder.encode(
+                  `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`,
+                ),
+              ),
+              Stream.range(1, 24).pipe(
+                Stream.tap((mib) =>
+                  mib === 20
+                    ? client
+                        .execute(
+                          HttpClientRequest.bodyUint8Array(
+                            HttpClientRequest.put(next.upload.url),
+                            syntheticPdf({ pages: 2, seed: 4 }),
+                            "application/pdf",
+                          ),
+                        )
+                        .pipe(
+                          Effect.flatMap((response) =>
+                            Effect.map(response.arrayBuffer, () => {
+                              winner.status = response.status;
+                            }),
+                          ),
+                          Effect.orDie,
+                        )
+                    : Effect.void,
+                ),
+                Stream.map(() => new Uint8Array(MIB).fill(97)),
+              ),
+            ).pipe(
+              Stream.concat(
+                Stream.make(
+                  encoder.encode(
+                    `\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+                  ),
+                  syntheticPdf({ pages: 3, seed: 5 }),
+                  encoder.encode(`\r\n--${boundary}--\r\n`),
+                ),
+              ),
+            );
+
+            const answer = yield* send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.post(next.picker.url).pipe(
+                  HttpClientRequest.setHeader("accept", accept),
+                ),
+                form,
+                { contentType: `multipart/form-data; boundary=${boundary}` },
+              ),
+            );
+
+            assert.equal(winner.status, 201, "the PUT on the same link was stored first");
+
+            return answer;
+          });
+
+        const page = yield* raced("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        assert.equal(page.status, 401);
+        assert.match(textOf(page), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(page), /revision|Not sent/iu);
+
+        const agent = yield* raced("application/json");
+        const agentCode = yield* codeOf(agent);
+
+        assert.deepEqual(agentCode, [401, "unauthorized"]);
+      }),
+    ));
+
   it("takes a PDF only as a raw PUT of application/pdf or the picker's form, and a form only from its own page", () =>
     run(
       Effect.gen(function* () {
