@@ -184,6 +184,32 @@ const servedParameters = (parameters: ReadonlyArray<string>) =>
     Arr.contains(["charset=utf-8", 'charset="utf-8"'], Str.replace(/\s+/gu, "")(parameter)),
   );
 
+/** `text` cut at each `separator` that stands outside a quoted string (RFC 9110 5.6.4). */
+const splitUnquoted =
+  (separator: string) =>
+  (text: string): ReadonlyArray<string> => {
+    const parts: Array<string> = [];
+    let start = 0;
+    let quoted = false;
+    let escaped = false;
+
+    for (let at = 0; at < text.length; at += 1) {
+      const char = text[at];
+
+      if (escaped) escaped = false;
+      else if (quoted && char === "\\") escaped = true;
+      else if (char === '"') quoted = !quoted;
+      else if (!quoted && char === separator) {
+        parts.push(Str.slice(start, at)(text));
+        start = at + 1;
+      }
+    }
+
+    parts.push(Str.slice(start)(text));
+
+    return parts;
+  };
+
 /**
  * How much a client wants `type`, by the most specific range of its Accept header that matches
  * (RFC 9110): an exact type with parameters, then without, then `major/*`, then `*\/*`.
@@ -191,8 +217,8 @@ const servedParameters = (parameters: ReadonlyArray<string>) =>
 const qualityOf = (accept: string, type: string) => {
   const [major] = Str.split("/")(type);
 
-  const ranges = Arr.map(Str.split(",")(accept), (part) => {
-    const [range = "", ...rest] = Arr.map(Str.split(";")(part), (piece) =>
+  const ranges = Arr.map(splitUnquoted(",")(accept), (part) => {
+    const [range = "", ...rest] = Arr.map(splitUnquoted(";")(part), (piece) =>
       Str.toLowerCase(Str.trim(piece)),
     );
 

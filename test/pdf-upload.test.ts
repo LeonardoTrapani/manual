@@ -486,6 +486,18 @@ describe("PDF documents handed over by link", () => {
 
         assert.deepEqual(unserved, [401, "unauthorized"]);
 
+        // A comma or a semicolon inside a quoted parameter splits nothing: no text/html range here
+        // but the one weighed 0.
+        const quoted = yield* Effect.flatMap(
+          opened(
+            unknown,
+            Option.some('text/plain;foo="x,text/html,y",text/html;q=0,application/json;q=0.5'),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(quoted, [401, "unauthorized"]);
+
         const served = yield* Effect.forEach(
           [
             'text/html;charset="UTF-8", application/json;q=0.5',
