@@ -4,7 +4,7 @@
 import { Effect, Option } from "effect";
 import * as Str from "effect/String";
 import { errorResponse, failWith, jsonResponse, releaseUnread } from "manual/src/api/web.ts";
-import { FILES_PATH } from "manual/src/files/links.ts";
+import { deadFileLink, FILES_PATH } from "manual/src/files/links.ts";
 
 const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u;
 
@@ -41,7 +41,7 @@ const refusal = (request: Request) => {
 
   if (pathname === "/mcp") return refuseMcp(request);
 
-  if (Str.startsWith(FILES_PATH)(pathname)) return unauthorized("file link");
+  if (Str.startsWith(FILES_PATH)(pathname)) return deadFileLink(request);
 
   return unauthorized("device token");
 };

@@ -336,6 +336,78 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("shows a person who opens an expired, used or unknown link a plain page; an agent keeps the JSON 401", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2 });
+
+        const opened = (url: string, accept: Option.Option<string>) =>
+          send(
+            Option.match(accept, {
+              onNone: () => HttpClientRequest.get(url),
+              onSome: (value) =>
+                HttpClientRequest.get(url).pipe(HttpClientRequest.setHeader("accept", value)),
+            }),
+          );
+
+        const browser = Option.some("text/html,application/xhtml+xml,*/*;q=0.8");
+        const used = yield* linkFor({ title: "Used", projectKey: "locus" });
+
+        assert.equal((yield* put(used.upload.url, pdf)).status, 201);
+        const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
+
+        h.app.db.run("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        const unknown = `${used.upload.url}x`;
+
+        const expiredPage = yield* opened(expiring.upload.url, browser);
+        const unknownPage = yield* opened(unknown, browser);
+        const usedPage = yield* opened(used.picker.url, browser);
+
+        Arr.forEach([expiredPage, unknownPage, usedPage], (page) => {
+          const csp = page.headers.get("content-security-policy") ?? "";
+
+          assert.equal(page.status, 401);
+          assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+          assert.match(csp, /default-src 'none'/u);
+          assert.match(csp, /frame-ancestors 'none'/u);
+          assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+          assert.equal(page.headers.get("x-frame-options"), "DENY");
+          assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+          assert.equal(page.headers.get("cache-control"), "no-store");
+          assert.match(textOf(page), /Ask your agent for a new link\./u);
+          assert.doesNotMatch(textOf(page), /unauthorized|valid file link/u);
+        });
+
+        assert.match(textOf(expiredPage), /This link has expired or was already used\./u);
+        assert.equal(textOf(unknownPage), textOf(expiredPage));
+
+        // An agent, a script or curl: whatever it accepts but HTML, or a PUT, keeps the JSON 401.
+        const api = yield* Effect.forEach(
+          [
+            opened(expiring.upload.url, Option.none()),
+            opened(unknown, Option.some("application/json")),
+            opened(unknown, Option.some("*/*")),
+            send(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(unknown).pipe(
+                  HttpClientRequest.setHeader("accept", "text/html"),
+                ),
+                pdf,
+                "application/pdf",
+              ),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          api,
+          Arr.makeBy(4, () => [401, "unauthorized"] as const),
+        );
+      }),
+    ));
+
   it("shows one picker with a strict policy, and takes the PDF its form sends", () =>
     run(
       Effect.gen(function* () {
