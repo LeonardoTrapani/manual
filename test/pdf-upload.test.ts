@@ -665,9 +665,9 @@ describe("PDF intake", () => {
   };
 
   it("counts pages only from a direct, positive root count", () => {
-    const counted = (count: string) =>
+    const counted = (count: string, beforeCount = "") =>
       Option.getOrNull(
-        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count }), 4096)).pageCount,
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
       );
 
     assert.equal(counted("1"), 1);
@@ -680,10 +680,36 @@ describe("PDF intake", () => {
     assert.equal(counted("4 % the count is elsewhere\n0 R"), null);
     assert.equal(counted("4\r\n0\r\nR"), null);
     assert.equal(counted("4 0 % then\n R"), null);
-    // Too much between the tokens to tell: left to the tablet.
+    // However far apart its tokens are.
     assert.equal(counted(`4${Str.repeat(300)(" ")}0 R`), null);
     // A plain number, with a comment after it, is still read.
     assert.equal(counted("1 % one page\n"), 1);
+  });
+
+  it("reads only the page tree's own /Count, not one in a comment, a string or a nested dictionary", () => {
+    const counted = (count: string, beforeCount: string) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
+      );
+
+    // PDF.js says 1 page for each: the root's own count is a reference, so the tablet counts.
+    assert.equal(counted("4 0 R", "% /Count 42\n"), null);
+    assert.equal(counted("4 0 R", "/Title (/Count 42) "), null);
+    assert.equal(counted("4 0 R", "/Title (a (nested\\) /Count 42) string) "), null);
+    assert.equal(counted("4 0 R", "/Title <2F436F756E74203432> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Count 42 >> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Inner << /Count 42 >> >> "), null);
+    assert.equal(counted("4 0 R", "/Kids2 [ /Count 42 ] "), null);
+
+    // Around a genuine direct count, the same things leave it as it is.
+    assert.equal(counted("1", "% /Count 42\n"), 1);
+    assert.equal(counted("1", "/Title (/Count 42) "), 1);
+    assert.equal(counted("1", "/Resources << /Count 42 >> "), 1);
+
+    // Two counts in the root itself: which one holds can not be told.
+    assert.equal(counted("1", "/Count 1 "), null);
+    // A dictionary that does not end within what is read: uncertain.
+    assert.equal(counted("1", "/Title (never closed "), null);
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {

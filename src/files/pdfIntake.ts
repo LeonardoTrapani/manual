@@ -32,62 +32,223 @@ const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
 /** The most `/Page` objects remembered: past it the count is left to the tablet. */
 const MAX_PAGE_OBJECTS = 20_000;
 
-/** How far past `/Count` the tokens that say whether it is direct are looked for. */
-const COUNT_LOOKAHEAD = 256;
+/** PDF whitespace: NUL, tab, line feed, form feed, carriage return, space. */
+const WHITESPACE = "\0\t\n\f\r ";
 
-/** PDF whitespace (NUL, tab, line feed, form feed, carriage return, space) and `%` comments. */
-const GAP = /^(?:[\0\t\n\f\r ]|%[^\r\n]*)*/u;
+/** Characters that end a name or a word. */
+const DELIMITERS = `${WHITESPACE}()<>[]{}/%`;
 
-/** Where the next token starts at or after `from`: whitespace and comments skipped. */
-const nextToken = (text: string, from: number): number =>
-  from +
-  Option.getOrElse(
-    Option.map(Str.match(GAP)(Str.slice(from)(text)), (match) => match[0].length),
-    () => 0,
-  );
+/** One token of a dictionary: comments and whitespace are not tokens. */
+type Token =
+  | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" }
+  | { readonly kind: "name" | "word"; readonly text: string };
 
-/** The digits of an integer token at `from`, none when the token is not one. */
-const integerAt = (text: string, from: number) =>
-  Option.flatMap(
-    Str.match(/^\d{1,10}(?![^\0\t\n\f\r %/<>[\]()])/u)(Str.slice(from)(text)),
-    (match) => Option.fromUndefinedOr(match[0]),
-  );
+/** Where the run of regular characters that starts at `from` ends. */
+const regularEnd = (text: string, from: number) => {
+  let at = from;
+
+  while (at < text.length && !Str.includes(text[at] ?? "")(DELIMITERS)) at += 1;
+
+  return at;
+};
+
+/** Where the literal string that opens at `from` ends (after its `)`), or -1 when it does not. */
+const literalEnd = (text: string, from: number) => {
+  let depth = 0;
+  let at = from;
+
+  while (at < text.length) {
+    const char = text[at];
+
+    if (char === "\\") at += 2;
+    else {
+      if (char === "(") depth += 1;
+
+      if (char === ")") depth -= 1;
+
+      at += 1;
+
+      if (depth === 0) return at;
+    }
+  }
+
+  return -1;
+};
 
 /**
- * A page tree root's `/Count`, only when the tokens after it prove it a plain positive integer: an
- * indirect `n 0 R` (whatever whitespace or comments are between its tokens), anything ambiguous, or
- * tokens beyond a short look are left to the tablet.
+ * The tokens of a dictionary's text, comments and strings read as such so that nothing in them is
+ * taken for a key. None when a string does not end or a delimiter is out of place.
  */
-const directCount = (dictionary: string): Option.Option<number> => {
-  const after = Option.map(Str.indexOf("/Count")(dictionary), (key) => key + "/Count".length);
+const tokensOf = (text: string): Option.Option<ReadonlyArray<Token>> => {
+  const tokens: Array<Token> = [];
+  let at = 0;
 
-  return Option.flatMap(after, (start) => {
-    const text = Str.slice(start, start + COUNT_LOOKAHEAD)(dictionary);
+  while (at < text.length) {
+    const char = text[at] ?? "";
+    const next = text[at + 1] ?? "";
 
-    return countAt(text);
-  });
+    if (Str.includes(char)(WHITESPACE)) {
+      at += 1;
+    } else if (char === "%") {
+      while (at < text.length && text[at] !== "\r" && text[at] !== "\n") at += 1;
+    } else if (char === "(") {
+      const end = literalEnd(text, at);
+
+      if (end === -1) return Option.none();
+
+      tokens.push({ kind: "string" });
+      at = end;
+    } else if (char === "<" && next === "<") {
+      tokens.push({ kind: "open" });
+      at += 2;
+    } else if (char === ">" && next === ">") {
+      tokens.push({ kind: "close" });
+      at += 2;
+    } else if (char === "<") {
+      const end = Option.getOrElse(Str.indexOf(">")(Str.slice(at)(text)), () => -1);
+
+      if (end === -1) return Option.none();
+
+      tokens.push({ kind: "string" });
+      at += end + 1;
+    } else if (char === "[" || char === "{") {
+      tokens.push({ kind: "openArray" });
+      at += 1;
+    } else if (char === "]" || char === "}") {
+      tokens.push({ kind: "closeArray" });
+      at += 1;
+    } else if (char === "/") {
+      const end = regularEnd(text, at + 1);
+
+      tokens.push({ kind: "name", text: Str.slice(at, end)(text) });
+      at = end;
+    } else if (char === ")" || char === ">") {
+      return Option.none();
+    } else {
+      const end = regularEnd(text, at);
+
+      tokens.push({ kind: "word", text: Str.slice(at, end)(text) });
+      at = end;
+    }
+  }
+
+  return Option.some(tokens);
 };
 
-/** The integer at the start of `text`, when what follows it ends the value. */
-const countAt = (text: string): Option.Option<number> => {
-  const first = nextToken(text, 0);
+const INTEGER = /^\d{1,10}$/u;
 
-  return Option.flatMap(integerAt(text, first), (digits) => {
-    const second = nextToken(text, first + digits.length);
+/** What a value of the dictionary is, as far as a page tree root needs to know. */
+type Value =
+  | { readonly kind: "integer"; readonly value: number }
+  | { readonly kind: "name"; readonly text: string }
+  | { readonly kind: "other" };
 
-    // The end of the look: what follows cannot be told.
-    if (second >= text.length) return Option.none();
+/** The value that starts at token `at`, and the token after it; none when it is malformed. */
+const valueAt = (
+  tokens: ReadonlyArray<Token>,
+  at: number,
+): Option.Option<readonly [Value, number]> => {
+  const token = tokens[at];
 
-    const count = Number(digits);
-    const next = text[second] ?? "";
+  if (token === undefined) return Option.none();
 
-    // Another key, or the dictionary's end: a direct number.
-    if (next === "/" || next === ">") return count > 0 ? Option.some(count) : Option.none();
+  if (token.kind === "open" || token.kind === "openArray") {
+    // A nested dictionary or array, read past whole: nothing in it is the root's.
+    let depth = 0;
+    let index = at;
 
-    // `n g R` is a reference; any other token after a number is not a page count either.
+    while (index < tokens.length) {
+      const kind = tokens[index]?.kind;
+
+      if (kind === "open" || kind === "openArray") depth += 1;
+
+      if (kind === "close" || kind === "closeArray") depth -= 1;
+
+      index += 1;
+
+      if (depth === 0) return Option.some([{ kind: "other" }, index]);
+    }
+
     return Option.none();
-  });
+  }
+
+  if (token.kind === "name") return Option.some([{ kind: "name", text: token.text }, at + 1]);
+
+  if (token.kind === "string") return Option.some([{ kind: "other" }, at + 1]);
+
+  if (token.kind !== "word") return Option.none();
+
+  const generation = tokens[at + 1];
+  const reference = tokens[at + 2];
+
+  // `n g R`: a reference, whatever stood between its tokens.
+  if (
+    INTEGER.test(token.text) &&
+    generation?.kind === "word" &&
+    INTEGER.test(generation.text) &&
+    reference?.kind === "word" &&
+    reference.text === "R"
+  ) {
+    return Option.some([{ kind: "other" }, at + 3]);
+  }
+
+  return INTEGER.test(token.text)
+    ? Option.some([{ kind: "integer", value: Number(token.text) }, at + 1])
+    : Option.some([{ kind: "other" }, at + 1]);
 };
+
+/** What a page tree root's own keys say: its type, whether it has a parent, and its count. */
+interface PageTree {
+  readonly type: Option.Option<string>;
+  readonly parent: boolean;
+  /** A plain positive integer given once; none for a reference, anything else, or two counts. */
+  readonly count: Option.Option<number>;
+}
+
+/**
+ * The top-level keys of an object's dictionary, read token by token. None when it is not read to
+ * its end (cut off, or malformed): then nothing in it can be relied on.
+ */
+const pageTreeOf = (dictionary: string): Option.Option<PageTree> =>
+  Option.flatMap(tokensOf(dictionary), (tokens) => {
+    if (tokens[0]?.kind !== "open") return Option.none();
+
+    let type = Option.none<string>();
+    let parent = false;
+    const counts: Array<Value> = [];
+    let at = 1;
+
+    for (;;) {
+      const key = tokens[at];
+
+      if (key?.kind === "close") break;
+
+      if (key?.kind !== "name") return Option.none();
+
+      const value = valueAt(tokens, at + 1);
+
+      if (Option.isNone(value)) return Option.none();
+
+      const [read, next] = value.value;
+
+      if (key.text === "/Type" && read.kind === "name") type = Option.some(read.text);
+
+      if (key.text === "/Parent") parent = true;
+
+      if (key.text === "/Count") counts.push(read);
+
+      at = next;
+    }
+
+    const [only] = counts;
+
+    const count =
+      counts.length === 1 && only?.kind === "integer" && only.value > 0
+        ? Option.some(only.value)
+        : Option.none<number>();
+
+    return Option.some({ type, parent, count });
+  });
 
 /** What the server learns of a PDF without keeping it. */
 export interface PdfFacts {
@@ -191,9 +352,22 @@ const analyse = (facts: ObjectFacts, object: Option.Option<string>, dictionary: 
   if (/\/Type\s*\/ObjStm\b/u.test(dictionary)) facts.objectStreams = true;
 
   if (/\/Type\s*\/Pages\b/u.test(dictionary)) {
-    if (!/\/Parent\b/u.test(dictionary)) facts.lastRoot = Option.some(directCount(dictionary));
+    const tree = pageTreeOf(dictionary);
 
-    return;
+    // Not read to its end: a root, unless it names a parent, whose count is not told.
+    if (Option.isNone(tree)) {
+      if (!/\/Parent\b/u.test(dictionary)) facts.lastRoot = Option.some(Option.none());
+
+      return;
+    }
+
+    if (Option.contains(tree.value.type, "/Pages")) {
+      if (!tree.value.parent) facts.lastRoot = Option.some(tree.value.count);
+
+      return;
+    }
+
+    // `/Type /Pages` only in a comment, a string or a nested dictionary: not a page tree.
   }
 
   if (/\/Type\s*\/Page\b/u.test(dictionary)) {
