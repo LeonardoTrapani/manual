@@ -21,11 +21,19 @@ const OBJECT_WINDOW = 64 * 1024;
 const CARRY = 32;
 
 /**
- * Where an object (its number in the group) or a trailer starts, and where its dictionary ends.
- * Every token is bounded and an object number starts after a non-digit, so a long run of digits or
- * spaces in content costs each position a few steps, not a backtrack over the whole run.
+ * What the scan meets between objects: where an object (its number in the group) or a trailer
+ * starts, an `endobj` or `endstream` that no object it read ends with, or a comment, read past
+ * whole so that nothing written in it is taken for an object. Every token is bounded and an object
+ * number starts after a non-digit, so a long run of digits or spaces costs each position a few
+ * steps, not a backtrack over the whole run.
  */
-const HEADER = /(?<!\d)(\d{1,10})\s{1,16}\d{1,5}\s{1,16}obj\b|\btrailer\b/gu;
+const HEADER =
+  /(?<!\d)(\d{1,10})\s{1,16}\d{1,5}\s{1,16}obj\b|\btrailer\b|\b(endobj|endstream)\b|%[^\r\n]*/gu;
+
+/** Where a stream's data ends: the scan does not look inside it. */
+const STREAM_END = /\bendstream\b/gu;
+
+const LINE_END = /[\r\n]/gu;
 
 const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
 
@@ -41,7 +49,32 @@ const DELIMITERS = `${WHITESPACE}()<>[]{}/%`;
 /** One token of a dictionary: comments and whitespace are not tokens. */
 type Token =
   | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" }
-  | { readonly kind: "name" | "word"; readonly text: string };
+  | { readonly kind: "word"; readonly text: string }
+  | {
+      readonly kind: "name";
+      /** With its `#xx` escapes decoded: `/Par#65nt` is `/Parent`. */
+      readonly text: string;
+      readonly escaped: boolean;
+    };
+
+/** A name's text with its `#xx` escapes decoded. */
+const decodedName = (raw: string) => {
+  const [first = "", ...escapes] = Str.split("#")(raw);
+
+  return Arr.join(
+    [
+      first,
+      ...Arr.map(escapes, (piece) => {
+        const code = Number.parseInt(Str.slice(0, 2)(piece), 16);
+
+        return Number.isNaN(code)
+          ? `#${piece}`
+          : `${String.fromCharCode(code)}${Str.slice(2)(piece)}`;
+      }),
+    ],
+    "",
+  );
+};
 
 /** Where the run of regular characters that starts at `from` ends. */
 const regularEnd = (text: string, from: number) => {
@@ -91,6 +124,10 @@ const tokensOf = (text: string): Option.Option<ReadonlyArray<Token>> => {
       at += 1;
     } else if (char === "%") {
       while (at < text.length && text[at] !== "\r" && text[at] !== "\n") at += 1;
+
+      // A comment runs to the end of its line: one that runs to the end of the text held the word
+      // that ended it.
+      if (at >= text.length) return Option.none();
     } else if (char === "(") {
       const end = literalEnd(text, at);
 
@@ -120,7 +157,9 @@ const tokensOf = (text: string): Option.Option<ReadonlyArray<Token>> => {
     } else if (char === "/") {
       const end = regularEnd(text, at + 1);
 
-      tokens.push({ kind: "name", text: Str.slice(at, end)(text) });
+      const raw = Str.slice(at, end)(text);
+
+      tokens.push({ kind: "name", text: decodedName(raw), escaped: Str.includes("#")(raw) });
       at = end;
     } else if (char === ")" || char === ">") {
       return Option.none();
@@ -335,10 +374,31 @@ interface ObjectFacts {
   pagesOverflow: boolean;
   objectStreams: boolean;
   encrypted: boolean;
+  /**
+   * The scan may have been led astray (an object that ends inside a string or a comment, an
+   * `endobj` or `endstream` out of place, a stream that does not end) or a page tree name is
+   * escaped: the count is then left to the tablet, as a wrong one would refuse a valid PDF.
+   */
+  uncertain: boolean;
 }
+
+/** Names that say what a page tree is: escaped, they are not taken at their word. */
+const TREE_NAMES = new Set(["/Type", "/Pages", "/Page", "/Parent", "/Count", "/Kids"]);
 
 /** What one object's dictionary (or a trailer, with no object number) says. */
 const analyse = (facts: ObjectFacts, object: Option.Option<string>, dictionary: string) => {
+  const tokens = tokensOf(dictionary);
+
+  if (
+    Option.isNone(tokens) ||
+    Arr.some(
+      tokens.value,
+      (token) => token.kind === "name" && token.escaped && TREE_NAMES.has(token.text),
+    )
+  ) {
+    facts.uncertain = true;
+  }
+
   if (Option.isNone(object)) {
     if (/\/Encrypt\b/u.test(dictionary)) facts.encrypted = true;
 
@@ -393,6 +453,7 @@ export const pdfScanner = (maxBytes: number) => {
     pagesOverflow: false,
     objectStreams: false,
     encrypted: false,
+    uncertain: false,
   };
 
   let byteLength = 0;
@@ -402,6 +463,18 @@ export const pdfScanner = (maxBytes: number) => {
   // How much of the carried object's dictionary was already searched for its end: a dictionary
   // that arrives in many small pieces is searched once, not again with every piece.
   let searched = 0;
+  // Inside a stream's data, which is read past to its `endstream`; then its `endobj` is due.
+  let inStream = false;
+  let endobjDue = false;
+  // Inside a comment that went on past the last piece: read past to the end of its line.
+  let inComment = false;
+
+  /** Where `pattern` next matches in `text` at or after `from`. */
+  const next = (pattern: RegExp, text: string, from: number) => {
+    pattern.lastIndex = from;
+
+    return pattern.exec(text);
+  };
 
   const scan = (incoming: string, final: boolean) => {
     const text = carry + incoming;
@@ -409,19 +482,71 @@ export const pdfScanner = (maxBytes: number) => {
     let at = 0;
 
     searched = 0;
+    carry = "";
 
     for (;;) {
-      HEADER.lastIndex = at;
+      if (inComment) {
+        const end = next(LINE_END, text, at);
 
-      const header = HEADER.exec(text);
+        if (end === null) return;
+
+        inComment = false;
+        at = end.index;
+      }
+
+      if (inStream) {
+        const end = next(STREAM_END, text, at);
+
+        if (end === null) {
+          // A stream that never ends: what follows it can not be told.
+          if (final) facts.uncertain = true;
+          else carry = Str.slice(Math.max(at, text.length - CARRY))(text);
+
+          return;
+        }
+
+        inStream = false;
+        endobjDue = true;
+        at = end.index + end[0].length;
+      }
+
+      const header = next(HEADER, text, at);
 
       if (header === null) {
-        carry = final ? "" : Str.slice(Math.max(at, text.length - CARRY))(text);
+        if (!final) carry = Str.slice(Math.max(at, text.length - CARRY))(text);
+        else if (endobjDue) facts.uncertain = true;
 
         return;
       }
 
-      const start = header.index + header[0].length;
+      const found = header[0];
+
+      if (Str.startsWith("%")(found)) {
+        if (header.index + found.length >= text.length && !final) {
+          inComment = true;
+
+          return;
+        }
+
+        at = header.index + found.length;
+        continue;
+      }
+
+      if (header[2] !== undefined) {
+        // A stream object's own `endobj` is due once; any other was not where the scan thought.
+        if (header[2] === "endobj" && endobjDue) endobjDue = false;
+        else facts.uncertain = true;
+
+        at = header.index + found.length;
+        continue;
+      }
+
+      if (endobjDue) {
+        facts.uncertain = true;
+        endobjDue = false;
+      }
+
+      const start = header.index + found.length;
       const rest = Str.slice(start, start + OBJECT_WINDOW)(text);
       const object = Option.fromUndefinedOr(header[1]);
 
@@ -432,6 +557,7 @@ export const pdfScanner = (maxBytes: number) => {
       if (end !== null) {
         analyse(facts, object, Str.slice(0, end.index)(rest));
         at = start + end.index + end[0].length;
+        inStream = end[0] === "stream";
       } else if (rest.length >= OBJECT_WINDOW || final) {
         analyse(facts, object, rest);
         at = start + rest.length;
@@ -503,10 +629,12 @@ export const pdfScanner = (maxBytes: number) => {
     return Result.succeed({
       sha256: hash.digest("hex"),
       byteLength,
-      pageCount: Option.match(facts.lastRoot, {
-        onNone: () => fromObjects,
-        onSome: (count) => count,
-      }),
+      pageCount: facts.uncertain
+        ? Option.none()
+        : Option.match(facts.lastRoot, {
+            onNone: () => fromObjects,
+            onSome: (count) => count,
+          }),
     });
   };
 
