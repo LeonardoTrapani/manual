@@ -123,17 +123,36 @@ const PROMPT_SUMMARY = `id, client_id, kind, status, session_id, document_id, re
 /** Longer ink is left out of an annotation's view: only its length is read. */
 const INK_SHOWN = 20_000;
 
-/** A note as an agent reads it: its ink only when shown, with its length in either case. */
+/**
+ * The length of a TEXT column as JavaScript counts it, in UTF-16 code units, without reading it
+ * out: SQLite's `length` counts characters, and a character past U+FFFF is two units. In UTF-8 such
+ * a character, and only such a character, starts with one of the bytes F0 to F4; removing those
+ * bytes and comparing byte lengths counts them.
+ */
+export const utf16Length = (column: string) => {
+  const stripped = Arr.reduce(
+    ["F0", "F1", "F2", "F3", "F4"],
+    column,
+    (text, byte) => `replace(${text}, X'${byte}', '')`,
+  );
+
+  return `(length(${column}) + length(CAST(${column} AS BLOB)) - length(CAST(${stripped} AS BLOB)))`;
+};
+
+/** A note as an agent reads it: its ink when it may be shown, and its length in UTF-16 units. */
 type AnnotationRow = Omit<PromptRow, "device_id" | "client_id" | "request_hash" | "ink_json"> & {
   readonly shown_ink: string | SqlNull;
   readonly ink_length: number | SqlNull;
 };
 
-/** The columns of an `AnnotationRow`. */
+/**
+ * The columns of an `AnnotationRow`. No more characters than units, so ink over the limit in
+ * characters is over it in units and never read; the view checks the units of the rest.
+ */
 const ANNOTATION = `id, session_id, kind, document_id, revision, section_id, meta_json, image_blob_id,
   page_blob_id, status, resolved_revision, device_created_at, created_at, review_id, review_page,
   CASE WHEN length(ink_json) <= ${INK_SHOWN} THEN ink_json END AS shown_ink,
-  length(ink_json) AS ink_length`;
+  ${utf16Length("ink_json")} AS ink_length`;
 
 /** The images of an annotation, by blob id. */
 export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" | "page_blob_id">;
@@ -739,14 +758,20 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
       };
     }
 
-    // Shown ink stays JSON text here; the MCP answer parses it (mcp/server.ts).
+    // Shown ink stays JSON text here; the MCP answer parses it (mcp/server.ts). `bytes` is its
+    // length in UTF-16 units, as it always was.
+    const inkLength = p.ink_length ?? 0;
+
     const ink =
-      p.ink_length === null || p.ink_length === 0
+      inkLength === 0
         ? null
-        : Option.match(Option.fromNullOr(p.shown_ink), {
-            onNone: () => ({ omitted: true, bytes: p.ink_length }),
-            onSome: (text) => text,
-          });
+        : Option.match(
+            Option.filter(Option.fromNullOr(p.shown_ink), () => inkLength <= INK_SHOWN),
+            {
+              onNone: () => ({ omitted: true, bytes: inkLength }),
+              onSome: (text) => text,
+            },
+          );
 
     const view = {
       id: p.id,

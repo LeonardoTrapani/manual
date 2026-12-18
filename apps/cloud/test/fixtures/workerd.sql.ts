@@ -3,7 +3,9 @@
 // between. Each path is a Durable Object of its own, so each starts empty.
 
 import * as Arr from "effect/Array";
+import * as Str from "effect/String";
 import { migrate } from "manual/src/core/migrations.ts";
+import { utf16Length } from "manual/src/core/store.ts";
 import { alchemyMigrations } from "manual/test/fixtures/alchemyMigrations.ts";
 
 interface Bindings {
@@ -148,8 +150,28 @@ export class WorkerdSql {
     );
   }
 
+  /** Text as JavaScript and as the store's SQL count it, in UTF-16 units. */
+  #utf16() {
+    const texts = [
+      "",
+      "abc",
+      "\u00e9\u20ac",
+      "\u{1F600}",
+      "a\u{40000}b\u{10FFFF}",
+      Str.repeat(20)("\u{100000}"),
+    ];
+
+    return Arr.map(texts, (text) => [
+      text.length,
+      this.#storage.sql.exec<{ readonly n: number }>(`SELECT ${utf16Length("?1")} AS n`, text).one()
+        .n,
+    ]);
+  }
+
   fetch(request: Request) {
     switch (new URL(request.url).pathname) {
+      case "/utf16":
+        return Response.json(this.#utf16());
       case "/nested":
         return Response.json(this.#nested());
       case "/fresh":

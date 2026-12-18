@@ -57,6 +57,21 @@ describe("Durable Object SQLite", () => {
           schema: S,
         ) => Effect.flatMap(request(`${url}${path}`), (answer) => decoded(answer, schema));
 
+        const utf16 = yield* scenario(
+          "/utf16",
+          Schema.Array(Schema.Tuple([Schema.Int, Schema.Int])),
+        );
+
+        assert.deepEqual(
+          Arr.map(utf16, ([, sql]) => sql),
+          Arr.map(utf16, ([javascript]) => javascript),
+          "the store's SQL counts text in UTF-16 units, as JavaScript does",
+        );
+        assert.deepEqual(
+          Arr.map(utf16, ([javascript]) => javascript),
+          [0, 3, 2, 2, 6, 40],
+        );
+
         const nested = yield* scenario("/nested", Nested);
 
         assert.deepEqual(nested.caught, [{ v: "outer" }], "the failed inner one alone undone");

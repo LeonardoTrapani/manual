@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
 import { Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
-import { jsonText } from "../src/core/json.ts";
+import * as Str from "effect/String";
 import { pngInfo } from "../src/render/png.ts";
 import { locusWireframePng, moveTotalUpArrowPng } from "./fixtures/synth.ts";
+import { modernPost } from "./fixtures/modern.ts";
 import { deviceGet, mcp, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
 /**
@@ -331,6 +333,29 @@ describe("Locus wireframe: two rounds", () => {
 
 const Inks = Schema.Struct({ annotations: Schema.Array(Schema.Struct({ ink: Schema.Unknown })) });
 
+const ToolText = Schema.Struct({
+  content: Schema.NonEmptyArray(Schema.Struct({ type: Schema.String, text: Schema.String })),
+});
+
+/** Three characters past U+FFFF, two UTF-16 units each, with UTF-8 lead bytes F0, F1 and F4. */
+const ASTRAL = "\u{1F600}\u{40000}\u{10FFFF}";
+
+/** Ink JSON `units` UTF-16 units long, `astral` times ASTRAL in it. */
+const inkText = (units: number, astral: number) => {
+  const head = `{"t":"${Str.repeat(astral)(ASTRAL)}`;
+
+  return `${head}${Str.repeat(units - head.length - 2)("a")}"}`;
+};
+
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json));
+
+/** Ink longer than 20,000 UTF-16 units, as 1aea2e7 answered it: their number. */
+const omitted = (text: string) => ({ omitted: true, bytes: text.length });
+
+/** What 1aea2e7 answered for a note's ink: up to 20,000 UTF-16 units as is, else their number. */
+const answeredBefore = (text: string) =>
+  text.length <= 20_000 ? decodeJson(text) : Effect.succeed(omitted(text));
+
 describe("ink in an agent's view of a note", () => {
   let h: Harness;
 
@@ -341,50 +366,88 @@ describe("ink in an agent's view of a note", () => {
   );
   after(() => h.close());
 
-  it("gives ink up to 20,000 characters as it is, and only the length of longer ink", () =>
+  it("answers ink exactly as before, characters past U+FFFF around the limit included", () =>
     Effect.gen(function* () {
-      const short = { strokes: [[[1, 2]]] };
-      const long = { strokes: [Arr.makeBy(2500, (i) => [i, i])] };
-      const longText = yield* jsonText(long);
+      const inks = [
+        inkText(20_000, 100),
+        inkText(19_999, 100),
+        inkText(20_001, 100),
+        // Under the limit in characters (20,000), over it in UTF-16 units (30,000).
+        inkText(30_000, 3334),
+        // Over it in both: only its length is read.
+        inkText(40_000, 1000),
+        '{"strokes":[[[1,2]]]}',
+      ];
 
-      assert.ok(longText.length > 20_000);
+      assert.deepEqual(
+        Arr.map(inks, (text) => text.length),
+        [20_000, 19_999, 20_001, 30_000, 40_000, 21],
+      );
+      assert.equal(Arr.fromIterable(inkText(30_000, 3334)).length, 19_998, "characters");
 
       const sent = yield* Effect.forEach(
-        [
-          ["ink-short", short],
-          ["ink-long", long],
-        ] as const,
-        ([clientId, ink]) =>
-          Effect.promise(() =>
-            sendPrompt(
-              h,
-              {
-                clientId,
-                kind: "page",
-                target: { pageKey: `pk_${clientId}`, projectKey: "locus" },
-                page: { fileKind: "NOTE", page: 0 },
-              },
-              locusWireframePng(),
-              { ink },
+        inks,
+        (text, index) =>
+          Effect.flatMap(decodeJson(text), (ink) =>
+            Effect.promise(() =>
+              sendPrompt(
+                h,
+                {
+                  clientId: `ink-case-${index}`,
+                  kind: "page",
+                  target: { pageKey: `pk_ink_${index}`, projectKey: "locus" },
+                  page: { fileKind: "NOTE", page: 0 },
+                },
+                locusWireframePng(),
+                { ink },
+              ),
             ),
           ),
         { concurrency: 1 },
       );
 
       assert.deepEqual(
-        Arr.map(sent, ({ status }) => status),
-        [202, 202],
+        Arr.map(sent, ({ body, status }) => [status, body.error?.code]),
+        Arr.map(inks, () => [202, undefined]),
       );
 
-      const { data } = yield* Effect.promise(() =>
-        tool(h, "manual_annotations", { status: "all", includeImages: false }),
-      );
+      const expected = yield* Effect.forEach(inks, answeredBefore, { concurrency: 1 });
 
-      const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+      // The store gives the ink it shows as its text, and the length of the rest.
+      const stored = h.app.store.agentAnnotations({
+        status: "all",
+        limit: 50,
+        fitting: (rows) => rows.length,
+      });
 
       assert.deepEqual(
-        Arr.map(annotations, ({ ink }) => ink),
-        [short, { omitted: true, bytes: longText.length }],
+        Arr.map(stored.annotations, ({ ink }) => ink),
+        Arr.map(inks, (text) => (text.length <= 20_000 ? text : omitted(text))),
       );
-    }).pipe(Effect.runPromise));
+
+      const args = { status: "all", includeImages: false };
+
+      const legacy = yield* Effect.promise(() => tool(h, "manual_annotations", args));
+
+      const modern = yield* Effect.flatMap(
+        modernPost(
+          h.url,
+          h.agentToken,
+        )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+        ({ answer }) =>
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(ToolText)(Option.getOrNull(answer)?.result),
+            ({ content }) => Schema.decodeEffect(Schema.fromJsonString(Inks))(content[0].text),
+          ),
+      );
+
+      for (const data of [legacy.data, modern]) {
+        const { annotations } = yield* Schema.decodeUnknownEffect(Inks)(data);
+
+        assert.deepEqual(
+          Arr.map(annotations, ({ ink }) => ink),
+          expected,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise));
 });
