@@ -35,7 +35,7 @@ import {
   reviewFingerprintsRelPath,
 } from "./reviewFile";
 import {
-  assignReviewSequence,
+  assignReviewSequences,
   collectActiveQueuedFingerprints,
   collectNonReplaceableDraftPagesWithNoInk,
   collectReplaceableQueuedPages,
@@ -1712,7 +1712,7 @@ export class ReviewSender {
     );
 
     const remaining = before.filter((x) => !superseded.includes(x));
-    await assignReviewSequence(state, outboxItem, this.deps.storage, this.deps.getPrivateRoot());
+    await assignReviewSequences(state, [outboxItem], this.deps.storage, this.deps.getPrivateRoot());
     state.reviewOutbox = [...remaining, outboxItem];
     queuePendingPrivateDeletes(state, supersededRelPaths);
 

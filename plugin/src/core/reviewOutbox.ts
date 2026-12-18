@@ -146,7 +146,12 @@ function revisionKey(item: ReviewOutboxItem): string {
 /** Old or damaged private records may have no usable order. Never coerce strings or null. */
 export function isReviewSequence(value: number | undefined): value is number {
   // Number.isSafeInteger rejects all non-numbers before the range comparison.
-  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+  return (
+    value !== undefined &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value < Number.MAX_SAFE_INTEGER
+  );
 }
 
 export function reviewSequenceOrZero(value: number | undefined): number {
@@ -161,29 +166,51 @@ function fingerprintPath(state: PersistedState, item: ReviewOutboxItem): string 
   );
 }
 
-/** Allocate once, before persisting a capture. Older queues migrate in their saved order. */
-export async function assignReviewSequence(
+/** Allocate a new capture or restore the outbox in its saved order. */
+export async function assignReviewSequences(
   state: PersistedState,
-  item: ReviewOutboxItem,
+  items: ReviewOutboxItem[],
   storage: NativeStorageBridge,
   privateRoot: string,
 ): Promise<void> {
   const sequences = (state.reviewSequences ??= {});
-  const key = sha256Hex(revisionKey(item));
-  let last = reviewSequenceOrZero(sequences[key]);
+  const revisions = new Map<string, ReviewOutboxItem[]>();
 
-  if (!isReviewSequence(item.sequence)) {
-    // A downgrade can strip the counter from state while leaving the page receipts intact.
-    const sent = await readReviewFingerprints(storage, privateRoot, fingerprintPath(state, item));
-
-    for (const receipt of Object.values(sent)) {
-      last = Math.max(last, reviewSequenceOrZero(receipt?.sequence));
-    }
-
-    item.sequence = last + 1;
+  for (const item of items) {
+    const key = sha256Hex(revisionKey(item));
+    const group = revisions.get(key) ?? [];
+    group.push(item);
+    revisions.set(key, group);
   }
 
-  sequences[key] = Math.max(last, item.sequence);
+  for (const [key, group] of revisions) {
+    let last = reviewSequenceOrZero(sequences[key]);
+
+    if (group.every((item) => isReviewSequence(item.sequence))) {
+      for (const item of group) {
+        last = Math.max(last, reviewSequenceOrZero(item.sequence));
+      }
+    } else {
+      // A damaged earlier erase must not move behind a valid redraw. Start the
+      // entire revision above both the saved counter and its surviving receipts.
+      const paths = new Set(group.map((item) => fingerprintPath(state, item)));
+
+      for (const path of paths) {
+        const sent = await readReviewFingerprints(storage, privateRoot, path);
+
+        for (const receipt of Object.values(sent)) {
+          last = Math.max(last, reviewSequenceOrZero(receipt?.sequence));
+        }
+      }
+
+      for (const item of group) {
+        last += 1;
+        item.sequence = last;
+      }
+    }
+
+    sequences[key] = last;
+  }
 }
 
 export function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOutboxItem): boolean {

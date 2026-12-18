@@ -45,7 +45,7 @@ import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
 import { identifyOpenReviewPdf, openPlanForReviewFile, openRecordedReviewPdf } from "./reviewFile";
 import {
-  assignReviewSequence,
+  assignReviewSequences,
   hydratePersistedRecentReview,
   isReviewSequence,
   normalizePersistedRecentReview,
@@ -1307,13 +1307,15 @@ export class ManualController {
         recentReviews: normalizedRecent.map((n) => n.summary),
       };
 
-      for (const item of this.state.reviewOutbox ?? []) {
+      const queue = this.state.reviewOutbox ?? [];
+
+      for (const item of queue) {
         // An in-flight request did not survive process death. Preserve its IDs and
         // submitAttempted flag so the next delivery checks the original receipt.
         if (item.state === "sending") item.state = "pending";
-
-        await assignReviewSequence(this.state, item, this.storage, this.privateRoot);
       }
+
+      await assignReviewSequences(this.state, queue, this.storage, this.privateRoot);
 
       this.reviews = normalizedRecent.map((n) =>
         hydratePersistedRecentReview(n.summary, activePrompts, n.legacyPrompts),

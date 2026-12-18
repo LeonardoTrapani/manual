@@ -365,6 +365,50 @@ it("seeds the sequence from page receipts after a downgrade loses the counter", 
   assert.equal((await history())["1"].sequence, 8);
 });
 
+it("keeps a damaged older erasure ahead of a valid redraw after restart", async (t) => {
+  const plan = await setupReview(t);
+  const { host, network, storage, disk, history, h } = plan;
+  host.docElementsByPage[2] = [];
+  network.submitFault = "request";
+  assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+  plan.step();
+  host.docElementsByPage[1] = [makeVisibleStroke("first", 1, 500)];
+  assert.equal((await plan.controller.sendReview()).outcome, "queued_offline");
+
+  const state = disk();
+  const [erase, redraw] = state.reviewOutbox ?? [];
+  assert.ok(erase.submitAttempted);
+  assert.equal(redraw.sequence, 3);
+  delete erase.sequence;
+  await storage.writePrivateText(
+    storage.privateRoot,
+    "state/manual-state.json",
+    JSON.stringify(state),
+  );
+
+  const restarted = plan.restart();
+  await restarted.pollOnce();
+  const waiting = restarted.getSnapshot().reviewOutbox;
+  plan.reconnect();
+  await restarted.pollOnce();
+
+  const order = h.app.db.all<{ action: string }>(
+    "SELECT CASE WHEN expected_json = '[]' THEN 'erase' ELSE 'ink' END AS action FROM reviews WHERE state='submitted' ORDER BY submitted_at, rowid",
+  );
+
+  assert.deepEqual(
+    order.map((entry) => entry.action),
+    ["ink", "erase", "ink"],
+  );
+  assert.deepEqual(waiting, [
+    { ...erase, sequence: 4 },
+    { ...redraw, sequence: 5 },
+  ]);
+  assert.deepEqual(disk().reviewOutbox, []);
+  assert.equal((await history())["1"].sequence, 5);
+  assert.equal((await restarted.sendReview()).outcome, "already_sent");
+});
+
 for (const mode of ["request", "ack", "control", "restart", "clock"]) {
   it(`orders ink, erasure and redraw through the HTTP server (${mode})`, async (t) => {
     const plan = await setupReview(t);
