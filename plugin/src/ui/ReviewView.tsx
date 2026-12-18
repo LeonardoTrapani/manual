@@ -231,6 +231,7 @@ interface ResultProps extends Pick<ReviewActions, "onFinishReview" | "onRetryRev
   notice: ReviewNotice;
   revoked: boolean;
   busy: boolean;
+  sending: boolean;
   retry?: () => void;
   openCopy?: () => void;
 }
@@ -239,6 +240,7 @@ function Result({
   notice,
   revoked,
   busy,
+  sending,
   onFinishReview,
   onRetryReview,
   retry,
@@ -257,7 +259,7 @@ function Result({
   function statusLabel() {
     if (outcome === "sent") return "Sent";
 
-    if (queued) return busy ? "Sending" : "Queued on this device";
+    if (queued) return sending ? "Sending" : "Queued on this device";
 
     if (failed) return "Not sent: " + reason;
 
@@ -348,6 +350,9 @@ export function ReviewView({
     content = (
       <Result
         notice={reviewNotice}
+        sending={snap.reviewOutbox.some(
+          (item) => item.clientId === reviewNotice.clientId && item.state === "sending",
+        )}
         revoked={Boolean(snap.auth?.revoked)}
         busy={snap.busy}
         onRetryReview={onRetryReview}

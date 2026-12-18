@@ -59,3 +59,14 @@ it("protects the secret link and permits only the exact inline stylesheet on eve
     assert.doesNotMatch(html, /<script|\bsrc=|\bhref=|url\(/iu);
   }
 });
+
+it("explains invalid and incomplete PDFs without file format diagnostics", () => {
+  for (const [message, expected] of [
+    ["This is not a PDF: its first 1024 bytes have no %PDF- header", "This file is not a PDF."],
+    ["The PDF is cut short: its last 2048 bytes have no %%EOF marker", "The PDF is incomplete."],
+  ] as const) {
+    const { html } = pdfPickerPage({ kind: "refused", message, retry: true });
+    assert.ok(Str.includes(expected)(html));
+    assert.doesNotMatch(html, /bytes|%PDF-|%%EOF/u);
+  }
+});

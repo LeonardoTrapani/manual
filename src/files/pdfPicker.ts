@@ -79,6 +79,15 @@ const escapeHtml = (value: string): string =>
 
 const megabytes = (bytes: number) => `${Math.round((bytes / 1024 / 1024) * 10) / 10} MB`;
 
+const refusalMessage = (message: string): string => {
+  if (Str.includes("%PDF- header")(message)) return "This file is not a PDF.";
+
+  if (Str.includes("%%EOF marker")(message))
+    return "The PDF is incomplete. Download it again and retry.";
+
+  return message;
+};
+
 const bodyOf = (view: PdfPickerView) => {
   switch (view.kind) {
     case "choose":
@@ -108,7 +117,7 @@ const bodyOf = (view: PdfPickerView) => {
 
     case "refused":
       return `<h1>Not sent</h1>
-<p>${escapeHtml(view.message)}</p>
+<p>${escapeHtml(refusalMessage(view.message))}</p>
 <p class="quiet">${view.retry ? "Go back and choose another PDF before the link expires." : "Ask your agent for a new link."}</p>`;
   }
 };

@@ -2,7 +2,7 @@ import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
 import type { OpenPlanForReviewParams } from "../core/types";
-import { availablePlans, reviewStatus } from "./PlansView";
+import { availablePlans, reviewStatus, waitingReview } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
 
 interface HomeProps {
@@ -10,19 +10,20 @@ interface HomeProps {
   onOpen: (params: OpenPlanForReviewParams) => void;
   onSettings: () => void;
   onRetry: () => void;
+  onOpenOutbox: () => void;
 }
 
-export function HomeView({ snap, onOpen, onSettings, onRetry }: HomeProps): React.JSX.Element {
+export function HomeView({
+  snap,
+  onOpen,
+  onSettings,
+  onRetry,
+  onOpenOutbox,
+}: HomeProps): React.JSX.Element {
   const latest = availablePlans(snap)[0];
   const status = latest && reviewStatus(snap, latest.documentId);
 
-  const waiting =
-    latest &&
-    snap.reviewOutbox.some(
-      (item) =>
-        item.documentId === latest.documentId &&
-        (item.state === "pending" || item.state === "needs_confirmation"),
-    );
+  const waiting = latest && waitingReview(snap, latest.documentId);
 
   return (
     <ScrollView contentContainerStyle={styles.body}>
@@ -51,7 +52,12 @@ export function HomeView({ snap, onOpen, onSettings, onRetry }: HomeProps): Reac
           {status ? (
             <View style={styles.row}>
               <Text style={[styles.status, styles.flex]}>{status}</Text>
-              {waiting ? (
+              {waiting?.state === "needs_confirmation" ? (
+                <Pressable style={sharedStyles.secondaryBtn} onPress={onOpenOutbox}>
+                  <Text style={sharedStyles.secondaryBtnText}>Open Outbox</Text>
+                </Pressable>
+              ) : null}
+              {waiting?.state === "pending" ? (
                 <Pressable style={sharedStyles.secondaryBtn} onPress={onRetry} disabled={snap.busy}>
                   <Text style={sharedStyles.secondaryBtnText}>Retry</Text>
                 </Pressable>

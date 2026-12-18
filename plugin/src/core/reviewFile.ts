@@ -219,6 +219,7 @@ function buildReviewFileBinding(params: {
 }): ReviewFileBinding {
   return {
     kind: params.reviewFile.kind ?? "plan",
+    supportsErasures: params.reviewFile.kind !== undefined,
     sha256: params.reviewFile.sha256,
     origin: params.auth.origin,
     deviceId: params.auth.deviceId,
@@ -296,6 +297,7 @@ async function tryReuseExistingLocalPdf(params: {
     return null;
   }
 
+  existing.supportsErasures = params.reviewFile.kind !== undefined;
   existing.latestRevision = params.reviewFile.latestRevision;
   existing.title = params.reviewFile.title;
   existing.updatedAt = params.nowIso;
@@ -751,7 +753,14 @@ export async function identifyOpenReviewPdf(params: {
         const fresh = await params.api.lookupReviewFileByHash(params.auth, sha256);
 
         if (fresh) {
-          if (fresh.latestRevision !== local.latestRevision || fresh.title !== local.title) {
+          const supportsErasures = fresh.kind !== undefined;
+
+          if (
+            fresh.latestRevision !== local.latestRevision ||
+            fresh.title !== local.title ||
+            local.supportsErasures !== supportsErasures
+          ) {
+            local.supportsErasures = supportsErasures;
             local.latestRevision = fresh.latestRevision;
             local.title = fresh.title;
             local.updatedAt = nowIso;

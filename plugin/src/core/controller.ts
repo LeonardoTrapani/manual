@@ -564,7 +564,7 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
-    this.reviewOutbox = new ReviewOutboxManager(api, storage, now);
+    this.reviewOutbox = new ReviewOutboxManager(api, storage, now, () => this.emit());
     this.reviewSender = new ReviewSender({
       host,
       storage,
@@ -2633,7 +2633,10 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       this.reviewSender.reportDroppedQueuedReviews(reviewRes.dropped, { held: allHeld });
     } else if (res.sent.length > 0) {
@@ -2710,8 +2713,6 @@ export class ManualController {
       return;
     }
 
-    if (this.reviewSender.prompt?.reason.includes("local")) return;
-
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
 
     if (currentNet > 0) {
@@ -2783,7 +2784,10 @@ export class ManualController {
         hasNewRefusals: hasDroppedReviews,
       });
     } else if (lastDeliveredReview) {
-      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, { held: allHeld });
+      this.reviewSender.reportDeliveredQueuedReview(lastDeliveredReview.item, {
+        held: allHeld,
+        cleared: lastDeliveredReview.review.cleared,
+      });
     } else if (hasDroppedReviews) {
       if (hasUndismissedFinalNotice) {
         this.reviewSender.attachFlushMetadata({ held: allHeld, hasNewRefusals: true });
@@ -2890,6 +2894,7 @@ export class ManualController {
         await this.loadDocumentUnlocked(
           targetDocId,
           binding?.revision ?? this.reviewFile?.revision,
+          targetDocId === docs[0]?.id,
         );
       } else {
         this.activeDocumentDetail = null;
@@ -2946,6 +2951,7 @@ export class ManualController {
   private async loadDocumentUnlocked(
     documentId: string,
     compareRevision?: number,
+    reviewsAlreadyFetched = false,
   ): Promise<RevisionView | null> {
     const auth = this.state.auth;
 
@@ -3037,7 +3043,7 @@ export class ManualController {
       }
     }
 
-    await this.refreshReviews(auth, documentId);
+    if (!reviewsAlreadyFetched) await this.refreshReviews(auth, documentId);
 
     await this.persist();
     this.emit();

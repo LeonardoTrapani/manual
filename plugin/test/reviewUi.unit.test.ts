@@ -441,3 +441,53 @@ it("shows every local page and the private recipient before the send action", as
   assert.match(ui.text(), /Erasing local ink does not update earlier reviews/);
   assert.doesNotMatch(ui.text(), /v0|Sent/);
 });
+
+it("routes a held review on Home to Outbox and reserves Retry for pending work", async (t) => {
+  const item = { ...held[0], documentId: "doc1", pages: [{ page: 4 }] };
+
+  const home = {
+    auth: { token: "fake" },
+    reviewRefusals: [],
+    documents: [{ id: "doc1", title: "Field guide", latestRevision: 5 }],
+  };
+
+  const ui = await mount(t, { ...home, reviewOutbox: [item] });
+  assert.match(ui.text(), /Review of v3 needs confirmation/);
+  assert.equal(ui.label("Retry"), undefined);
+  await ui.press("Open Outbox");
+  assert.match(ui.text(), /Awaiting confirmation/);
+  assert.ok(ui.label("Retry now"));
+
+  const pending = await mount(t, { ...home, reviewOutbox: [{ ...item, state: "pending" }] });
+  assert.ok(pending.label("Retry"));
+  assert.equal(pending.label("Open Outbox"), undefined);
+  await pending.press("Retry");
+  assert.deepEqual(pending.snapshot().reviewOutbox, []);
+});
+
+it("shows Sending only while the matching queued item is sending", async (t) => {
+  const notice = { outcome: "queued_offline", title: "Plan", clientId: "one", pages: [3] };
+
+  const queued = await mount(t, {
+    busy: true,
+    reviewNotice: notice,
+    reviewRefusals: [],
+    reviewOutbox: [
+      { clientId: "other", state: "sending", pages: [] },
+      { clientId: "one", state: "pending", pages: [] },
+    ],
+  });
+
+  assert.ok(queued.label("Queued on this device"));
+  assert.equal(queued.label("Sending"), undefined);
+
+  const sending = await mount(t, {
+    busy: false,
+    reviewNotice: notice,
+    reviewRefusals: [],
+    reviewOutbox: [{ clientId: "one", state: "sending", pages: [] }],
+  });
+
+  assert.ok(sending.label("Sending"));
+  assert.equal(sending.label("Queued on this device"), undefined);
+});

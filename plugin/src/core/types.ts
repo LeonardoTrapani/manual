@@ -351,6 +351,7 @@ export interface HeldReviewDetail {
 }
 
 export interface ReviewNotice {
+  clientId?: string;
   clearedPages?: number[];
   outcome: ReviewOutcome;
   message: string;
@@ -419,6 +420,8 @@ export interface ReviewOutboxItem {
 }
 
 export interface ReviewFileBinding {
+  /** Older clients defaulted missing kinds to plan, so kind alone is ambiguous on disk. */
+  supportsErasures?: boolean;
   kind?: "plan" | "pdf";
   sha256: string;
   origin: string;

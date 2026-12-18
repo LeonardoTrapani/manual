@@ -80,6 +80,19 @@ export interface ReviewSenderDeps {
   onReviewSent: (review: Review) => void;
 }
 
+function localReviewTitle(path: string): string {
+  const name = path.split("/").pop() || "Document.pdf";
+  let title = "";
+
+  // The API counts UTF-16 units. Append whole code points within that limit.
+  for (const char of name) {
+    if (title.length + char.length > 200) break;
+    title += char;
+  }
+
+  return title;
+}
+
 /** The exact file, hash, pages and pairing that one gesture is about. */
 interface ReviewTarget {
   filePath: string;
@@ -87,7 +100,13 @@ interface ReviewTarget {
   fileSha256: string;
   binding: Pick<
     ReviewFileBinding,
-    "title" | "documentId" | "revision" | "latestRevision" | "kind" | "fingerprintsRelPath"
+    | "title"
+    | "documentId"
+    | "revision"
+    | "latestRevision"
+    | "kind"
+    | "supportsErasures"
+    | "fingerprintsRelPath"
   > & {
     pageCount: number;
     source?: "local";
@@ -533,7 +552,7 @@ export class ReviewSender {
   /** Updates the review notice and banner when a queued review is delivered asynchronously. */
   reportDeliveredQueuedReview(
     item: ReviewOutboxItem,
-    opts: { held?: HeldReviewDetail[] } = {},
+    opts: { held?: HeldReviewDetail[]; cleared?: Review["cleared"] } = {},
   ): void {
     const pages = item.pages.map((p) => p.page);
     const message = `Review of v${item.revision} sent (${pages.length} ${pages.length === 1 ? "page" : "pages"}). Ask your agent, “Read my notes and revise the plan.”`;
@@ -543,7 +562,7 @@ export class ReviewSender {
 
     const notice: ReviewNotice = {
       outcome: "sent",
-      clearedPages: item.cleared?.map((p) => p.page),
+      clearedPages: opts.cleared?.map((p) => p.page),
       title: item.title,
       revision: item.revision,
       message,
@@ -689,7 +708,14 @@ export class ReviewSender {
     this.queuedNoticeClientId =
       outcome === "queued_offline" && extras.outboxItem ? extras.outboxItem.clientId : null;
 
-    const notice: ReviewNotice = { outcome, message, pages, clearedPages: this.clearingPages };
+    const notice: ReviewNotice = {
+      outcome,
+      message,
+      pages,
+      clientId: extras.outboxItem?.clientId,
+      clearedPages:
+        outcome === "sent" ? extras.review?.cleared?.map((p) => p.page) : this.clearingPages,
+    };
 
     if (title !== undefined) {
       notice.title = title;
@@ -815,9 +841,7 @@ export class ReviewSender {
         ? {
             kind: "pdf",
             source: "local",
-            title: Array.from(open.filePath.split("/").pop() || "Document.pdf")
-              .slice(0, 200)
-              .join(""),
+            title: localReviewTitle(open.filePath),
             documentId: "",
             revision: 0,
             latestRevision: 0,
@@ -1201,7 +1225,9 @@ export class ReviewSender {
       initialPage: target.initialPage,
       pageCount: target.binding.pageCount,
       kind: target.binding.kind,
-      local: target.binding.source === "local",
+      includeErasures:
+        target.binding.source !== "local" &&
+        (target.binding.kind === "pdf" || target.binding.supportsErasures === true),
       sentFingerprints,
       queuedFingerprints: collectActiveQueuedFingerprints(
         this.deps.getState(),
@@ -1327,6 +1353,7 @@ export class ReviewSender {
 
       if (binding.source === "local") {
         return this.finish("already_queued", "Queued on this device", {
+          outboxItem: matchSamePathOrHash(this.deps.getState().reviewOutbox ?? []),
           banner: "info",
           title: binding.title,
           pages,
@@ -1388,6 +1415,7 @@ export class ReviewSender {
           "already_queued",
           "These pages are already queued. Manual keeps retrying until they are delivered.",
           {
+            outboxItem: matchSamePathOrHash(flush.deferred.map((entry) => entry.item)),
             banner: "info",
             title: binding.title,
             revision: binding.revision,
@@ -1464,6 +1492,15 @@ export class ReviewSender {
         : "The waiting review was removed because its pages no longer have ink. Nothing was sent.";
 
       return this.finish("nothing_to_send", msg, {
+        banner: "info",
+        title: binding.title,
+        revision: binding.revision,
+        skippedPages,
+      });
+    }
+
+    if (scan.skippedErasures && binding.source !== "local" && !nonReplaceableNote) {
+      return this.finish("nothing_to_send", "No new marks to share.", {
         banner: "info",
         title: binding.title,
         revision: binding.revision,

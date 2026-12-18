@@ -66,10 +66,14 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
   return [...plans.values()];
 }
 
-export function reviewStatus(snap: ControllerSnapshot, documentId: string): string | null {
-  const waiting = snap.reviewOutbox.find(
+export function waitingReview(snap: ControllerSnapshot, documentId: string) {
+  return snap.reviewOutbox.find(
     (item) => item.documentId === documentId && item.state !== "blocked_origin_mismatch",
   );
+}
+
+export function reviewStatus(snap: ControllerSnapshot, documentId: string): string | null {
+  const waiting = waitingReview(snap, documentId);
 
   if (waiting) {
     const name = "Review of v" + waiting.revision;
