@@ -24,10 +24,22 @@ import {
   normalizePairingCode,
   sha256,
 } from "./ids.ts";
+import { PLUGIN_VERSION } from "../protocol/device.ts";
 import { pdfTables } from "./pdfs.ts";
 import { reviewTables } from "./reviews.ts";
 
-const PAIRING_TTL_MS = 10 * 60_000;
+/**
+ * Pairing. A code is 8 Crockford characters (40 bits), stored only as its SHA-256, used once, and
+ * the workspace's only one: a new code revokes the earlier ones. It lives 15 minutes, long enough
+ * to install the plugin and type it. Failed attempts are kept in SQLite, so a restart forgets none:
+ * 10 in 10 minutes lock pairing (429) for the rest of the window and revoke the code, so guessing
+ * one has at most a 10 in 2^40 chance.
+ */
+const PAIRING_TTL_MS = 15 * 60_000;
+
+const PAIRING_WINDOW_MS = 10 * 60_000;
+
+const PAIRING_MAX_FAILURES = 10;
 
 type CredentialKind = "device" | "agent";
 
@@ -163,6 +175,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
   const createPairingCode = () => {
     const code = newPairingCode();
     const t = now();
+
+    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
     db.run(
       "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?, ?, ?)",
       sha256(normalizePairingCode(code)),
@@ -173,11 +187,57 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     return { code, expiresAt: iso(t + PAIRING_TTL_MS)! };
   };
 
-  /** Invalidates every outstanding pairing code (used after too many failed attempts). */
-  const revokePairingCodes = () =>
-    db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", now());
+  const recentPairingFailures = (t: number) =>
+    db.get<{ n: number }>(
+      "SELECT count(*) AS n FROM pairing_failures WHERE at > ?",
+      t - PAIRING_WINDOW_MS,
+    )?.n ?? 0;
 
-  const redeemPairingCode = (code: string, deviceName: string) =>
+  /** True while too many pairing attempts failed lately: pairing waits, whatever the code. */
+  const pairingLocked = () => recentPairingFailures(now()) >= PAIRING_MAX_FAILURES;
+
+  /** Counts a failed attempt; at the limit, revokes the outstanding code. True when now locked. */
+  const pairingFailed = () =>
+    db.tx(() => {
+      const t = now();
+
+      db.run("DELETE FROM pairing_failures WHERE at <= ?", t - PAIRING_WINDOW_MS);
+      db.run("INSERT INTO pairing_failures (at) VALUES (?)", t);
+
+      const locked = recentPairingFailures(t) >= PAIRING_MAX_FAILURES;
+
+      if (locked) db.run("UPDATE pairing_codes SET used_at = ? WHERE used_at IS NULL", t);
+
+      return locked;
+    });
+
+  /**
+   * Remembers the plugin version a device reports, writing only when it changed. A missing or odd
+   * header changes nothing: an old plugin sends none.
+   */
+  const notePluginVersion = (deviceId: string, version: Option.Option<string>) =>
+    Option.match(
+      Option.filter(version, (value) => PLUGIN_VERSION.test(value)),
+      {
+        onNone: () => undefined,
+        onSome: (value) => {
+          db.run(
+            `UPDATE credentials SET plugin_version = ?, plugin_version_at = ?
+            WHERE id = ? AND kind = 'device' AND plugin_version IS NOT ?`,
+            value,
+            now(),
+            deviceId,
+            value,
+          );
+        },
+      },
+    );
+
+  const redeemPairingCode = (
+    code: string,
+    deviceName: string,
+    pluginVersion: Option.Option<string> = Option.none(),
+  ) =>
     db.tx(() => {
       const t = now();
       const hash = sha256(normalizePairingCode(code));
@@ -217,6 +277,8 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         documentId: Option.none(),
         data: { deviceId: id, pairedDeviceCount },
       });
+
+      notePluginVersion(id, pluginVersion);
 
       return { deviceId: id, token };
     });
@@ -298,6 +360,17 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
 
     return [...staticCreds, ...oauthGrants];
   };
+
+  /** The plugin version each paired device last reported, by credential id; none for old plugins. */
+  const pluginVersions = () =>
+    new Map(
+      Arr.map(
+        db.all<{ id: string; plugin_version: string | SqlNull }>(
+          "SELECT id, plugin_version FROM credentials WHERE kind = 'device'",
+        ),
+        (row) => [row.id, Option.fromNullOr(row.plugin_version)] as const,
+      ),
+    );
 
   const revokeCredential = (id: string) =>
     db.tx(() => {
@@ -1522,7 +1595,10 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
     listProjects,
     unreadCount,
     createPairingCode,
-    revokePairingCodes,
+    pairingLocked,
+    pairingFailed,
+    notePluginVersion,
+    pluginVersions,
     redeemPairingCode,
     createAgentToken,
     authenticate,

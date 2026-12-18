@@ -499,6 +499,7 @@ const MIGRATIONS: ReadonlyArray<string> = [
   // a tablet has, known by their digest (src/core/store.ts localDocument).
   `
   ALTER TABLE reviews ADD COLUMN cleared_json TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE reviews ADD COLUMN erasures_seen_at INTEGER;
   CREATE TABLE local_files (
     document_id TEXT PRIMARY KEY REFERENCES documents(id),
     device_id TEXT NOT NULL,
@@ -507,6 +508,14 @@ const MIGRATIONS: ReadonlyArray<string> = [
     created_at INTEGER NOT NULL
   );
   CREATE UNIQUE INDEX local_files_device_sha ON local_files(device_id, sha256);
+  `,
+  // 13: pairing failures persist (a restart or an evicted Durable Object no longer forgets them),
+  // and each device's last reported plugin version (X-Manual-Plugin-Version).
+  `
+  CREATE TABLE pairing_failures (at INTEGER NOT NULL);
+  CREATE INDEX pairing_failures_at ON pairing_failures(at);
+  ALTER TABLE credentials ADD COLUMN plugin_version TEXT;
+  ALTER TABLE credentials ADD COLUMN plugin_version_at INTEGER;
   `,
 ];
 

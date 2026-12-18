@@ -5,6 +5,15 @@ import { Schema } from "effect";
 
 const MIB = 1024 * 1024;
 
+/** The plugin release this server is built for: Manual.snplg of GitHub release v0.1.0-alpha.3. */
+export const PLUGIN_RELEASE = "0.1.0-alpha.3";
+
+/** Sent by the plugin on every /v1/device/* request and on /v1/pair: its versionName. */
+export const PLUGIN_VERSION_HEADER = "X-Manual-Plugin-Version";
+
+/** What a reported version may look like; anything else is ignored. */
+export const PLUGIN_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/u;
+
 export const LIMITS = {
   /** A whole multipart upload: image, page context, ink and metadata. */
   uploadBytes: 24 * MIB,
@@ -97,12 +106,13 @@ export const ReviewCreateRequest = Schema.Struct({
   cleared: Schema.optional(
     Schema.Array(Schema.Struct({ page: NonNegInt })).check(Schema.isMaxLength(200)),
   ),
+  /** The marked pages; none when the review only says which pages were erased (`cleared`). */
   pages: Schema.Array(
     Schema.Struct({
       page: NonNegInt,
       clientId: ClientId,
     }),
-  ).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  ).check(Schema.isMaxLength(200)),
   unreadable: Schema.optional(
     Schema.Array(
       Schema.Struct({

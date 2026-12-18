@@ -3,7 +3,7 @@
 // device routes (docs/PROTOCOL.md) and the MCP endpoint share one authentication model: a device
 // token for the tablet, an agent token for MCP clients. Agent-host credentials never reach here.
 
-import { Clock, Context, Effect, Layer, Option, Ref, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Option, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import * as Str from "effect/String";
 
@@ -18,7 +18,13 @@ import { WebhookEvents } from "../mcp/events.ts";
 import { Inbox } from "../mcp/inbox.ts";
 import { Era, eraOf, statusOf } from "../mcp/modern.ts";
 import { McpEndpoint, SERVER_VERSION } from "../mcp/server.ts";
-import { DeviceRoute, LIMITS, PairRequest, PromptMeta } from "../protocol/device.ts";
+import {
+  DeviceRoute,
+  LIMITS,
+  PairRequest,
+  PLUGIN_VERSION_HEADER,
+  PromptMeta,
+} from "../protocol/device.ts";
 import { Rasterizer } from "../render/rasterizer.ts";
 import { sectionPng } from "../render/sectionImages.ts";
 import { expireReviews, reviewRoute } from "./reviews.ts";
@@ -37,10 +43,6 @@ import {
 const IMMUTABLE = "private, max-age=31536000, immutable";
 
 const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u;
-
-const PAIRING_WINDOW_MS = 10 * 60_000;
-
-const PAIRING_MAX_FAILURES = 10;
 
 const bytesResponse = (bytes: Uint8Array, mime: string) =>
   new Response(bytes, {
@@ -67,6 +69,10 @@ const authenticate = (store: Store, request: Request, kind: "device" | "agent") 
 
     return id.value;
   });
+
+/** The plugin version a tablet reports, as it sent it (the store keeps only well-formed ones). */
+const reportedPluginVersion = (request: Request) =>
+  Option.fromNullOr(request.headers.get(PLUGIN_VERSION_HEADER));
 
 /**
  * The document kinds a device asked for with `kinds=plan,pdf` (any order). Without it, plans only:
@@ -151,39 +157,12 @@ const storedImage = ({ blobs }: Services, blob: StoredBlob) =>
     }),
   );
 
-/** Brute-force guard for pairing: too many failures in a window revoke every outstanding code. */
-const makePairingGuard = Effect.gen(function* () {
-  const failures = yield* Ref.make<ReadonlyArray<number>>([]);
-
-  const recent = (times: ReadonlyArray<number>, now: number) =>
-    Arr.filter(times, (time) => time >= now - PAIRING_WINDOW_MS);
-
-  const locked = Effect.flatMap(Clock.currentTimeMillis, (now) =>
-    Ref.modify(failures, (times) => {
-      const kept = recent(times, now);
-
-      return [kept.length >= PAIRING_MAX_FAILURES, kept] as const;
-    }),
-  );
-
-  const failed = Effect.flatMap(Clock.currentTimeMillis, (now) =>
-    Ref.modify(failures, (times) => {
-      const kept = recent(Arr.append(times, now), now);
-
-      return [kept.length >= PAIRING_MAX_FAILURES, kept] as const;
-    }),
-  );
-
-  return { locked, failed };
-});
-
-type PairingGuard = Effect.Success<typeof makePairingGuard>;
-
-const pair = (services: Services, guard: PairingGuard, request: Request) =>
+/** Pairs a tablet; the store throttles failed attempts (src/core/store.ts, PAIRING_*). */
+const pair = (services: Services, request: Request) =>
   Effect.gen(function* () {
     const { store } = services;
 
-    if (yield* guard.locked) {
+    if (yield* attempt(() => store.pairingLocked())) {
       return yield* failWith(
         429,
         "pairing_locked",
@@ -205,13 +184,9 @@ const pair = (services: Services, guard: PairingGuard, request: Request) =>
       ),
     );
 
-    const paired = yield* attempt(() => store.redeemPairingCode(input.code, input.deviceName)).pipe(
-      Effect.tapError(() =>
-        Effect.flatMap(guard.failed, (lock) =>
-          lock ? attempt(() => store.revokePairingCodes()) : Effect.void,
-        ),
-      ),
-    );
+    const paired = yield* attempt(() =>
+      store.redeemPairingCode(input.code, input.deviceName, reportedPluginVersion(request)),
+    ).pipe(Effect.tapError(() => attempt(() => store.pairingFailed())));
 
     yield* services.events.wake;
 
@@ -489,6 +464,10 @@ const device = (services: Services, request: Request, url: URL) =>
   Effect.gen(function* () {
     const deviceId = yield* authenticate(services.store, request, "device");
 
+    yield* attempt(() =>
+      services.store.notePluginVersion(deviceId, reportedPluginVersion(request)),
+    );
+
     if (url.pathname === "/v1/device/prompts" && request.method === "POST") {
       return yield* createPrompt(services, request, deviceId);
     }
@@ -542,8 +521,6 @@ export class ManualApi extends Context.Service<
   make: Effect.gen(function* () {
     const services = yield* makeServices;
 
-    const guard = yield* makePairingGuard;
-
     // Reviews given up while nobody asked: without this, only a tablet's next request ends them.
     yield* expireReviews(services).pipe(
       Effect.catch((error) => Effect.logWarning("manual: reviews not expired", error)),
@@ -557,7 +534,7 @@ export class ManualApi extends Context.Service<
         return jsonResponse({ ok: true, name: "manual", version: SERVER_VERSION });
       }
 
-      if (path === "/v1/pair" && request.method === "POST") return pair(services, guard, request);
+      if (path === "/v1/pair" && request.method === "POST") return pair(services, request);
 
       if (path === "/mcp") return mcp(services, request);
 

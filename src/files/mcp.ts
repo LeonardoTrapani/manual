@@ -89,7 +89,7 @@ export const FILE_TOOLS = [
     name: "manual_backup",
     title: "Back up the whole workspace",
     description:
-      "Returns a short-lived download link for a streaming ZIP backup of the whole workspace (sessions, documents, all revisions, section PNGs, notes, statuses, ids, original ink JSON byte for byte, and a versioned SHA-256 manifest). Never includes credentials, passkeys, recovery keys, OAuth grants/tokens, pairing codes, or event secrets. Warns if the estimated archive exceeds the 100 MB single-request upload limit of manual_restore on hosted Manual Cloud.",
+      "Returns a short-lived download link for a streaming ZIP backup of the whole workspace (sessions, documents, all revisions, section PNGs, notes, statuses, ids, original ink JSON byte for byte, and a versioned SHA-256 manifest). Uploaded PDFs are included byte for byte; PDFs only on a tablet never were in Manual. Never includes credentials, passkeys, recovery keys, OAuth grants/tokens, pairing codes, or event secrets. Warns if the estimated archive exceeds the 100 MB single-request upload limit of manual_restore on hosted Manual Cloud.",
     inputSchema: {
       type: "object",
       properties: {},

@@ -13,7 +13,9 @@ endpoint instead (see the [technical reference](OVERVIEW.md)). To set up a table
 ## 1. Pairing
 
 The user gets a code like `7K2M9Q-HA6S-JSAY` from their agent (`manual_setup`) or the operator
-(valid 10 minutes, single use, case-insensitive, dashes optional): send whatever the user types.
+(valid 15 minutes, single use, case-insensitive, dashes optional): send whatever the user types.
+A workspace has one active code: a new one revokes the earlier ones. The server keeps only each
+code's SHA-256, and counts failed attempts in its database, so a restart does not reset them.
 Tokens are opaque too.
 
 ```
@@ -24,6 +26,11 @@ POST /v1/pair
 401 invalid_pairing_code      wrong, used or expired
 429 pairing_locked            10 failures in 10 minutes: every outstanding code is revoked
 ```
+
+Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.3`) on `/v1/pair` and on
+every `/v1/device/*` request. The server keeps the latest well-formed value per device
+(`[0-9A-Za-z][0-9A-Za-z.+-]{0,39}`; anything else is ignored), and `manual_setup` shows it to the
+agent, which then asks for a plugin download only when a tablet runs an older version or sends none.
 
 Store the token on the device. Send it on every other request:
 `Authorization: Bearer mnl_dev_…`. A device token works only on `/v1/device/*`;
@@ -169,10 +176,10 @@ A document is an ordered list of sections with **stable ids**. Every agent edit
 creates a new immutable revision; old revisions stay readable.
 
 ```
-GET /v1/device/documents[?sessionId=ses_…]
+GET /v1/device/documents[?sessionId=ses_…][&kinds=plan,pdf]
 200 {"documents": [DocumentSummary]}      // newest updatedAt first; poll this to detect updates
 
-DocumentSummary = {"id", "sessionId", "title", "latestRevision", "createdAt", "updatedAt"}
+DocumentSummary = {"id", "sessionId", "title", "kind": "plan" | "pdf", "latestRevision", "createdAt", "updatedAt"}
 
 GET /v1/device/documents/{id}
 200 {"document": DocumentSummary & {"revisions": [
@@ -193,6 +200,17 @@ GET /v1/device/documents/{id}/revisions/{n | latest}
 GET /v1/device/documents/{id}/revisions/{n}/sections/{sectionId}.png
 200 image/png, 1404 px wide (Nomad portrait width), height grows with content.
     Immutable: cache forever by URL.
+```
+
+Without `kinds`, the list has plans only, so a plugin older than PDF documents never sees one.
+A PDF document (`kind: "pdf"`) is a PDF the agent handed over (`manual_upload_pdf`): each revision
+is that file, byte for byte, and has no sections. Its `review` route answers a `ReviewFile` with
+`"kind": "pdf"`, the file's `sha256`, `byteLength`, `filename` and `pageCount` (null when the
+server could not count the pages), `"pages": []`, and `"pdf"` pointing at:
+
+```
+GET /v1/device/documents/{id}/revisions/{n}/original.pdf
+200 application/pdf, the uploaded bytes; Content-Length, ETag "<sha256>", X-Manual-SHA256
 ```
 
 Showing content on the Nomad:
@@ -248,15 +266,29 @@ ReviewPage = {"page", "sectionId", "sectionTitle", "sectionPage", "sectionPages"
 POST /v1/device/reviews
 {"clientId",                         // [A-Za-z0-9_-]{8,64}, once per Send review gesture
  "createdAt"?, "documentId", "revision", "fileSha256",
- "pages": [{"page", "clientId"}],    // 1..200, unique pages and clientIds, inside pageCount
+ "pageCount"?,                       // the tablet's count; required when the server's is null
+ "pages": [{"page", "clientId"}],    // 0..200, unique pages and clientIds, inside pageCount
+ "cleared"?: [{"page"}],             // pages inked in this device's earlier review of the same
+                                     // revision that have no ink now; they upload nothing
  "unreadable"?: [{"page", "reason"}]} // marked pages left out; reason [a-z_]{1,40}
+
+A local PDF (one that did not come from Manual) is reviewed with {"source": "local", "title",
+"pageCount", "fileSha256", "pages", "cleared"?} and no documentId or revision. Only the pages
+the user confirmed are uploaded, as images; the file never is, and its sha256 only finds the
+same file again. The server keeps one document (kind "local") per device and file, in a
+session of its own in the first project, and renames it when the title changes.
+
+A review names at least one page in `pages` or `cleared`. For a PDF document, `fileSha256` is
+the uploaded file's and `pageCount`, when sent, must match the server's (`409
+page_count_mismatch`). Page images of a PDF or local review may have any positive size.
 
 Page upload: meta {"clientId", "page": {"width", "height"}}, image (PNG), ink? (JSON in the
 image's pixel space). The image and ink limits of section 3 apply.
 
 Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "expired",
+  "source": "manual" | "local", "title",
   "documentId", "sessionId", "revision", "fileSha256", "pageCount",
-  "expected", "received", "missing", "unreadable",
+  "expected", "received", "missing", "unreadable", "cleared": [{"page"}],
   "prompts": [Prompt],               // [] until submitted, then one per page, in page order
   "resolvedRevision": null | n,      // set when every prompt is resolved
   "createdAt", "submittedAt": null | "…"}

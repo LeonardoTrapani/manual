@@ -8,6 +8,7 @@ import * as Str from "effect/String";
 import { Database, type Db } from "../core/db.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
+import { PLUGIN_RELEASE } from "../protocol/device.ts";
 import { jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
 import { findSample, publishSampleOnce } from "./sample.ts";
 
@@ -215,7 +216,7 @@ const pairStep = ({ code, expiresAt }: Pairing, origin: Option.Option<string>) =
     onSome: (url) => `check that the server URL is ${url}`,
   });
 
-  return `Open a notebook, tap Plugins > Manual > Settings, ${server}, enter the code ${code} and tap Pair. The code works once, until ${expiresAt} (UTC).`;
+  return `Open a notebook, tap Plugins > Manual > Settings, ${server}, enter the code ${code} and tap Pair. The code works once, until ${expiresAt} (UTC), and replaces any code given before.`;
 };
 
 const numbered = (steps: ReadonlyArray<string>) =>
@@ -264,9 +265,9 @@ const NEEDS_PROJECT = {
 } as const;
 
 /**
- * A new code on every call, never a replacement: only digests are stored, so an earlier code can not
- * be shown again, and revoking it would break the one the user may be typing. Expired rows go, so
- * repeated calls do not pile up.
+ * A new code on every call: only digests are stored, so an earlier code can not be shown again. It
+ * replaces the earlier ones (one active code per workspace, src/core/store.ts), so relay only the
+ * newest. Expired rows go, so repeated calls do not pile up.
  */
 const issuePairing = (db: Db, store: Store, now: number) => {
   db.run("DELETE FROM pairing_codes WHERE expires_at < ?", now);
@@ -274,14 +275,57 @@ const issuePairing = (db: Db, store: Store, now: number) => {
   return store.createPairingCode();
 };
 
-const pairedTablets = (store: Store) =>
-  Arr.map(
+const pairedTablets = (store: Store) => {
+  const versions = store.pluginVersions();
+
+  return Arr.map(
     Arr.filter(
       store.listCredentials(),
       (credential) => credential.kind === "device" && credential.revokedAt === null,
     ),
-    ({ createdAt, lastUsedAt, name }) => ({ name, pairedAt: createdAt, lastUsedAt }),
+    ({ createdAt, id, lastUsedAt, name }) => {
+      const reported = Option.flatten(Option.fromUndefinedOr(versions.get(id)));
+
+      return {
+        name,
+        pairedAt: createdAt,
+        lastUsedAt,
+        /** What its plugin last reported; null for a plugin older than 0.1.0-alpha.3. */
+        pluginVersion: Option.getOrNull(reported),
+        pluginCurrent: Option.contains(reported, PLUGIN_RELEASE),
+      };
+    },
   );
+};
+
+type Tablet = ReturnType<typeof pairedTablets>[number];
+
+/** Asks for the current plugin first when a paired tablet runs an older one. */
+const withPluginUpdate = <P extends { readonly status: string; readonly nextStep: string }>(
+  progress: P,
+  tablets: ReadonlyArray<Tablet>,
+): P =>
+  Arr.every(tablets, (tablet) => tablet.pluginCurrent)
+    ? progress
+    : {
+        ...progress,
+        nextStep: `A paired tablet runs a Manual plugin older than ${PLUGIN_RELEASE}, which cannot review PDFs: ask the user to install Manual.snplg ${PLUGIN_RELEASE} (plugin.installSteps; no new pairing needed). ${progress.nextStep}`,
+      };
+
+/** What the paired tablets say of the plugin, so the agent asks for a download only when needed. */
+const pluginStatus = (tablets: ReadonlyArray<Tablet>) => {
+  if (tablets.length === 0) return "unknown (no tablet is paired)";
+
+  return Arr.every(tablets, (tablet) => tablet.pluginCurrent)
+    ? `current: every paired tablet reports ${PLUGIN_RELEASE}, so skip the download`
+    : `outdated on ${Arr.join(
+        Arr.map(
+          Arr.filter(tablets, (tablet) => !tablet.pluginCurrent),
+          (tablet) => `"${tablet.name}" (${tablet.pluginVersion ?? "older than 0.1.0-alpha.3"})`,
+        ),
+        ", ",
+      )}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays`;
+};
 
 export class SetupTools extends Context.Service<
   SetupTools,
@@ -327,7 +371,7 @@ export class SetupTools extends Context.Service<
         onNone: () => NEEDS_PROJECT,
         onSome: ({ key }) =>
           found.tablets.length > 0
-            ? afterPairing(found.sample, found.documents, key)
+            ? withPluginUpdate(afterPairing(found.sample, found.documents, key), found.tablets)
             : {
                 status: "needs_pairing",
                 nextStep: `Relay these steps to the user. If the Manual plugin is already on the Supernote, only the last one is left.\n${numbered([...steps, pairStep(pairing, tabletOrigin)])}\nWhen they say it is paired, call manual_setup again.`,
@@ -343,7 +387,8 @@ export class SetupTools extends Context.Service<
           projects: found.projects,
         },
         plugin: {
-          installed: "unknown (Manual sees paired tablets only)",
+          current: PLUGIN_RELEASE,
+          installed: pluginStatus(found.tablets),
           downloadUrl: Option.getOrNull(pluginUrl),
           installSteps: steps,
         },

@@ -7,7 +7,9 @@ import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
 import { jsonText } from "../src/core/json.ts";
+import { modernPost } from "./fixtures/modern.ts";
 import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { decodePngRgba, inkRedPixels } from "./fixtures/pngDecode.ts";
 import {
   overHttp,
   parsed,
@@ -56,6 +58,28 @@ const BackupFile = Schema.Struct({ file: Schema.Struct({ url: Schema.String }) }
 const RestoreUpload = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
 
 const ToolError = Schema.Struct({ error: Schema.String });
+
+const Erasure = Schema.Struct({
+  reviewId: Schema.String,
+  documentId: Schema.String,
+  revision: Schema.Int,
+  cleared: Schema.Array(Schema.Int),
+});
+
+const Erasures = Schema.Struct({ erasures: Erasure.pipe(Schema.Array, Schema.optional) });
+
+const ModernResult = Schema.Struct({
+  result: Schema.Struct({
+    resultType: Schema.Literal("complete"),
+    content: Schema.Array(
+      Schema.Struct({
+        type: Schema.String,
+        text: Schema.optional(Schema.String),
+        data: Schema.optional(Schema.String),
+      }),
+    ),
+  }),
+});
 
 /** A page as the tablet renders it: the PDF's own size, here US Letter at 2x, with a circle. */
 const circled = (page: number) => {
@@ -337,7 +361,9 @@ describe("a review of a PDF", () => {
 
         assert.equal(second.documentId, first.documentId);
         assert.equal(second.sessionId, first.sessionId);
-        assert.deepEqual(second.cleared, [1]);
+        assert.deepEqual(second.cleared, [{ page: 1 }]);
+        assert.equal(second.source, "local");
+        assert.equal(second.title, "Field guide (field copy)");
 
         const renamed = yield* called(h, "manual_list", { documentId: first.documentId }, Detail);
 
@@ -355,6 +381,91 @@ describe("a review of a PDF", () => {
         );
 
         assert.notEqual(other.documentId, first.documentId);
+
+        // Erasing a page and marking nothing else still reaches the agent, once.
+        const { review: erasing } = yield* review(
+          announced("local-erasing", [], { ...local, cleared: [{ page: 2 }] }),
+          [],
+        );
+
+        assert.equal(erasing.state, "submitted");
+        assert.deepEqual(erasing.prompts, []);
+
+        const told = yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+        const toldErasures = yield* Schema.decodeUnknownEffect(Erasures)(told.data);
+        const toldText = textsOf(told.result);
+
+        assert.deepEqual(toldErasures.erasures, [
+          {
+            reviewId: erasing.id,
+            documentId: first.documentId,
+            revision: 1,
+            cleared: [2],
+          },
+        ]);
+        assert.ok(Str.includes("the user erased pages 3")(toldText), toldText);
+
+        const later = yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+        const laterErasures = yield* Schema.decodeUnknownEffect(Erasures)(later.data);
+
+        assert.equal(laterErasures.erasures, undefined);
+      }),
+    ));
+
+  it("hands a PDF over and shows its inked pages through MCP 2026-07-28 too", () =>
+    run(
+      Effect.gen(function* () {
+        const post = modernPost(h.url, h.agentToken);
+
+        const asked = yield* post({
+          method: "tools/call",
+          params: {
+            name: "manual_upload_pdf",
+            arguments: { title: "Modern guide", projectKey: "locus" },
+          },
+        });
+
+        const link = yield* Schema.decodeEffect(Schema.fromJsonString(ModernResult))(asked.text);
+        const linkText = link.result.content[0]?.text ?? "";
+        const { upload } = yield* Schema.decodeEffect(Schema.fromJsonString(UploadLink))(linkText);
+        const v1 = syntheticPdf({ pages: 2, seed: 7 });
+
+        const response = yield* HttpClient.execute(
+          HttpClientRequest.bodyUint8Array(
+            HttpClientRequest.put(upload.url),
+            v1,
+            "application/pdf",
+          ),
+        );
+
+        const uploadedText = yield* response.text;
+        const uploaded = yield* Schema.decodeEffect(Schema.fromJsonString(Uploaded))(uploadedText);
+
+        assert.equal(response.status, 201);
+
+        yield* review(
+          announced("modern-review", [1], {
+            documentId: uploaded.documentId,
+            revision: 1,
+            fileSha256: uploaded.sha256,
+          }),
+          [1],
+        );
+
+        const read = yield* post({
+          method: "tools/call",
+          params: { name: "manual_annotations", arguments: {} },
+        });
+
+        const notes = yield* Schema.decodeEffect(Schema.fromJsonString(ModernResult))(read.text);
+        const images = Arr.filter(notes.result.content, (item) => item.type === "image");
+
+        assert.equal(images.length, 1);
+
+        const composite = decodePngRgba(Buffer.from(images[0]?.data ?? "", "base64"));
+
+        assert.deepEqual([composite.width, composite.height], [612, 792]);
+        assert.ok(inkRedPixels(composite) > 0, "the ink is drawn over the page in red");
       }),
     ));
 

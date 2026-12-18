@@ -19,11 +19,19 @@ export const SetupResult = Schema.Struct({
     projects: Schema.Array(Schema.Struct({ key: Schema.String, label: Schema.String })),
   }),
   plugin: Schema.Struct({
+    current: Schema.String,
     installed: Schema.String,
     downloadUrl: Nullable,
     installSteps: Schema.Array(Schema.String),
   }),
-  pairedTablets: Schema.Array(Schema.Struct({ name: Schema.String, pairedAt: Schema.String })),
+  pairedTablets: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      pairedAt: Schema.String,
+      pluginVersion: Nullable,
+      pluginCurrent: Schema.Boolean,
+    }),
+  ),
   pairingCode: Schema.Struct({
     code: Schema.String,
     expiresAt: Schema.String,

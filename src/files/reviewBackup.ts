@@ -135,7 +135,11 @@ const pagesOf = (row: ReviewRecord) =>
     const mappedSet = new Set(mapped);
     const sectionless = mapped.length === 0;
 
-    if (expected.length === 0) return yield* invalid(`Review ${row.id} has no pages`);
+    const cleared = json.cleared_json ?? [];
+
+    if (expected.length === 0 && cleared.length === 0) {
+      return yield* invalid(`Review ${row.id} has no pages`);
+    }
 
     if (expectedSet.size !== expected.length) {
       return yield* invalid(`Review ${row.id} lists duplicate expected pages`);

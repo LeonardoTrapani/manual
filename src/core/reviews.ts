@@ -175,6 +175,10 @@ const normalized = (body: ReviewCreateRequest) => {
 
   if (hasRepeats(named)) return unprocessable("invalid_review", "A page is named twice");
 
+  if (pages.length === 0 && cleared.length === 0) {
+    return unprocessable("invalid_review", "A review names a marked page, or an erased one");
+  }
+
   if (hasRepeats(Arr.map(pages, (entry) => entry.clientId))) {
     return unprocessable("invalid_review", "Two pages have the same clientId");
   }
@@ -312,10 +316,15 @@ export const reviewTables = <PromptView>(
 
     const resolved = revisions.length > 0 && revisions.length === prompts.length;
 
+    const local = ports.documentKind(review.document_id) === "local";
+
     return {
       id: review.id,
       clientId: review.client_id,
       state: review.state,
+      /** "local" for a PDF only the tablet has; "manual" for a document Manual sent. */
+      source: local ? "local" : "manual",
+      title: titleOf(review),
       documentId: review.document_id,
       sessionId: review.session_id,
       revision: review.revision,
@@ -325,7 +334,7 @@ export const reviewTables = <PromptView>(
       received,
       missing: Arr.difference(expected, received),
       unreadable: stored(unreadablePagesOf(review.unreadable_json)),
-      cleared: clearedPagesOf(review),
+      cleared: Arr.map(clearedPagesOf(review), (page) => ({ page })),
       prompts: Arr.map(prompts, ports.promptView),
       resolvedRevision: resolved ? Math.max(...revisions) : null,
       createdAt: iso(review.created_at),
@@ -1176,8 +1185,60 @@ export const reviewTables = <PromptView>(
     return { labels, summaries };
   };
 
+  /**
+   * Reviews that only say which pages were erased: no annotation carries them, so the agent reads
+   * them here, once (every time with `all`), with a line saying what changed.
+   */
+  const erasures = (scope: {
+    readonly sessionId: Option.Option<string>;
+    readonly documentId: Option.Option<string>;
+    readonly reviewId: Option.Option<string>;
+    readonly all: boolean;
+  }) => {
+    const rows = db.all<ReviewRow>(
+      `SELECT * FROM reviews
+        WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
+          AND (? = 1 OR erasures_seen_at IS NULL)
+          AND (? IS NULL OR session_id = ?)
+          AND (? IS NULL OR document_id = ?)
+          AND (? IS NULL OR id = ?)
+        ORDER BY submitted_at, id LIMIT 50`,
+      scope.all ? 1 : 0,
+      ...Arr.flatMap([scope.sessionId, scope.documentId, scope.reviewId], (value) => [
+        Option.getOrNull(value),
+        Option.getOrNull(value),
+      ]),
+    );
+
+    if (!scope.all) {
+      Arr.forEach(rows, (review) =>
+        db.run(
+          "UPDATE reviews SET erasures_seen_at = ? WHERE id = ? AND erasures_seen_at IS NULL",
+          now(),
+          review.id,
+        ),
+      );
+    }
+
+    return Arr.map(rows, (review) => {
+      const local = ports.documentKind(review.document_id) === "local";
+      const title = titleOf(review);
+      const pages = clearedPagesOf(review);
+      const doc = local ? `"${title}" (local PDF)` : `"${title}" v${review.revision}`;
+
+      return {
+        reviewId: review.id,
+        documentId: review.document_id,
+        revision: review.revision,
+        cleared: pages,
+        line: `${doc} · review ${review.id}: the user erased pages ${pageList(pages)}. They had ink in this tablet's earlier review of the same ${local ? "file" : "revision"} and have none now; no page image comes with this, and nothing else changed.`,
+      };
+    });
+  };
+
   return {
     reading,
+    erasures,
     fileByHash,
     latestFile,
     recordFile,
