@@ -144,6 +144,19 @@ const UNSEEN_ERASURES = `SELECT id FROM reviews
 const unseenErasuresOf = (h: Harness) =>
   Arr.map(h.app.db.sql.exec<{ readonly id: string }>(UNSEEN_ERASURES).toArray(), ({ id }) => id);
 
+/** Erasure-only reviews an agent has read: they wake it no more. */
+const seenErasuresOf = (h: Harness) =>
+  Arr.map(
+    h.app.db.sql
+      .exec<{ readonly id: string }>(
+        `SELECT id FROM reviews
+          WHERE state = 'submitted' AND expected_json = '[]' AND cleared_json != '[]'
+            AND erasures_seen_at IS NOT NULL ORDER BY id`,
+      )
+      .toArray(),
+    ({ id }) => id,
+  );
+
 /** What a backup carries of a space, by content: blobs by their digest, not their id. */
 const KEPT = {
   prompts: `SELECT p.id, p.session_id, p.document_id, p.revision, p.kind, p.meta_json, p.ink_json,
@@ -510,7 +523,7 @@ describe("reviews across versions of Manual", () => {
       }),
     ));
 
-  it("restores a space upgraded from c96ba77 in the order its reviews were submitted in, and an older backup by their times", () =>
+  it("restores a space upgraded from c96ba77 in the order its reviews were submitted in and its erasures read or not, and an older backup by their times", () =>
     run(
       Effect.gen(function* () {
         const source = yield* started({ seed: versionFifteenDatabase });
@@ -533,6 +546,14 @@ describe("reviews across versions of Manual", () => {
           Arr.range(1, order.length),
         );
 
+        // One erasure an agent read, and one it did not: two reviews, each in its own set.
+        const unseen = unseenErasuresOf(source);
+        const seen = seenErasuresOf(source);
+
+        assert.equal(unseen.length, 1);
+        assert.equal(seen.length, 1);
+        assert.notDeepEqual(unseen, seen);
+
         const zip = yield* backupOf(source);
         const target = yield* started();
 
@@ -540,6 +561,8 @@ describe("reviews across versions of Manual", () => {
 
         assert.equal(restored, 200);
         assert.deepEqual(submissionOf(target), order, "the order kept, place for place");
+        assert.deepEqual(unseenErasuresOf(target), unseen, "a read erasure wakes no agent again");
+        assert.deepEqual(seenErasuresOf(target), seen);
         assert.deepEqual(
           Arr.map(target.app.db.sql.exec("SELECT last FROM review_sequence").toArray(), (row) => ({
             ...row,
@@ -552,7 +575,21 @@ describe("reviews across versions of Manual", () => {
         const entries = readZipIndependent(zip);
         const reviews = yield* ndjsonRows(entries, "data/reviews.ndjson");
 
-        assert.ok(Arr.every(reviews, (row) => "submitted_seq" in row));
+        assert.ok(Arr.every(reviews, (row) => "submitted_seq" in row && "erasures_seen_at" in row));
+
+        // A time that is not one is refused, as for the other times of a review.
+        const misdated = yield* rewriteBackup(zip, {
+          "data/reviews.ndjson": toNdjson(
+            Arr.map(reviews, (row) =>
+              row["erasures_seen_at"] === null ? row : { ...row, erasures_seen_at: "read" },
+            ),
+          ),
+        });
+
+        const misdatedTarget = yield* started();
+        const refusedMisdated = yield* restore(misdatedTarget, misdated);
+
+        assert.equal(refusedMisdated, 422);
 
         // One review's time moved past every other's: it comes last, whatever its place was.
         const latest = Math.max(...Arr.map(reviews, (row) => Number(row["submitted_at"])));
@@ -560,7 +597,7 @@ describe("reviews across versions of Manual", () => {
         const older = yield* rewriteBackup(zip, {
           "data/reviews.ndjson": toNdjson(
             Arr.map(reviews, (row) => {
-              const { submitted_seq: _, ...rest } = row;
+              const { submitted_seq: _, erasures_seen_at: __, ...rest } = row;
 
               return row["client_id"] === "v15-local-1"
                 ? { ...rest, submitted_at: latest + 1000 }
@@ -580,6 +617,9 @@ describe("reviews across versions of Manual", () => {
 
         assert.equal(restoredOlder, 200);
         assert.deepEqual(submissionOf(fromOlder), byTime);
+        // Such a backup never said which erasures were read: all of them come back unread.
+        assert.deepEqual(seenErasuresOf(fromOlder), []);
+        assert.deepEqual(unseenErasuresOf(fromOlder), Arr.sort([...unseen, ...seen], Order.String));
       }),
     ));
 

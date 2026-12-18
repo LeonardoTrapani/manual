@@ -46,6 +46,11 @@ export const ReviewRecord = Schema.Struct({
    * left out by backups made before reviews had one.
    */
   submitted_seq: Positive.pipe(Schema.NullOr, Schema.optionalKey),
+  /**
+   * When an agent read the pages a review only erased; null while unread. Left out by backups made
+   * before it was kept, whose erasures come back unread.
+   */
+  erasures_seen_at: Schema.Finite.pipe(Schema.NullOr, Schema.optionalKey),
 });
 
 export type ReviewRecord = typeof ReviewRecord.Type;
@@ -92,7 +97,7 @@ export const reviewRecords = (
      SELECT r.id, r.device_id, r.client_id, r.request_hash, r.state, r.document_id, r.session_id, r.revision,
             r.file_sha256, r.page_count, r.pages_map_json, r.expected_json, r.unreadable_json,
             r.cleared_json, r.device_created_at, r.created_at, r.updated_at, r.submitted_at,
-            r.submitted_seq
+            r.submitted_seq, r.erasures_seen_at
        FROM reviews r
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?

@@ -2427,10 +2427,11 @@ export class WorkspaceBackup extends Context.Service<
               `INSERT INTO reviews
                  (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
                   file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq)
+                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq,
+                  erasures_seen_at)
                SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json"])},
                       coalesce(${field("cleared_json")}, '[]'),
-                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq"])}
+                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq", "erasures_seen_at"])}
                ${fromStaged("reviews")}`,
               restoreId,
             );
