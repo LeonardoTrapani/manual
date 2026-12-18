@@ -6,8 +6,10 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
+import { PdfFiles } from "../src/files/pdfFiles.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
 import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { inWorker } from "./fixtures/worker.ts";
 import { startHarness, tool, type Harness } from "./helpers.ts";
 
 /**
@@ -430,6 +432,128 @@ describe("PDF documents handed over by link", () => {
         assert.match(said.error.message, /%PDF- header/u);
       }),
     ));
+
+  it("takes a PDF only as a raw PUT of application/pdf or the picker's form, and a form only from its own page", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 5 });
+        const link = yield* linkFor({ title: "Strict intake", projectKey: "locus" });
+        const { url } = link.upload;
+        const boundary = "strict-boundary";
+
+        const envelope = new TextEncoder().encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="x.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+        );
+
+        const wrapped = new Uint8Array(envelope.byteLength + pdf.byteLength + 64);
+
+        wrapped.set(envelope);
+        wrapped.set(pdf, envelope.byteLength);
+        wrapped.set(
+          new TextEncoder().encode(`\r\n--${boundary}--\r\n`),
+          envelope.byteLength + pdf.byteLength,
+        );
+
+        const form = new FormData();
+
+        form.set("file", new Blob([new Uint8Array(pdf)], { type: "application/pdf" }), "x.pdf");
+
+        const refused = yield* Effect.forEach(
+          [
+            // A form envelope sent by PUT was once stored as the PDF itself.
+            put(url, wrapped, `multipart/form-data; boundary=${boundary}`),
+            put(url, pdf, "application/octet-stream"),
+            put(url, pdf, ""),
+            send(
+              HttpClientRequest.bodyUint8Array(HttpClientRequest.post(url), pdf, "application/pdf"),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(refused, [
+          [415, "unsupported_media_type"],
+          [415, "unsupported_media_type"],
+          [415, "unsupported_media_type"],
+          [415, "unsupported_media_type"],
+        ]);
+
+        const foreign = yield* send(
+          HttpClientRequest.bodyFormData(
+            HttpClientRequest.post(link.picker.url).pipe(
+              HttpClientRequest.setHeader("origin", "https://attacker.example"),
+            ),
+            form,
+          ),
+        );
+
+        assert.equal(foreign.status, 403);
+        assert.match(textOf(foreign), /sent from another website/u);
+        assert.equal(h.app.db.all("SELECT 1 FROM pdf_files").length, 0);
+
+        // Its own page's origin, and a raw PUT without any Origin, are taken.
+        const own = yield* send(
+          HttpClientRequest.bodyFormData(
+            HttpClientRequest.post(link.picker.url).pipe(
+              HttpClientRequest.setHeader("origin", new URL(link.picker.url).origin),
+            ),
+            form,
+          ),
+        );
+
+        assert.equal(own.status, 201, textOf(own));
+
+        const stored = h.app.db.all<{ readonly sha256: string }>("SELECT sha256 FROM pdf_files");
+
+        assert.deepEqual(
+          Arr.map(stored, (row) => row.sha256),
+          [sha256(pdf)],
+        );
+      }),
+    ));
+
+  it("counts every byte of a form against the limit, the parts it skips included", () =>
+    run(
+      Effect.gen(function* () {
+        const link = yield* linkFor({ title: "Big note", projectKey: "locus" });
+        const boundary = "limit-boundary";
+        const encoder = new TextEncoder();
+
+        // No Content-Length: 51 MiB in a field that is not the file.
+        const body = Stream.concat(
+          Stream.make(
+            encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n`),
+          ),
+          Stream.range(1, 51).pipe(Stream.map(() => new Uint8Array(MIB).fill(97))),
+        );
+
+        const answer = yield* send(
+          HttpClientRequest.bodyStream(HttpClientRequest.post(link.picker.url), body, {
+            contentType: `multipart/form-data; boundary=${boundary}`,
+          }),
+        );
+
+        assert.equal(answer.status, 413);
+        assert.match(textOf(answer), /too large/u);
+      }),
+    ));
+
+  it("refuses competing targets for a new PDF before issuing a link", () =>
+    run(
+      Effect.gen(function* () {
+        const { data } = yield* called("manual_upload_pdf", {
+          title: "Two targets",
+          projectKey: "locus",
+          sessionId: "ses_any",
+        });
+
+        const refusal = yield* Schema.decodeUnknownEffect(ToolRefusal)(data);
+
+        assert.equal(refusal.error, "invalid_arguments");
+        assert.equal(h.app.db.all("SELECT 1 FROM file_links").length, 0);
+      }),
+    ));
 });
 
 describe("PDF intake", () => {
@@ -442,6 +566,48 @@ describe("PDF intake", () => {
 
     return scanner.finish();
   };
+
+  it("counts pages only from a direct, positive root count", () => {
+    const counted = (count: string) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count }), 4096)).pageCount,
+      );
+
+    assert.equal(counted("1"), 1);
+    assert.equal(counted("4 0 R"), null);
+    assert.equal(counted("12  0  R"), null);
+    assert.equal(counted("0"), null);
+  });
+
+  it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
+    const encoder = new TextEncoder();
+    const digits = Str.repeat(1024 * 1024)("7");
+
+    const runPdf = encoder.encode(
+      `%PDF-1.7\n1 0 obj\n<< /Length ${digits.length} >>\nstream\n${digits}\nendstream\nendobj\n%%EOF\n`,
+    );
+
+    const started = performance.now();
+
+    const result = scanned(runPdf, 64 * 1024);
+
+    assert.ok(Result.isSuccess(result));
+
+    // Backtracking over the run, as before, took minutes for a mebibyte.
+    assert.ok(performance.now() - started < 3000, "a mebibyte of digits scans quickly");
+
+    const manyPages = encoder.encode(
+      `%PDF-1.7\n${Arr.join(
+        Arr.map(Arr.range(1, 20_001), (n) => `${n} 0 obj << /Type /Page >> endobj\n`),
+        "",
+      )}%%EOF\n`,
+    );
+
+    assert.equal(
+      Option.getOrNull(Result.getOrThrow(scanned(manyPages, 64 * 1024)).pageCount),
+      null,
+    );
+  });
 
   it("counts pages through incremental updates and in pieces of any size", () => {
     const updated = syntheticPdf({ pages: 5, dropLastPageInUpdate: true });
@@ -509,4 +675,31 @@ describe("PDF intake", () => {
     empty.push(encoder.encode(`--${boundary}--\r\n`));
     assert.ok(empty.finish().pipe(Result.isFailure));
   });
+});
+
+describe("PDF bytes received in tiny reads", () => {
+  it("costs each byte one copy, and keeps the file whole", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const pdf = syntheticPdf({ pages: 3, minBytes: 256 * 1024, seed: 9 });
+
+        const body = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            Arr.forEach(Arr.range(0, pdf.byteLength - 1), (at) =>
+              controller.enqueue(pdf.subarray(at, at + 1)),
+            );
+            controller.close();
+          },
+        });
+
+        const started = performance.now();
+        const received = yield* Effect.scoped(files.receive(body, Option.none()));
+
+        // A list of pieces copied again with every read took minutes for this many reads.
+        assert.ok(performance.now() - started < 20_000, "a quarter mebibyte in single bytes");
+        assert.equal(received.sha256, sha256(pdf));
+        assert.equal(received.byteLength, pdf.byteLength);
+      }),
+    ));
 });

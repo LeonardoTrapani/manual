@@ -20,10 +20,27 @@ const OBJECT_WINDOW = 64 * 1024;
 /** Kept between pieces, so that a keyword cut in two is still found. */
 const CARRY = 32;
 
-/** Where an object (its number in the group) or a trailer starts, and where its dictionary ends. */
-const HEADER = /(\d+)\s+\d+\s+obj\b|\btrailer\b/gu;
+/**
+ * Where an object (its number in the group) or a trailer starts, and where its dictionary ends.
+ * Every token is bounded and an object number starts after a non-digit, so a long run of digits or
+ * spaces in content costs each position a few steps, not a backtrack over the whole run.
+ */
+const HEADER = /(?<!\d)(\d{1,10})\s{1,16}\d{1,5}\s{1,16}obj\b|\btrailer\b/gu;
 
-const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/u;
+const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
+
+/** The most `/Page` objects remembered: past it the count is left to the tablet. */
+const MAX_PAGE_OBJECTS = 20_000;
+
+/** A page tree root's `/Count` read directly, never an indirect `n 0 R`, and only when positive. */
+const directCount = (dictionary: string): Option.Option<number> =>
+  Option.filter(
+    Option.flatMap(
+      Str.match(/\/Count\s{0,16}(\d{1,9})(?!\s{0,16}\d{1,10}\s{1,16}R\b)(?!\d)/u)(dictionary),
+      (match) => Option.fromUndefinedOr(match[1]),
+    ).pipe(Option.map(Number)),
+    (count) => count > 0,
+  );
 
 /** What the server learns of a PDF without keeping it. */
 export interface PdfFacts {
@@ -95,10 +112,15 @@ const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array, from = 0): numbe
 };
 
 interface ObjectFacts {
-  /** The `/Count` of every page tree root (a `/Pages` without `/Parent`), in file order. */
-  readonly roots: Array<number>;
+  /**
+   * The `/Count` of the latest page tree root (a `/Pages` without `/Parent`): none until one is
+   * read, or when the latest one's count is indirect, missing or not positive.
+   */
+  lastRoot: Option.Option<Option.Option<number>>;
   /** Object numbers of `/Page` dictionaries: one object written again by an update counts once. */
   readonly pages: Set<string>;
+  /** More `/Page` objects than are remembered: they no longer tell the count. */
+  pagesOverflow: boolean;
   objectStreams: boolean;
   encrypted: boolean;
 }
@@ -118,28 +140,32 @@ const analyse = (facts: ObjectFacts, object: Option.Option<string>, dictionary: 
   if (/\/Type\s*\/ObjStm\b/u.test(dictionary)) facts.objectStreams = true;
 
   if (/\/Type\s*\/Pages\b/u.test(dictionary)) {
-    const count = /\/Count\s+(\d+)/u.exec(dictionary)?.[1];
-
-    if (!/\/Parent\b/u.test(dictionary) && count !== undefined) facts.roots.push(Number(count));
+    if (!/\/Parent\b/u.test(dictionary)) facts.lastRoot = Option.some(directCount(dictionary));
 
     return;
   }
 
-  if (/\/Type\s*\/Page\b/u.test(dictionary)) facts.pages.add(object.value);
+  if (/\/Type\s*\/Page\b/u.test(dictionary)) {
+    if (facts.pages.size >= MAX_PAGE_OBJECTS) facts.pagesOverflow = true;
+    else facts.pages.add(object.value);
+  }
 };
 
 /**
  * Watches a PDF stream past: its digest, its length (refused past `maxBytes`), its header, its
  * end-of-file marker, an encryption dictionary (best effort) and its page count where a bounded
  * look at its objects tells it: the last page tree root's `/Count` (an incremental update writes
- * the root again), else the distinct `/Page` objects when no object stream can hide others.
+ * the root again), else the distinct `/Page` objects when no object stream can hide others. A root
+ * whose count is indirect or not positive, or too many pages to remember, leave the count unknown:
+ * the tablet's own count then applies.
  */
 export const pdfScanner = (maxBytes: number) => {
   const hash = createSha256();
 
   const facts: ObjectFacts = {
-    roots: [],
+    lastRoot: Option.none(),
     pages: new Set(),
+    pagesOverflow: false,
     objectStreams: false,
     encrypted: false,
   };
@@ -148,10 +174,16 @@ export const pdfScanner = (maxBytes: number) => {
   let head = new Uint8Array(0);
   let tail = new Uint8Array(0);
   let carry = "";
+  // How much of the carried object's dictionary was already searched for its end: a dictionary
+  // that arrives in many small pieces is searched once, not again with every piece.
+  let searched = 0;
 
   const scan = (incoming: string, final: boolean) => {
     const text = carry + incoming;
+    const resume = searched;
     let at = 0;
+
+    searched = 0;
 
     for (;;) {
       HEADER.lastIndex = at;
@@ -166,8 +198,11 @@ export const pdfScanner = (maxBytes: number) => {
 
       const start = header.index + header[0].length;
       const rest = Str.slice(start, start + OBJECT_WINDOW)(text);
-      const end = OBJECT_END.exec(rest);
       const object = Option.fromUndefinedOr(header[1]);
+
+      OBJECT_END.lastIndex = header.index === 0 ? Math.max(0, resume - CARRY) : 0;
+
+      const end = OBJECT_END.exec(rest);
 
       if (end !== null) {
         analyse(facts, object, Str.slice(0, end.index)(rest));
@@ -177,6 +212,7 @@ export const pdfScanner = (maxBytes: number) => {
         at = start + rest.length;
       } else {
         carry = Str.slice(header.index)(text);
+        searched = rest.length;
 
         return;
       }
@@ -235,12 +271,17 @@ export const pdfScanner = (maxBytes: number) => {
     }
 
     const fromObjects =
-      facts.objectStreams || facts.pages.size === 0 ? Option.none() : Option.some(facts.pages.size);
+      facts.objectStreams || facts.pagesOverflow || facts.pages.size === 0
+        ? Option.none<number>()
+        : Option.some(facts.pages.size);
 
     return Result.succeed({
       sha256: hash.digest("hex"),
       byteLength,
-      pageCount: Option.orElse(Arr.last(facts.roots), () => fromObjects),
+      pageCount: Option.match(facts.lastRoot, {
+        onNone: () => fromObjects,
+        onSome: (count) => count,
+      }),
     });
   };
 
@@ -250,6 +291,9 @@ export const pdfScanner = (maxBytes: number) => {
 const CRLF = ascii("\r\n");
 
 const HEADERS_END = ascii("\r\n\r\n");
+
+/** What a form may add around the PDF itself: its boundaries, part headers and other fields. */
+export const FORM_OVERHEAD_BYTES = 64 * 1024;
 
 /** The most a part's headers may take. */
 const PART_HEADERS_BYTES = 8 * 1024;

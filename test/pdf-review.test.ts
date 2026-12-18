@@ -210,6 +210,28 @@ describe("a review of a PDF", () => {
   const codeOf = (answer: Answer) =>
     Effect.map(refused(answer), ({ status, code }) => [status, code]);
 
+  it("leaves an indirect page count to the tablet, so the review of a one-page PDF begins", () =>
+    run(
+      Effect.gen(function* () {
+        // `/Count 4 0 R` points at object 4: it is no count of 4 pages.
+        const pdf = syntheticPdf({ pages: 1, count: "4 0 R" });
+        const uploaded = yield* uploadPdf({ title: "Indirect", projectKey: "locus" }, pdf);
+
+        assert.equal(uploaded.pageCount, null);
+
+        const answer = yield* begin(
+          announced("indirect", [0], {
+            documentId: uploaded.documentId,
+            revision: 1,
+            fileSha256: uploaded.sha256,
+            pageCount: 1,
+          }),
+        );
+
+        assert.equal(answer.status, 201, new TextDecoder().decode(answer.bytes));
+      }),
+    ));
+
   it("reviews a handed-over PDF by its page numbers and resolves the notes with version 2", () =>
     run(
       Effect.gen(function* () {
