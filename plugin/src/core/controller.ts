@@ -550,6 +550,7 @@ export class ManualController {
   private reviews: Review[] = [];
   private banner: ControllerSnapshot["banner"] = null;
   private busyCount = 0;
+  private reviewDeliveryActive = true;
   private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
   private retryFlushPromise: Promise<void> | null = null;
 
@@ -565,8 +566,12 @@ export class ManualController {
     private readonly now: () => number = () => Date.now(),
   ) {
     this.outbox = new OutboxManager(api, storage, now);
-    this.reviewOutbox = new ReviewOutboxManager(api, storage, now, (item, previousClientId) =>
-      this.reviewSender.onSending(item, previousClientId),
+    this.reviewOutbox = new ReviewOutboxManager(
+      api,
+      storage,
+      now,
+      (item, previousClientId) => this.reviewSender.onSending(item, previousClientId),
+      () => this.reviewDeliveryActive,
     );
     this.reviewSender = new ReviewSender({
       host,
@@ -591,7 +596,7 @@ export class ManualController {
       },
       showBanner: (kind, text) => this.setBanner(kind, text),
       hasReviewPermissions: () => this.ensureReviewPermissions(),
-      refreshOpenFile: () => this.refreshActivePageUnlocked(),
+      refreshOpenFile: () => this.refreshActivePageUnlocked({ identifyForReview: false }),
       knownLatestRevision: (documentId) =>
         this.documents.find((d) => d.id === documentId)?.latestRevision ?? 0,
       setReviewFile: (file) => {
@@ -698,6 +703,7 @@ export class ManualController {
       reviewRefusals: this.reviewSender.refusals.map((r) => ({ ...r, pages: [...r.pages] })),
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
+        state: !this.reviewDeliveryActive && item.state === "sending" ? "pending" : item.state,
         pages: item.pages.map((p) => ({ ...p })),
         cleared: item.cleared?.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
@@ -1297,6 +1303,10 @@ export class ManualController {
       };
 
       for (const item of this.state.reviewOutbox ?? []) {
+        // An in-flight request did not survive process death. Preserve its IDs and
+        // submitAttempted flag so the next delivery checks the original receipt.
+        if (item.state === "sending") item.state = "pending";
+
         await assignReviewSequence(this.state, item, this.storage, this.privateRoot);
       }
 
@@ -1535,7 +1545,9 @@ export class ManualController {
     return this.runSerialized(() => this.refreshActivePageUnlocked());
   }
 
-  private async refreshActivePageUnlocked(): Promise<ActivePageContext | null> {
+  private async refreshActivePageUnlocked({
+    identifyForReview = true,
+  } = {}): Promise<ActivePageContext | null> {
     const pathResp = await this.host.getCurrentFilePath();
     const pageResp = await this.host.getCurrentPageNum();
 
@@ -1638,7 +1650,8 @@ export class ManualController {
       binding,
     };
 
-    if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
+    // Send review verifies this same open path immediately, then checks the PDF again after capture.
+    if (identifyForReview && fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
       const passiveId = await identifyOpenReviewPdf({
         host: this.host,
         auth: this.state.auth,
@@ -2629,7 +2642,9 @@ export class ManualController {
       await this.persist();
     }
 
-    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const promptActive =
+      this.reviewSender.isRunning() || this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+
     const lastDeliveredReview = reviewRes.sent[reviewRes.sent.length - 1];
     const hasDroppedReviews = reviewRes.dropped.length > 0;
     const anyAuthRevoked = res.authRevoked || reviewRes.authRevoked;
@@ -2684,8 +2699,21 @@ export class ManualController {
    * Resets per-session reopen permission tracking when the plugin leaves foreground
    * so reopening after an expired one-time permission session prompts cleanly once.
    */
-  onForegroundSessionEnd(): void {
+  onForegroundSessionEnd({ suspended = true } = {}): void {
     this.pollNetPromptedThisSession = false;
+
+    // Closing just the panel stops polling. The host can keep the plugin alive
+    // to finish a saved review until its stop, unmount or destroy event.
+    if (!suspended) return;
+
+    this.reviewDeliveryActive = false;
+    this.reviewSender.pauseDelivery();
+    this.emit();
+  }
+
+  onForegroundSessionStart(): void {
+    this.reviewDeliveryActive = true;
+    this.emit();
   }
 
   /**
@@ -2781,7 +2809,9 @@ export class ManualController {
       ? this.reviewSender.promptNextHeldReview(reviewFlush.needsConfirmation, { allHeld })
       : null;
 
-    const promptActive = this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+    const promptActive =
+      this.reviewSender.isRunning() || this.reviewSender.hasOpenPrompt() || Boolean(promptedHeld);
+
     const hasDroppedReviews = reviewFlush.dropped.length > 0;
     const lastDeliveredReview = reviewFlush.sent[reviewFlush.sent.length - 1];
 
@@ -3652,14 +3682,51 @@ export class ManualController {
     });
   }
 
-  /** Send review gesture. A second call while one runs starts nothing. */
-  async sendReview(): Promise<ReviewActionResult> {
-    return this.reviewSender.send((work) => this.init().then(() => this.runSerialized(work)));
+  /** Send review gesture. A second call during capture starts nothing. */
+  async sendReview({ returnWhenSaved = false } = {}): Promise<ReviewActionResult> {
+    return this.reviewGesture("send", returnWhenSaved);
   }
 
   /** Sends what the open confirmation shows, or nothing if any of it changed. */
-  async confirmReview(): Promise<ReviewActionResult> {
-    return this.reviewSender.confirm((work) => this.init().then(() => this.runSerialized(work)));
+  async confirmReview({ returnWhenSaved = false } = {}): Promise<ReviewActionResult> {
+    return this.reviewGesture("confirm", returnWhenSaved);
+  }
+
+  private async reviewGesture(
+    action: "send" | "confirm",
+    returnWhenSaved: boolean,
+  ): Promise<ReviewActionResult> {
+    const result = await this.reviewSender[action](
+      (work) => this.init().then(() => this.runSerialized(work)),
+      returnWhenSaved,
+    );
+
+    const item = result.outboxItem;
+
+    if (returnWhenSaved && item && result.outcome === "saved") {
+      // Retain a single writer for capture, delivery, polling and pairing. A new
+      // gesture can publish Checking immediately, even while this request waits.
+      this.runSerialized(async () => {
+        if (!this.reviewDeliveryActive) {
+          this.reviewSender.pauseDelivery();
+          this.emit();
+
+          return;
+        }
+
+        if (!this.state.reviewOutbox?.includes(item)) return;
+
+        await this.reviewSender.deliverSaved(item);
+        this.emit();
+      }).catch((err) => {
+        if (this.reviewSender.notice?.clientId === item.clientId) {
+          this.reviewSender.pauseDelivery();
+          this.setErrorBanner(getErrorMessage(err, "Could not send this review."));
+        }
+      });
+    }
+
+    return result;
   }
 
   async dismissReviewOutboxItem(clientId: string): Promise<void> {

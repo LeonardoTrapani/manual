@@ -795,7 +795,23 @@ export class ReviewOutboxManager {
     private readonly storage: NativeStorageBridge,
     private readonly now: () => number = () => Date.now(),
     private readonly onSending?: (item: ReviewOutboxItem, previousClientId: string) => void,
+    private readonly canDeliver: () => boolean = () => true,
   ) {}
+
+  // A request already in flight can still produce a valid receipt. Stop before
+  // starting the next request if the host has suspended the plugin meanwhile.
+  private get deliveryApi(): ManualApiClient {
+    if (!this.canDeliver()) {
+      throw new ManualApiError({
+        status: 0,
+        code: "review_paused",
+        message: "Queued on this device",
+        isNetworkError: true,
+      });
+    }
+
+    return this.api;
+  }
 
   /**
    * Reconciles any submit-attempted queued reviews for this file before a new scan decides what is
@@ -828,7 +844,7 @@ export class ReviewOutboxManager {
         }
 
         try {
-          const existing = await this.api.getReview(auth, item.reviewId);
+          const existing = await this.deliveryApi.getReview(auth, item.reviewId);
 
           if (isVerifiedSubmittedReview(item, existing, item.reviewId)) {
             await this.finalizeSubmittedReview({
@@ -920,7 +936,7 @@ export class ReviewOutboxManager {
       }
 
       try {
-        const uploadRes = await this.api.uploadReviewPage(
+        const uploadRes = await this.deliveryApi.uploadReviewPage(
           params.auth,
           params.reviewId,
           pageItem.page,
@@ -961,7 +977,7 @@ export class ReviewOutboxManager {
           err.status === 409 &&
           err.code === "review_submitted"
         ) {
-          const submitted = await this.api.getReview(params.auth, params.reviewId);
+          const submitted = await this.deliveryApi.getReview(params.auth, params.reviewId);
 
           if (!isVerifiedSubmittedReview(params.item, submitted, params.reviewId)) {
             throw unexpectedReviewResponseError(
@@ -1007,8 +1023,8 @@ export class ReviewOutboxManager {
 
     const fresh =
       item.kind === "pdf"
-        ? await this.api.getReviewFile(auth, item.documentId, item.revision)
-        : await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+        ? await this.deliveryApi.getReviewFile(auth, item.documentId, item.revision)
+        : await this.deliveryApi.lookupReviewFileByHash(auth, item.fileSha256);
 
     if (fresh && fresh.sha256 === item.fileSha256) {
       // A server can be rolled back while a draft waits offline. Never send it
@@ -1051,7 +1067,7 @@ export class ReviewOutboxManager {
 
   private async beginReview({ auth, item, state, privateRoot, persist }: DeliverReviewParams) {
     try {
-      return await this.api.createReview(auth, buildCreateReviewBody(item));
+      return await this.deliveryApi.createReview(auth, buildCreateReviewBody(item));
     } catch (err) {
       // Only a refused create can change the request. A later upload or submit failure
       // says nothing about whether the server would accept the erasures.
@@ -1092,7 +1108,7 @@ export class ReviewOutboxManager {
       item.retriedCleared = true;
       await this.renewDraftIds(item, persist);
 
-      const created = await this.api.createReview(auth, buildCreateReviewBody(item));
+      const created = await this.deliveryApi.createReview(auth, buildCreateReviewBody(item));
 
       // A generic refusal may instead concern the PDF itself. Keep erasures available
       // if the replacement request fails for the same reason.
@@ -1108,7 +1124,7 @@ export class ReviewOutboxManager {
     const { state, auth, item, privateRoot, persist, onProgress } = params;
 
     if (item.reviewId) {
-      const existing = await this.api.getReview(auth, item.reviewId);
+      const existing = await this.deliveryApi.getReview(auth, item.reviewId);
 
       if (!matchesReviewIdentity(item, existing, item.reviewId)) {
         throw unexpectedReviewResponseError(
@@ -1208,7 +1224,7 @@ export class ReviewOutboxManager {
         await persist();
       }
 
-      const submitted = await this.api.submitReview(auth, reviewId);
+      const submitted = await this.deliveryApi.submitReview(auth, reviewId);
 
       if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
         throw unexpectedReviewResponseError(
@@ -1235,7 +1251,7 @@ export class ReviewOutboxManager {
             }
           }
         } else {
-          const current = await this.api.getReview(auth, reviewId);
+          const current = await this.deliveryApi.getReview(auth, reviewId);
 
           if (!matchesReviewIdentity(item, current, reviewId)) {
             throw unexpectedReviewResponseError(
@@ -1274,7 +1290,7 @@ export class ReviewOutboxManager {
           await persist();
         }
 
-        const submitted = await this.api.submitReview(auth, reviewId);
+        const submitted = await this.deliveryApi.submitReview(auth, reviewId);
 
         if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
           throw unexpectedReviewResponseError(
@@ -1420,6 +1436,8 @@ export class ReviewOutboxManager {
     let dirty = false;
 
     for (const clientId of snapshotClientIds) {
+      if (!this.canDeliver()) break;
+
       const auth: AuthState | null = state.auth;
 
       if (!auth || auth.revoked) {
@@ -1524,6 +1542,14 @@ export class ReviewOutboxManager {
                 message: getErrorMessage(err, "Review send failed"),
                 isNetworkError: true,
               });
+
+        if (apiErr.status === 0 && apiErr.code === "review_paused") {
+          item.state = "pending";
+          item.nextRetryAt = currentTime;
+          await persist();
+          dirty = false;
+          break;
+        }
 
         item.lastHttpStatus = apiErr.status;
         item.lastError = apiErr.message;

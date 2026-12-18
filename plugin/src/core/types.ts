@@ -283,6 +283,7 @@ export interface ReviewPageUploadMeta {
 }
 
 export type ReviewOutcome =
+  | "saved"
   | "sent"
   | "queued_offline"
   | "needs_confirmation"

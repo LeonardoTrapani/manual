@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { it } from "node:test";
+
+import { openTestPlan, PLAN_ID } from "./reviewFixtures.ts";
+
+const gesture = { returnWhenSaved: true };
+
+for (const replace of [false, true]) {
+  it(`reads the PDF for identity and post-capture integrity only (replaced: ${replace})`, async (t) => {
+    const plan = await openTestPlan();
+    t.after(() => plan.close());
+    plan.draw(1);
+    const hash = plan.storage.sha256File.bind(plan.storage);
+    let reads = 0;
+
+    plan.storage.sha256File = async (path) => {
+      if (path === plan.path) reads++;
+
+      return hash(path);
+    };
+
+    const render = plan.host.docPngFactory;
+
+    plan.host.docPngFactory = (...args) => {
+      if (replace) writeFileSync(plan.path, "%PDF-1.4 changed during capture");
+
+      return render(...args);
+    };
+
+    const result = await plan.controller.sendReview();
+    assert.equal(reads, 2);
+    assert.equal(result.outcome, replace ? "file_changed" : "sent");
+    assert.equal(plan.server.submittedReviews.length, replace ? 0 : 1);
+    assert.deepEqual(plan.outboxFiles(), []);
+  });
+}
+
+for (const kind of ["plan", undefined]) {
+  it(`hands off a durable review before a held ${kind ?? "legacy"} lookup`, async (t) => {
+    const plan = await openTestPlan(kind);
+    t.after(() => plan.close());
+    plan.draw(1);
+    const { controller, storage } = plan;
+    const api = controller.api;
+    const lookup = api.lookupReviewFileByHash.bind(api);
+    const held = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    t.after(() => gate.resolve());
+
+    api.lookupReviewFileByHash = async (...args) => {
+      held.resolve();
+      await gate.promise;
+
+      return lookup(...args);
+    };
+
+    const first = controller.sendReview(gesture);
+    assert.equal(controller.getSnapshot().reviewProgress?.step, "checking");
+    assert.equal((await controller.sendReview(gesture)).outcome, "already_queued");
+    await held.promise;
+
+    try {
+      const queued = controller.getSnapshot();
+      const saved = readFileSync(join(storage.privateRoot, "state/manual-state.json"), "utf8");
+      assert.equal(queued.busy, false);
+      assert.equal((await controller.sendReview(gesture)).outcome, "already_queued");
+      assert.equal(queued.reviewNotice?.outcome, "saved");
+      assert.equal(queued.reviewOutbox[0].state, "sending");
+      assert.equal((await first).outboxItem?.clientId, queued.reviewNotice?.clientId);
+      assert.ok(saved.includes(queued.reviewNotice.clientId));
+      assert.ok(plan.outboxFiles().length);
+      assert.equal(plan.server.submittedReviews.length, 0);
+    } finally {
+      gate.resolve();
+    }
+
+    await controller.flushOutbox(false);
+    assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+    assert.equal(plan.server.submittedReviews.length, 1);
+  });
+}
+
+it("never resurfaces a dismissed receipt over a newer gesture while submit is held", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller } = plan;
+  const api = controller.api;
+  const submit = api.submitReview.bind(api);
+  const held = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+
+  api.submitReview = async (...args) => {
+    held.resolve();
+    await gate.promise;
+
+    return submit(...args);
+  };
+
+  plan.draw(1);
+  await controller.sendReview(gesture);
+  await held.promise;
+  controller.clearReviewNotice();
+  const receipts: number[][] = [];
+
+  const unsubscribe = controller.subscribe(({ reviewNotice }) => {
+    if (reviewNotice?.outcome === "sent") receipts.push(reviewNotice.pages);
+  });
+
+  t.after(unsubscribe);
+  plan.draw(2);
+  const next = controller.sendReview(gesture);
+  assert.equal(controller.getSnapshot().reviewProgress?.step, "checking");
+  gate.resolve();
+  await next;
+  await controller.flushOutbox(false);
+  assert.deepEqual(
+    plan.server.submittedReviews.map((r) => r.received),
+    [[1], [2]],
+  );
+  assert.ok(receipts.length);
+  assert.ok(receipts.every((pages) => pages.length === 1 && pages[0] === 2));
+});
+
+it("resumes a paused handoff after restart and checks for a newer revision", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  plan.draw(2);
+  const { controller, server } = plan;
+  const api = controller.api;
+  const lookup = api.lookupReviewFileByHash.bind(api);
+
+  api.lookupReviewFileByHash = async (...args) => {
+    const result = await lookup(...args);
+    controller.onForegroundSessionEnd();
+
+    return result;
+  };
+
+  await controller.sendReview(gesture);
+  await controller.flushOutbox(false);
+  assert.equal(server.pageUploads.length, 0);
+  assert.equal(controller.getSnapshot().reviewOutbox[0].state, "pending");
+  const resumed = await plan.restart();
+  server.setLatestRevision(PLAN_ID, 2);
+  await resumed.flushOutbox(true);
+  assert.equal(resumed.getSnapshot().reviewOutbox[0].state, "needs_confirmation");
+  assert.equal(server.pageUploads.length, 0);
+  await resumed.confirmReview(gesture);
+  await resumed.flushOutbox(false);
+  assert.equal(server.submittedReviews.length, 1);
+});
+
+it("keeps an offline capture across restart and verifies its receipt on Retry", async (t) => {
+  const plan = await openTestPlan();
+  t.after(() => plan.close());
+  plan.draw(2);
+  plan.server.offline = true;
+  const queued = await plan.controller.sendReview(gesture);
+  await plan.controller.flushOutbox(false);
+  assert.equal(plan.controller.getSnapshot().reviewNotice?.outcome, "queued_offline");
+  const resumed = await plan.restart();
+  plan.server.offline = false;
+  await resumed.flushOutbox(true);
+  assert.equal(plan.server.submittedReviews[0].clientId, queued.outboxItem?.clientId);
+  assert.equal(resumed.getSnapshot().reviewNotice?.outcome, "sent");
+});
+
+it("shows Checking before a slow poll releases the serialized capture", async (t) => {
+  const plan = await openTestPlan();
+  t.after(() => plan.close());
+  plan.draw(1);
+  const { controller } = plan;
+  const api = controller.api;
+  const list = api.listDocuments.bind(api);
+  const held = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+
+  api.listDocuments = async (...args) => {
+    held.resolve();
+    await gate.promise;
+
+    return list(...args);
+  };
+
+  const poll = controller.pollOnce();
+  await held.promise;
+  const next = controller.sendReview(gesture);
+  assert.equal(controller.getSnapshot().reviewProgress?.step, "checking");
+  assert.equal((await controller.sendReview(gesture)).outcome, "already_queued");
+  gate.resolve();
+  await poll;
+  await next;
+  await controller.flushOutbox(false);
+  assert.equal(plan.server.submittedReviews.length, 1);
+});
+
+it("never delivers a saved review through a replacement pairing", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  plan.draw(1);
+
+  const off = controller.subscribe((snap) => {
+    if (snap.reviewNotice?.outcome === "saved") {
+      off();
+      controller.onForegroundSessionEnd();
+    }
+  });
+
+  await controller.sendReview(gesture);
+  server.pairCode("OTHER-1");
+  controller.onForegroundSessionStart();
+  await controller.pairDevice(server.origin, "OTHER-1");
+  await controller.flushOutbox(true);
+  assert.equal(controller.getSnapshot().reviewOutbox[0].state, "blocked_origin_mismatch");
+  assert.equal(server.pageUploads.length, 0);
+});
