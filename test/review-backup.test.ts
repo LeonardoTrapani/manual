@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem, Option, Order, Schema, type Scope } from "effect";
+import { Effect, FileSystem, Option, Order, Predicate, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
+import * as Rec from "effect/Record";
+import type { PlatformError } from "effect/PlatformError";
 import * as Str from "effect/String";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { canonicalJson, sha256 } from "../src/core/ids.ts";
@@ -77,19 +79,54 @@ const run = <A, E>(
     Effect.runPromise,
   );
 
-/** Puts the database of a Manual of version 7 where a new Manual will open it. */
-const versionSevenDatabase = (dataDir: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const sql = yield* fs.readFileString(`${FIXTURES}/workspace-v7.sql`);
+/** Puts the database a Manual dumped, as `read` gives it, where a new Manual will open it. */
+const databaseOf =
+  (read: (fs: FileSystem.FileSystem) => Effect.Effect<string, PlatformError>) =>
+  (dataDir: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* read(fs);
 
-    yield* fs.makeDirectory(dataDir, { recursive: true });
+      yield* fs.makeDirectory(dataDir, { recursive: true });
 
-    const db = new DatabaseSync(`${dataDir}/manual.sqlite`);
+      const db = new DatabaseSync(`${dataDir}/manual.sqlite`);
 
-    db.exec(sql);
-    db.close();
-  }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+      db.exec(sql);
+      db.close();
+    }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+
+/** The database of a Manual of version 7, before reviews. */
+const versionSevenDatabase = databaseOf((fs) => fs.readFileString(`${FIXTURES}/workspace-v7.sql`));
+
+/** The database of the PDF release (version 13): PDF reviews, a local PDF, an erased page, long ink. */
+const versionThirteenDatabase = databaseOf((fs) =>
+  fs.readFileString(`${FIXTURES}/workspace-v13.sql`),
+);
+
+/** What a backup carries of a space, by content: blobs by their digest, not their id. */
+const KEPT = {
+  prompts: `SELECT p.id, p.session_id, p.document_id, p.revision, p.kind, p.meta_json, p.ink_json,
+                   p.status, p.review_id, p.review_page, i.sha256 AS image, g.sha256 AS page
+              FROM prompts p LEFT JOIN blobs i ON i.id = p.image_blob_id
+                             LEFT JOIN blobs g ON g.id = p.page_blob_id
+             ORDER BY p.id`,
+  reviews: `SELECT id, state, document_id, session_id, revision, file_sha256, page_count,
+                   pages_map_json, expected_json, unreadable_json, cleared_json, submitted_at
+              FROM reviews ORDER BY id`,
+  pdfFiles: `SELECT f.document_id, f.revision, f.sha256, f.byte_length, f.page_count, f.filename,
+                    c.part, b.sha256 AS chunk
+               FROM pdf_files f JOIN pdf_chunks c USING (document_id, revision)
+                                JOIN blobs b ON b.id = c.blob_id
+              ORDER BY f.document_id, f.revision, c.part`,
+  localFiles: "SELECT document_id, sha256, page_count FROM local_files ORDER BY document_id",
+  revisions:
+    "SELECT document_id, revision, source_json, resolves_json FROM revisions ORDER BY document_id, revision",
+} as const;
+
+const keptOf = (h: Harness) =>
+  Arr.map(Rec.values(KEPT), (query) =>
+    Arr.map(h.app.db.sql.exec(query).toArray(), (row) => ({ ...row })),
+  );
 
 /** A Manual that is closed again when the test ends. */
 const started = (options: Parameters<typeof startHarness>[0] = {}) =>
@@ -398,6 +435,39 @@ describe("reviews across versions of Manual", () => {
           V7_OPEN,
         );
         assert.deepEqual(notes.reviews, []);
+      }),
+    ));
+
+  it("backs up a space upgraded from the PDF release and restores its PDF reviews whole", () =>
+    run(
+      Effect.gen(function* () {
+        const source = yield* started({ seed: versionThirteenDatabase });
+        const kept = keptOf(source);
+        const [prompts, reviews, pdfFiles, localFiles] = kept;
+
+        // The upgraded space holds what the PDF release wrote: something to carry.
+        assert.ok(
+          Arr.some(
+            prompts ?? [],
+            ({ ink_json }) => Predicate.isString(ink_json) && ink_json.length > 20_000,
+          ),
+        );
+        assert.ok(Arr.some(reviews ?? [], ({ cleared_json }) => cleared_json !== "[]"));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(pdfFiles ?? []));
+        assert.ok(Arr.isReadonlyArrayNonEmpty(localFiles ?? []));
+
+        const shown = yield* called(source, "manual_annotations", { status: "all" }, Noted);
+        const zip = yield* backupOf(source);
+        const target = yield* started();
+
+        const status = yield* restore(target, zip);
+
+        assert.equal(status, 200);
+        assert.deepEqual(keptOf(target), kept);
+
+        const restored = yield* called(target, "manual_annotations", { status: "all" }, Noted);
+
+        assert.deepEqual(restored, shown);
       }),
     ));
 
