@@ -220,6 +220,7 @@ for (const refusal of [
   { status: 400, code: "invalid_request", message: "Invalid request body" },
   { status: 409, code: "conflict", message: "Request conflict" },
   { status: 422, code: "invalid_request", message: "Invalid request body" },
+  { status: 422, code: "invalid_cleared", message: "No prior marks on this device." },
 ]) {
   it(`retries a mixed review once without erasures after ${refusal.status} ${refusal.code}`, async (t) => {
     const plan = await openTestPlan("plan");
@@ -244,14 +245,13 @@ for (const refusal of [
   });
 }
 
-it("keeps all erasures when invalid_cleared has no page numbers", async (t) => {
+it("preserves an erasure-only draft's history when invalid_cleared has no page numbers", async (t) => {
   const plan = await openTestPlan("plan");
   t.after(() => plan.close());
   const { controller, server } = plan;
   plan.draw(2);
   assert.equal((await controller.sendReview()).outcome, "sent");
   plan.clearPage(2);
-  plan.draw(3);
   server.reviewBeginFault = () => ({
     status: 422,
     code: "invalid_cleared",
@@ -265,7 +265,7 @@ it("keeps all erasures when invalid_cleared has no page numbers", async (t) => {
   server.reviewBeginFault = null;
   const corrected = await controller.sendReview();
   assert.deepEqual(corrected.review?.cleared, [{ page: 2 }]);
-  assert.deepEqual(corrected.review?.expected, [3]);
+  assert.deepEqual(corrected.review?.expected, []);
 });
 
 it("never labels an ignored erasure-only submission as sent", async (t) => {

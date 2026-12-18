@@ -164,6 +164,32 @@ for (const delivery of ["live", "background"]) {
   });
 }
 
+it("reports a 409 on an erasure-only create and sends it once the page count is corrected", async (t) => {
+  const { api, controller, creates, errors, history, host } = await setupReview(t);
+  host.docElementsByPage[2] = [];
+  const before = await history();
+  const create = api.createReview;
+  api.createReview = (auth, body) => create(auth, { ...body, pageCount: 4 });
+  const result = await controller.sendReview();
+  assert.equal(result.outcome, "error");
+  assert.equal(errors[0]?.status, 409);
+  assert.equal(errors[0]?.code, "page_count_mismatch");
+  assert.equal(result.message, "Not sent: " + errors[0].message);
+  assert.equal(controller.getSnapshot().reviewNotice?.message, result.message);
+  assert.equal(creates.length, 1);
+  assert.deepEqual(creates[0].pages, []);
+  assert.deepEqual(creates[0].cleared, [{ page: 1 }]);
+  assert.deepEqual(await history(), before);
+  assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+  api.createReview = create;
+  const corrected = await controller.sendReview();
+  assert.equal(corrected.outcome, "sent");
+  assert.equal(creates.length, 2);
+  assert.deepEqual(corrected.review?.cleared, [{ page: 1 }]);
+  assert.deepEqual(corrected.review?.received, []);
+  assert.equal((await history())["1"].fingerprint, "");
+});
+
 it("preserves erasures when an unrelated page count conflict rejects both creates", async (t) => {
   const { api, controller, creates, errors, history } = await setupReview(t);
   const create = api.createReview;

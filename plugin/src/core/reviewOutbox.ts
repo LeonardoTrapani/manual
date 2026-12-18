@@ -1012,7 +1012,12 @@ export class ReviewOutboxManager {
         throw err;
       }
 
-      const invalid = err.code === "invalid_cleared" ? new Set(err.pages) : null;
+      const invalid =
+        err.code === "invalid_cleared" && err.pages?.length ? new Set(err.pages) : null;
+
+      // Without a rejected page list, only retry if there is ink to send on its own.
+      if (!invalid && !item.pages.length) throw err;
+
       const dropped = item.cleared.filter(({ page }) => !invalid || invalid.has(page));
 
       if (!dropped.length) {
@@ -1020,14 +1025,13 @@ export class ReviewOutboxManager {
       }
 
       const remaining = invalid ? item.cleared.filter(({ page }) => !invalid.has(page)) : [];
-      const nothingLeft = !item.pages.length && !remaining.length;
       const rejected = { ...item, pages: [], cleared: dropped };
 
-      if (invalid || nothingLeft) {
+      if (invalid) {
         await this.recordFingerprints(state, privateRoot, rejected);
-      }
 
-      if (nothingLeft) return null;
+        if (!item.pages.length && !remaining.length) return null;
+      }
 
       item.cleared = remaining;
       item.retriedCleared = true;
