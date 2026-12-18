@@ -19,9 +19,15 @@ interface WasmModule {
   readonly [wasmModule]: true;
 }
 
+/** A module's memory, as WebAssembly.Memory is. */
+interface WasmMemory {
+  readonly buffer: ArrayBuffer;
+  readonly grow: (pages: number) => number;
+}
+
 /** An instance of one, of which this file reads only its memory. */
 interface WasmInstance {
-  readonly exports: { readonly memory: { readonly buffer: ArrayBuffer } };
+  readonly exports: { readonly memory: WasmMemory };
 }
 
 /** The part of the WebAssembly API used here: the repository's types include no DOM library. */
@@ -32,25 +38,38 @@ declare const WebAssembly: {
 
 const pdfiumInit: PdfiumInit<WasmInstance> = (overrides) => init(overrides);
 
+/** Makes an instance of the compiled module: WebAssembly.instantiate, or a test's stand-in. */
+export type Instantiate = (wasm: WasmModule, imports: EmscriptenImports) => Promise<WasmInstance>;
+
+/** WebAssembly's own instantiation. */
+export const instantiateNative: Instantiate = (wasm, imports) =>
+  WebAssembly.instantiate(wasm, imports);
+
+/** The package's own .wasm file, compiled. */
+export const compiledPdfium = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const where = new URL(import.meta.resolve("@embedpdf/pdfium/pdfium.wasm"));
+  const file = yield* path.fromFileUrl(where);
+  const bytes = yield* fs.readFile(file);
+
+  return new WebAssembly.Module(bytes);
+});
+
+/** An engine over the compiled module, as the renderer Worker has one. */
+export const nodePdfiumEngine = (wasm: WasmModule, instantiate: Instantiate = instantiateNative) =>
+  pdfiumEngine(
+    (imports) =>
+      instantiate(wasm, imports).then((instance) => ({
+        instance,
+        memory: instance.exports.memory,
+      })),
+    pdfiumInit,
+  );
+
 /** Pages drawn by PDFium in this process, from the package's own .wasm file. */
 export const pdfiumPagesLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const where = new URL(import.meta.resolve("@embedpdf/pdfium/pdfium.wasm"));
-    const file = yield* path.fromFileUrl(where);
-    const bytes = yield* fs.readFile(file);
-    const wasm = new WebAssembly.Module(bytes);
-
-    const engine = pdfiumEngine(
-      (imports) =>
-        WebAssembly.instantiate(wasm, imports).then((instance) => ({
-          instance,
-          heap: () => new Uint8Array(instance.exports.memory.buffer),
-        })),
-      pdfiumInit,
-    );
-
-    return Layer.succeed(PdfPageRenderer, { draw: engine.draw });
-  }),
+  Effect.map(compiledPdfium, (wasm) =>
+    Layer.succeed(PdfPageRenderer, { draw: nodePdfiumEngine(wasm).draw }),
+  ),
 ).pipe(Layer.provide(NodeServices.layer));

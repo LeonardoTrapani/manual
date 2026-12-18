@@ -8,7 +8,7 @@
 // which gives its memory back: WebAssembly memory only shrinks with the instance that owns it. One
 // job runs at a time per instance.
 
-import { Effect, Option, Predicate, Semaphore, Stream } from "effect";
+import { Deferred, Effect, Option, Predicate, Result, Semaphore, Stream } from "effect";
 import * as Arr from "effect/Array";
 
 import { AppError } from "../core/errors.ts";
@@ -67,7 +67,11 @@ interface PdfiumModule {
  * (the other imports pass through as they are).
  */
 export interface EmscriptenImports {
-  readonly env: { readonly emscripten_resize_heap: (requested: number) => number };
+  readonly env: {
+    readonly emscripten_resize_heap: (requested: number) => number;
+    /** Emscripten's abort, as PDFium calls it: the module stops, and its start fails. */
+    readonly _abort_js?: () => void;
+  };
 }
 
 /** Emscripten's hook for a module whose WebAssembly is compiled elsewhere. */
@@ -78,10 +82,16 @@ interface PdfiumOverrides<Instance, Imports extends EmscriptenImports = Emscript
   ) => Record<never, never>;
 }
 
-/** An instance of the module, and a view of its memory as it is now (growing replaces it). */
+/** A module's memory, as WebAssembly.Memory is: growing replaces its buffer. */
+export interface WasmMemory {
+  readonly buffer: ArrayBufferLike;
+  readonly grow: (pages: number) => number;
+}
+
+/** An instance of the module, and its memory. */
 export interface Instantiated<Instance> {
   readonly instance: Instance;
-  readonly heap: () => Uint8Array;
+  readonly memory: WasmMemory;
 }
 
 /** `init` of @embedpdf/pdfium, for the platform's kind of WebAssembly instance. */
@@ -105,6 +115,12 @@ const BAND_ROWS = 128;
 
 /** An instance whose memory grew past this is dropped after its job: the next one starts small. */
 const REUSE_BYTES = 32 * 1024 * 1024;
+
+/** A WebAssembly memory page. */
+const PAGE = 65536;
+
+/** How much Emscripten grows the memory past what it asks for (MEMORY_GROWTH_GEOMETRIC_STEP). */
+const OVERGROWTH = 1.2;
 
 /** PDFium's FPDF_ERR_PASSWORD and FPDF_ERR_SECURITY. */
 const PASSWORD_ERRORS: ReadonlyArray<number> = [4, 5];
@@ -332,38 +348,72 @@ export const pdfiumEngine = <Instance, Imports extends EmscriptenImports = Emscr
 
   const instantiate = Effect.suspend(() => {
     const starved = { value: false };
-    let heap = (): Uint8Array => new Uint8Array(0);
+    let memory = Option.none<WasmMemory>();
+    // Emscripten waits for `ready` and never hears of a failed instantiation: this ends the wait.
+    const failure = Deferred.makeUnsafe<never, AppError>();
 
     const overrides: PdfiumOverrides<Instance, Imports> = {
       instantiateWasm: (imports, ready) => {
         const grow = imports.env.emscripten_resize_heap;
 
-        // Emscripten's own hook grows the memory; past the bound it is told no, as on a full heap.
+        // Emscripten grows the memory by a fifth more than it asks for; past the bound PDFium is
+        // told no, as on a full heap, and an overgrowth that would pass it stops at the bound.
         const bounded = (requested: number) => {
-          if (requested <= PDF_PAGE_LIMITS.heapBytes) return grow(requested);
+          if (requested > PDF_PAGE_LIMITS.heapBytes) {
+            starved.value = true;
 
-          starved.value = true;
+            return 0;
+          }
 
-          return 0;
+          return Option.match(memory, {
+            onNone: () => grow(requested),
+            onSome: (own) => {
+              const pages = Math.ceil((PDF_PAGE_LIMITS.heapBytes - own.buffer.byteLength) / PAGE);
+
+              if (own.buffer.byteLength * OVERGROWTH <= PDF_PAGE_LIMITS.heapBytes || pages <= 0) {
+                return grow(requested);
+              }
+
+              own.grow(pages);
+
+              // Emscripten's views of the memory are made again for the size it now has.
+              return grow(own.buffer.byteLength);
+            },
+          });
         };
 
-        void instantiateModule({
+        instantiateModule({
           ...imports,
           env: { ...imports.env, emscripten_resize_heap: bounded },
-        }).then((made) => {
-          heap = made.heap;
-          ready(made.instance);
-        });
+        }).then(
+          (made) => {
+            memory = Option.some(made.memory);
+            ready(made.instance);
+          },
+          (cause) => {
+            Deferred.doneUnsafe(failure, Effect.fail(unavailable(cause)));
+            // Aborted, Emscripten stops waiting for the instance (and its reminder timer ends).
+            Result.try({ try: () => imports.env._abort_js?.(), catch: unavailable });
+          },
+        );
 
         return {};
       },
     };
 
-    return Effect.tryPromise({ try: () => init(overrides), catch: unavailable }).pipe(
+    const heap = () =>
+      Option.match(memory, {
+        onNone: () => new Uint8Array(0),
+        onSome: (own) => new Uint8Array(own.buffer),
+      });
+
+    const started = Effect.tryPromise({ try: () => init(overrides), catch: unavailable });
+
+    return Effect.raceFirst(started, Deferred.await(failure)).pipe(
       Effect.tap((module) =>
         Effect.try({ try: () => module.PDFiumExt_Init(), catch: unavailable }),
       ),
-      Effect.map((module): Engine => ({ module, starved, heap: () => heap() })),
+      Effect.map((module): Engine => ({ module, starved, heap })),
     );
   });
 

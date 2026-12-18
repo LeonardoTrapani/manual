@@ -9,32 +9,29 @@ import { Effect, Option, Predicate } from "effect";
 import { type EmscriptenImports, pdfiumEngine, type PdfiumInit } from "manual/src/render/pdfium.ts";
 import type { PdfPagesJob } from "manual/src/render/pdfPages.ts";
 
-import type { PdfPagesAnswer } from "./contract.ts";
+import { RenderFailed, type PdfPagesAnswer } from "./contract.ts";
 
 /** Emscripten's imports: all of the module's, of which the driver reads the heap's hook. */
 type Imports = WebAssembly.Imports & EmscriptenImports;
 
 const pdfiumInit: PdfiumInit<WebAssembly.Instance, Imports> = (overrides) => init(overrides);
 
-/** PDFium's memory, which Emscripten exports as `memory`. */
-const heapOf = (instance: WebAssembly.Instance) => {
-  const memory = Option.filter(Option.fromUndefinedOr(instance.exports["memory"]), isMemory);
-
-  return Option.match(memory, {
-    onSome: ({ buffer }) => new Uint8Array(buffer),
-    onNone: () => new Uint8Array(0),
-  });
-};
-
 const isMemory = (value: WebAssembly.ExportValue): value is WebAssembly.Memory =>
   Predicate.hasProperty(value, "buffer") && Predicate.hasProperty(value, "grow");
+
+/** PDFium's memory, which Emscripten exports as `memory`; an instance without one is refused. */
+const memoryOf = (instance: WebAssembly.Instance) =>
+  Option.getOrThrowWith(
+    Option.filter(Option.fromUndefinedOr(instance.exports["memory"]), isMemory),
+    () => RenderFailed.make({ message: "PDFium exports no memory", cause: instance.exports }),
+  );
 
 /** One engine per isolate: its instance is made on the first job and dropped when it grows. */
 const engine = pdfiumEngine<WebAssembly.Instance, Imports>(
   (imports) =>
     WebAssembly.instantiate(pdfiumWasm, imports).then((instance) => ({
       instance,
-      heap: () => heapOf(instance),
+      memory: memoryOf(instance),
     })),
   pdfiumInit,
 );
