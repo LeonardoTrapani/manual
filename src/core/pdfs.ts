@@ -344,5 +344,26 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
     };
   };
 
-  return { check, describe, file, fileRow, reviewFile, commit, requirePdfDocument };
+  /** The uploaded PDF with these bytes, newest first: a tablet finds a Manual PDF by its digest. */
+  const reviewFileByHash = (hash: string) =>
+    Option.map(
+      Option.fromUndefinedOr(
+        db.get<{ document_id: string; revision: number }>(
+          "SELECT document_id, revision FROM pdf_files WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
+          hash,
+        ),
+      ),
+      (row) => reviewFile(row.document_id, row.revision),
+    );
+
+  return {
+    check,
+    describe,
+    file,
+    fileRow,
+    reviewFile,
+    reviewFileByHash,
+    commit,
+    requirePdfDocument,
+  };
 };

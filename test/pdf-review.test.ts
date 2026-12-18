@@ -220,6 +220,14 @@ describe("a review of a PDF", () => {
 
         const of = { documentId: first.documentId, revision: 1 };
 
+        // A tablet that finds the file by its bytes learns it is this document, not a local PDF.
+        const byHash = yield* routes().fileByHash(first.sha256);
+        const byHashText = new TextDecoder().decode(byHash.bytes);
+
+        assert.equal(byHash.status, 200, byHashText);
+        assert.ok(Str.includes(`"documentId":"${first.documentId}"`)(byHashText), byHashText);
+        assert.ok(Str.includes('"kind":"pdf"')(byHashText), byHashText);
+
         // The file must be the one Manual has, and both sides must count the same pages.
         const wrongFile = yield* Effect.flatMap(
           begin(announced("wrong-file", [1], { ...of, fileSha256: Str.repeat(64)("0") })),

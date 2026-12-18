@@ -69,7 +69,7 @@ const send = (request: HttpClientRequest.HttpClientRequest) =>
 const put = (url: string, body: Uint8Array) =>
   send(HttpClientRequest.bodyUint8Array(HttpClientRequest.put(url), body, "application/pdf"));
 
-const codeOf = (answer: { readonly status: number; readonly bytes: Uint8Array }) =>
+const codeOf = (answer: { readonly status: number; readonly bytes: Uint8Array<ArrayBuffer> }) =>
   Effect.map(decoded(answer, Refusal), ({ error }) => [answer.status, error.code] as const);
 
 describe("Manual Cloud PDF documents on workerd", () => {

@@ -221,9 +221,18 @@ const routes = (services: Services, request: Request, url: URL, deviceId: string
       "GET",
       DeviceRoute.reviewFileByHash,
       ([hash = ""]: ReadonlyArray<string>) =>
+        // An uploaded PDF first: plan review files can never have the same bytes.
         Effect.flatMap(
-          attempt(() => reviews.fileByHash(hash)),
-          (file) => jsonResponse({ reviewFile: { kind: "plan", ...file } }),
+          attempt(() => services.store.pdfs.reviewFileByHash(hash)),
+          (pdf) =>
+            Option.match(pdf, {
+              onSome: (file) => jsonResponse({ reviewFile: file }),
+              onNone: () =>
+                Effect.flatMap(
+                  attempt(() => reviews.fileByHash(hash)),
+                  (file) => jsonResponse({ reviewFile: { kind: "plan", ...file } }),
+                ),
+            }),
         ),
     ],
     ["POST", DeviceRoute.reviews, () => begin(services, request, deviceId)],

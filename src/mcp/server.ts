@@ -181,31 +181,6 @@ const imageContent = (label: string, image: PageImage): ReadonlyArray<Content> =
 const INK_LEGEND =
   "Manual drew the user's handwriting over each page image in red (#E00000), from the strokes the tablet sent: red is always the user's ink, never part of the page.";
 
-const PageMetaOf = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      page: Schema.optionalKey(
-        Schema.Struct({
-          width: Schema.Finite.pipe(Schema.NullOr, Schema.optionalKey),
-          height: Schema.Finite.pipe(Schema.NullOr, Schema.optionalKey),
-        }),
-      ),
-    }),
-  ),
-);
-
-/** The page size a note's ink is in, when the tablet named one. */
-const inkSpaceOf = (row: Pick<PromptRow, "meta_json">) =>
-  Option.flatMap(PageMetaOf(row.meta_json), (meta) =>
-    Option.flatMap(Option.fromUndefinedOr(meta.page), (page) =>
-      Option.zipWith(
-        Option.fromNullishOr(page.width),
-        Option.fromNullishOr(page.height),
-        (width, height) => ({ width, height }),
-      ),
-    ),
-  );
-
 const toolError = (error: AppError) =>
   Effect.map(
     jsonText({
@@ -604,10 +579,7 @@ const makeTools = (
     const planOf = (row: PromptRow) => {
       const ink = Option.map(
         Option.filter(Option.fromNullOr(row.ink_json), (json) => json !== ""),
-        (json): InkSource => ({
-          json,
-          space: row.review_id === null ? inkSpaceOf(row) : Option.none(),
-        }),
+        (json): InkSource => ({ json, space: Option.none() }),
       );
 
       const labelOf = (fallback: string) =>
@@ -630,9 +602,8 @@ const makeTools = (
           name: isContext ? image.name : nameOf(image.name),
           /** Review pages only: two notes with one image stay two notes. */
           page: !isContext && row.review_id !== null,
-          ink: (isContext ? row.kind === "lasso" : row.kind === "page")
-            ? ink
-            : Option.none<InkSource>(),
+          // Review pages only: a note's image is sent as the tablet captured it, its ink in it.
+          ink: !isContext && row.review_id !== null ? ink : Option.none<InkSource>(),
         };
       });
     };

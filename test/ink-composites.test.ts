@@ -276,7 +276,7 @@ describe("ink drawn for the agent", () => {
       }),
     ));
 
-  it("draws a page note's ink in the page's pixels when the image is another size", () =>
+  it("sends a page note's image as the tablet captured it: only review pages get the ink drawn", () =>
     run(
       Effect.gen(function* () {
         const sent = yield* Effect.promise(() =>
@@ -314,9 +314,8 @@ describe("ink drawn for the agent", () => {
         const [only] = labelled(content);
 
         assert.ok(only !== undefined);
-        // y 200 in a page twice the image's size is y 100 in the image.
-        assert.ok(isInkRed(only.image, 100, 100));
-        assert.ok(!isInkRed(only.image, 100, 200));
+        // The plugin draws the native strokes into the capture itself (plugin/test/e2e).
+        assert.equal(inkRedPixels(only.image), 0);
       }),
     ));
 });
