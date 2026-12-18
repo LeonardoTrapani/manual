@@ -631,3 +631,32 @@ it("shows the small Home sync status with the document and an enabled Open butto
   assert.deepEqual(ui.actions, ["open"]);
   assert.doesNotMatch(ui.text(), /Syncing…/);
 });
+
+for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
+  it(`keeps Token revoked and a working re-pair action on ${tab} without an outbox`, async (t) => {
+    const ui = await mount(t, {
+      initialized: true,
+      homeSync: "Syncing…",
+      auth: { origin: "https://manual.test", deviceId: "tablet", revoked: true },
+      documents: [{ id: "doc_guide", title: "Field guide", latestRevision: 1 }],
+      reviewOutbox: [],
+      reviewRefusals: [],
+      reviewNotice:
+        tab === "PDF"
+          ? { outcome: "auth_required", pages: [1], title: "Field guide", revision: 1 }
+          : null,
+      banner: null,
+    });
+
+    if (tab !== "Home" && tab !== "PDF") {
+      await ui.press("⚙");
+
+      if (tab !== "Settings") await ui.press(tab);
+    }
+
+    assert.ok(ui.label("Token revoked"));
+    assert.doesNotMatch(ui.text(), /Syncing…/);
+    await ui.press("Token revokedPair again ›");
+    assert.ok(ui.label("Re-pair or switch server"));
+  });
+}
