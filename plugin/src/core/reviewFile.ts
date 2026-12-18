@@ -203,6 +203,14 @@ function findLocalReviewFileForRevision(
   return matches[0] ?? null;
 }
 
+// Original PDFs can be byte-identical across documents and revisions. Keep their ink separate.
+// Plans retain the legacy SHA key and fingerprint filename for upgrades.
+function reviewKey(file: Pick<ReviewFile, "kind" | "documentId" | "revision" | "sha256">): string {
+  return file.kind === "pdf"
+    ? sha256Hex([file.documentId, file.revision, file.sha256].join("/"))
+    : file.sha256;
+}
+
 function buildReviewFileBinding(params: {
   reviewFile: ReviewFile;
   auth: AuthState;
@@ -210,6 +218,7 @@ function buildReviewFileBinding(params: {
   nowIso: string;
 }): ReviewFileBinding {
   return {
+    kind: params.reviewFile.kind ?? "plan",
     sha256: params.reviewFile.sha256,
     origin: params.auth.origin,
     deviceId: params.auth.deviceId,
@@ -223,8 +232,8 @@ function buildReviewFileBinding(params: {
     pageWidth: params.reviewFile.pageWidth,
     pageHeight: params.reviewFile.pageHeight,
     localPath: normalizeDevicePath(params.localPath),
-    metaRelPath: reviewMetaRelPath(params.auth, params.reviewFile.sha256),
-    fingerprintsRelPath: reviewFingerprintsRelPath(params.auth, params.reviewFile.sha256),
+    metaRelPath: reviewMetaRelPath(params.auth, reviewKey(params.reviewFile)),
+    fingerprintsRelPath: reviewFingerprintsRelPath(params.auth, reviewKey(params.reviewFile)),
     createdAt: params.reviewFile.createdAt,
     updatedAt: params.nowIso,
   };
@@ -269,7 +278,7 @@ async function tryReuseExistingLocalPdf(params: {
   persist: () => Promise<void>;
   nowIso: string;
 }): Promise<OpenPlanForReviewResult | null> {
-  const existing = params.state.reviewFiles?.[params.reviewFile.sha256];
+  const existing = params.state.reviewFiles?.[reviewKey(params.reviewFile)];
 
   if (!existing || !isSameOriginAndDevice(existing, params.auth) || !existing.localPath) {
     return null;
@@ -551,7 +560,7 @@ export async function openPlanForReviewFile(params: {
     params.state.localWrittenPdfs = {};
   }
 
-  params.state.reviewFiles[binding.sha256] = binding;
+  params.state.reviewFiles[reviewKey(binding)] = binding;
   params.state.reviewCreatedPaths[binding.localPath] = {
     sha256: binding.sha256,
     origin: params.auth.origin,
@@ -588,6 +597,7 @@ export async function openPlanForReviewFile(params: {
 }
 
 export type ReviewPdfIdentityResult =
+  | { status: "local"; sha256: string }
   | {
       status: "identified";
       binding: ReviewFileBinding;
@@ -625,7 +635,9 @@ export async function identifyOpenReviewPdf(params: {
   privateRoot: string;
   persist: () => Promise<void>;
   now: () => number;
+  host: Pick<SupernoteHostBridge, "exists">;
   allowServerLookup: boolean;
+  localFallback?: boolean;
   refreshLatestFromServer?: boolean;
 }): Promise<ReviewPdfIdentityResult> {
   if (!params.auth) {
@@ -663,7 +675,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
       previousRecord: createdRec,
     };
   }
@@ -674,7 +686,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
     };
   }
 
@@ -689,11 +701,35 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This plan PDF no longer matches the file Manual downloaded. Open a fresh copy from Plans, or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
     };
   }
 
-  const local = params.state.reviewFiles?.[sha256];
+  const matches = Object.values(params.state.reviewFiles ?? {}).filter(
+    (file) => file.sha256 === sha256 && isSameOriginAndDevice(file, auth),
+  );
+
+  let local =
+    matches.find((file) => file.localPath === normalizedPath) ??
+    matches.find(
+      (file) => file.documentId === createdRec?.documentId && file.revision === createdRec.revision,
+    );
+
+  // A digest identifies the PDF bytes, never the annotations in a separate .mark.
+  // Recover a moved legacy plan only when the old path is known to have disappeared.
+  if (!local && !createdRec && !writtenRec && matches.length) {
+    const previous = matches[0];
+
+    if (
+      matches.length !== 1 ||
+      previous.kind === "pdf" ||
+      (await params.host.exists(previous.localPath).catch(() => true)) !== false
+    ) {
+      return { status: "local", sha256 };
+    }
+
+    local = previous;
+  }
 
   if (local && isSameOriginAndDevice(local, params.auth)) {
     let dirty = false;
@@ -706,7 +742,11 @@ export async function identifyOpenReviewPdf(params: {
 
     let pages = await readReviewPageMap(params.storage, params.privateRoot, local.metaRelPath);
 
-    if (params.allowServerLookup && (params.refreshLatestFromServer || !pages)) {
+    if (
+      local.kind !== "pdf" &&
+      params.allowServerLookup &&
+      (params.refreshLatestFromServer || !pages)
+    ) {
       try {
         const fresh = await params.api.lookupReviewFileByHash(params.auth, sha256);
 
@@ -749,6 +789,11 @@ export async function identifyOpenReviewPdf(params: {
     };
   }
 
+  // An unknown file is private. Even its digest may leave only after confirmation.
+  if (params.localFallback && !writtenRec && !createdRec) {
+    return { status: "local", sha256 };
+  }
+
   if (!params.allowServerLookup) {
     return {
       status: "cannot_identify_offline",
@@ -757,7 +802,14 @@ export async function identifyOpenReviewPdf(params: {
   }
 
   try {
-    const remote = await params.api.lookupReviewFileByHash(params.auth, sha256);
+    const remote =
+      createdRec && isSameOriginAndDevice(createdRec, auth)
+        ? await params.api.getReviewFile(auth, createdRec.documentId, createdRec.revision)
+        : await params.api.lookupReviewFileByHash(params.auth, sha256);
+
+    if (!remote && params.localFallback) {
+      return { status: "local", sha256 };
+    }
 
     if (!remote) {
       return {
@@ -787,7 +839,7 @@ export async function identifyOpenReviewPdf(params: {
       params.state.reviewFiles = {};
     }
 
-    params.state.reviewFiles[binding.sha256] = binding;
+    params.state.reviewFiles[reviewKey(binding)] = binding;
     await params.persist();
 
     return {

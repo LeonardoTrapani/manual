@@ -33,7 +33,7 @@ interface Laid {
 
 const SCREEN_WIDTH = 702;
 
-const FONT = "Helvetica, Arial, sans-serif";
+const FONT = "Helvetica, Arial, DejaVu Sans, sans-serif";
 
 const WIREFRAME_DISCLAIMER = "Wireframe of the React tree, not device pixels";
 
@@ -45,7 +45,7 @@ function styleOf(node: Node): Style {
   if (Predicate.isString(node)) return NO_STYLE;
 
   // React Native style props nest arrays of objects; later entries win, as in StyleSheet.flatten.
-  const pending: Array<unknown> = [node.props["style"]];
+  const pending: Array<unknown> = [node.props["style"], node.props["contentContainerStyle"]];
   const flat = new Map<string, StyleValue>();
 
   while (pending.length > 0) {
@@ -309,7 +309,7 @@ function layoutRow(
     const share = Math.max(40, Math.floor((remaining * flex) / Math.max(1, flexTotal)));
     const found = layoutNode(child, share, inherited, false);
 
-    if (Option.isSome(found)) items.push(found.value);
+    if (Option.isSome(found)) items.push({ ...found.value, width: share });
   }
 
   const lines: Array<Array<Laid>> = [];

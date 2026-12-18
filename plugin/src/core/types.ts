@@ -71,6 +71,7 @@ export interface PromptRecord {
 }
 
 export interface DocumentSummary {
+  kind?: "plan" | "pdf";
   id: string;
   sessionId: string;
   title: string;
@@ -80,6 +81,7 @@ export interface DocumentSummary {
 }
 
 export interface RevisionSummary {
+  kind?: "plan" | "pdf";
   revision: number;
   baseRevision: number | null;
   merged: boolean;
@@ -107,6 +109,7 @@ export interface SectionView {
 }
 
 export interface RevisionView {
+  kind?: "plan" | "pdf";
   documentId: string;
   sessionId: string;
   title: string;
@@ -213,6 +216,7 @@ export interface ReviewPage {
 }
 
 export interface ReviewFile {
+  kind?: "plan" | "pdf";
   documentId: string;
   sessionId: string;
   title: string;
@@ -221,9 +225,10 @@ export interface ReviewFile {
   createdAt: string;
   sha256: string;
   byteLength: number;
-  pageCount: number;
-  pageWidth: number;
-  pageHeight: number;
+  pageCount: number | null;
+  pageWidth?: number;
+  pageHeight?: number;
+  filename?: string;
   pages: ReviewPage[];
   pdf: string;
 }
@@ -236,6 +241,9 @@ export interface ReviewUnreadablePage {
 }
 
 export interface Review {
+  title?: string;
+  source?: "local" | "manual";
+  cleared?: Array<{ page: number }>;
   id: string;
   clientId: string;
   state: ReviewState;
@@ -254,15 +262,17 @@ export interface Review {
   submittedAt: string | null;
 }
 
-export interface CreateReviewRequest {
+export type CreateReviewRequest = (
+  | { source: "local"; title: string; pageCount: number }
+  | { documentId: string; revision: number; pageCount?: number }
+) & {
+  cleared?: Array<{ page: number }>;
   clientId: string;
   createdAt?: string;
-  documentId: string;
-  revision: number;
   fileSha256: string;
   pages: Array<{ page: number; clientId: string }>;
   unreadable?: ReviewUnreadablePage[];
-}
+};
 
 export interface ReviewPageUploadMeta {
   clientId: string;
@@ -292,18 +302,20 @@ export interface ActiveReviewFile {
   documentId: string;
   revision: number;
   latestRevision: number;
-  pageCount: number;
+  pageCount: number | null;
 }
 
 export type ReviewProgressStep = "checking" | "capturing" | "saving" | "sending";
 
 export interface ReviewProgress {
+  pages?: number[];
+  clearedPages?: number[];
   step: ReviewProgressStep;
   done: number;
   total: number;
 }
 
-export type ReviewPromptReason = "stale_revision" | "unreadable_pages";
+export type ReviewPromptReason = "local" | "stale_revision" | "unreadable_pages";
 
 export interface ReviewUnreadableDetail {
   page: number;
@@ -316,6 +328,7 @@ export interface ReviewPrompt {
   title: string;
   revision: number;
   latestRevision: number;
+  clearedPages?: number[];
   readyPages: number[];
   skippedPages: number[];
   unreadablePages: ReviewUnreadableDetail[];
@@ -338,6 +351,7 @@ export interface HeldReviewDetail {
 }
 
 export interface ReviewNotice {
+  clearedPages?: number[];
   outcome: ReviewOutcome;
   message: string;
   pages: number[];
@@ -373,6 +387,10 @@ export interface ReviewOutboxPageItem {
 }
 
 export interface ReviewOutboxItem {
+  source?: "local";
+  cleared?: Array<{ page: number }>;
+  fingerprintsRelPath?: string;
+  kind?: "plan" | "pdf";
   clientId: string;
   reviewId: string | null;
   origin: string;
@@ -401,6 +419,7 @@ export interface ReviewOutboxItem {
 }
 
 export interface ReviewFileBinding {
+  kind?: "plan" | "pdf";
   sha256: string;
   origin: string;
   deviceId: string;
@@ -410,9 +429,9 @@ export interface ReviewFileBinding {
   revision: number;
   latestRevision: number;
   byteLength: number;
-  pageCount: number;
-  pageWidth: number;
-  pageHeight: number;
+  pageCount: number | null;
+  pageWidth?: number;
+  pageHeight?: number;
   localPath: string;
   metaRelPath: string;
   fingerprintsRelPath: string;
@@ -449,7 +468,7 @@ export interface OpenPlanForReviewResult {
   documentId: string;
   revision: number;
   latestRevision: number;
-  pageCount: number;
+  pageCount: number | null;
   sha256: string;
   reusedExisting: boolean;
   offline: boolean;
@@ -465,6 +484,7 @@ export interface ReviewActionResult {
 }
 
 export interface PersistedRecentReview {
+  source?: "local" | "manual";
   id: string;
   documentId: string;
   revision: number;

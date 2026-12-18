@@ -498,7 +498,7 @@ function formatSendPageRefusalMessage(error: ManualApiError): string {
   const detail = error.message.trim();
 
   if (!detail || detail === error.code || /^HTTP error \d+$/i.test(detail)) {
-    return "Not sent: the server refused this page. Tap Refresh and send again.";
+    return "Not sent: the server refused this page. Reopen Manual and send again.";
   }
 
   return `Not sent: ${detail}`;
@@ -675,6 +675,7 @@ export class ManualController {
             ...prompt,
             reason: [...prompt.reason],
             readyPages: [...prompt.readyPages],
+            clearedPages: prompt.clearedPages?.slice(),
             skippedPages: [...prompt.skippedPages],
             unreadablePages: prompt.unreadablePages.map((u) => ({ ...u })),
           }
@@ -695,6 +696,7 @@ export class ManualController {
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
         pages: item.pages.map((p) => ({ ...p })),
+        cleared: item.cleared?.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
       })),
       reviews: [...this.reviews],
@@ -973,8 +975,8 @@ export class ManualController {
 
       const evictable = reviewFileEntries
         .filter(
-          ([sha, b]) =>
-            !protectedHashes.has(sha) &&
+          ([, b]) =>
+            !protectedHashes.has(b.sha256) &&
             b.localPath !== this.reviewFile?.path &&
             b.localPath !== this.activePage?.filePath,
         )
@@ -1630,6 +1632,7 @@ export class ManualController {
 
     if (fileKind === "DOC" && this.state.auth && !this.state.auth.revoked) {
       const passiveId = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath,
         storage: this.storage,
@@ -1849,6 +1852,7 @@ export class ManualController {
 
     if (ctx.fileKind === "DOC" && !opts.projectKey && !opts.continueBinding) {
       const idRes = await identifyOpenReviewPdf({
+        host: this.host,
         auth: this.state.auth,
         filePath: ctx.filePath,
         storage: this.storage,
@@ -1888,7 +1892,7 @@ export class ManualController {
             sessionId: idRes.binding.sessionId,
             docTitle: idRes.binding.title,
             sectionTitle: pageEntry.sectionTitle,
-            pageCount: idRes.binding.pageCount,
+            pageCount: idRes.binding.pageCount ?? idRes.pages.length,
             fileSha256: idRes.sha256,
           };
         }
@@ -2706,6 +2710,8 @@ export class ManualController {
       return;
     }
 
+    if (this.reviewSender.prompt?.reason.includes("local")) return;
+
     const currentNet = await this.host.hasPermission(PERM_INTERNET).catch(() => 0);
 
     if (currentNet > 0) {
@@ -2732,7 +2738,7 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "INTERNET permission is required to sync updates and the outbox. Tap Refresh or enable it in Settings.",
+          "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
         );
 
         return;
@@ -2806,6 +2812,16 @@ export class ManualController {
     }
 
     try {
+      // Publish the newest file before polling individual prompts or caching notebook sections.
+      const docs = await this.api.listDocuments(auth);
+      this.documents = docs;
+      this.emit();
+
+      if (docs[0]) {
+        await this.refreshReviews(auth, docs[0].id);
+        this.emit();
+      }
+
       // 2. Refresh non-terminal prompt statuses (never swallow 401 revocation).
       const pendingPrompts = Object.values(this.state.activePrompts).filter(
         (p) => p.status !== "resolved" && p.status !== "failed",
@@ -2822,10 +2838,6 @@ export class ManualController {
           // Transient per-prompt read failure: continue refreshing remaining state.
         }
       }
-
-      // 3. Refresh documents list.
-      const docs = await this.api.listDocuments(auth);
-      this.documents = docs;
 
       if (this.reviewFile) {
         const matchedDoc = docs.find((d) => d.id === this.reviewFile?.documentId);
@@ -2874,7 +2886,7 @@ export class ManualController {
         (sessionId ? docs.find((d) => d.sessionId === sessionId)?.id : undefined) ??
         existingActiveDoc;
 
-      if (targetDocId) {
+      if (targetDocId && docs.find((doc) => doc.id === targetDocId)?.kind !== "pdf") {
         await this.loadDocumentUnlocked(
           targetDocId,
           binding?.revision ?? this.reviewFile?.revision,
@@ -2969,7 +2981,7 @@ export class ManualController {
     }
 
     // Download & cache section PNGs for the latest revision (immutable by URL).
-    for (const section of latest.sections) {
+    for (const section of latest.sections ?? []) {
       try {
         await this.ensureSectionPngCachedUnlocked(
           documentId,
@@ -3010,7 +3022,7 @@ export class ManualController {
 
     // Also cache section PNGs for the previous revision so "Original" preview works after reopen.
     if (this.previousRevisionView) {
-      for (const prevSection of this.previousRevisionView.sections) {
+      for (const prevSection of this.previousRevisionView.sections ?? []) {
         try {
           await this.ensureSectionPngCachedUnlocked(
             documentId,
@@ -3025,6 +3037,15 @@ export class ManualController {
       }
     }
 
+    await this.refreshReviews(auth, documentId);
+
+    await this.persist();
+    this.emit();
+
+    return latest;
+  }
+
+  private async refreshReviews(auth: AuthState, documentId: string): Promise<void> {
     // Refresh reviews list for the active document and merge with other plans' recent reviews.
     try {
       const freshDocReviews = await this.api.listReviews(auth, documentId);
@@ -3060,11 +3081,6 @@ export class ManualController {
 
       // Unreachable or too old a server: keep what is known.
     }
-
-    await this.persist();
-    this.emit();
-
-    return latest;
   }
 
   async ensureSectionPngCached(
@@ -3479,7 +3495,7 @@ export class ManualController {
       return doc.title;
     }
 
-    if (this.reviewFile?.documentId === documentId && this.reviewFile.title) {
+    if (this.reviewFile && this.reviewFile.documentId === documentId && this.reviewFile.title) {
       return this.reviewFile.title;
     }
 
@@ -3585,7 +3601,10 @@ export class ManualController {
 
         this.reviewFile = {
           path: result.path,
-          title: this.state.reviewFiles?.[result.sha256]?.title ?? "",
+          title:
+            Object.values(this.state.reviewFiles ?? {}).find(
+              (file) => file.localPath === result.path,
+            )?.title ?? "",
           documentId: result.documentId,
           revision: result.revision,
           latestRevision: result.latestRevision,

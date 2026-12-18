@@ -5,6 +5,15 @@ import { Schema } from "effect";
 
 const MIB = 1024 * 1024;
 
+/** The plugin release this server is built for: Manual.snplg of GitHub release v0.1.0-alpha.3. */
+export const PLUGIN_RELEASE = "0.1.0-alpha.3";
+
+/** Sent by the plugin on every /v1/device/* request and on /v1/pair: its versionName. */
+export const PLUGIN_VERSION_HEADER = "X-Manual-Plugin-Version";
+
+/** What a reported version may look like; anything else is ignored. */
+export const PLUGIN_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/u;
+
 export const LIMITS = {
   /** A whole multipart upload: image, page context, ink and metadata. */
   uploadBytes: 24 * MIB,
@@ -15,6 +24,8 @@ export const LIMITS = {
   jsonBytes: 2 * MIB,
   /** A pairing request body. */
   pairBytes: 4096,
+  /** A PDF an agent hands over (src/files/pdfFiles.ts). */
+  pdfBytes: 50 * MIB,
 } as const;
 
 export const ProjectKey = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,39}$/u));
@@ -77,19 +88,31 @@ export const ReviewPageSchema = Schema.Struct({
 
 export type ReviewPage = typeof ReviewPageSchema.Type;
 
-/** Body of `POST /v1/device/reviews`. */
+/**
+ * Body of `POST /v1/device/reviews`: a review of a Manual document (documentId and revision), or of
+ * a PDF that is only on the tablet (`source: "local"`, its confirmed `title` and `pageCount`).
+ */
 export const ReviewCreateRequest = Schema.Struct({
   clientId: ClientId,
   createdAt: Schema.optional(Schema.String.check(Schema.isMaxLength(40))),
-  documentId: Id,
-  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  documentId: Schema.optional(Id),
+  revision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  source: Schema.optional(Schema.Literal("local")),
+  title: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
+  /** The tablet's own count of the file's pages. */
+  pageCount: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   fileSha256: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+  /** Pages that had ink in this tablet's earlier review of the same revision and have none now. */
+  cleared: Schema.optional(
+    Schema.Array(Schema.Struct({ page: NonNegInt })).check(Schema.isMaxLength(200)),
+  ),
+  /** The marked pages; none when the review only says which pages were erased (`cleared`). */
   pages: Schema.Array(
     Schema.Struct({
       page: NonNegInt,
       clientId: ClientId,
     }),
-  ).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  ).check(Schema.isMaxLength(200)),
   unreadable: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -128,6 +151,8 @@ export const DeviceRoute = {
   revision: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)$/u,
   reviewFile: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(latest|\d+)\/review$/u,
   reviewPdf: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/review\.pdf$/u,
+  /** The PDF of a pdf document's revision, as the agent uploaded it. */
+  originalPdf: /^\/v1\/device\/documents\/([\w-]+)\/revisions\/(\d+)\/original\.pdf$/u,
   reviewFileByHash: /^\/v1\/device\/review-files\/([\w-]+)$/u,
   reviews: /^\/v1\/device\/reviews$/u,
   review: /^\/v1\/device\/reviews\/([\w-]+)$/u,

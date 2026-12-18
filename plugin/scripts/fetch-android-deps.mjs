@@ -25,6 +25,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, "..");
 
 export const ANDROID_ARTIFACTS = [
+  // JVM bridge test only. Matches the Kotlin version of React Native 0.79.2.
+  {
+    name: "kotlin-stdlib-2.0.21.jar",
+    url: "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar",
+    sha256: "f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09",
+  },
   {
     name: "r8-8.9.35.jar",
     url: "https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.9.35/r8-8.9.35.jar",

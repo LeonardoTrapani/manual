@@ -335,6 +335,7 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                     if (bearerToken != null && !bearerToken.isEmpty()) {
                         conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
                     }
+                    ManualHttpClient.reportVersion(conn);
                     conn.setRequestProperty("Accept", "image/png");
 
                     int status = conn.getResponseCode();

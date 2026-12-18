@@ -1,0 +1,464 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { Effect, Option, Result, Schema, type Scope, Stream } from "effect";
+import * as Arr from "effect/Array";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as Str from "effect/String";
+
+import { sha256 } from "../src/core/ids.ts";
+import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
+import { syntheticPdf } from "./fixtures/pdfs.ts";
+import { startHarness, tool, type Harness } from "./helpers.ts";
+
+/**
+ * A PDF is the normal Manual document: the agent asks for a one-time link, sends the file's bytes
+ * (or the user picks it on the link's page), and the tablet gets those bytes back unchanged.
+ */
+
+const MIB = 1024 * 1024;
+
+const UploadLink = Schema.Struct({
+  becomes: Schema.Struct({ title: Schema.String, revision: Schema.Int }),
+  expiresAt: Schema.String,
+  upload: Schema.Struct({ url: Schema.String, method: Schema.Literal("PUT") }),
+  picker: Schema.Struct({ url: Schema.String }),
+});
+
+const Uploaded = Schema.Struct({
+  documentId: Schema.String,
+  sessionId: Schema.String,
+  title: Schema.String,
+  revision: Schema.Int,
+  sha256: Schema.String,
+  byteLength: Schema.Int,
+  pageCount: Schema.NullOr(Schema.Int),
+});
+
+const Refusal = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) });
+
+const ToolRefusal = Schema.Struct({ error: Schema.String });
+
+const PdfReviewFile = Schema.Struct({
+  reviewFile: Schema.Struct({
+    kind: Schema.Literal("pdf"),
+    documentId: Schema.String,
+    revision: Schema.Int,
+    latestRevision: Schema.Int,
+    sha256: Schema.String,
+    byteLength: Schema.Int,
+    pageCount: Schema.NullOr(Schema.Int),
+    filename: Schema.String,
+    pages: Schema.Array(Schema.Unknown),
+    pdf: Schema.String,
+  }),
+});
+
+const Documents = Schema.Struct({
+  documents: Schema.Array(Schema.Struct({ id: Schema.String, kind: Schema.String })),
+});
+
+const Exported = Schema.Struct({
+  file: Schema.Struct({ url: Schema.String, sha256: Schema.String }),
+});
+
+interface Answer {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly bytes: Uint8Array;
+}
+
+const send = (request: HttpClientRequest.HttpClientRequest) =>
+  Effect.gen(function* () {
+    const response = yield* HttpClient.execute(request);
+    const bytes = yield* response.arrayBuffer;
+
+    return {
+      status: response.status,
+      headers: new Headers(response.headers),
+      bytes: new Uint8Array(bytes),
+    } satisfies Answer;
+  });
+
+const put = (url: string, body: Uint8Array, contentType = "application/pdf") =>
+  send(HttpClientRequest.bodyUint8Array(HttpClientRequest.put(url), body, contentType));
+
+const textOf = (answer: Answer) => new TextDecoder().decode(answer.bytes);
+
+const decoded = <S extends Schema.Decoder<unknown>>(
+  schema: S & Schema.Decoder<S["Type"], never>,
+  answer: Answer,
+) => Schema.decodeEffect(Schema.fromJsonString(schema))(textOf(answer));
+
+const codeOf = (answer: Answer) =>
+  Effect.map(decoded(Refusal, answer), ({ error }) => [answer.status, error.code] as const);
+
+const samePdf = (left: Uint8Array, right: Uint8Array) =>
+  left.byteLength === right.byteLength && sha256(left) === sha256(right);
+
+describe("PDF documents handed over by link", () => {
+  let h: Harness;
+
+  beforeEach(() =>
+    startHarness({}).then((started) => {
+      h = started;
+    }),
+  );
+
+  afterEach(() => h.close());
+
+  const run = <A, E>(program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient>) =>
+    program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
+
+  const called = (name: string, args: Readonly<Record<string, Schema.Json>>) =>
+    Effect.promise(() => tool(h, name, args));
+
+  const linkFor = (args: Readonly<Record<string, Schema.Json>>) =>
+    Effect.flatMap(called("manual_upload_pdf", args), ({ data }) =>
+      Schema.decodeUnknownEffect(UploadLink)(data),
+    );
+
+  const asTablet = (path: string) =>
+    send(
+      HttpClientRequest.get(`${h.url}${path}`).pipe(HttpClientRequest.bearerToken(h.deviceToken)),
+    );
+
+  it("takes a 5 MiB PDF by raw PUT, gives the tablet the same bytes, and keeps v1 after v2", () =>
+    run(
+      Effect.gen(function* () {
+        const v1 = syntheticPdf({ pages: 7, minBytes: 5 * MIB, seed: 1 });
+        const link = yield* linkFor({ title: "Field guide", projectKey: "locus" });
+
+        assert.deepEqual(link.becomes, { title: "Field guide", revision: 1 });
+        assert.equal(link.picker.url, link.upload.url);
+
+        const answer = yield* put(link.upload.url, v1);
+
+        assert.equal(answer.status, 201, textOf(answer));
+        assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
+
+        const first = yield* decoded(Uploaded, answer);
+
+        assert.equal(first.revision, 1);
+        assert.equal(first.pageCount, 7);
+        assert.equal(first.byteLength, v1.byteLength);
+        assert.equal(first.sha256, sha256(v1));
+        assert.ok(v1.byteLength >= 5 * MIB);
+
+        // Plugins that know PDFs ask for them; older ones never see one.
+        const old = yield* asTablet("/v1/device/documents");
+        const current = yield* asTablet("/v1/device/documents?kinds=pdf,plan");
+        const listedOld = yield* decoded(Documents, old);
+        const listed = yield* decoded(Documents, current);
+
+        assert.ok(!Arr.some(listedOld.documents, ({ id }) => id === first.documentId));
+        assert.ok(
+          Arr.some(listed.documents, ({ id, kind }) => id === first.documentId && kind === "pdf"),
+        );
+
+        const fileAnswer = yield* asTablet(
+          `/v1/device/documents/${first.documentId}/revisions/latest/review`,
+        );
+
+        const { reviewFile } = yield* decoded(PdfReviewFile, fileAnswer);
+
+        assert.equal(reviewFile.sha256, first.sha256);
+        assert.equal(reviewFile.pageCount, 7);
+        assert.deepEqual(reviewFile.pages, []);
+        assert.equal(reviewFile.filename, "Field guide v1.pdf");
+
+        const original = yield* asTablet(reviewFile.pdf);
+
+        assert.equal(original.status, 200);
+        assert.equal(original.headers.get("content-type"), "application/pdf");
+        assert.equal(original.headers.get("x-manual-sha256"), first.sha256);
+        assert.equal(original.headers.get("etag"), `"${first.sha256}"`);
+        assert.ok(samePdf(original.bytes, v1), "the tablet gets the uploaded bytes");
+
+        // Stored in pieces of at most 4 MiB, each a blob.
+        const pieces = h.app.db.sql
+          .exec<{ readonly size: number }>(
+            "SELECT length(b.bytes) AS size FROM pdf_chunks c JOIN blobs b ON b.id = c.blob_id WHERE c.document_id = ? ORDER BY c.part",
+            first.documentId,
+          )
+          .toArray();
+
+        assert.deepEqual(
+          Arr.map(pieces, ({ size }) => size),
+          [4 * MIB, v1.byteLength - 4 * MIB],
+        );
+
+        // v2 is a new revision; v1 stays downloadable, by the tablet and by the agent.
+        const v2 = syntheticPdf({ pages: 8, seed: 2 });
+
+        const stale = yield* called("manual_upload_pdf", {
+          documentId: first.documentId,
+          baseRevision: 2,
+        });
+
+        assert.equal(stale.result.isError, true);
+
+        const next = yield* linkFor({
+          documentId: first.documentId,
+          baseRevision: 1,
+          note: "Moved the label",
+        });
+
+        assert.deepEqual(next.becomes, { title: "Field guide", revision: 2 });
+
+        const second = yield* Effect.flatMap(put(next.upload.url, v2), (sent) =>
+          decoded(Uploaded, sent),
+        );
+
+        assert.equal(second.documentId, first.documentId);
+        assert.equal(second.revision, 2);
+        assert.equal(second.pageCount, 8);
+
+        const keptV1 = yield* asTablet(
+          `/v1/device/documents/${first.documentId}/revisions/1/original.pdf`,
+        );
+
+        const latest = yield* Effect.flatMap(
+          asTablet(`/v1/device/documents/${first.documentId}/revisions/latest/review`),
+          (sent) => decoded(PdfReviewFile, sent),
+        );
+
+        assert.ok(samePdf(keptV1.bytes, v1));
+        assert.equal(latest.reviewFile.revision, 2);
+        assert.equal(latest.reviewFile.sha256, sha256(v2));
+
+        const exported = yield* Effect.flatMap(
+          called("manual_export", { documentId: first.documentId, revision: 1, format: "pdf" }),
+          ({ data }) => Schema.decodeUnknownEffect(Exported)(data),
+        );
+
+        const download = yield* send(HttpClientRequest.get(exported.file.url));
+
+        assert.equal(exported.file.sha256, first.sha256);
+        assert.ok(samePdf(download.bytes, v1), "the agent downloads v1 as it was");
+
+        // A PDF document changes only by a new upload.
+        const update = yield* called("manual_update", {
+          documentId: first.documentId,
+          baseRevision: 2,
+          sections: [{ id: "a", title: "A", body: "B" }],
+        });
+
+        assert.equal(update.result.isError, true);
+        assert.equal(
+          (yield* Schema.decodeUnknownEffect(ToolRefusal)(update.data)).error,
+          "pdf_document",
+        );
+      }),
+    ));
+
+  it("refuses wrong methods, bad files, used, expired, revoked and unknown links, and keeps a link after a failed upload", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2 });
+        const link = yield* linkFor({ title: "Refusals", projectKey: "locus" });
+        const { url } = link.upload;
+
+        const refused = yield* Effect.forEach(
+          [
+            send(HttpClientRequest.make("DELETE")(url)),
+            put(url, new Uint8Array(0)),
+            put(url, new TextEncoder().encode(`<html>${Str.repeat(2000)("x")}</html>`)),
+            put(url, pdf.subarray(0, pdf.byteLength - 64)),
+            put(url, syntheticPdf({ pages: 2, encrypted: true })),
+            // Larger than 50 MiB without saying so: refused as soon as it is.
+            send(
+              HttpClientRequest.bodyStream(
+                HttpClientRequest.put(url),
+                Stream.concat(
+                  Stream.make(new TextEncoder().encode("%PDF-1.7\n")),
+                  Stream.range(1, 51).pipe(Stream.map(() => new Uint8Array(MIB))),
+                ),
+                { contentType: "application/pdf" },
+              ),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(refused, [
+          [405, "method_not_allowed"],
+          [422, "pdf_empty"],
+          [415, "not_a_pdf"],
+          [422, "pdf_incomplete"],
+          [422, "pdf_encrypted"],
+          [413, "pdf_too_large"],
+        ]);
+
+        // Nothing of them is stored, and the link still works.
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 0);
+        assert.equal(
+          h.app.db.sql.exec("SELECT 1 FROM blobs WHERE mime = 'application/pdf'").toArray().length,
+          0,
+        );
+        assert.equal((yield* put(url, pdf)).status, 201);
+
+        // Once.
+        const reused = yield* Effect.flatMap(put(url, pdf), codeOf);
+
+        assert.deepEqual(reused, [401, "unauthorized"]);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 1);
+
+        // Expired, unknown, or issued to a credential that is revoked since.
+        const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
+
+        h.app.db.sql.exec("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        const expired = yield* Effect.flatMap(put(expiring.upload.url, pdf), codeOf);
+
+        assert.deepEqual(expired, [401, "unauthorized"]);
+        const unknown = yield* Effect.flatMap(put(`${url}x`, pdf), codeOf);
+
+        assert.deepEqual(unknown, [401, "unauthorized"]);
+
+        const revoking = yield* linkFor({ title: "Revoked", projectKey: "locus" });
+
+        const agentId = h.app.db.sql
+          .exec<{ readonly credential_id: string }>(
+            "SELECT credential_id FROM file_links WHERE used_at IS NULL AND expires_at > 1",
+          )
+          .toArray();
+
+        Arr.forEach(agentId, ({ credential_id }) => {
+          h.app.store.revokeCredential(credential_id);
+        });
+        const revoked = yield* Effect.flatMap(put(revoking.upload.url, pdf), codeOf);
+
+        assert.deepEqual(revoked, [401, "unauthorized"]);
+        assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 1);
+      }),
+    ));
+
+  it("shows one picker with a strict policy, and takes the PDF its form sends", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 3, minBytes: 300 * 1024, seed: 3 });
+        const link = yield* linkFor({ title: "Picked <b>", projectKey: "locus" });
+        const page = yield* send(HttpClientRequest.get(link.picker.url));
+        const html = textOf(page);
+        const csp = page.headers.get("content-security-policy") ?? "";
+
+        assert.equal(page.status, 200);
+        assert.match(csp, /default-src 'none'/u);
+        assert.match(csp, /form-action 'self'/u);
+        assert.doesNotMatch(csp, /script-src|unsafe-inline/u);
+        assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+        assert.doesNotMatch(html, /<script/u);
+        assert.equal(Str.split('type="file"')(html).length, 2, "one file input");
+        assert.match(html, /Picked &lt;b&gt;<\/strong> v1/u);
+        assert.match(html, /50 MB/u);
+
+        const form = new FormData();
+
+        form.set("note", "ignored");
+        form.set("file", new Blob([new Uint8Array(pdf)], { type: "application/pdf" }), "x.pdf");
+
+        const sent = yield* send(
+          HttpClientRequest.bodyFormData(HttpClientRequest.post(link.picker.url), form),
+        );
+
+        assert.equal(sent.status, 201, textOf(sent));
+        assert.match(textOf(sent), /<h1>Sent<\/h1>/u);
+
+        const stored = h.app.db.sql
+          .exec<{ readonly sha256: string; readonly page_count: number }>(
+            "SELECT sha256, page_count FROM pdf_files",
+          )
+          .toArray();
+
+        assert.deepEqual(
+          Arr.map(stored, (row) => [row.sha256, row.page_count]),
+          [[sha256(pdf), 3]],
+        );
+
+        // The page again, once used.
+        const again = yield* send(HttpClientRequest.get(link.picker.url));
+
+        assert.equal(again.status, 401);
+        assert.match(textOf(again), /already used/u);
+      }),
+    ));
+});
+
+describe("PDF intake", () => {
+  const scanned = (bytes: Uint8Array, piece: number) => {
+    const scanner = pdfScanner(50 * MIB);
+
+    Arr.forEach(Arr.range(0, Math.ceil(bytes.byteLength / piece) - 1), (index) =>
+      scanner.push(bytes.subarray(index * piece, (index + 1) * piece)),
+    );
+
+    return scanner.finish();
+  };
+
+  it("counts pages through incremental updates and in pieces of any size", () => {
+    const updated = syntheticPdf({ pages: 5, dropLastPageInUpdate: true });
+
+    Arr.forEach([1, 7, 64, 4096, updated.byteLength], (piece) => {
+      const result = scanned(updated, piece);
+
+      assert.ok(Result.isSuccess(result));
+      assert.deepEqual(result.success.pageCount, Option.some(4));
+    });
+
+    // A page tree inside object streams cannot be counted without inflating them.
+    const hidden = new TextEncoder().encode(
+      "%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 3 /First 10 /Length 0 >>\nstream\n\nendstream\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\nstartxref\n0\n%%EOF\n",
+    );
+
+    const counted = scanned(hidden, 5);
+
+    assert.ok(Result.isSuccess(counted));
+    assert.deepEqual(counted.success.pageCount, Option.none());
+  });
+
+  it("reads the file part of a form cut anywhere", () => {
+    const pdf = syntheticPdf({ pages: 1 });
+    const boundary = "----manualBoundary7MA4YWxk";
+    const encoder = new TextEncoder();
+
+    const head = encoder.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\nhello\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="C:\\\\docs\\\\Guide.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+    );
+
+    const tail = encoder.encode(`\r\n--${boundary}--\r\n`);
+    const body = new Uint8Array(head.byteLength + pdf.byteLength + tail.byteLength);
+
+    body.set(head);
+    body.set(pdf, head.byteLength);
+    body.set(tail, head.byteLength + pdf.byteLength);
+
+    Arr.forEach([1, 2, 3, 17, 100, body.byteLength], (piece) => {
+      const parser = multipartFile(boundary);
+
+      const out = Arr.flatMap(Arr.range(0, Math.ceil(body.byteLength / piece) - 1), (index) => {
+        const pushed = parser.push(body.subarray(index * piece, (index + 1) * piece));
+
+        assert.ok(Result.isSuccess(pushed));
+
+        return pushed.success;
+      });
+
+      const joined = new Uint8Array(Arr.reduce(out, 0, (sum, part) => sum + part.byteLength));
+
+      Arr.reduce(out, 0, (at, part) => {
+        joined.set(part, at);
+
+        return at + part.byteLength;
+      });
+
+      assert.ok(parser.finish().pipe(Result.isSuccess));
+      assert.ok(samePdf(joined, pdf), `cut every ${piece} bytes`);
+      assert.deepEqual(parser.filename(), Option.some("Guide.pdf"));
+    });
+
+    const empty = multipartFile(boundary);
+
+    empty.push(encoder.encode(`--${boundary}--\r\n`));
+    assert.ok(empty.finish().pipe(Result.isFailure));
+  });
+});

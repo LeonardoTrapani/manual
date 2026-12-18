@@ -2,7 +2,8 @@ import { Effect, Layer } from "effect";
 import * as Arr from "effect/Array";
 import { DEFAULT_TYPEFACE } from "manual/src/core/document.ts";
 import { AppError } from "manual/src/core/errors.ts";
-import { Rasterizer } from "manual/src/render/rasterizer.ts";
+import { compositeSvg } from "manual/src/render/inkOverlay.ts";
+import { Rasterizer, type InkCompositeInput } from "manual/src/render/rasterizer.ts";
 import { layoutSection, type SectionRenderInput } from "manual/src/render/render.ts";
 
 import type { Render, RenderJob } from "../renderer/contract.ts";
@@ -51,6 +52,23 @@ const jobOf = (input: SectionRenderInput): RenderJob => {
   };
 };
 
+/** The page image under its ink, a band at a time like a section: the renderer never holds more. */
+const inkJobOf = ({ paths, png, size }: InkCompositeInput): RenderJob => {
+  const href = "https://page.invalid/image.png";
+
+  return {
+    typeface: "mono",
+    width: size.width,
+    bands: Arr.makeBy(Math.ceil(size.height / BAND_ROWS), (index) => {
+      const top = index * BAND_ROWS;
+      const rows = Math.min(BAND_ROWS, size.height - top);
+
+      return { svg: compositeSvg(size, href, paths, { top, rows }), rows };
+    }),
+    images: [{ href, png }],
+  };
+};
+
 /** Lays sections out here and has `render` (the renderer Worker, over RPC) draw them. */
 export const remoteRasterizerLayer = (render: Render) =>
   Layer.succeed(Rasterizer, {
@@ -62,4 +80,11 @@ export const remoteRasterizerLayer = (render: Render) =>
       ),
     ),
     sectionLayout: (input: SectionRenderInput) => layoutOf(input, hrefOf),
+    // An ink composite is drawn as a section is, with the same failure.
+    inkCompositePng: Effect.fn("Rasterizer.inkCompositePng")((input: InkCompositeInput) =>
+      Effect.suspend(() => render(inkJobOf(input))).pipe(
+        Effect.mapError(unavailable),
+        Effect.catchDefect((defect) => Effect.fail(unavailable(defect))),
+      ),
+    ),
   });

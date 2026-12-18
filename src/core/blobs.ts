@@ -18,6 +18,8 @@ export interface UploadedImage {
   readonly height: number;
   /** Hex digest of `bytes`: what makes a retried upload the same upload. */
   readonly sha256: string;
+  /** What the bytes are, when they are not a PNG (a piece of a PDF). */
+  readonly mime?: string;
 }
 
 /** What the store writes for an image: everything about it, and its bytes when they live inline. */
@@ -61,7 +63,7 @@ export const stagedBlobWithId = (
   inline: Uint8Array,
 ): StagedBlob => ({
   id,
-  mime: PNG,
+  mime: image.mime ?? PNG,
   sha256: image.sha256,
   width: image.width,
   height: image.height,

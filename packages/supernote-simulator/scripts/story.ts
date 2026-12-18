@@ -535,6 +535,7 @@ export const runSimulationStory = (
 
     netA.setOffline(true);
     yield* tablet1.tap("Send");
+    yield* tablet1.tap("⚙");
     yield* tablet1.waitForText("Outbox (1)");
 
     yield* tablet1.kill();
@@ -544,6 +545,7 @@ export const runSimulationStory = (
         const restartLogStart = netA.getLog().length;
 
         yield* tablet1.start();
+        yield* tablet1.tap("⚙");
         yield* tablet1.waitForText("Outbox (1)");
         yield* tablet1.waitFor(
           () =>
@@ -927,6 +929,7 @@ export const runSimulationStory = (
         });
 
         yield* tablet1.tap("Send");
+        yield* tablet1.tap("⚙");
         yield* tablet1.waitForText("Outbox (1)");
 
         yield* tablet1.tap(/^Outbox/u);
@@ -1014,8 +1017,9 @@ export const runSimulationStory = (
       deviceName: "Manta",
     });
 
-    yield* tablet2.tap("Refresh");
-    yield* tablet2.tap(/^Plans/u);
+    yield* tablet2.emitLifeState(2);
+    yield* tablet2.tap("⚙");
+    yield* tablet2.tap("Documents");
     yield* tablet2.waitForText("RELEASE PLAN");
     yield* tablet2.waitForText("FIELD NOTES");
 
@@ -1027,7 +1031,7 @@ export const runSimulationStory = (
         "Paired a second simulated Supernote Manta into Workspace A; it immediately listed both v2 documents.",
       assertions: [
         "Manta paired independently with its own credential",
-        "Plans tab lists both RELEASE PLAN v2 and FIELD NOTES v2",
+        "Documents screen lists both RELEASE PLAN v2 and FIELD NOTES v2",
       ],
     });
 
@@ -1051,8 +1055,9 @@ export const runSimulationStory = (
       deviceName: "Nomad B",
     });
 
-    yield* tabletB.tap("Refresh");
-    yield* tabletB.tap(/^Plans/u);
+    yield* tabletB.emitLifeState(2);
+    yield* tabletB.tap("⚙");
+    yield* tabletB.tap("Documents");
     yield* tabletB.waitForText("Welcome to Manual");
 
     const wsBSessions = yield* callMcp(wsB.agent, "manual_list", {}, SessionsList);
@@ -1174,7 +1179,7 @@ export const runSimulationStory = (
 
     // ---- Scene 10: Revoked device ----
     yield* wsA.revokeCredential(auth2.deviceId);
-    yield* tablet2.tap("Refresh");
+    yield* tablet2.emitLifeState(2);
     yield* tablet2.waitForText("Token revoked");
 
     recorder.record({
@@ -1182,7 +1187,7 @@ export const runSimulationStory = (
       title: "Revoked device is locked out on next refresh",
       actor: "operator",
       summary:
-        "Operator revoked Manta's credential in workerd; on Refresh the plugin immediately marked the token revoked.",
+        "Operator revoked Manta's credential in workerd; on returning to Manual the plugin immediately marked the token revoked.",
       assertions: [
         'Manta header displays "Token revoked"',
         "Revoked credential cannot access workspace",

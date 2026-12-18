@@ -4,6 +4,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { sha256 } from "manual/src/core/ids.ts";
 import { readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
+import { decodePngRgba, isInkRed } from "manual/test/fixtures/pngDecode.ts";
 import {
   announcement,
   FileAnswer,
@@ -120,7 +121,7 @@ describe("Manual Cloud whole-plan review on workerd", () => {
             tablet.upload(review.id, page, {
               clientId: `cloud-review-1-p${page}`,
               image: marked(page),
-              ink: `{"strokes":[[[${page},1],[2,3]]]}`,
+              ink: `{"coordSpace":"android_px","strokes":[{"width":6,"segments":[[[40,${200 + page}],[300,${200 + page}]]]}]}`,
             }),
           ONE,
         );
@@ -157,10 +158,29 @@ describe("Manual Cloud whole-plan review on workerd", () => {
           Arr.map(notes.data.annotations, (note) => note.review?.page),
           MARKED,
         );
+        // Each page image comes from R2 with its stroke JSON drawn over it in red by resvg-wasm in
+        // the renderer Worker: the tablet's own copy of the ink may be white (plugins before alpha.3).
+        const drawn = Arr.map(notes.images, decodePngRgba);
+
         assert.deepEqual(
+          Arr.map(drawn, ({ height, width }) => [width, height]),
+          Arr.map(MARKED, () => [351, 468]),
+        );
+        assert.ok(
+          Arr.every(drawn, (image, index) => {
+            const y = 200 + (MARKED[index] ?? 0);
+
+            return isInkRed(image, 100, y) && isInkRed(image, 250, y) && !isInkRed(image, 100, 400);
+          }),
+          "the ink drawn red over each page",
+        );
+
+        const reread = yield* call(agent, "manual_annotations", { status: "all" }, ReviewedNotes);
+
+        assert.deepEqual(
+          Arr.map(reread.images, (image) => sha256(image)),
           Arr.map(notes.images, (image) => sha256(image)),
-          Arr.map(MARKED, (page) => sha256(marked(page))),
-          "each page image, from R2",
+          "the cached composites, from R2",
         );
 
         const { data: updated } = yield* call(

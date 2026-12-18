@@ -5,7 +5,6 @@ import type {
   OpenPlanForReviewParams,
   RefusedReviewDetail,
   ReviewNotice,
-  ReviewOutcome,
   ReviewProgress,
   ReviewPrompt,
 } from "../core/types";
@@ -13,6 +12,7 @@ import { EINK, sharedStyles } from "./theme";
 
 export interface ReviewActions {
   onSendReview: () => void;
+  onRetryReview: () => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
   onConfirmReview: () => void;
   onCancelReview: () => void;
@@ -27,19 +27,46 @@ const progressLabels = {
   checking: "Checking the PDF",
   capturing: "Collecting pages with ink",
   saving: "Saving the review on this device",
-  sending: "Sending the review",
+  sending: "Sending",
 };
 
-function Progress({ step, done, total }: ReviewProgress): React.JSX.Element {
+function Destination({
+  pages,
+  clearedPages,
+  local,
+}: {
+  pages?: number[];
+  clearedPages?: number[];
+  local?: boolean;
+}): React.JSX.Element | null {
+  if (!pages?.length && !clearedPages?.length) return null;
+
+  const label = pages?.length === 1 ? "Page " : "Pages ";
+  const recipient = local ? "My workspace (private)" : "My workspace";
+
   return (
-    <View>
-      <Text style={styles.heading}>{progressLabels[step]}</Text>
-      {total > 0 ? (
-        <Text style={sharedStyles.bodyText}>
-          {done} of {total} complete
+    <View style={styles.route}>
+      {pages?.length ? (
+        <Text style={styles.detail}>
+          {label}
+          {pageRanges(pages).join(", ")} → {recipient}
+        </Text>
+      ) : null}
+      {clearedPages?.length ? (
+        <Text style={styles.detail}>
+          Erased · {pageRanges(clearedPages).join(", ")} → {recipient}
         </Text>
       ) : null}
     </View>
+  );
+}
+
+function Progress({ step, pages, clearedPages }: ReviewProgress): React.JSX.Element {
+  return (
+    <>
+      <Destination pages={pages} clearedPages={clearedPages} />
+      <Text style={styles.detail}>{progressLabels[step]}</Text>
+    </>
   );
 }
 
@@ -82,7 +109,8 @@ export function ReviewRefusals({
         {items.map((item, index) => (
           <View key={index} style={styles.refusal}>
             <Text style={styles.label}>
-              {item.title} · v{item.revision}
+              {item.title}
+              {item.revision ? " · v" + item.revision : ""}
             </Text>
             {item.pages.length ? (
               <Text style={sharedStyles.bodyText}>Pages · {pageRanges(item.pages).join(", ")}</Text>
@@ -144,15 +172,20 @@ function Confirmation({
 }: ConfirmationProps): React.JSX.Element {
   const stale = prompt.reason.includes("stale_revision");
   const unreadable = prompt.unreadablePages.map((entry) => entry.page);
-  const canSend = prompt.readyPages.length > 0;
+  const canSend = prompt.readyPages.length > 0 || Boolean(prompt.clearedPages?.length);
+  const local = prompt.reason.includes("local");
 
   return (
     <>
       <View>
         <Text style={styles.heading}>
-          {canSend ? `Send this review of v${prompt.revision}?` : "No pages ready to send"}
+          {local
+            ? prompt.title
+            : canSend
+              ? `Send this review of v${prompt.revision}?`
+              : "No pages ready to send"}
         </Text>
-        <Text style={sharedStyles.bodyText}>{prompt.title}</Text>
+        {!local ? <Text style={sharedStyles.bodyText}>{prompt.title}</Text> : null}
       </View>
       {stale ? (
         <Text style={sharedStyles.bodyText}>
@@ -161,12 +194,16 @@ function Confirmation({
       ) : null}
       <Pages label="Couldn’t read reliably" pages={unreadable} />
       <Pages label="Skipped because no ink remains" pages={prompt.skippedPages} />
-      <Pages label="Ready to send" pages={prompt.readyPages} />
+      <Destination local={local} pages={prompt.readyPages} clearedPages={prompt.clearedPages} />
       <Text style={sharedStyles.bodyText}>
         {canSend && unreadable.length > 0
           ? "Manual will leave out the pages it couldn’t read.\n"
           : ""}
-        If you cancel, nothing changes. Your ink stays in the PDF.
+        {local
+          ? canSend
+            ? "Send the file name, SHA-256 digest, page count, and listed page images with ink. The original PDF stays on this device. Erasing local ink does not update earlier reviews."
+            : "No pages ready to send."
+          : "Your ink stays in the PDF."}
       </Text>
       <View style={sharedStyles.row}>
         {canSend ? (
@@ -190,76 +227,10 @@ function Confirmation({
   );
 }
 
-interface ResultCopy {
-  title: string;
-  detail?: string;
-  pages?: string;
-  next?: "outbox" | "settings" | "plans";
-}
-
-const results: Record<ReviewOutcome, ResultCopy> = {
-  sent: {
-    title: "Review sent",
-    detail: "Ask your agent, “Read my notes and revise the plan.”",
-    pages: "Sent",
-  },
-  queued_offline: {
-    title: "Review saved on this device",
-    pages: "Waiting to send",
-    next: "outbox",
-  },
-  needs_confirmation: {
-    title: "Review needs confirmation",
-    detail: "Nothing was sent. Tap Send review again to check the pages.",
-  },
-  nothing_to_send: {
-    title: "No visible ink",
-  },
-  already_sent: {
-    title: "Review already sent",
-    pages: "Already sent",
-  },
-  already_queued: {
-    title: "Review already in Outbox",
-    detail: "Manual will retry the saved review. You don’t need to send it again.",
-    pages: "In Outbox",
-    next: "outbox",
-  },
-  file_changed: {
-    title: "Review stopped",
-    next: "plans",
-  },
-  not_a_plan: {
-    title: "This isn’t a Manual plan",
-    detail:
-      "Nothing was sent. Use Send page for a PDF page, Send for a notebook page, or Lasso › Send for a selection.",
-  },
-  cannot_identify_offline: {
-    title: "Can’t check this PDF offline",
-    detail:
-      "Nothing was sent. Your ink stays in the PDF. Connect to Wi-Fi and tap Send review again.",
-  },
-  auth_required: {
-    title: "Pair this device again",
-    detail: "Open Settings to pair with Manual, then send your review from the PDF.",
-    next: "settings",
-  },
-  permission_denied: {
-    title: "Manual needs permission",
-    detail: "Check file and internet access in Settings, then tap Send review again.",
-    next: "settings",
-  },
-  error: {
-    title: "Couldn’t finish the review",
-  },
-};
-
-const nextLabel = { plans: "Open Plans", settings: "Open Settings", outbox: "Open Outbox" };
-
-interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
+interface ResultProps extends Pick<ReviewActions, "onFinishReview" | "onRetryReview"> {
   notice: ReviewNotice;
   revoked: boolean;
-  hasQueuedReview: boolean;
+  busy: boolean;
   retry?: () => void;
   openCopy?: () => void;
 }
@@ -267,41 +238,69 @@ interface ResultProps extends Pick<ReviewActions, "onFinishReview"> {
 function Result({
   notice,
   revoked,
-  hasQueuedReview,
+  busy,
   onFinishReview,
+  onRetryReview,
   retry,
   openCopy,
 }: ResultProps): React.JSX.Element {
-  const { title, detail, pages, next } = results[notice.outcome];
+  const { outcome, message } = notice;
+  const queued = outcome === "queued_offline" || outcome === "already_queued";
+  const settings = outcome === "auth_required" || outcome === "permission_denied";
+
+  const failed =
+    outcome === "error" || outcome === "file_changed" || outcome === "cannot_identify_offline";
+
+  const retryAction = queued ? onRetryReview : failed ? (openCopy ?? retry) : undefined;
+  const reason = message?.replace(/^Not sent: /, "");
+
+  function statusLabel() {
+    if (outcome === "sent") return "Sent";
+
+    if (queued) return busy ? "Sending" : "Queued on this device";
+
+    if (failed) return "Not sent: " + reason;
+
+    if (outcome === "auth_required") {
+      return revoked ? "Pair this device again" : "Pair this device in Settings";
+    }
+
+    return message;
+  }
+
+  const status = statusLabel();
 
   return (
     <>
-      <View>
-        <Text style={styles.heading}>
-          {notice.outcome === "auth_required" && !revoked ? "Pair this device in Settings" : title}
-        </Text>
-        <Text style={sharedStyles.bodyText}>{detail ?? notice.message}</Text>
+      <Destination pages={notice.pages} clearedPages={notice.clearedPages} />
+      <View style={styles.row}>
+        <Text style={[styles.detail, styles.flex]}>{status}</Text>
+        {retryAction ? (
+          <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={retryAction}>
+            <Text style={sharedStyles.secondaryBtnText}>
+              {openCopy ? "Open fresh copy" : "Retry"}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
-      {pages ? <Pages label={pages} pages={notice.pages} /> : null}
+      {queued && message && message !== status ? (
+        <Text style={sharedStyles.bodyText}>{message}</Text>
+      ) : null}
       {notice.unreadablePages?.length ? (
         <View>
           <Pages label="Not sent, unreadable" pages={notice.unreadablePages} />
           <Text style={sharedStyles.bodyText}>Use Lasso › Send on the unreadable pages.</Text>
         </View>
       ) : null}
-      {notice.skippedPages ? (
-        <Pages label="Skipped because no ink remains" pages={notice.skippedPages} />
-      ) : null}
       <View style={sharedStyles.row}>
-        {retry || openCopy ? (
-          <Pressable style={sharedStyles.primaryBtn} onPress={retry ?? openCopy}>
-            <Text style={sharedStyles.primaryBtnText}>
-              {retry ? "Send review again" : "Open fresh copy"}
+        {settings || queued ? (
+          <Pressable
+            style={sharedStyles.secondaryBtn}
+            onPress={() => onFinishReview(settings ? "settings" : "outbox")}
+          >
+            <Text style={sharedStyles.secondaryBtnText}>
+              {settings ? "Open Settings" : "Open Outbox"}
             </Text>
-          </Pressable>
-        ) : next && (next !== "outbox" || hasQueuedReview) ? (
-          <Pressable style={sharedStyles.primaryBtn} onPress={() => onFinishReview(next)}>
-            <Text style={sharedStyles.primaryBtnText}>{nextLabel[next]}</Text>
           </Pressable>
         ) : null}
         <Pressable style={sharedStyles.secondaryBtn} onPress={() => onFinishReview("sheet")}>
@@ -316,6 +315,7 @@ export function ReviewView({
   snap,
   onOpenPlan,
   onSendReview,
+  onRetryReview,
   onConfirmReview,
   onCancelReview,
   onFinishReview,
@@ -349,9 +349,17 @@ export function ReviewView({
       <Result
         notice={reviewNotice}
         revoked={Boolean(snap.auth?.revoked)}
-        hasQueuedReview={snap.reviewOutbox.length > 0}
+        busy={snap.busy}
+        onRetryReview={onRetryReview}
         onFinishReview={onFinishReview}
-        retry={changed && reviewFile ? onSendReview : undefined}
+        retry={
+          reviewFile &&
+          (!reviewNotice.title ||
+            (reviewFile.title === reviewNotice.title &&
+              reviewFile.revision === reviewNotice.revision))
+            ? onSendReview
+            : undefined
+        }
         openCopy={
           original
             ? () => {
@@ -369,15 +377,16 @@ export function ReviewView({
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
-      <View style={[sharedStyles.card, styles.review]}>
-        <Text style={sharedStyles.eyebrow}>
-          {!reviewPrompt && reviewNotice?.title
-            ? reviewNotice.title +
-              (reviewNotice.revision == null ? "" : ` · v${reviewNotice.revision}`)
-            : reviewFile && !reviewPrompt && !reviewNotice
-              ? `${reviewFile.title} · v${reviewFile.revision}`
-              : "Plan review"}
-        </Text>
+      <View style={styles.review}>
+        {!reviewPrompt ? (
+          <Text style={styles.heading}>
+            {reviewNotice?.title
+              ? reviewNotice.title + (reviewNotice.revision ? " · v" + reviewNotice.revision : "")
+              : reviewFile && !reviewNotice
+                ? reviewFile.title + (reviewFile.revision ? " · v" + reviewFile.revision : "")
+                : "Review"}
+          </Text>
+        ) : null}
         {content}
         {reviewNotice?.held?.map((item) => (
           <View key={item.clientId} style={styles.pages}>
@@ -403,9 +412,13 @@ const styles = StyleSheet.create({
   },
   refusalList: { maxHeight: 180, flexGrow: 0 },
   refusal: { paddingVertical: 6 },
-  scroll: { padding: 16, paddingBottom: 32 },
-  review: { gap: 14, padding: 20 },
-  heading: { color: EINK.fg, fontSize: 22, fontWeight: "700", marginBottom: 6 },
+  scroll: { padding: 24, paddingBottom: 32 },
+  review: { gap: 16 },
+  detail: { color: EINK.fg, fontSize: 20, lineHeight: 30 },
+  flex: { flex: 1 },
+  row: { flexDirection: "row", alignItems: "center", gap: 12 },
+  route: { borderBottomWidth: 1.5, borderBottomColor: EINK.fg, paddingBottom: 18 },
+  heading: { color: EINK.fg, fontSize: 25, fontWeight: "700", marginBottom: 6 },
   pages: { borderTopWidth: 1, borderTopColor: EINK.border, paddingTop: 12, gap: 4 },
   label: { color: EINK.fg, fontSize: 16, fontWeight: "700" },
   toggle: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center" },

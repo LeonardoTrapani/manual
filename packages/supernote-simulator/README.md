@@ -25,6 +25,14 @@ Proof artifacts are written to `output/simulator/` (git-ignored):
 - `longplan-summary.json` (assertion summary for the 12-section long-plan scenario)
 - `index.html` (self-contained HTML with embedded PNGs)
 
+Run the PDF-first story against the in-process Node server with the two synthetic Field guide PDFs and a fresh output directory:
+
+```bash
+pnpm --filter @manual/supernote-simulator simulate:pdf-first /path/to/Field-guide-v1.pdf /path/to/Field-guide-v2.pdf /tmp/pdf-first
+```
+
+The two 36-page inputs stay outside the repository. The story circles the 75% label on display page 2 (1324 × 1872 on Nomad), sends the review and checks the red pixels the MCP client receives. A second run reproduces the unsigned colour sent by older plugins and retries an offline review. Both open v2 and verify that the v1 PDF and ink are unchanged. The story also checks a local copy with marks on pages 7 and 9 and submits the picker form over HTTP. See the output directory’s `README.md`, `assertions.json`, MCP transcript, PNGs and saved HTML.
+
 Run the whole-plan PDF review against the same real boundaries (compiled plugin, `workerd`, official MCP client):
 
 ```bash
