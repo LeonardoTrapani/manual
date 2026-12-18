@@ -272,6 +272,28 @@ it("shows awaiting confirmation as plain status text in the Outbox", async (t) =
   assert.ok(!status.parent.props.style.borderWidth && !status.props.style.borderWidth);
 });
 
+it("explains when an earlier erasure holds a redraw in Outbox", async (t) => {
+  const review = { title: "Plan", documentId: "doc_one", revision: 1 };
+
+  const ui = await mount(t, {
+    reviewOutbox: [
+      {
+        ...review,
+        clientId: "erase",
+        state: "sending",
+        sequence: 1,
+        pages: [],
+        cleared: [{ page: 1 }],
+      },
+      { ...review, clientId: "redraw", state: "pending", sequence: 2, pages: [{ page: 1 }] },
+    ],
+  });
+
+  await ui.press("Outbox (2)");
+  assert.ok(ui.label("Waiting for an earlier review of this page to finish."));
+  assert.doesNotMatch(ui.text(), /when you’re online/);
+});
+
 it("uses version language for section history and bindings", () => {
   const sheet = readFileSync(new URL("../src/ui/SheetView.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(
