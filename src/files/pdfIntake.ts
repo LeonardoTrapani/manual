@@ -14,23 +14,20 @@ const HEADER_WINDOW = 1024;
 
 const TAIL_WINDOW = 2048;
 
-/** The most of one object's dictionary read for its type and count. */
+/** The most of one object's dictionary read for an encryption dictionary. */
 const OBJECT_WINDOW = 64 * 1024;
 
 /** Kept between pieces, so that a keyword cut in two is still found. */
 const CARRY = 32;
 
 /**
- * What the scan meets between objects: where an object (its number in the group) or a trailer
- * starts, an `endobj` or `endstream` that no object it read ends with, or a comment, read past
- * whole so that nothing written in it is taken for an object. Every token is bounded and an object
- * number starts after a non-digit, so a long run of digits or spaces costs each position a few
- * steps, not a backtrack over the whole run.
+ * What the encryption watch meets between objects: where an object or a trailer starts, or a
+ * comment, read past whole. Every token is bounded and an object number starts after a non-digit,
+ * so a long run of digits or spaces costs each position a few steps, not a backtrack over the run.
  */
-const HEADER =
-  /(?<!\d)(\d{1,10})\s{1,16}\d{1,5}\s{1,16}obj\b|\btrailer\b|\b(endobj|endstream)\b|%[^\r\n]*/gu;
+const HEADER = /(?<!\d)\d{1,10}\s{1,16}\d{1,5}\s{1,16}obj\b|\btrailer\b|%[^\r\n]*/gu;
 
-/** Where a stream's data ends: the scan does not look inside it. */
+/** Where a stream's data ends, for the encryption watch: it does not look inside it. */
 const STREAM_END = /\bendstream\b/gu;
 
 const LINE_END = /[\r\n]/gu;
@@ -40,22 +37,39 @@ const OBJECT_END = /\bendobj\b|\bstream\b|\bstartxref\b/gu;
 /** The most `/Page` objects remembered: past it the count is left to the tablet. */
 const MAX_PAGE_OBJECTS = 20_000;
 
-/** PDF whitespace: NUL, tab, line feed, form feed, carriage return, space. */
-const WHITESPACE = "\0\t\n\f\r ";
+/** The deepest nesting of dictionaries and arrays read: deeper, the count is left to the tablet. */
+const MAX_DEPTH = 64;
 
-/** Characters that end a name or a word. */
-const DELIMITERS = `${WHITESPACE}()<>[]{}/%`;
+/** The longest name and word kept: a longer one is none that the count reads. */
+const MAX_NAME = 128;
 
-/** One token of a dictionary: comments and whitespace are not tokens. */
+const MAX_WORD = 32;
+
+const INTEGER = /^\d{1,10}$/u;
+
+/** Names that say what a page tree is: escaped, they are not taken at their word. */
+const TREE_NAMES = new Set(["/Type", "/Pages", "/Page", "/Parent", "/Count", "/Kids", "/Length"]);
+
+/** Names of object and cross-reference streams: objects a plain read of the file does not see. */
+const HIDDEN_OBJECTS = new Set(["/ObjStm", "/XRefStm", "/XRef"]);
+
+/** Keywords of the file's structure: never a value in a dictionary. */
+const STRUCTURE = new Set(["obj", "endobj", "stream", "endstream", "xref", "trailer", "startxref"]);
+
+/** One token of the file: comments and whitespace are not tokens, but the `%%EOF` marker is. */
 type Token =
-  | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" }
+  | { readonly kind: "open" | "close" | "openArray" | "closeArray" | "string" | "eof" }
+  | { readonly kind: "integer"; readonly value: number }
+  /** A keyword or a number that is no plain integer; empty when too long to be one read. */
   | { readonly kind: "word"; readonly text: string }
-  | {
-      readonly kind: "name";
-      /** With its `#xx` escapes decoded: `/Par#65nt` is `/Parent`. */
-      readonly text: string;
-      readonly escaped: boolean;
-    };
+  /** With its `#xx` escapes decoded: `/Par#65nt` is `/Parent`. */
+  | { readonly kind: "name"; readonly text: string };
+
+/** What a key of an object's own dictionary holds, as far as the count needs to know. */
+type Value =
+  | { readonly kind: "integer"; readonly value: number }
+  | { readonly kind: "name"; readonly text: string }
+  | { readonly kind: "other" };
 
 /** A name's text with its `#xx` escapes decoded. */
 const decodedName = (raw: string) => {
@@ -76,224 +90,608 @@ const decodedName = (raw: string) => {
   );
 };
 
-/** Where the run of regular characters that starts at `from` ends. */
-const regularEnd = (text: string, from: number) => {
-  let at = from;
+/** PDF whitespace: NUL, tab, line feed, form feed, carriage return, space. */
+const isWhitespace = (byte: number) =>
+  byte === 0 || byte === 9 || byte === 10 || byte === 12 || byte === 13 || byte === 32;
 
-  while (at < text.length && !Str.includes(text[at] ?? "")(DELIMITERS)) at += 1;
+/** Whitespace, or one of `( ) < > [ ] { } / %`: what ends a name or a word. */
+const isDelimiter = (byte: number) =>
+  isWhitespace(byte) ||
+  byte === 0x28 ||
+  byte === 0x29 ||
+  byte === 0x3c ||
+  byte === 0x3e ||
+  byte === 0x5b ||
+  byte === 0x5d ||
+  byte === 0x7b ||
+  byte === 0x7d ||
+  byte === 0x2f ||
+  byte === 0x25;
 
-  return at;
+const isHexDigit = (byte: number) =>
+  (byte >= 0x30 && byte <= 0x39) ||
+  (byte >= 0x41 && byte <= 0x46) ||
+  (byte >= 0x61 && byte <= 0x66);
+
+const isWord = (token: Token, text: string) => token.kind === "word" && token.text === text;
+
+/** Where the file is, for its grammar: between objects, inside one, or past its trailer. */
+type Place =
+  | "top"
+  | "generation"
+  | "obj"
+  | "body"
+  | "afterBody"
+  | "endstream"
+  | "afterStream"
+  | "xref"
+  | "trailer"
+  | "afterTrailer"
+  | "startxref"
+  | "eof"
+  | "end";
+
+/**
+ * The grammar of a plain PDF, read token by token: objects, one cross-reference table, one trailer,
+ * one `startxref` and one `%%EOF` at the end. It knows the page count only when the file holds
+ * exactly that: one page tree root with a direct `/Count` that agrees with its `/Page` objects.
+ * Anything else, such as an incremental update, an object stream or a token out of place, ends the
+ * reading, and the count is then the tablet's.
+ */
+const pageTree = () => {
+  let place: Place = "top";
+  let objectNumber = 0;
+  const stack: Array<"dict" | "array"> = [];
+  let entry: "key" | "value" | "integer" | "reference" = "key";
+  let key = "";
+  let integer = 0;
+  let trailers = 0;
+
+  // The current object's own dictionary.
+  let dictionary = false;
+  let type = Option.none<string>();
+  let types = 0;
+  let parent = false;
+  let counts: Array<Value> = [];
+  let lengths: Array<Value> = [];
+
+  let roots = 0;
+  let rootCount = Option.none<number>();
+  const pages = new Set<number>();
+  let streamLength = 0;
+
+  const fresh = () => {
+    dictionary = false;
+    type = Option.none();
+    types = 0;
+    parent = false;
+    counts = [];
+    lengths = [];
+    entry = "key";
+  };
+
+  const record = (value: Value) => {
+    if (key === "/Type") {
+      types += 1;
+
+      if (value.kind === "name") type = Option.some(value.text);
+    }
+
+    if (key === "/Parent") parent = true;
+
+    if (key === "/Count") counts.push(value);
+
+    if (key === "/Length") lengths.push(value);
+
+    entry = "key";
+  };
+
+  /** The object's value, or the trailer's dictionary, is read whole. */
+  const valueDone = () => {
+    place = place === "trailer" ? "afterTrailer" : "afterBody";
+
+    return true;
+  };
+
+  /** One token of an object's value, or of the trailer's dictionary. */
+  const value = (token: Token): boolean => {
+    const depth = stack.length;
+
+    if (depth === 0) {
+      if (token.kind === "open") {
+        stack.push("dict");
+        dictionary = true;
+        entry = "key";
+
+        return true;
+      }
+
+      if (place === "trailer") return false;
+
+      if (token.kind === "openArray") {
+        stack.push("array");
+
+        return true;
+      }
+
+      if (
+        token.kind === "close" ||
+        token.kind === "closeArray" ||
+        token.kind === "eof" ||
+        (token.kind === "word" && (STRUCTURE.has(token.text) || token.text === "R"))
+      ) {
+        return false;
+      }
+
+      return valueDone();
+    }
+
+    // The object's own dictionary: its keys, each with one value.
+    if (depth === 1 && stack[0] === "dict") {
+      if (entry === "key") {
+        if (token.kind === "name") {
+          key = token.text;
+          entry = "value";
+
+          return true;
+        }
+
+        if (token.kind !== "close") return false;
+
+        stack.pop();
+
+        return valueDone();
+      }
+
+      if (entry === "integer") {
+        if (token.kind === "integer") {
+          entry = "reference";
+
+          return true;
+        }
+
+        record({ kind: "integer", value: integer });
+
+        return value(token);
+      }
+
+      if (entry === "reference") {
+        if (!isWord(token, "R")) return false;
+
+        record({ kind: "other" });
+
+        return true;
+      }
+
+      if (token.kind === "open" || token.kind === "openArray") {
+        stack.push(token.kind === "open" ? "dict" : "array");
+
+        return true;
+      }
+
+      if (token.kind === "integer") {
+        integer = token.value;
+        entry = "integer";
+
+        return true;
+      }
+
+      if (token.kind === "name") {
+        record({ kind: "name", text: token.text });
+
+        return true;
+      }
+
+      if (
+        token.kind === "string" ||
+        (token.kind === "word" && !STRUCTURE.has(token.text) && token.text !== "R")
+      ) {
+        record({ kind: "other" });
+
+        return true;
+      }
+
+      return false;
+    }
+
+    // Inside a nested dictionary or an array: only its brackets matter, and nothing in it is the
+    // object's own.
+    if (token.kind === "open" || token.kind === "openArray") {
+      if (depth >= MAX_DEPTH) return false;
+
+      stack.push(token.kind === "open" ? "dict" : "array");
+
+      return true;
+    }
+
+    if (token.kind === "close" || token.kind === "closeArray") {
+      if (stack[depth - 1] !== (token.kind === "close" ? "dict" : "array")) return false;
+
+      stack.pop();
+
+      if (stack.length === 0) return valueDone();
+
+      if (stack.length === 1 && stack[0] === "dict") record({ kind: "other" });
+
+      return true;
+    }
+
+    return token.kind !== "eof" && !(token.kind === "word" && STRUCTURE.has(token.text));
+  };
+
+  const objectDone = () => {
+    if (types > 1) return false;
+
+    if (Option.contains(type, "/Pages") && !parent) {
+      const [only] = counts;
+
+      roots += 1;
+      rootCount =
+        counts.length === 1 && only?.kind === "integer" && only.value > 0
+          ? Option.some(only.value)
+          : Option.none();
+    }
+
+    if (Option.contains(type, "/Page")) {
+      if (pages.has(objectNumber) || pages.size >= MAX_PAGE_OBJECTS) return false;
+
+      pages.add(objectNumber);
+    }
+
+    place = "top";
+
+    return true;
+  };
+
+  const trailer = () => {
+    trailers += 1;
+    fresh();
+    place = "trailer";
+
+    return trailers === 1;
+  };
+
+  /** Takes the next token: false when the file is not one whose pages are counted. */
+  const step = (token: Token): boolean => {
+    if (token.kind === "name" && HIDDEN_OBJECTS.has(token.text)) return false;
+
+    switch (place) {
+      case "top": {
+        if (token.kind === "integer") {
+          objectNumber = token.value;
+          place = "generation";
+
+          return true;
+        }
+
+        if (isWord(token, "xref")) {
+          place = "xref";
+
+          return true;
+        }
+
+        return isWord(token, "trailer") && trailer();
+      }
+
+      case "generation": {
+        place = "obj";
+
+        return token.kind === "integer";
+      }
+
+      case "obj": {
+        fresh();
+        place = "body";
+
+        return isWord(token, "obj");
+      }
+
+      case "body":
+      case "trailer": {
+        return value(token);
+      }
+
+      case "afterBody": {
+        if (isWord(token, "endobj")) return objectDone();
+
+        const [length] = lengths;
+
+        if (!isWord(token, "stream") || lengths.length !== 1 || length?.kind !== "integer") {
+          return false;
+        }
+
+        streamLength = length.value;
+        place = "endstream";
+
+        return dictionary;
+      }
+
+      case "endstream": {
+        place = "afterStream";
+
+        return isWord(token, "endstream");
+      }
+
+      case "afterStream": {
+        return isWord(token, "endobj") && objectDone();
+      }
+
+      case "xref": {
+        if (isWord(token, "trailer")) return trailer();
+
+        return token.kind === "integer" || isWord(token, "n") || isWord(token, "f");
+      }
+
+      case "afterTrailer": {
+        place = "startxref";
+
+        return isWord(token, "startxref");
+      }
+
+      case "startxref": {
+        place = "eof";
+
+        return token.kind === "integer";
+      }
+
+      case "eof": {
+        place = "end";
+
+        return token.kind === "eof";
+      }
+
+      case "end": {
+        return false;
+      }
+    }
+  };
+
+  /** The pages, when the whole file was read and holds one root whose count its pages agree with. */
+  const count = () =>
+    place === "end" && roots === 1 && Option.contains(rootCount, pages.size)
+      ? rootCount
+      : Option.none<number>();
+
+  return { step, count, streamLength: () => streamLength };
 };
 
-/** Where the literal string that opens at `from` ends (after its `)`), or -1 when it does not. */
-const literalEnd = (text: string, from: number) => {
+/** Where the reading of bytes is: between tokens, inside one, or inside a stream's data. */
+type Lexing =
+  | "space"
+  | "comment"
+  | "name"
+  | "word"
+  | "literal"
+  | "hex"
+  | "lt"
+  | "gt"
+  | "streamLine"
+  | "streamLineFeed"
+  | "data"
+  | "dataLine"
+  | "dataLineFeed";
+
+/**
+ * Reads a PDF's bytes as they stream past into tokens for {@link pageTree}, holding only the token
+ * being read: comments are whitespace, strings are read past with their nesting and escapes, and a
+ * stream's data is skipped by its direct `/Length`, after which `endstream` must stand, after at
+ * most one end of line. Linear in the bytes, and a few kilobytes whatever their number.
+ */
+const pageCounter = () => {
+  const tree = pageTree();
+  let lexing: Lexing = "space";
+  let failed = false;
+  let text = "";
+  let long = false;
   let depth = 0;
-  let at = from;
+  let escaped = false;
+  let remaining = 0;
+  // Right after a stream's data and its end of line: `endstream` must start here.
+  let mustStart = false;
 
-  while (at < text.length) {
-    const char = text[at];
+  const emit = (token: Token) => {
+    if (!tree.step(token)) failed = true;
+  };
 
-    if (char === "\\") at += 2;
-    else {
-      if (char === "(") depth += 1;
+  const endWord = () => {
+    const word = long ? "" : text;
 
-      if (char === ")") depth -= 1;
+    emit(
+      INTEGER.test(word) ? { kind: "integer", value: Number(word) } : { kind: "word", text: word },
+    );
+    lexing = "space";
+  };
 
-      at += 1;
+  const endName = () => {
+    const name = long ? "" : decodedName(text);
 
-      if (depth === 0) return at;
+    // A page tree name written with escapes is not taken at its word.
+    if (Str.includes("#")(text) && TREE_NAMES.has(name)) failed = true;
+    else emit({ kind: "name", text: name });
+
+    lexing = "space";
+  };
+
+  const endComment = () => {
+    if (!long && /^%%EOF[\t ]*$/u.test(text)) emit({ kind: "eof" });
+
+    lexing = "space";
+  };
+
+  /** Starts the token that `byte` opens, between tokens. */
+  const begin = (byte: number) => {
+    if (isWhitespace(byte)) return;
+
+    text = String.fromCharCode(byte);
+    long = false;
+
+    if (byte === 0x25) lexing = "comment";
+    else if (byte === 0x28) {
+      lexing = "literal";
+      depth = 1;
+      escaped = false;
+    } else if (byte === 0x3c) lexing = "lt";
+    else if (byte === 0x3e) lexing = "gt";
+    else if (byte === 0x5b) emit({ kind: "openArray" });
+    else if (byte === 0x5d) emit({ kind: "closeArray" });
+    else if (byte === 0x2f) lexing = "name";
+    else if (byte === 0x29 || byte === 0x7b || byte === 0x7d) failed = true;
+    else lexing = "word";
+  };
+
+  const append = (byte: number, max: number) => {
+    if (text.length < max) text += String.fromCharCode(byte);
+    else long = true;
+  };
+
+  const push = (bytes: Uint8Array) => {
+    let at = 0;
+
+    while (at < bytes.byteLength && !failed) {
+      if (lexing === "data") {
+        const taken = Math.min(remaining, bytes.byteLength - at);
+
+        remaining -= taken;
+        at += taken;
+
+        if (remaining === 0) lexing = "dataLine";
+
+        continue;
+      }
+
+      const byte = bytes[at] ?? 0;
+
+      switch (lexing) {
+        case "space": {
+          if (mustStart && (isWhitespace(byte) || byte === 0x25)) failed = true;
+
+          mustStart = false;
+          begin(byte);
+          at += 1;
+          break;
+        }
+
+        case "comment": {
+          if (byte === 10 || byte === 13) endComment();
+          else append(byte, MAX_WORD);
+
+          at += 1;
+          break;
+        }
+
+        case "name":
+        case "word": {
+          if (isDelimiter(byte)) {
+            if (lexing === "name") endName();
+            else {
+              const stream = !long && text === "stream";
+
+              endWord();
+
+              if (stream && !failed) {
+                // `stream` ends its line with CRLF or LF, and its data starts right after.
+                lexing = "streamLine";
+              }
+            }
+          } else {
+            append(byte, lexing === "name" ? MAX_NAME : MAX_WORD);
+            at += 1;
+          }
+
+          break;
+        }
+
+        case "streamLine":
+        case "streamLineFeed": {
+          if (byte === 13 && lexing === "streamLine") lexing = "streamLineFeed";
+          else if (byte === 10) {
+            remaining = tree.streamLength();
+            lexing = remaining === 0 ? "dataLine" : "data";
+          } else failed = true;
+
+          at += 1;
+          break;
+        }
+
+        case "dataLine":
+        case "dataLineFeed": {
+          // At most one end of line before `endstream`.
+          const line = byte === 10 || (byte === 13 && lexing === "dataLine");
+
+          mustStart = true;
+
+          if (byte === 13 && lexing === "dataLine") lexing = "dataLineFeed";
+          else lexing = "space";
+
+          if (line) at += 1;
+
+          break;
+        }
+
+        case "literal": {
+          if (escaped) escaped = false;
+          else if (byte === 0x5c) escaped = true;
+          else if (byte === 0x28) depth += 1;
+          else if (byte === 0x29) depth -= 1;
+
+          if (depth === 0) {
+            emit({ kind: "string" });
+            lexing = "space";
+          }
+
+          at += 1;
+          break;
+        }
+
+        case "hex": {
+          if (byte === 0x3e) {
+            emit({ kind: "string" });
+            lexing = "space";
+          } else if (!isHexDigit(byte) && !isWhitespace(byte)) failed = true;
+
+          at += 1;
+          break;
+        }
+
+        case "lt": {
+          if (byte === 0x3c) {
+            emit({ kind: "open" });
+            lexing = "space";
+            at += 1;
+          } else lexing = "hex";
+
+          break;
+        }
+
+        case "gt": {
+          if (byte === 0x3e) emit({ kind: "close" });
+          else failed = true;
+
+          lexing = "space";
+          at += 1;
+          break;
+        }
+      }
     }
-  }
+  };
 
-  return -1;
+  /** The page count, when the file was read to its end as a plain PDF. */
+  const finish = () => {
+    if (lexing === "word") endWord();
+    else if (lexing === "name") endName();
+    else if (lexing === "comment") endComment();
+
+    return failed || lexing !== "space" ? Option.none<number>() : tree.count();
+  };
+
+  return { push, finish };
 };
-
-/**
- * The tokens of a dictionary's text, comments and strings read as such so that nothing in them is
- * taken for a key. None when a string does not end or a delimiter is out of place.
- */
-const tokensOf = (text: string): Option.Option<ReadonlyArray<Token>> => {
-  const tokens: Array<Token> = [];
-  let at = 0;
-
-  while (at < text.length) {
-    const char = text[at] ?? "";
-    const next = text[at + 1] ?? "";
-
-    if (Str.includes(char)(WHITESPACE)) {
-      at += 1;
-    } else if (char === "%") {
-      while (at < text.length && text[at] !== "\r" && text[at] !== "\n") at += 1;
-
-      // A comment runs to the end of its line: one that runs to the end of the text held the word
-      // that ended it.
-      if (at >= text.length) return Option.none();
-    } else if (char === "(") {
-      const end = literalEnd(text, at);
-
-      if (end === -1) return Option.none();
-
-      tokens.push({ kind: "string" });
-      at = end;
-    } else if (char === "<" && next === "<") {
-      tokens.push({ kind: "open" });
-      at += 2;
-    } else if (char === ">" && next === ">") {
-      tokens.push({ kind: "close" });
-      at += 2;
-    } else if (char === "<") {
-      const end = Option.getOrElse(Str.indexOf(">")(Str.slice(at)(text)), () => -1);
-
-      if (end === -1) return Option.none();
-
-      tokens.push({ kind: "string" });
-      at += end + 1;
-    } else if (char === "[" || char === "{") {
-      tokens.push({ kind: "openArray" });
-      at += 1;
-    } else if (char === "]" || char === "}") {
-      tokens.push({ kind: "closeArray" });
-      at += 1;
-    } else if (char === "/") {
-      const end = regularEnd(text, at + 1);
-
-      const raw = Str.slice(at, end)(text);
-
-      tokens.push({ kind: "name", text: decodedName(raw), escaped: Str.includes("#")(raw) });
-      at = end;
-    } else if (char === ")" || char === ">") {
-      return Option.none();
-    } else {
-      const end = regularEnd(text, at);
-
-      tokens.push({ kind: "word", text: Str.slice(at, end)(text) });
-      at = end;
-    }
-  }
-
-  return Option.some(tokens);
-};
-
-const INTEGER = /^\d{1,10}$/u;
-
-/** What a value of the dictionary is, as far as a page tree root needs to know. */
-type Value =
-  | { readonly kind: "integer"; readonly value: number }
-  | { readonly kind: "name"; readonly text: string }
-  | { readonly kind: "other" };
-
-/** The value that starts at token `at`, and the token after it; none when it is malformed. */
-const valueAt = (
-  tokens: ReadonlyArray<Token>,
-  at: number,
-): Option.Option<readonly [Value, number]> => {
-  const token = tokens[at];
-
-  if (token === undefined) return Option.none();
-
-  if (token.kind === "open" || token.kind === "openArray") {
-    // A nested dictionary or array, read past whole: nothing in it is the root's.
-    let depth = 0;
-    let index = at;
-
-    while (index < tokens.length) {
-      const kind = tokens[index]?.kind;
-
-      if (kind === "open" || kind === "openArray") depth += 1;
-
-      if (kind === "close" || kind === "closeArray") depth -= 1;
-
-      index += 1;
-
-      if (depth === 0) return Option.some([{ kind: "other" }, index]);
-    }
-
-    return Option.none();
-  }
-
-  if (token.kind === "name") return Option.some([{ kind: "name", text: token.text }, at + 1]);
-
-  if (token.kind === "string") return Option.some([{ kind: "other" }, at + 1]);
-
-  if (token.kind !== "word") return Option.none();
-
-  const generation = tokens[at + 1];
-  const reference = tokens[at + 2];
-
-  // `n g R`: a reference, whatever stood between its tokens.
-  if (
-    INTEGER.test(token.text) &&
-    generation?.kind === "word" &&
-    INTEGER.test(generation.text) &&
-    reference?.kind === "word" &&
-    reference.text === "R"
-  ) {
-    return Option.some([{ kind: "other" }, at + 3]);
-  }
-
-  return INTEGER.test(token.text)
-    ? Option.some([{ kind: "integer", value: Number(token.text) }, at + 1])
-    : Option.some([{ kind: "other" }, at + 1]);
-};
-
-/** What a page tree root's own keys say: its type, whether it has a parent, and its count. */
-interface PageTree {
-  readonly type: Option.Option<string>;
-  readonly parent: boolean;
-  /** A plain positive integer given once; none for a reference, anything else, or two counts. */
-  readonly count: Option.Option<number>;
-}
-
-/**
- * The top-level keys of an object's dictionary, read token by token. None when it is not read to
- * its end (cut off, or malformed): then nothing in it can be relied on.
- */
-const pageTreeOf = (dictionary: string): Option.Option<PageTree> =>
-  Option.flatMap(tokensOf(dictionary), (tokens) => {
-    if (tokens[0]?.kind !== "open") return Option.none();
-
-    let type = Option.none<string>();
-    let parent = false;
-    const counts: Array<Value> = [];
-    let at = 1;
-
-    for (;;) {
-      const key = tokens[at];
-
-      if (key?.kind === "close") break;
-
-      if (key?.kind !== "name") return Option.none();
-
-      const value = valueAt(tokens, at + 1);
-
-      if (Option.isNone(value)) return Option.none();
-
-      const [read, next] = value.value;
-
-      if (key.text === "/Type" && read.kind === "name") type = Option.some(read.text);
-
-      if (key.text === "/Parent") parent = true;
-
-      if (key.text === "/Count") counts.push(read);
-
-      at = next;
-    }
-
-    const [only] = counts;
-
-    const count =
-      counts.length === 1 && only?.kind === "integer" && only.value > 0
-        ? Option.some(only.value)
-        : Option.none<number>();
-
-    return Option.some({ type, parent, count });
-  });
 
 /** What the server learns of a PDF without keeping it. */
 export interface PdfFacts {
   readonly sha256: string;
   readonly byteLength: number;
-  /** Pages, when a bounded look at the file can tell; none for a page tree in object streams. */
+  /** Pages, for a plain PDF whose page tree a strict read can tell; none for any other. */
   readonly pageCount: Option.Option<number>;
 }
 
@@ -362,100 +760,24 @@ const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array, from = 0): numbe
   return -1;
 };
 
-interface ObjectFacts {
-  /**
-   * The `/Count` of the latest page tree root (a `/Pages` without `/Parent`): none until one is
-   * read, or when the latest one's count is indirect, missing or not positive.
-   */
-  lastRoot: Option.Option<Option.Option<number>>;
-  /** Object numbers of `/Page` dictionaries: one object written again by an update counts once. */
-  readonly pages: Set<string>;
-  /** More `/Page` objects than are remembered: they no longer tell the count. */
-  pagesOverflow: boolean;
-  objectStreams: boolean;
-  encrypted: boolean;
-  /**
-   * The scan may have been led astray (an object that ends inside a string or a comment, an
-   * `endobj` or `endstream` out of place, a stream that does not end) or a page tree name is
-   * escaped: the count is then left to the tablet, as a wrong one would refuse a valid PDF.
-   */
-  uncertain: boolean;
-}
-
-/** Names that say what a page tree is: escaped, they are not taken at their word. */
-const TREE_NAMES = new Set(["/Type", "/Pages", "/Page", "/Parent", "/Count", "/Kids"]);
-
-/** What one object's dictionary (or a trailer, with no object number) says. */
-const analyse = (facts: ObjectFacts, object: Option.Option<string>, dictionary: string) => {
-  const tokens = tokensOf(dictionary);
-
-  if (
-    Option.isNone(tokens) ||
-    Arr.some(
-      tokens.value,
-      (token) => token.kind === "name" && token.escaped && TREE_NAMES.has(token.text),
-    )
-  ) {
-    facts.uncertain = true;
-  }
-
-  if (Option.isNone(object)) {
-    if (/\/Encrypt\b/u.test(dictionary)) facts.encrypted = true;
-
-    return;
-  }
-
-  if (/\/Type\s*\/XRef\b/u.test(dictionary) && /\/Encrypt\b/u.test(dictionary)) {
-    facts.encrypted = true;
-  }
-
-  if (/\/Type\s*\/ObjStm\b/u.test(dictionary)) facts.objectStreams = true;
-
-  if (/\/Type\s*\/Pages\b/u.test(dictionary)) {
-    const tree = pageTreeOf(dictionary);
-
-    // Not read to its end: a root, unless it names a parent, whose count is not told.
-    if (Option.isNone(tree)) {
-      if (!/\/Parent\b/u.test(dictionary)) facts.lastRoot = Option.some(Option.none());
-
-      return;
-    }
-
-    if (Option.contains(tree.value.type, "/Pages")) {
-      if (!tree.value.parent) facts.lastRoot = Option.some(tree.value.count);
-
-      return;
-    }
-
-    // `/Type /Pages` only in a comment, a string or a nested dictionary: not a page tree.
-  }
-
-  if (/\/Type\s*\/Page\b/u.test(dictionary)) {
-    if (facts.pages.size >= MAX_PAGE_OBJECTS) facts.pagesOverflow = true;
-    else facts.pages.add(object.value);
-  }
-};
+/**
+ * Whether an object's dictionary (or a trailer's, with no object number) names an encryption
+ * dictionary: a trailer that does, or a cross-reference stream's. Best effort, as an encrypted PDF
+ * is refused for the person's sake, not the server's.
+ */
+const encrypts = (object: boolean, dictionary: string) =>
+  /\/Encrypt\b/u.test(dictionary) && (!object || /\/Type\s*\/XRef\b/u.test(dictionary));
 
 /**
  * Watches a PDF stream past: its digest, its length (refused past `maxBytes`), its header, its
- * end-of-file marker, an encryption dictionary (best effort) and its page count where a bounded
- * look at its objects tells it: the last page tree root's `/Count` (an incremental update writes
- * the root again), else the distinct `/Page` objects when no object stream can hide others. A root
- * whose count is indirect or not positive, or too many pages to remember, leave the count unknown:
- * the tablet's own count then applies.
+ * end-of-file marker, an encryption dictionary (best effort) and its page count, which is known
+ * only for a plain PDF (see {@link pageTree}): for any other the tablet's own count applies, as a
+ * wrong count is worse than none.
  */
 export const pdfScanner = (maxBytes: number) => {
   const hash = createSha256();
-
-  const facts: ObjectFacts = {
-    lastRoot: Option.none(),
-    pages: new Set(),
-    pagesOverflow: false,
-    objectStreams: false,
-    encrypted: false,
-    uncertain: false,
-  };
-
+  const counter = pageCounter();
+  let encrypted = false;
   let byteLength = 0;
   let head = new Uint8Array(0);
   let tail = new Uint8Array(0);
@@ -463,9 +785,8 @@ export const pdfScanner = (maxBytes: number) => {
   // How much of the carried object's dictionary was already searched for its end: a dictionary
   // that arrives in many small pieces is searched once, not again with every piece.
   let searched = 0;
-  // Inside a stream's data, which is read past to its `endstream`; then its `endobj` is due.
+  // Inside a stream's data, which is read past to its `endstream`.
   let inStream = false;
-  let endobjDue = false;
   // Inside a comment that went on past the last piece: read past to the end of its line.
   let inComment = false;
 
@@ -476,6 +797,7 @@ export const pdfScanner = (maxBytes: number) => {
     return pattern.exec(text);
   };
 
+  /** Looks for an encryption dictionary in the objects and trailers that the text holds. */
   const scan = (incoming: string, final: boolean) => {
     const text = carry + incoming;
     const resume = searched;
@@ -498,15 +820,12 @@ export const pdfScanner = (maxBytes: number) => {
         const end = next(STREAM_END, text, at);
 
         if (end === null) {
-          // A stream that never ends: what follows it can not be told.
-          if (final) facts.uncertain = true;
-          else carry = Str.slice(Math.max(at, text.length - CARRY))(text);
+          if (!final) carry = Str.slice(Math.max(at, text.length - CARRY))(text);
 
           return;
         }
 
         inStream = false;
-        endobjDue = true;
         at = end.index + end[0].length;
       }
 
@@ -514,7 +833,6 @@ export const pdfScanner = (maxBytes: number) => {
 
       if (header === null) {
         if (!final) carry = Str.slice(Math.max(at, text.length - CARRY))(text);
-        else if (endobjDue) facts.uncertain = true;
 
         return;
       }
@@ -532,34 +850,22 @@ export const pdfScanner = (maxBytes: number) => {
         continue;
       }
 
-      if (header[2] !== undefined) {
-        // A stream object's own `endobj` is due once; any other was not where the scan thought.
-        if (header[2] === "endobj" && endobjDue) endobjDue = false;
-        else facts.uncertain = true;
-
-        at = header.index + found.length;
-        continue;
-      }
-
-      if (endobjDue) {
-        facts.uncertain = true;
-        endobjDue = false;
-      }
-
       const start = header.index + found.length;
       const rest = Str.slice(start, start + OBJECT_WINDOW)(text);
-      const object = Option.fromUndefinedOr(header[1]);
+      const object = found !== "trailer";
 
       OBJECT_END.lastIndex = header.index === 0 ? Math.max(0, resume - CARRY) : 0;
 
       const end = OBJECT_END.exec(rest);
 
       if (end !== null) {
-        analyse(facts, object, Str.slice(0, end.index)(rest));
+        if (encrypts(object, Str.slice(0, end.index)(rest))) encrypted = true;
+
         at = start + end.index + end[0].length;
         inStream = end[0] === "stream";
       } else if (rest.length >= OBJECT_WINDOW || final) {
-        analyse(facts, object, rest);
+        if (encrypts(object, rest)) encrypted = true;
+
         at = start + rest.length;
       } else {
         carry = Str.slice(header.index)(text);
@@ -586,6 +892,7 @@ export const pdfScanner = (maxBytes: number) => {
     }
 
     tail = lastBytes(tail, bytes, TAIL_WINDOW);
+    counter.push(bytes);
     scan(latin1(bytes), false);
 
     return Option.none();
@@ -611,7 +918,7 @@ export const pdfScanner = (maxBytes: number) => {
 
     scan("", true);
 
-    if (facts.encrypted) {
+    if (encrypted) {
       return Result.fail(
         refused(
           422,
@@ -621,20 +928,10 @@ export const pdfScanner = (maxBytes: number) => {
       );
     }
 
-    const fromObjects =
-      facts.objectStreams || facts.pagesOverflow || facts.pages.size === 0
-        ? Option.none<number>()
-        : Option.some(facts.pages.size);
-
     return Result.succeed({
       sha256: hash.digest("hex"),
       byteLength,
-      pageCount: facts.uncertain
-        ? Option.none()
-        : Option.match(facts.lastRoot, {
-            onNone: () => fromObjects,
-            onSome: (count) => count,
-          }),
+      pageCount: counter.finish(),
     });
   };
 
