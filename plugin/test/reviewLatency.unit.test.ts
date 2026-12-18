@@ -348,3 +348,87 @@ for (const outcome of ["refused", "emptied", "stale refusal", "unrelated banner"
     }
   });
 }
+
+for (const state of ["Stop", "Unmount"]) {
+  it(`${state} during held submit preserves exactly one review on resume`, async (t) => {
+    const plan = await openTestPlan("plan");
+    t.after(() => plan.close());
+    const { controller, server, storage } = plan;
+    plan.draw(2);
+    const submit = controller.api.submitReview.bind(controller.api);
+    const held = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    t.after(() => gate.resolve());
+    let submits = 0;
+
+    controller.api.submitReview = async (...args) => {
+      submits++;
+      const receipt = await submit(...args);
+      held.resolve();
+      await gate.promise;
+
+      return receipt;
+    };
+
+    const saved = await controller.sendReview(gesture);
+    await held.promise;
+    controller.onForegroundSessionEnd({ suspended: state === "Unmount" });
+    gate.resolve();
+    await controller.flushOutbox(false);
+    const hidden = controller.getSnapshot();
+    const disk = readFileSync(join(storage.privateRoot, "state/manual-state.json"), "utf8");
+
+    if (state === "Unmount") {
+      assert.equal(hidden.reviewOutbox.length, 1);
+      assert.equal(hidden.reviewOutbox[0].submitAttempted, true);
+      assert.ok(disk.includes(saved.outboxItem.clientId));
+      assert.notEqual(hidden.reviewNotice?.outcome, "sent");
+    } else {
+      assert.deepEqual(hidden.reviewOutbox, []);
+      assert.equal(hidden.reviewNotice?.outcome, "sent");
+    }
+
+    controller.onForegroundSessionStart();
+    await controller.pollOnce({ permissionPrompt: "once_per_session" });
+    assert.equal(submits, 1);
+    assert.deepEqual(
+      server.submittedReviews.map((review) => review.clientId),
+      [saved.outboxItem.clientId],
+    );
+    assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+    assert.equal(controller.getSnapshot().reviewNotice?.outcome, "sent");
+  });
+}
+
+it("Stop finishes only the active review and leaves the next queued until resume", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  const copy = await plan.downloadSecondCopy();
+  server.offline = true;
+  plan.draw(1);
+  assert.equal((await controller.sendReview()).outcome, "queued_offline");
+  plan.host.currentFilePath = copy;
+  plan.clearPage(1);
+  plan.draw(2);
+  assert.equal((await controller.sendReview()).outcome, "queued_offline");
+  assert.equal(controller.getSnapshot().reviewOutbox.length, 2);
+  server.offline = false;
+  const upload = controller.api.uploadReviewPage.bind(controller.api);
+
+  controller.api.uploadReviewPage = async (...args) => {
+    const result = await upload(...args);
+    controller.onForegroundSessionEnd({ suspended: false });
+    controller.api.uploadReviewPage = upload;
+
+    return result;
+  };
+
+  await controller.flushOutbox(true);
+  assert.equal(server.submittedReviews.length, 1);
+  assert.equal(controller.getSnapshot().reviewOutbox.length, 1);
+  controller.onForegroundSessionStart();
+  await controller.pollOnce({ permissionPrompt: "once_per_session" });
+  assert.equal(server.submittedReviews.length, 2);
+  assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+});

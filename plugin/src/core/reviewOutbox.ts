@@ -834,11 +834,10 @@ export class ReviewOutboxManager {
     private readonly now: () => number = () => Date.now(),
     private readonly onSending?: (item: ReviewOutboxItem, previousClientId: string) => void,
     private readonly canDeliver: () => boolean = () => true,
+    private readonly canStart: () => boolean = () => true,
   ) {}
 
-  // A request already in flight can still produce a valid receipt. Stop before
-  // starting the next request if the host has suspended the plugin meanwhile.
-  private get deliveryApi(): ManualApiClient {
+  private requireMounted(): void {
     if (!this.canDeliver()) {
       throw new ManualApiError({
         status: 0,
@@ -847,6 +846,10 @@ export class ReviewOutboxManager {
         isNetworkError: true,
       });
     }
+  }
+
+  private get deliveryApi(): ManualApiClient {
+    this.requireMounted();
 
     return this.api;
   }
@@ -877,12 +880,15 @@ export class ReviewOutboxManager {
       );
 
       for (const item of candidates) {
+        if (!this.canStart()) break;
+
         if (!item.reviewId) {
           continue;
         }
 
         try {
           const existing = await this.deliveryApi.getReview(auth, item.reviewId);
+          this.requireMounted();
 
           if (isVerifiedSubmittedReview(item, existing, item.reviewId)) {
             await this.finalizeSubmittedReview({
@@ -1478,7 +1484,7 @@ export class ReviewOutboxManager {
     let dirty = false;
 
     for (const clientId of snapshotClientIds) {
-      if (!this.canDeliver()) {
+      if (!this.canStart() || !this.canDeliver()) {
         result.paused = true;
         break;
       }
@@ -1541,6 +1547,10 @@ export class ReviewOutboxManager {
           onProgress: opts.onProgress,
         });
 
+        // A late response after Unmount must leave the durable draft intact.
+        // On resume its original ID lets us verify the receipt without resubmitting.
+        this.requireMounted();
+
         if (delivered.status === "no_new_marks") {
           await this.removeItem(state, privateRoot, item, persist);
           dirty = false;
@@ -1588,7 +1598,7 @@ export class ReviewOutboxManager {
                 isNetworkError: true,
               });
 
-        if (apiErr.status === 0 && apiErr.code === "review_paused") {
+        if (!this.canDeliver() || (apiErr.status === 0 && apiErr.code === "review_paused")) {
           result.paused = true;
           item.state = "pending";
           item.nextRetryAt = currentTime;

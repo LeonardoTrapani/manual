@@ -58,7 +58,7 @@ function loadView(name, controller) {
         },
       };
 
-    if (key === "eventBus") return { hostActionQueue: { attach: () => () => {} } };
+    if (key === "eventBus") return { hostActionQueue: controller.events };
 
     if (key === "supernoteBridge") return new Proxy({}, { get: () => () => ({}) });
 
@@ -102,6 +102,7 @@ async function mount(t, extra) {
 
   let emit;
   const actions = [];
+  let dispatch;
 
   const update = (patch) => {
     snap = { ...snap, ...patch };
@@ -109,6 +110,13 @@ async function mount(t, extra) {
   };
 
   Object.assign(controller, {
+    events: {
+      attach(handler) {
+        dispatch = handler;
+
+        return () => {};
+      },
+    },
     getSnapshot: () => snap,
     subscribe: (fn) => {
       emit = fn;
@@ -140,6 +148,11 @@ async function mount(t, extra) {
   const text = (node) => (node.children ? node.children.map(text).join("") : node);
 
   return {
+    life: async (state) => {
+      await React.act(async () => dispatch({ type: "life_state", state }));
+
+      return controller.reviewDeliveryActive;
+    },
     remount: async () => {
       await React.act(async () => tree.unmount());
       assert.equal(controller.reviewDeliveryActive, false);
@@ -591,4 +604,12 @@ it("keeps Retry and Back to PDF available while delivery is paused", async (t) =
 it("resumes delivery when the panel remounts with the same controller", async (t) => {
   const ui = await mount(t, {});
   assert.equal(await ui.remount(), true);
+});
+
+it("keeps the active delivery alive on host Stop only until Unmount or Destroy", async (t) => {
+  const ui = await mount(t, {});
+  assert.equal(await ui.life(3), true);
+  assert.equal(await ui.life(4), false);
+  assert.equal(await ui.life(2), true);
+  assert.equal(await ui.life(5), false);
 });

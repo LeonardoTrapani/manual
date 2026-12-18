@@ -553,6 +553,7 @@ export class ManualController {
   private banner: ControllerSnapshot["banner"] = null;
   private busyCount = 0;
   private reviewDeliveryActive = true;
+  private inForeground = true;
   private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
   private retryFlushPromise: Promise<void> | null = null;
 
@@ -567,13 +568,14 @@ export class ManualController {
     private readonly api: ManualApiClient,
     private readonly now: () => number = () => Date.now(),
   ) {
-    this.outbox = new OutboxManager(api, storage, now);
+    this.outbox = new OutboxManager(api, storage, now, () => this.inForeground);
     this.reviewOutbox = new ReviewOutboxManager(
       api,
       storage,
       now,
       (item, previousClientId) => this.reviewSender.onSending(item, previousClientId),
       () => this.reviewDeliveryActive,
+      () => this.inForeground,
     );
     this.reviewSender = new ReviewSender({
       host,
@@ -2709,9 +2711,10 @@ export class ManualController {
    */
   onForegroundSessionEnd({ suspended = true } = {}): void {
     this.pollNetPromptedThisSession = false;
+    this.inForeground = false;
 
-    // Closing just the panel stops polling. The host can keep the plugin alive
-    // to finish a saved review until its stop, unmount or destroy event.
+    // Close and Stop allow the current durable send to finish. Only Unmount
+    // and Destroy also stop the remaining requests for that item.
     if (!suspended) return;
 
     this.reviewDeliveryActive = false;
@@ -2720,6 +2723,7 @@ export class ManualController {
   }
 
   onForegroundSessionStart(): void {
+    this.inForeground = true;
     this.reviewDeliveryActive = true;
     this.emit();
   }
@@ -2793,10 +2797,22 @@ export class ManualController {
     }
 
     // 1. Flush any ready outbox retries (prompts and whole-plan reviews).
-    const outboxFlush = await this.outbox.flush(this.state, this.privateRoot, () => this.persist());
+    const forceAll = promptMode === "once_per_session";
 
-    const reviewFlush = await this.reviewOutbox.flush(this.state, this.privateRoot, () =>
-      this.persist(),
+    const outboxFlush = await this.outbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      {
+        forceAll,
+      },
+    );
+
+    const reviewFlush = await this.reviewOutbox.flush(
+      this.state,
+      this.privateRoot,
+      () => this.persist(),
+      { forceAll },
     );
 
     for (const sentReview of reviewFlush.sent) {
@@ -3744,7 +3760,7 @@ export class ManualController {
           return;
         }
 
-        if (!this.reviewDeliveryActive) {
+        if (!this.inForeground) {
           this.reviewSender.pauseDelivery();
           this.emit();
 

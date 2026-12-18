@@ -64,7 +64,7 @@ function App(): React.JSX.Element {
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
-          controller.onForegroundSessionEnd();
+          controller.onForegroundSessionEnd({ suspended: action.state !== 3 });
         }
 
         return;
