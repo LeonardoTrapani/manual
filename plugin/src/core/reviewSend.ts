@@ -542,7 +542,11 @@ export class ReviewSender {
 
   onSending(item: ReviewOutboxItem, previousClientId: string): void {
     if (this.notice?.clientId === previousClientId && previousClientId !== item.clientId) {
-      this.notice = { ...this.notice, clientId: item.clientId, clearedPages: [] };
+      this.notice = {
+        ...this.notice,
+        clientId: item.clientId,
+        clearedPages: item.cleared?.map((p) => p.page),
+      };
     }
 
     this.deps.emit();
@@ -720,7 +724,9 @@ export class ReviewSender {
       pages,
       clientId: extras.outboxItem?.clientId,
       clearedPages:
-        outcome === "sent" ? extras.review?.cleared?.map((p) => p.page) : this.clearingPages,
+        outcome === "sent"
+          ? extras.review?.cleared?.map((p) => p.page)
+          : (extras.outboxItem?.cleared?.map((p) => p.page) ?? this.clearingPages),
     };
 
     if (title !== undefined) {

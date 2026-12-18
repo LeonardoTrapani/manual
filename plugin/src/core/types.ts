@@ -404,6 +404,8 @@ export interface ReviewOutboxItem {
   sourcePath?: string;
   /** Persisted true before the first POST /submit leaves; absent with reviewId !== null counts as true. */
   submitAttempted?: boolean;
+  /** A refused create has already had its one retry with fewer erasures. */
+  retriedCleared?: boolean;
   pageCount: number;
   pages: ReviewOutboxPageItem[];
   unreadable: ReviewUnreadablePage[];

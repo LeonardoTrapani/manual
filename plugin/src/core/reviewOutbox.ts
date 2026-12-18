@@ -88,8 +88,8 @@ export interface QueuedPageFingerprint {
  *     - before submit -> stays unsubmitted; after `submitAttempted` is persisted -> stays
  *       submit_attempted and reconciles via GET before any resend.
  * - delivery:   record fingerprints (newest `createdAt` wins), remove ONLY that item.
- * - refusal:    definitive 4xx -> remove ONLY that item. Never mark images sent. Record a
- *               tombstone for invalid erasures so they cannot block future ink.
+ * - refusal:    retry a refused create once without rejected erasures, with fresh ids.
+ *               Other definitive 4xx remove ONLY that item and leave fingerprints untouched.
  * - dismissal:  user removes ONLY that item (no fingerprints written).
  * - re-pairing: items from the old `(origin, deviceId)` move to `blocked` and never mask new sends.
  */
@@ -963,16 +963,8 @@ export class ReviewOutboxManager {
           return { status: "no_new_marks" };
         }
 
-        const previousClientId = item.clientId;
         item.cleared = [];
-        item.clientId = generateClientId();
-        item.pages = item.pages.map((p) => ({
-          ...p,
-          clientId: generateClientId(),
-          uploaded: false,
-        }));
-        this.onSending?.(item, previousClientId);
-        await persist();
+        await this.renewDraftIds(item, persist);
       }
 
       const localBinding = Object.values(state.reviewFiles ?? {}).find(
@@ -991,6 +983,66 @@ export class ReviewOutboxManager {
     }
 
     return null;
+  }
+
+  private async renewDraftIds(item: ReviewOutboxItem, persist: () => Promise<void>): Promise<void> {
+    const previousClientId = item.clientId;
+    item.clientId = generateClientId();
+    item.submitAttempted = false;
+    item.pages = item.pages.map((p) => ({ ...p, clientId: generateClientId(), uploaded: false }));
+    await persist();
+    this.onSending?.(item, previousClientId);
+  }
+
+  private async beginReview({ auth, item, state, privateRoot, persist }: DeliverReviewParams) {
+    try {
+      return await this.api.createReview(auth, buildCreateReviewBody(item));
+    } catch (err) {
+      // Only a refused create can change the request. A later upload or submit failure
+      // says nothing about whether the server would accept the erasures.
+      if (
+        !isErrorValue(err) ||
+        !isManualApiError(err) ||
+        ![400, 409, 422].includes(err.status) ||
+        item.reviewId ||
+        hasSubmitAttempted(item) ||
+        item.retriedCleared ||
+        !item.cleared?.length
+      ) {
+        throw err;
+      }
+
+      const invalid = err.code === "invalid_cleared" ? new Set(err.pages) : null;
+      const dropped = item.cleared.filter(({ page }) => !invalid || invalid.has(page));
+
+      if (!dropped.length) {
+        throw err;
+      }
+
+      const remaining = invalid ? item.cleared.filter(({ page }) => !invalid.has(page)) : [];
+      const nothingLeft = !item.pages.length && !remaining.length;
+      const rejected = { ...item, pages: [], cleared: dropped };
+
+      if (invalid || nothingLeft) {
+        await this.recordFingerprints(state, privateRoot, rejected);
+      }
+
+      if (nothingLeft) return null;
+
+      item.cleared = remaining;
+      item.retriedCleared = true;
+      await this.renewDraftIds(item, persist);
+
+      const created = await this.api.createReview(auth, buildCreateReviewBody(item));
+
+      // A generic refusal may instead concern the PDF itself. Keep erasures available
+      // if the replacement request fails for the same reason.
+      if (!invalid) {
+        await this.recordFingerprints(state, privateRoot, rejected);
+      }
+
+      return created;
+    }
   }
 
   private async deliverOnce(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
@@ -1030,7 +1082,9 @@ export class ReviewOutboxManager {
     }
 
     if (!item.reviewId) {
-      const created = await this.api.createReview(auth, buildCreateReviewBody(item));
+      const created = await this.beginReview(params);
+
+      if (!created) return { status: "no_new_marks" };
 
       if (!matchesReviewIdentity(item, created.review, null)) {
         throw unexpectedReviewResponseError(
@@ -1361,7 +1415,6 @@ export class ReviewOutboxManager {
         });
 
         if (delivered.status === "no_new_marks") {
-          await this.recordFingerprints(state, privateRoot, item);
           await this.removeItem(state, privateRoot, item, persist);
           dirty = false;
           result.noNewMarks.push(item);
@@ -1439,14 +1492,6 @@ export class ReviewOutboxManager {
           await persist();
           dirty = false;
           continue;
-        }
-
-        // A rejected erasure must not poison the next scan. Keep image pages unsent.
-        if (
-          item.cleared?.length &&
-          (apiErr.code === "invalid_cleared" || [400, 409, 422].includes(apiErr.status))
-        ) {
-          await this.recordFingerprints(state, privateRoot, { ...item, pages: [] });
         }
 
         await this.removeItem(state, privateRoot, item, persist);

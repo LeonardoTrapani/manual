@@ -217,12 +217,11 @@ for (const mode of ["omit", "ignore"]) {
 }
 
 for (const refusal of [
-  { status: 422, code: "invalid_cleared", message: "No prior marks on this device." },
   { status: 400, code: "invalid_request", message: "Invalid request body" },
   { status: 409, code: "conflict", message: "Request conflict" },
   { status: 422, code: "invalid_request", message: "Invalid request body" },
 ]) {
-  it(`reports a refused erasure once and keeps unsent ink after ${refusal.status} ${refusal.code}`, async (t) => {
+  it(`retries a mixed review once without erasures after ${refusal.status} ${refusal.code}`, async (t) => {
     const plan = await openTestPlan("plan");
     t.after(() => plan.close());
     const { server, controller } = plan;
@@ -230,19 +229,44 @@ for (const refusal of [
     assert.equal((await controller.sendReview()).outcome, "sent");
     plan.clearPage(2);
     plan.draw(3);
-    server.reviewBeginFault = () => refusal;
+    let attempts = 0;
+    server.reviewBeginFault = () => (++attempts === 1 ? refusal : null);
     const result = await controller.sendReview();
-    assert.equal(result.outcome, "error");
-    assert.equal(result.message, "Not sent: " + refusal.message);
+    assert.equal(result.outcome, "sent");
+    assert.equal(attempts, 2);
     assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
-    server.reviewBeginFault = null;
+    assert.deepEqual(controller.getSnapshot().reviewRefusals, []);
     await controller.flushOutbox(true);
-    assert.equal(server.reviewBodies.length, 1);
-    assert.equal((await controller.sendReview()).outcome, "sent");
+    assert.equal(server.reviewBodies.length, 2);
+    assert.equal((await controller.sendReview()).outcome, "already_sent");
     assert.doesNotMatch(server.reviewBodies[1], /"cleared"/);
     assert.deepEqual(server.submittedReviews[1].expected, [3]);
   });
 }
+
+it("keeps all erasures when invalid_cleared has no page numbers", async (t) => {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  const { controller, server } = plan;
+  plan.draw(2);
+  assert.equal((await controller.sendReview()).outcome, "sent");
+  plan.clearPage(2);
+  plan.draw(3);
+  server.reviewBeginFault = () => ({
+    status: 422,
+    code: "invalid_cleared",
+    message: "No prior marks on this device.",
+  });
+
+  const result = await controller.sendReview();
+  assert.equal(result.outcome, "error");
+  assert.equal(result.message, "Not sent: No prior marks on this device.");
+  assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+  server.reviewBeginFault = null;
+  const corrected = await controller.sendReview();
+  assert.deepEqual(corrected.review?.cleared, [{ page: 2 }]);
+  assert.deepEqual(corrected.review?.expected, [3]);
+});
 
 it("never labels an ignored erasure-only submission as sent", async (t) => {
   const plan = await openTestPlan("plan");
@@ -255,8 +279,11 @@ it("never labels an ignored erasure-only submission as sent", async (t) => {
   assert.equal(result.outcome, "error");
   assert.match(result.message, /did not record/);
   assert.deepEqual(plan.controller.getSnapshot().reviewOutbox, []);
-  assert.equal((await plan.controller.sendReview()).outcome, "nothing_to_send");
   assert.equal(plan.server.reviewBodies.length, 2);
+  plan.server.clearedResponse = undefined;
+  const restored = await plan.controller.sendReview();
+  assert.equal(restored.outcome, "sent");
+  assert.deepEqual(restored.review?.cleared, [{ page: 2 }]);
 });
 
 it("polls and delivers previously authorized work while a private PDF awaits confirmation", async (t) => {
