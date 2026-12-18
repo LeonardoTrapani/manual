@@ -872,6 +872,59 @@ describe("a review of a PDF", () => {
       }),
     ));
 
+  it("lists erasures in the order they were submitted in, over either MCP version", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2, seed: 43 });
+        const uploaded = yield* uploadPdf({ title: "Erasure order", projectKey: "locus" }, pdf);
+        const of = { documentId: uploaded.documentId, revision: 1, fileSha256: uploaded.sha256 };
+
+        yield* review(announced("erasure-order-marked", [0, 1], of), [0, 1]);
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        const begun = (clientId: string, page: number) =>
+          Effect.flatMap(begin(announced(clientId, [], { ...of, cleared: [{ page }] })), (answer) =>
+            parsed(answer, ReviewAnswer),
+          );
+
+        // Page 0's erasure is begun first and submitted last.
+        const { review: erasingFirst } = yield* begun("erasure-order-a", 0);
+        const { review: erasingSecond } = yield* begun("erasure-order-b", 1);
+
+        yield* routes().submit(erasingSecond.id);
+        yield* routes().submit(erasingFirst.id);
+
+        const args = { status: "all" };
+
+        const legacy = yield* Effect.flatMap(
+          Effect.promise(() => tool(h, "manual_annotations", args)),
+          ({ data }) => Schema.decodeUnknownEffect(Erasures)(data),
+        );
+
+        const modern = yield* Effect.flatMap(
+          modernPost(
+            h.url,
+            h.agentToken,
+          )({ method: "tools/call", params: { name: "manual_annotations", arguments: args } }),
+          ({ text }) =>
+            Effect.flatMap(
+              Schema.decodeEffect(Schema.fromJsonString(ModernResult))(text),
+              (answer) =>
+                Schema.decodeEffect(Schema.fromJsonString(Erasures))(
+                  answer.result.content[0]?.text ?? "",
+                ),
+            ),
+        );
+
+        for (const { erasures } of [legacy, modern]) {
+          assert.deepEqual(
+            Arr.map(erasures ?? [], (erasure) => erasure.reviewId),
+            [erasingSecond.id, erasingFirst.id],
+          );
+        }
+      }),
+    ));
+
   it("restores the order reviews were submitted in, even when their times are equal", () =>
     run(
       Effect.gen(function* () {
