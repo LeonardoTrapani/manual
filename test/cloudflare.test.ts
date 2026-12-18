@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, ManagedRuntime, Option, Schema, Stream } from "effect";
+import { Effect, ManagedRuntime, Option, Order, Schema, Stream } from "effect";
 import * as Arr from "effect/Array";
 import { ChildProcess } from "effect/process";
 import * as Str from "effect/String";
@@ -162,7 +162,7 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
       }),
     ));
 
-  it("loads no native module and no Node built-in but node:crypto", () =>
+  it("loads no native module and no Node built-in but node:crypto, and the skill's text", () =>
     Effect.gen(function* () {
       const script = fileURLToPath(new URL("./fixtures/portableImports.ts", import.meta.url));
 
@@ -175,7 +175,9 @@ describe("Worker-shaped service (no node:http, Durable Object storage)", () => {
       const other = Arr.filter(imports, (name) => !/^effect(?:\/|$)/u.test(name));
 
       assert.ok(Arr.contains(imports, "effect"), "the graph was loaded");
-      assert.deepEqual(other, ["node:crypto"]);
+      // `#manual-skill` (package.json) is the SKILL.md text the platform gives: a Text module in a
+      // Worker (apps/cloud/test/skills.test.ts), the file read by a test fixture on Node.
+      assert.deepEqual(Arr.sort(other, Order.String), ["#manual-skill", "node:crypto"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.runPromise));
 
   it("keeps the two credentials apart and stores neither in clear", () =>

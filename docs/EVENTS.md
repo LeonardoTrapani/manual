@@ -193,7 +193,7 @@ await client.subscribeResource({ uri: "manual://inbox" });
 
 With the header, `initialize` offers `resources: { subscribe: true }` and returns an
 `Mcp-Session-Id`, and `GET /mcp` opens the event stream. Without it there is no session and no
-resource, and `GET /mcp` answers 405.
+inbox (the only resource is the `manual` skill, `skill://manual/SKILL.md`), and `GET /mcp` answers 405.
 
 `manual://inbox` is JSON: the sessions with unread notes, oldest first, 100 at a time. `next`, when
 present, is the URI of the next page. Reading it marks nothing as seen.

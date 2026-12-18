@@ -46,6 +46,9 @@ const customDomainOf = (publicUrl: string): Option.Option<string> => {
     : Option.some(hostname);
 };
 
+/** From this folder to the repository root, where skills/ is: Markdown bundled as a string. */
+const SKILL_RULE = { type: "Text", globs: ["../../../../skills/**/*.md"] } as const;
+
 export const gatewayWorkerProps = Effect.gen(function* () {
   const alchemy = yield* Effect.serviceOption(AlchemyContext);
   const isDev = Option.exists(alchemy, (ctx) => ctx.dev);
@@ -66,6 +69,8 @@ export const gatewayWorkerProps = Effect.gen(function* () {
     // HTTPS only, at one address. Version previews would be more doors to the same data.
     workersDev: { enabled: true, previewsEnabled: false },
     dev,
+    // The `manual` skill, served over MCP as the repository's own file (manual/src/mcp/skills.ts).
+    rules: [SKILL_RULE],
   };
 
   const withName = Option.match(workerName, {
