@@ -3732,7 +3732,7 @@ export class ManualController {
 
           if (receipt) {
             this.reviewSender.reportDeliveredQueuedReview(item, { cleared: receipt.cleared });
-          } else if (notice.refused?.length || this.banner?.kind === "error") {
+          } else if (notice.refusedAfterSave) {
             // Leave the competing poll's refusal visible.
             this.reviewSender.clearNotice();
           } else {

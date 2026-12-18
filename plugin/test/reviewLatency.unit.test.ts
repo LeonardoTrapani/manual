@@ -274,20 +274,27 @@ it("finishes a saved sheet when another flush has already recorded its receipt",
   assert.equal((await controller.sendReview(gesture)).outcome, "already_sent");
 });
 
-for (const outcome of ["refused", "emptied"]) {
-  it(`never shows queued after a competing poll ${outcome} the saved review`, async (t) => {
+for (const outcome of ["refused", "emptied", "stale refusal", "unrelated banner"]) {
+  it(`resolves the saved review after a competing poll (${outcome})`, async (t) => {
     const plan = await openTestPlan("plan");
     t.after(() => plan.close());
     const { controller, server } = plan;
     plan.draw(2);
 
-    if (outcome === "refused") {
+    if (outcome === "refused" || outcome === "stale refusal") {
       server.reviewBeginFault = () => ({
         status: 422,
         code: "invalid_review",
         message: "Invalid review pages",
       });
-    } else {
+    }
+
+    if (outcome === "stale refusal") {
+      assert.equal((await controller.sendReview()).outcome, "error");
+      server.reviewBeginFault = null;
+    }
+
+    if (outcome !== "refused") {
       assert.equal((await controller.sendReview()).outcome, "sent");
       plan.clearPage(2);
       // A rollback leaves the erasure-only review with no supported pages.
@@ -299,6 +306,16 @@ for (const outcome of ["refused", "emptied"]) {
         latestRevision: 1,
         pdfBytes: plan.pdf,
       });
+    }
+
+    if (outcome === "unrelated banner") {
+      const list = controller.api.listDocuments.bind(controller.api);
+
+      controller.api.listDocuments = async (...args) => {
+        controller.setErrorBanner("A separate prompt was refused.");
+
+        return list(...args);
+      };
     }
 
     let poll: Promise<void> | undefined;
@@ -327,7 +344,7 @@ for (const outcome of ["refused", "emptied"]) {
     } else {
       assert.equal(snap.reviewNotice?.message, "This queued review is no longer in Outbox.");
       assert.equal(snap.banner?.kind, "warn");
-      assert.deepEqual(snap.reviewRefusals, []);
+      assert.equal(snap.reviewRefusals.length, outcome === "stale refusal" ? 1 : 0);
     }
   });
 }

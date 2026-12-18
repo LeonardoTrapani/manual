@@ -328,6 +328,8 @@ export class ReviewSender {
 
     if (this.notice) {
       delete this.notice.refused;
+
+      if (this.notice.refusedAfterSave) this.notice.refusedAfterSave = false;
     }
   }
 
@@ -340,6 +342,17 @@ export class ReviewSender {
 
     const added = dropped.map(({ item, error }) => toRefusedReviewDetail(item, error));
     this.refusals = [...this.refusals, ...added];
+
+    // The notice also carries older refusals. Only a new drop for its own ID
+    // can explain why the saved item disappeared before delivery took over.
+    const notice = this.notice;
+
+    if (
+      notice?.refusedAfterSave === false &&
+      dropped.some(({ item }) => item.clientId === notice.clientId)
+    ) {
+      notice.refusedAfterSave = true;
+    }
 
     return added;
   }
@@ -740,6 +753,8 @@ export class ReviewSender {
           ? extras.review?.cleared?.map((p) => p.page)
           : (extras.outboxItem?.cleared?.map((p) => p.page) ?? this.clearingPages),
     };
+
+    if (outcome === "saved") notice.refusedAfterSave = false;
 
     if (title !== undefined) {
       notice.title = title;
