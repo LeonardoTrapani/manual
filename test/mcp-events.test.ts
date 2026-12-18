@@ -365,6 +365,86 @@ describe("MCP events (official SDK client)", () => {
       }),
     ));
 
+  it("does not let an event id from before submissions were numbered hide a new erasure", () =>
+    run(
+      Effect.gen(function* () {
+        const fetch = yield* FetchHttpClient.Fetch;
+        const { client, events, transport } = yield* connected(EVENTS);
+        const tablet = reviewRoutes(overHttp(h.url, h.deviceToken));
+
+        const local = {
+          source: "local",
+          title: "Cursor guide",
+          pageCount: 2,
+          fileSha256: Str.repeat(64)("c"),
+        } as const;
+
+        const marking = yield* Effect.flatMap(
+          tablet.begin({
+            clientId: "cursor-mark-0001",
+            createdAt: "2026-12-18T10:00:00Z",
+            ...local,
+            pages: [{ page: 0, clientId: "cursor-mark-0001-p0" }],
+          }),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* tablet.upload(marking.review.id, 0, {
+          clientId: "cursor-mark-0001-p0",
+          image: locusWireframePng(),
+        });
+        yield* subscribed(client);
+        yield* tablet.submit(marking.review.id);
+        yield* next(events);
+        yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+
+        // An erasure, the second review submitted.
+        const erasing = yield* Effect.flatMap(
+          tablet.begin({
+            clientId: "cursor-erase-0001",
+            createdAt: "2026-12-18T10:01:00Z",
+            ...local,
+            pages: [],
+            cleared: [{ page: 0 }],
+          }),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* tablet.submit(erasing.review.id);
+        yield* next(events);
+
+        // A client that last heard `0-5` before the upgrade: 5 was a review's rowid then, and
+        // says nothing of the numbers submissions have now.
+        const resumed = yield* Effect.acquireRelease(
+          Effect.sync(() => new AbortController()),
+          (controller) => Effect.sync(() => controller.abort()),
+        );
+
+        const response = yield* Effect.promise(() =>
+          fetch(`${h.url}/mcp`, {
+            headers: {
+              authorization: `Bearer ${h.agentToken}`,
+              ...EVENTS,
+              accept: "text/event-stream",
+              "mcp-session-id": transport.sessionId ?? "",
+              "last-event-id": "0-5",
+            },
+            signal: resumed.signal,
+          }),
+        );
+
+        const reader = response.body?.getReader();
+
+        assert.ok(reader !== undefined, "an event stream");
+
+        const first = yield* Effect.promise(() => reader.read()).pipe(Effect.timeout("5 seconds"));
+        const text = new TextDecoder().decode(first.value);
+
+        assert.equal(response.status, 200);
+        assert.match(text, /^id: 0-q2$/mu);
+      }),
+    ));
+
   it("gives no inbox, subscription or session to a client that did not ask", () =>
     run(
       Effect.gen(function* () {
