@@ -24,6 +24,7 @@ const ReviewPage = Schema.Struct({
 });
 
 const ReviewFile = Schema.Struct({
+  kind: Schema.Literal("plan"),
   documentId: Schema.String,
   sessionId: Schema.String,
   title: Schema.String,
@@ -61,6 +62,8 @@ const Review = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^rvw_/u)),
   clientId: Schema.String,
   state: Schema.Literals(["uploading", "submitted", "expired"]),
+  source: Schema.Literals(["manual", "local"]),
+  title: Schema.String,
   documentId: Schema.String,
   sessionId: Schema.String,
   revision: Schema.Int,
@@ -70,6 +73,7 @@ const Review = Schema.Struct({
   received: Schema.Array(Schema.Int),
   missing: Schema.Array(Schema.Int),
   unreadable: Schema.Array(Unreadable),
+  cleared: Schema.Array(Schema.Struct({ page: Schema.Int })),
   prompts: Schema.Array(Prompt),
   resolvedRevision: Schema.NullOr(Schema.Int),
   createdAt: Schema.String,
@@ -103,7 +107,8 @@ export const ReviewedNotes = Schema.Struct({
           pageCount: Schema.Int,
           pages: Schema.Array(Schema.Int),
           unreadable: Schema.Array(Unreadable),
-          source: ReviewPage,
+          /** Left out for a review of a PDF, whose pages are no sections. */
+          source: Schema.optional(ReviewPage),
         }),
       ),
     }),

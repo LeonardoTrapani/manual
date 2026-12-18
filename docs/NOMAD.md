@@ -1,7 +1,8 @@
 # Set up Manual
 
-You need a Supernote Nomad with **Settings → Apps → Plugins**, a Google account, and an AI agent that can add a remote
-MCP server and read images. No build or server of your own is needed.
+You need a Supernote **Nomad or Manta** with firmware **3.30.45 or later** (3.32.46 or later recommended: it fixes
+plugin issues), a Google account, and an AI agent that can add a remote MCP server and read images. The A5 X and A6 X
+have plugins too, but Manual does not support them (untested). No build or server of your own is needed.
 
 > **Early access: anyone can sign up with Google while places last; each workspace is private.** Manual has been tested on a simulated Supernote only, not yet on a physical one.
 > Start with a test notebook.
@@ -38,8 +39,9 @@ The agent then tells you the next step, and gives you a different, short **Devic
 
 ## 3. Install the plugin
 
-1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg)
-   from the v0.1.0-alpha.2 prerelease.
+1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg),
+   the asset of the v0.1.0-alpha.3 prerelease. It replaces an earlier Manual plugin and keeps its pairing. The agent
+   knows which version each paired tablet runs, so it asks for this step only when it is needed.
 2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
 3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg`, tap
    **Install**, and make sure **Manual** is enabled.
@@ -51,7 +53,8 @@ outside its InkHub: install only this file.
 
 1. Open a notebook and tap **Plugins → Manual → Settings**.
 2. **Server HTTPS URL** is pre-filled under **Manual Cloud · private alpha** (`https://manual.leotrapani.com` from `v0.1.0-alpha.2`; the `v0.1.0-alpha.1` plugin shows `https://manual.ciao-d0a.workers.dev`, which keeps working for the tablet, and is editable in **Settings**).
-3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 10 minutes.
+3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 15 minutes, and a newer code
+   from the agent replaces it. After 10 wrong codes, pairing waits 10 minutes.
 
 Allow network access when Manual asks.
 
@@ -76,6 +79,27 @@ Read my notes and revise the plan.
 
 Back on the Supernote, open **Plans**, tap **Refresh**, then **Open v2 PDF** under **Welcome to Manual**. Your old ink
 stays on v1.
+
+## Review a PDF
+
+PDFs are what Manual is for. Ask your agent, for example:
+
+```text
+Put the field guide PDF on Manual.
+```
+
+An agent with access to your files sends the PDF itself. Otherwise it gives you a one-time link: open it, choose the
+PDF and tap **Send**. Agents never paste a PDF into the chat, download it from a web address or clone a repository
+for it. On the Supernote, tap **Refresh** in **Plans** and open the PDF. Mark it by hand, then tap
+**Plugins → Send review**. Each page you marked reaches the agent as an image with your ink.
+
+If a mark is ambiguous, the agent asks you one short question in the chat and leaves the note open until its next
+version. When it answers, it sends v2 of the PDF: tap **Refresh** and open it.
+
+A PDF that is already on the Supernote, and did not come from Manual, can be reviewed too. Manual lists the marked
+pages and sends nothing until you confirm. Then it sends only those pages, as images with your ink, never the file.
+The agent finds that review in a session of its own. If you erase all the ink on a page and send the review again,
+the agent hears that the page was erased.
 
 To write on one section in a note, tap **Sections** in **Plans**, then **Open section note**. Outside plans, notebooks
 have **Send**, PDFs have **Send page**, and both have **Lasso › Send** for a selection.

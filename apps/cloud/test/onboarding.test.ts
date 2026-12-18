@@ -39,7 +39,7 @@ describe("Setting up a hosted workspace", () => {
         const { client, space } = yield* connectNewWorkspace(url, "Studio");
         const setup = Effect.map(call(client, "manual_setup", {}, SetupResult), ({ data }) => data);
 
-        // Two first requests at once: one sample, two codes of this workspace, both good.
+        // Two first requests at once: one sample, and two codes of this workspace.
         const [first, second] = yield* Effect.all([setup, setup], { concurrency: 2 });
 
         assert.equal(first.status, "needs_pairing");
@@ -60,7 +60,13 @@ describe("Setting up a hosted workspace", () => {
         assert.notEqual(first.pairingCode.code, second.pairingCode.code);
         assert.equal((yield* pair(url, `${space}-AAAA-BBBB`)).status, 401);
 
-        const answer = yield* pair(url, first.pairingCode.code);
+        // One active code per workspace: the newest replaces both.
+        const latest = yield* setup;
+
+        assert.equal((yield* pair(url, first.pairingCode.code)).status, 401);
+        assert.equal((yield* pair(url, second.pairingCode.code)).status, 401);
+
+        const answer = yield* pair(url, latest.pairingCode.code);
         const tablet = yield* decoded(answer, Paired);
         const listed = yield* deviceGet(url, tablet.token, "/documents");
         const { documents } = yield* decoded(listed, Documents);

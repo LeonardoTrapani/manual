@@ -86,7 +86,10 @@ describe("manual_setup", () => {
 
         assert.equal(paired.status, "needs_sample_note");
         assert.equal(paired.pairedTablets[0]?.name, "Nomad");
-        assert.match(paired.plugin.installed, /^unknown/u);
+        // This tablet's plugin says no version: it is older than the one that reviews PDFs.
+        assert.match(paired.plugin.installed, /^outdated on "Nomad"/u);
+        assert.equal(paired.pairedTablets[0]?.pluginVersion, null);
+        assert.ok(Str.includes("older than 0.1.0-alpha.3")(paired.nextStep));
         assert.ok(Str.includes(sample.title)(paired.nextStep));
         assert.ok(Str.includes(`tap Open plan PDF under "${sample.title}"`)(paired.nextStep));
         assert.ok(Str.includes("Plugins > Send review")(paired.nextStep));
@@ -285,7 +288,7 @@ describe("manual_setup", () => {
       }),
     ));
 
-  it("is safe to repeat: an earlier code still pairs once, and no code is stored readably", () =>
+  it("is safe to repeat: the newest code pairs once, an earlier one no more, and none is stored readably", () =>
     inWorker(
       Effect.gen(function* () {
         const agent = yield* agentToken;
@@ -303,8 +306,10 @@ describe("manual_setup", () => {
         );
         assert.equal((yield* pairWith("AAAA-BBBB")).status, 401);
 
-        yield* pairedToken(first);
+        // One code at a time: the earlier one went when the newer was given.
         assert.equal((yield* pairWith(first)).status, 401);
+        yield* pairedToken(second);
+        assert.equal((yield* pairWith(second)).status, 401);
       }),
     ));
 

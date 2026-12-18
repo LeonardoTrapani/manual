@@ -25,6 +25,7 @@ import {
   type PageUpload,
   type ReviewFile,
 } from "./fixtures/reviews.ts";
+import { decodePngRgba, inkRedPixels } from "./fixtures/pngDecode.ts";
 import { Canvas } from "./fixtures/synth.ts";
 import { deviceGet, sendPrompt, startHarness, tool, type Harness } from "./helpers.ts";
 
@@ -338,13 +339,28 @@ describe("a whole-plan review", () => {
         );
         const content = yield* Schema.decodeUnknownEffect(Content)(answer.result.content);
 
-        assert.deepEqual(
+        // Each page as the tablet drew it, in page order, with the user's ink over it in red.
+        const images = Arr.map(
           Arr.filterMap(content, ({ data, type }) =>
             type === "image" && data !== undefined ? Result.succeed(data) : Result.failVoid,
           ),
-          Arr.map(MARKED, (page) => marked(page).toString("base64")),
+          (data) => decodePngRgba(Buffer.from(data, "base64")),
+        );
+
+        assert.deepEqual(
+          Arr.map(images, ({ width, height }) => [width, height]),
+          Arr.map(MARKED, () => [351, 468]),
           "the images, in page order",
         );
+        Arr.forEach(Arr.zip(images, MARKED), ([image, page]) => {
+          const at = ((40 + page * 10) * image.width + 160) * 4;
+
+          assert.ok(
+            Arr.every([0, 1, 2], (channel) => (image.rgba[at + channel] ?? 255) < 96),
+            `page ${page + 1} keeps its own stroke`,
+          );
+          assert.ok(inkRedPixels(image) > 0, `page ${page + 1} shows its ink in red`);
+        });
 
         const updated = yield* called(
           "manual_update",

@@ -75,11 +75,16 @@ loopback ([CLOUD.md](CLOUD.md#develop)).
 
 ## Install the Supernote plugin
 
-On the Supernote, check that **Settings > Apps > Plugins** is available. If it is missing, check for a firmware update
-([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)).
+Manual runs on the Supernote **Nomad** and **Manta** with firmware **3.30.45 or later**, the first with plugins;
+**3.32.46 or later** is recommended for its fixes. Check that **Settings > Apps > Plugins** is available; if it is
+missing, update the firmware ([changelog](https://support.supernote.com/changelog-for-manta-and-nomad)). The A5 X and
+A6 X have plugins from 2.27.42, but Manual does not support them: it is untested there.
 
-You need the file `Manual.snplg`: download it from the
-[v0.1.0-alpha.2 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg).
+You need the file `Manual.snplg`, the asset of the
+[v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
+The plugin reports its version on every request, and `manual_setup` tells the agent which version each paired tablet
+runs, so it asks for a download only when a tablet runs an older one (or one from before 0.1.0-alpha.3, which reports
+none).
 The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
 runs your Manual, or [build it](#build-the-plugin). Plugins from outside Supernote's InkHub are not
 reviewed by Supernote, so do not install one from an unknown source.
@@ -125,6 +130,10 @@ pnpm --dir plugin run verify:package
 The first build downloads its Android build files; you do not need the Android SDK. The result is
 `plugin/build/outputs/Manual.snplg`.
 
+Notes on the Supernote plugin SDK (`sn-plugin-lib` 0.2.5) for changes to the plugin: page indexes are zero-based, text
+selections are type 1 only, and freehand drawing is not guaranteed to be readable. Element coordinates are Android
+pixels: use `getPageSize` to scale them.
+
 [Install it](#install-the-supernote-plugin) on the Nomad. To link it from `manual_setup`, put the file at an
 `https://` address and set `MANUAL_PLUGIN_URL` ([CLOUD.md](CLOUD.md#deployment-variables)).
 
@@ -169,6 +178,14 @@ That is the whole loop.
 
 ## Everyday use
 
+- **PDFs first.** Ask your agent to put a PDF on Manual. An agent with a file system sends the file itself (a raw
+  `PUT` of its bytes to a one-time link from `manual_upload_pdf`). Any other agent gives you that link: open it, choose
+  the PDF, tap **Send**. Agents never paste a PDF into a chat, fetch one from a web address or clone a repository for
+  it. On the Supernote, **Plans > Refresh** shows it; mark it and tap **Plugins > Send review**. The agent answers with
+  the next version of the PDF, or with one short question when a mark is ambiguous.
+- **A PDF that is only on the Supernote.** Manual can review it too: it lists the marked pages and sends nothing until
+  you confirm, then only those pages as images with your ink, never the file.
+- **Plans** are documents your agent writes itself, page by page (`manual_publish`): useful for answers with figures.
 - **Whole plan or single section.** On a plan PDF, **Plugins > Send review** sends all pages with new ink. To write on
   one section in a note, tap **Sections** in **Plans**, then **Open section note**.
 - **Notebooks, other PDFs and selections.** On notebooks, **Send** sends the current page. On PDFs, **Send page** sends

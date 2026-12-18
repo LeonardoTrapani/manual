@@ -41,7 +41,7 @@ describe("grants of the retired OAuth server", () => {
 
           db.exec(subscribe(LEGACY_GRANT, "sub_legacy"));
           db.exec(subscribe(SHADOW_GRANT, "sub_shadow"));
-          db.run("DELETE FROM schema_version WHERE version > 8");
+          db.run("DELETE FROM schema_version WHERE version = 9");
         }),
       );
 
