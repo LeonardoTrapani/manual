@@ -89,7 +89,7 @@ const held = ["Plan C", "Plan E"].map((title, i) => ({
   state: "needs_confirmation",
 }));
 
-async function mount(t, extra) {
+async function mount(t, extra, overrides = () => ({})) {
   const controller = new core.ManualController({}, {}, {});
 
   let snap = {
@@ -138,6 +138,7 @@ async function mount(t, extra) {
         reviewRefusals: snap.reviewNotice?.outcome === "error" ? [] : snap.reviewRefusals,
       }),
     flushOutbox: async () => update({ reviewOutbox: [] }),
+    ...overrides(update),
   });
   const App = loadView("App", controller).default;
   let tree;
@@ -660,3 +661,85 @@ for (const tab of ["Home", "PDF", "Documents", "Settings", "Outbox"]) {
     assert.ok(ui.label("Re-pair or switch server"));
   });
 }
+
+it("waits for the opening check before offering a cached section note", async (t) => {
+  const check = Promise.withResolvers();
+  const opened = [];
+
+  const plan = (revision) => ({
+    documents: [{ id: "doc_notes", title: "Field Notes", latestRevision: revision }],
+    activeRevisionView: {
+      documentId: "doc_notes",
+      revision,
+      sections: [{ id: "player", title: "Audio player", annotations: [] }],
+    },
+  });
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      ...plan(1),
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update(plan(2));
+      },
+      openSectionForAnnotation: async (params) => opened.push(params.revision),
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.ok(ui.label("Open ›"));
+  assert.equal(Boolean(ui.label("Open section note")), false);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(opened, []);
+  await ui.press("Open section note");
+  assert.deepEqual(opened, [2]);
+});
+
+it("loads the requested plan after the opening check refreshes a different note", async (t) => {
+  const check = Promise.withResolvers();
+  const selected = [];
+
+  const ui = await mount(
+    t,
+    {
+      initialized: true,
+      auth: { deviceId: "tablet", origin: "https://manual.test" },
+      reviewOutbox: [],
+      reviewRefusals: [],
+      documents: [{ id: "doc_launch", title: "Launch", latestRevision: 1 }],
+    },
+    (update) => ({
+      refreshActivePage: async () => {
+        await check.promise;
+        update({ activeRevisionView: { documentId: "doc_other", revision: 1 } });
+      },
+      loadDocument: async (documentId) => {
+        selected.push(documentId);
+        update({
+          activeRevisionView: {
+            documentId,
+            revision: 1,
+            sections: [{ id: "drafts", title: "Offline drafts", annotations: [] }],
+          },
+        });
+      },
+    }),
+  );
+
+  await ui.press("⚙");
+  await ui.press("Documents");
+  await ui.press("Sections");
+  assert.deepEqual(selected, []);
+  await React.act(async () => check.resolve());
+  assert.deepEqual(selected, ["doc_launch"]);
+  assert.ok(ui.label("Offline drafts"));
+});

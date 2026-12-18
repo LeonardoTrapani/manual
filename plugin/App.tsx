@@ -44,6 +44,7 @@ function App(): React.JSX.Element {
     snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
   );
 
+  const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
   const [isForeground, setIsForeground] = useState<boolean>(true);
   const [permissions, setPermissions] = useState({ internet: 0, fileRead: 0, fileWrite: 0 });
@@ -53,13 +54,27 @@ function App(): React.JSX.Element {
     controller.onForegroundSessionStart();
     const unsubscribe = controller.subscribe(setSnap);
 
+    // A cached section can still point at the previous note while a resume
+    // refresh is queued behind a poll. Keep PDF actions independent of it.
+    const refreshOnOpen = async () => {
+      const check = controller.refreshOnOpen();
+
+      setOpeningCheck(check);
+
+      try {
+        await check;
+      } finally {
+        setOpeningCheck((current) => (current === check ? null : current));
+      }
+    };
+
     const handleAction = async (action: HostAction) => {
       if (action.type === "life_state") {
         // PluginLifeType: 2 = start (foreground), 3 = stop, 4 = unmounted, 5 = destroyed
         if (action.state === 2) {
           controller.onForegroundSessionStart();
           setIsForeground(true);
-          await controller.refreshOnOpen();
+          await refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
           setIsForeground(false);
@@ -87,7 +102,7 @@ function App(): React.JSX.Element {
         setIsForeground(true);
         setTab("home");
         controller.clearBanner();
-        await controller.refreshOnOpen();
+        await refreshOnOpen();
         setPermissions(await controller.checkPermissions());
 
         return;
@@ -142,7 +157,7 @@ function App(): React.JSX.Element {
       }
 
       setPermissions(await controller.checkPermissions());
-      await controller.refreshOnOpen();
+      await refreshOnOpen();
       setPermissions(await controller.checkPermissions());
     })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
@@ -450,6 +465,7 @@ function App(): React.JSX.Element {
         {tab === "plans" ? (
           <PlansView
             snap={snap}
+            checkingSections={openingCheck !== null}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
                 controller.setErrorBanner(getErrorMessage(err, "Could not load plan."));
