@@ -125,6 +125,7 @@ async function readReviewPageMap(
 export interface SentPageInk {
   fingerprint: string;
   reviewedAt: string;
+  sequence?: number;
 }
 
 export type SentPages = Record<string, SentPageInk>;

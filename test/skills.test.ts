@@ -252,6 +252,45 @@ describe("What an agent is told, with or without the skill", () => {
           "unresolved",
         );
         has(described("manual_setup"), "one pairing code at a time", '{"newCode": true}');
+
+        // One note resolved is the whole review resolved: an ambiguous page holds back all of it.
+        has(
+          repo.text,
+          "Resolving any annotation of a review resolves the whole review",
+          "pass **none** of that review's ids",
+        );
+        has(
+          instructions,
+          "pass none of that review's ids in resolves",
+          "resolves the whole review",
+        );
+        assert.ok(
+          Buffer.byteLength(instructions) < 2048,
+          "the server instructions stay under 2 KB",
+        );
+        Arr.forEach(["manual_upload_pdf", "manual_update", "manual_annotations"], (name) =>
+          has(described(name), "none of that review's ids", "resolves the whole review"),
+        );
+        has(described("manual_annotations"), "erasuresNext");
+
+        // Notes and erasures page on their own: no `next` does not end the erasures.
+        const { description: afterOf } = yield* Arr.findFirst(
+          tools,
+          (tool) => tool.name === "manual_annotations",
+        ).pipe(
+          Option.flatMap((tool) => Option.fromUndefinedOr(tool.inputSchema.properties?.["after"])),
+          Option.getOrUndefined,
+          Schema.decodeUnknownEffect(Schema.Struct({ description: Schema.String })),
+        );
+
+        // The skill as one line: Markdown wraps its sentences anywhere.
+        const flat = Str.replace(/\s+/gu, " ")(repo.text);
+
+        has(flat, "`erasuresNext` as `after`", "No `next` does not mean no more erasures");
+        assert.ok(!Str.includes("until `next` is absent)")(flat), "no stop at the end of `next`");
+        has(instructions, "erasuresNext");
+        has(described("manual_annotations"), "its `erasuresNext` for erasures");
+        has(afterOf, "erasuresNext", "rvw_");
       }),
     ));
 });

@@ -6,7 +6,9 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Str from "effect/String";
 
 import { sha256 } from "../src/core/ids.ts";
+import { releaseUnread, settle } from "../src/api/web.ts";
 import { PdfFiles } from "../src/files/pdfFiles.ts";
+import { LIMITS } from "../src/protocol/device.ts";
 import { multipartFile, pdfScanner } from "../src/files/pdfIntake.ts";
 import { syntheticPdf } from "./fixtures/pdfs.ts";
 import { inWorker } from "./fixtures/worker.ts";
@@ -37,6 +39,8 @@ const Uploaded = Schema.Struct({
 });
 
 const Refusal = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) });
+
+const RestoreLink = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
 
 const ToolRefusal = Schema.Struct({ error: Schema.String });
 
@@ -343,6 +347,144 @@ describe("PDF documents handed over by link", () => {
       }),
     ));
 
+  it("shows a person who opens an expired, used or unknown link a plain page; an agent keeps the JSON 401", () =>
+    run(
+      Effect.gen(function* () {
+        const pdf = syntheticPdf({ pages: 2 });
+
+        const opened = (url: string, accept: Option.Option<string>) =>
+          send(
+            Option.match(accept, {
+              onNone: () => HttpClientRequest.get(url),
+              onSome: (value) =>
+                HttpClientRequest.get(url).pipe(HttpClientRequest.setHeader("accept", value)),
+            }),
+          );
+
+        const browser = Option.some("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        // A restore link is issued only into an empty workspace: taken first, then spent.
+        const restoreUrl = yield* Effect.flatMap(called("manual_restore", {}), ({ data }) =>
+          Effect.map(Schema.decodeUnknownEffect(RestoreLink)(data), (link) => link.upload.url),
+        );
+
+        h.app.db.sql.exec(
+          "UPDATE file_links SET used_at = 1 WHERE token_hash = ?",
+          sha256(
+            Str.slice(Str.lastIndexOf("/")(restoreUrl).pipe(Option.getOrElse(() => 0)) + 1)(
+              restoreUrl,
+            ),
+          ),
+        );
+
+        const used = yield* linkFor({ title: "Used", projectKey: "locus" });
+
+        assert.equal((yield* put(used.upload.url, pdf)).status, 201);
+        const expiring = yield* linkFor({ title: "Expired", projectKey: "locus" });
+
+        h.app.db.sql.exec("UPDATE file_links SET expires_at = 1 WHERE used_at IS NULL");
+        const unknown = `${used.upload.url}x`;
+
+        const expiredPage = yield* opened(expiring.upload.url, browser);
+        const unknownPage = yield* opened(unknown, browser);
+        const usedPage = yield* opened(used.picker.url, browser);
+
+        Arr.forEach([expiredPage, unknownPage, usedPage], (page) => {
+          const csp = page.headers.get("content-security-policy") ?? "";
+
+          assert.equal(page.status, 401);
+          assert.match(page.headers.get("content-type") ?? "", /^text\/html/u);
+          assert.match(csp, /default-src 'none'/u);
+          assert.match(csp, /frame-ancestors 'none'/u);
+          assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+          assert.equal(page.headers.get("x-frame-options"), "DENY");
+          assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+          assert.equal(page.headers.get("cache-control"), "no-store");
+          assert.match(textOf(page), /Ask your agent for a new link\./u);
+          assert.doesNotMatch(textOf(page), /unauthorized|valid file link/u);
+        });
+
+        assert.match(textOf(expiredPage), /This link has expired or was already used\./u);
+        // Neutral words: a used link may have worked, and a download link sent nothing.
+        assert.match(textOf(expiredPage), /<title>Link unavailable<\/title>/u);
+        assert.match(textOf(expiredPage), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(expiredPage), /Not sent|Send a PDF/u);
+        assert.equal(textOf(unknownPage), textOf(expiredPage));
+
+        // Spent, whatever its kind and whatever is asked of it: it answers as an expired link
+        // does, and does not say that it was used.
+        const form = new FormData();
+
+        form.set("file", new Blob([new Uint8Array(pdf)], { type: "application/pdf" }), "x.pdf");
+
+        const resent = yield* send(
+          HttpClientRequest.bodyFormData(HttpClientRequest.post(used.picker.url), form).pipe(
+            HttpClientRequest.setHeader("accept", "text/html,*/*;q=0.8"),
+          ),
+        );
+
+        const restorePage = yield* opened(restoreUrl, browser);
+
+        assert.deepEqual([usedPage.status, resent.status, restorePage.status], [401, 401, 401]);
+        assert.equal(textOf(usedPage), textOf(expiredPage));
+        assert.equal(textOf(resent), textOf(expiredPage));
+        assert.equal(textOf(restorePage), textOf(expiredPage));
+
+        // Only a page the client prefers, by its quality weights, is a page.
+        const weighed = yield* Effect.forEach(
+          [
+            "application/json, text/html;q=0",
+            "text/html;q=0.5, application/json",
+            "text/*;q=0.2, */*;q=0.9",
+          ],
+          (accept) => Effect.flatMap(opened(unknown, Option.some(accept)), codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          weighed,
+          Arr.makeBy(3, () => [401, "unauthorized"] as const),
+        );
+
+        const preferred = yield* Effect.forEach(
+          ["application/json;q=0.5, text/html", "TEXT/HTML", "text/*, application/json;q=0.9"],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(preferred, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
+
+        // An agent, a script or curl: whatever it accepts but HTML, or a PUT, keeps the JSON 401.
+        const api = yield* Effect.forEach(
+          [
+            opened(expiring.upload.url, Option.none()),
+            opened(unknown, Option.some("application/json")),
+            opened(unknown, Option.some("*/*")),
+            opened(used.picker.url, Option.some("application/json")),
+            opened(restoreUrl, Option.some("application/json")),
+            send(
+              HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.put(unknown).pipe(
+                  HttpClientRequest.setHeader("accept", "text/html"),
+                ),
+                pdf,
+                "application/pdf",
+              ),
+            ),
+          ],
+          (answer) => Effect.flatMap(answer, codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          api,
+          Arr.makeBy(6, () => [401, "unauthorized"] as const),
+        );
+      }),
+    ));
+
   it("shows one picker with a strict policy, and takes the PDF its form sends", () =>
     run(
       Effect.gen(function* () {
@@ -385,8 +527,12 @@ describe("PDF documents handed over by link", () => {
           [[sha256(pdf), 3]],
         );
 
-        // The page again, once used.
-        const again = yield* send(HttpClientRequest.get(link.picker.url));
+        // The page again, once used, in a browser.
+        const again = yield* send(
+          HttpClientRequest.get(link.picker.url).pipe(
+            HttpClientRequest.setHeader("accept", "text/html"),
+          ),
+        );
 
         assert.equal(again.status, 401);
         assert.match(textOf(again), /already used/u);
@@ -507,6 +653,21 @@ describe("PDF documents handed over by link", () => {
           ),
         );
 
+        // The raw bytes from another site's page too, answered in JSON.
+        const foreignPut = yield* Effect.flatMap(
+          send(
+            HttpClientRequest.bodyUint8Array(
+              HttpClientRequest.put(url).pipe(
+                HttpClientRequest.setHeader("origin", "https://attacker.example"),
+              ),
+              pdf,
+              "application/pdf",
+            ),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(foreignPut, [403, "origin_not_allowed"]);
         assert.equal(foreign.status, 403);
         assert.match(textOf(foreign), /sent from another website/u);
         assert.equal(h.app.db.sql.exec("SELECT 1 FROM pdf_files").toArray().length, 0);
@@ -589,15 +750,51 @@ describe("PDF intake", () => {
   };
 
   it("counts pages only from a direct, positive root count", () => {
-    const counted = (count: string) =>
+    const counted = (count: string, beforeCount = "") =>
       Option.getOrNull(
-        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count }), 4096)).pageCount,
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
       );
 
     assert.equal(counted("1"), 1);
     assert.equal(counted("4 0 R"), null);
     assert.equal(counted("12  0  R"), null);
     assert.equal(counted("0"), null);
+
+    // A reference whatever is between its tokens: many spaces, line breaks, comments.
+    assert.equal(counted(`4${Str.repeat(17)(" ")}0 R`), null);
+    assert.equal(counted("4 % the count is elsewhere\n0 R"), null);
+    assert.equal(counted("4\r\n0\r\nR"), null);
+    assert.equal(counted("4 0 % then\n R"), null);
+    // However far apart its tokens are.
+    assert.equal(counted(`4${Str.repeat(300)(" ")}0 R`), null);
+    // A plain number, with a comment after it, is still read.
+    assert.equal(counted("1 % one page\n"), 1);
+  });
+
+  it("reads only the page tree's own /Count, not one in a comment, a string or a nested dictionary", () => {
+    const counted = (count: string, beforeCount: string) =>
+      Option.getOrNull(
+        Result.getOrThrow(scanned(syntheticPdf({ pages: 1, count, beforeCount }), 4096)).pageCount,
+      );
+
+    // PDF.js says 1 page for each: the root's own count is a reference, so the tablet counts.
+    assert.equal(counted("4 0 R", "% /Count 42\n"), null);
+    assert.equal(counted("4 0 R", "/Title (/Count 42) "), null);
+    assert.equal(counted("4 0 R", "/Title (a (nested\\) /Count 42) string) "), null);
+    assert.equal(counted("4 0 R", "/Title <2F436F756E74203432> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Count 42 >> "), null);
+    assert.equal(counted("4 0 R", "/Resources << /Inner << /Count 42 >> >> "), null);
+    assert.equal(counted("4 0 R", "/Kids2 [ /Count 42 ] "), null);
+
+    // Around a genuine direct count, the same things leave it as it is.
+    assert.equal(counted("1", "% /Count 42\n"), 1);
+    assert.equal(counted("1", "/Title (/Count 42) "), 1);
+    assert.equal(counted("1", "/Resources << /Count 42 >> "), 1);
+
+    // Two counts in the root itself: which one holds can not be told.
+    assert.equal(counted("1", "/Count 1 "), null);
+    // A dictionary that does not end within what is read: uncertain.
+    assert.equal(counted("1", "/Title (never closed "), null);
   });
 
   it("scans long runs of digits in linear time, and forgets pages past what it remembers", () => {
@@ -696,6 +893,108 @@ describe("PDF intake", () => {
     empty.push(encoder.encode(`--${boundary}--\r\n`));
     assert.ok(empty.finish().pipe(Result.isFailure));
   });
+});
+
+describe("a refused upload's rest", () => {
+  /** A PDF body of `total` bytes, in 1 MiB reads: how much was read, and whether it was cut. */
+  const streamed = (total: number) => {
+    const chunk = new Uint8Array(MIB);
+    const seen = { pulled: 0, cancelled: false };
+
+    chunk.set(new TextEncoder().encode("%PDF-1.7\n"));
+
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        const size = Math.min(MIB, total - seen.pulled);
+
+        if (size <= 0) {
+          controller.close();
+
+          return;
+        }
+
+        seen.pulled += size;
+        controller.enqueue(chunk.subarray(0, size));
+      },
+      cancel: () => {
+        seen.cancelled = true;
+      },
+    });
+
+    return { body, seen, total };
+  };
+
+  const oversized = (over: number) => streamed(LIMITS.pdfBytes + over);
+
+  it("is read to its end when it is a little over, so the sender reads the 413", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const near = oversized(3 * MIB);
+
+        const refused = yield* files
+          .receive(near.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        // Cancelled mid-upload, workerd reset the connection before the sender read the answer.
+        assert.equal(refused.code, "pdf_too_large");
+        assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+      }),
+    ));
+
+  it("is drained too when the request is refused before its body is read (a used link's 401)", () =>
+    Effect.gen(function* () {
+      const near = streamed(5 * MIB);
+
+      const request = new Request("http://manual.test/v1/files/x", {
+        method: "PUT",
+        body: near.body,
+        duplex: "half",
+      });
+
+      yield* releaseUnread(request);
+
+      assert.deepEqual(near.seen, { pulled: near.total, cancelled: false });
+    }).pipe(Effect.runPromise));
+
+  it("is let go by the drain's deadline, even when the sender stops and its cancel never settles", () =>
+    Effect.gen(function* () {
+      const asked = { cancel: false };
+
+      const body = new ReadableStream<Uint8Array>({
+        // The sender stops sending, and its side never finishes cancelling either.
+        pull: () => Promise.withResolvers<void>().promise,
+        cancel: () => {
+          asked.cancel = true;
+
+          return Promise.withResolvers<void>().promise;
+        },
+      });
+
+      const started = performance.now();
+      const settled = yield* settle(body.getReader()).pipe(Effect.timeoutOption("8 seconds"));
+      const took = performance.now() - started;
+
+      assert.ok(Option.isSome(settled), "the answer does not wait on the cancel");
+      assert.ok(took < 6000, `let go after ${Math.round(took)} ms`);
+      assert.equal(asked.cancel, true, "the cancel is still asked for");
+    }).pipe(Effect.runPromise));
+
+  it("is cut after a bounded read when it is far over", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const files = yield* PdfFiles;
+        const far = oversized(40 * MIB);
+
+        const refused = yield* files
+          .receive(far.body, Option.none())
+          .pipe(Effect.scoped, Effect.flip);
+
+        assert.equal(refused.code, "pdf_too_large");
+        assert.equal(far.seen.cancelled, true);
+        assert.ok(far.seen.pulled < far.total, "not read to its end");
+      }),
+    ));
 });
 
 describe("PDF bytes received in tiny reads", () => {

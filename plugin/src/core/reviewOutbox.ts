@@ -11,7 +11,7 @@ import type {
   ReviewProgress,
   ReviewState,
 } from "./types";
-import { generateClientId, normalizeDevicePath } from "./crypto";
+import { generateClientId, normalizeDevicePath, sha256Hex } from "./crypto";
 import { getErrorMessage, isErrorValue } from "./errors";
 import { isSameOriginAndDevice } from "./origin";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
@@ -27,6 +27,8 @@ export interface ReviewFlushResult {
   noNewMarks: ReviewOutboxItem[];
   dropped: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
   deferred: Array<{ item: ReviewOutboxItem; error: ManualApiError }>;
+  waiting: ReviewOutboxItem[];
+  paused: boolean;
   needsConfirmation: ReviewOutboxItem[];
   newlyNeedsConfirmation: ReviewOutboxItem[];
   blockedOrigin: ReviewOutboxItem[];
@@ -40,7 +42,7 @@ export interface NonReplaceableErasedPages {
 
 export interface QueuedPageFingerprint {
   fingerprint: string;
-  createdAt: string;
+  sequence: number;
   replaceable: boolean;
 }
 
@@ -87,9 +89,10 @@ export interface QueuedPageFingerprint {
  * - lost answer / kill:
  *     - before submit -> stays unsubmitted; after `submitAttempted` is persisted -> stays
  *       submit_attempted and reconciles via GET before any resend.
- * - delivery:   record fingerprints (newest `createdAt` wins), remove ONLY that item.
- * - refusal:    definitive 4xx -> remove ONLY that item. Never mark images sent. Record a
- *               tombstone for invalid erasures so they cannot block future ink.
+ * - delivery:   overlapping pages follow capture sequence, including erasures. Other pages
+ *               can proceed independently. Only the newest receipt for each page counts.
+ * - refusal:    retry a refused create once without rejected erasures, with fresh ids.
+ *               Other definitive 4xx remove ONLY that item and leave fingerprints untouched.
  * - dismissal:  user removes ONLY that item (no fingerprints written).
  * - re-pairing: items from the old `(origin, deviceId)` move to `blocked` and never mask new sends.
  */
@@ -135,6 +138,94 @@ function reviewFingerprints(item: ReviewOutboxItem) {
   return [...item.pages, ...(item.cleared ?? []).map(({ page }) => ({ page, fingerprint: "" }))];
 }
 
+function revisionKey(item: ReviewOutboxItem): string {
+  const document = item.source === "local" ? item.fileSha256 : item.documentId;
+
+  return JSON.stringify([item.origin, item.deviceId, item.source, document, item.revision]);
+}
+
+/** Old or damaged private records may have no usable order. Never coerce strings or null. */
+export function isReviewSequence(value: number | undefined): value is number {
+  // Number.isSafeInteger rejects all non-numbers before the range comparison.
+  return (
+    value !== undefined &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value < Number.MAX_SAFE_INTEGER
+  );
+}
+
+export function reviewSequenceOrZero(value: number | undefined): number {
+  return isReviewSequence(value) ? value : 0;
+}
+
+function fingerprintPath(state: PersistedState, item: ReviewOutboxItem): string {
+  return (
+    item.fingerprintsRelPath ??
+    state.reviewFiles?.[item.fileSha256]?.fingerprintsRelPath ??
+    reviewFingerprintsRelPath(item, item.fileSha256)
+  );
+}
+
+/** Allocate a new capture or restore the outbox in its saved order. */
+export async function assignReviewSequences(
+  state: PersistedState,
+  items: ReviewOutboxItem[],
+  storage: NativeStorageBridge,
+  privateRoot: string,
+): Promise<void> {
+  const sequences = (state.reviewSequences ??= {});
+  const revisions = new Map<string, ReviewOutboxItem[]>();
+
+  for (const item of items) {
+    const key = sha256Hex(revisionKey(item));
+    const group = revisions.get(key) ?? [];
+    group.push(item);
+    revisions.set(key, group);
+  }
+
+  for (const [key, group] of revisions) {
+    let last = reviewSequenceOrZero(sequences[key]);
+
+    if (group.every((item) => isReviewSequence(item.sequence))) {
+      for (const item of group) {
+        last = Math.max(last, reviewSequenceOrZero(item.sequence));
+      }
+    } else {
+      // A damaged earlier erase must not move behind a valid redraw. Start the
+      // entire revision above both the saved counter and its surviving receipts.
+      const paths = new Set(group.map((item) => fingerprintPath(state, item)));
+
+      for (const path of paths) {
+        const sent = await readReviewFingerprints(storage, privateRoot, path);
+
+        for (const receipt of Object.values(sent)) {
+          last = Math.max(last, reviewSequenceOrZero(receipt?.sequence));
+        }
+      }
+
+      for (const item of group) {
+        last += 1;
+        item.sequence = last;
+      }
+    }
+
+    sequences[key] = last;
+  }
+}
+
+export function waitsForEarlierReview(queue: ReviewOutboxItem[], item: ReviewOutboxItem): boolean {
+  const key = revisionKey(item);
+  const pages = new Set(reviewFingerprints(item).map((p) => p.page));
+
+  return queue.some(
+    (other) =>
+      reviewSequenceOrZero(other.sequence) < reviewSequenceOrZero(item.sequence) &&
+      revisionKey(other) === key &&
+      (other.pages.some((p) => pages.has(p.page)) || other.cleared?.some((p) => pages.has(p.page))),
+  );
+}
+
 export function collectActiveQueuedFingerprints(
   state: PersistedState,
   auth: AuthState,
@@ -163,8 +254,10 @@ export function collectActiveQueuedFingerprints(
     for (const p of reviewFingerprints(item)) {
       const existing = out.get(p.page);
 
-      if (!existing || existing.createdAt <= item.createdAt) {
-        out.set(p.page, { fingerprint: p.fingerprint, createdAt: item.createdAt, replaceable });
+      const sequence = reviewSequenceOrZero(item.sequence);
+
+      if (!existing || existing.sequence < sequence) {
+        out.set(p.page, { fingerprint: p.fingerprint, sequence, replaceable });
       }
     }
   }
@@ -629,7 +722,7 @@ function matchesReviewIdentity(
   );
 }
 
-function isVerifiedSubmittedReview(
+export function isVerifiedSubmittedReview(
   item: ReviewOutboxItem,
   review: Review,
   expectedReviewId: string | null,
@@ -740,7 +833,26 @@ export class ReviewOutboxManager {
     private readonly storage: NativeStorageBridge,
     private readonly now: () => number = () => Date.now(),
     private readonly onSending?: (item: ReviewOutboxItem, previousClientId: string) => void,
+    private readonly canDeliver: () => boolean = () => true,
+    private readonly canStart: () => boolean = () => true,
   ) {}
+
+  private requireMounted(): void {
+    if (!this.canDeliver()) {
+      throw new ManualApiError({
+        status: 0,
+        code: "review_paused",
+        message: "Queued on this device",
+        isNetworkError: true,
+      });
+    }
+  }
+
+  private get deliveryApi(): ManualApiClient {
+    this.requireMounted();
+
+    return this.api;
+  }
 
   /**
    * Reconciles any submit-attempted queued reviews for this file before a new scan decides what is
@@ -768,12 +880,15 @@ export class ReviewOutboxManager {
       );
 
       for (const item of candidates) {
+        if (!this.canStart()) break;
+
         if (!item.reviewId) {
           continue;
         }
 
         try {
-          const existing = await this.api.getReview(auth, item.reviewId);
+          const existing = await this.deliveryApi.getReview(auth, item.reviewId);
+          this.requireMounted();
 
           if (isVerifiedSubmittedReview(item, existing, item.reviewId)) {
             await this.finalizeSubmittedReview({
@@ -865,7 +980,7 @@ export class ReviewOutboxManager {
       }
 
       try {
-        const uploadRes = await this.api.uploadReviewPage(
+        const uploadRes = await this.deliveryApi.uploadReviewPage(
           params.auth,
           params.reviewId,
           pageItem.page,
@@ -906,7 +1021,7 @@ export class ReviewOutboxManager {
           err.status === 409 &&
           err.code === "review_submitted"
         ) {
-          const submitted = await this.api.getReview(params.auth, params.reviewId);
+          const submitted = await this.deliveryApi.getReview(params.auth, params.reviewId);
 
           if (!isVerifiedSubmittedReview(params.item, submitted, params.reviewId)) {
             throw unexpectedReviewResponseError(
@@ -952,8 +1067,8 @@ export class ReviewOutboxManager {
 
     const fresh =
       item.kind === "pdf"
-        ? await this.api.getReviewFile(auth, item.documentId, item.revision)
-        : await this.api.lookupReviewFileByHash(auth, item.fileSha256);
+        ? await this.deliveryApi.getReviewFile(auth, item.documentId, item.revision)
+        : await this.deliveryApi.lookupReviewFileByHash(auth, item.fileSha256);
 
     if (fresh && fresh.sha256 === item.fileSha256) {
       // A server can be rolled back while a draft waits offline. Never send it
@@ -963,16 +1078,8 @@ export class ReviewOutboxManager {
           return { status: "no_new_marks" };
         }
 
-        const previousClientId = item.clientId;
         item.cleared = [];
-        item.clientId = generateClientId();
-        item.pages = item.pages.map((p) => ({
-          ...p,
-          clientId: generateClientId(),
-          uploaded: false,
-        }));
-        this.onSending?.(item, previousClientId);
-        await persist();
+        await this.renewDraftIds(item, persist);
       }
 
       const localBinding = Object.values(state.reviewFiles ?? {}).find(
@@ -993,11 +1100,89 @@ export class ReviewOutboxManager {
     return null;
   }
 
+  private async renewDraftIds(item: ReviewOutboxItem, persist: () => Promise<void>): Promise<void> {
+    const previousClientId = item.clientId;
+    item.clientId = generateClientId();
+    item.submitAttempted = false;
+    item.pages = item.pages.map((p) => ({ ...p, clientId: generateClientId(), uploaded: false }));
+    await persist();
+    this.onSending?.(item, previousClientId);
+  }
+
+  private async beginReview({ auth, item, state, privateRoot, persist }: DeliverReviewParams) {
+    try {
+      return await this.deliveryApi.createReview(auth, buildCreateReviewBody(item));
+    } catch (err) {
+      // Only a refused create can change the request. A later upload or submit failure
+      // says nothing about whether the server would accept the erasures.
+      if (
+        !isErrorValue(err) ||
+        !isManualApiError(err) ||
+        ![400, 409, 422].includes(err.status) ||
+        item.reviewId ||
+        hasSubmitAttempted(item) ||
+        item.retriedCleared ||
+        !item.cleared?.length
+      ) {
+        throw err;
+      }
+
+      const invalid =
+        err.code === "invalid_cleared" && err.pages?.length ? new Set(err.pages) : null;
+
+      // Without a rejected page list, only retry if there is ink to send on its own.
+      if (!invalid && !item.pages.length) throw err;
+
+      const dropped = item.cleared.filter(({ page }) => !invalid || invalid.has(page));
+
+      if (!dropped.length) {
+        throw err;
+      }
+
+      const remaining = invalid ? item.cleared.filter(({ page }) => !invalid.has(page)) : [];
+      const rejected = { ...item, pages: [], cleared: dropped };
+
+      if (invalid) {
+        await this.recordFingerprints(state, privateRoot, rejected);
+
+        if (!item.pages.length && !remaining.length) return null;
+      }
+
+      item.cleared = remaining;
+      item.retriedCleared = true;
+      await this.renewDraftIds(item, persist);
+
+      const created = await this.deliveryApi.createReview(auth, buildCreateReviewBody(item));
+
+      // A generic refusal may instead concern the PDF itself. Keep erasures available
+      // if the replacement request fails for the same reason.
+      if (!invalid) {
+        await this.recordFingerprints(state, privateRoot, rejected);
+      }
+
+      return created;
+    }
+  }
+
+  private async submit({ auth, item, persist }: DeliverReviewParams, reviewId: string) {
+    // Persist before the request can leave. If suspension interrupts this write,
+    // restore only the flag we just set. The pause handler saves it with the draft.
+    if (!item.submitAttempted && this.canDeliver()) {
+      const previous = item.submitAttempted;
+      item.submitAttempted = true;
+      await persist();
+
+      if (!this.canDeliver()) item.submitAttempted = previous;
+    }
+
+    return this.deliveryApi.submitReview(auth, reviewId);
+  }
+
   private async deliverOnce(params: DeliverReviewParams): Promise<DeliverReviewOutcome> {
     const { state, auth, item, privateRoot, persist, onProgress } = params;
 
     if (item.reviewId) {
-      const existing = await this.api.getReview(auth, item.reviewId);
+      const existing = await this.deliveryApi.getReview(auth, item.reviewId);
 
       if (!matchesReviewIdentity(item, existing, item.reviewId)) {
         throw unexpectedReviewResponseError(
@@ -1030,7 +1215,9 @@ export class ReviewOutboxManager {
     }
 
     if (!item.reviewId) {
-      const created = await this.api.createReview(auth, buildCreateReviewBody(item));
+      const created = await this.beginReview(params);
+
+      if (!created) return { status: "no_new_marks" };
 
       if (!matchesReviewIdentity(item, created.review, null)) {
         throw unexpectedReviewResponseError(
@@ -1088,14 +1275,7 @@ export class ReviewOutboxManager {
     }
 
     try {
-      // Persist submitAttempted BEFORE the first submit request leaves so a kill or lost reply
-      // never lets a later capture silently replace a review the server may have accepted.
-      if (!item.submitAttempted) {
-        item.submitAttempted = true;
-        await persist();
-      }
-
-      const submitted = await this.api.submitReview(auth, reviewId);
+      const submitted = await this.submit(params, reviewId);
 
       if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
         throw unexpectedReviewResponseError(
@@ -1122,7 +1302,7 @@ export class ReviewOutboxManager {
             }
           }
         } else {
-          const current = await this.api.getReview(auth, reviewId);
+          const current = await this.deliveryApi.getReview(auth, reviewId);
 
           if (!matchesReviewIdentity(item, current, reviewId)) {
             throw unexpectedReviewResponseError(
@@ -1156,12 +1336,7 @@ export class ReviewOutboxManager {
           return stopBeforeRetrySubmit;
         }
 
-        if (!item.submitAttempted) {
-          item.submitAttempted = true;
-          await persist();
-        }
-
-        const submitted = await this.api.submitReview(auth, reviewId);
+        const submitted = await this.submit(params, reviewId);
 
         if (!isVerifiedSubmittedReview(item, submitted.review, reviewId)) {
           throw unexpectedReviewResponseError(
@@ -1181,21 +1356,19 @@ export class ReviewOutboxManager {
     privateRoot: string,
     item: ReviewOutboxItem,
   ): Promise<void> {
-    const fpRel =
-      item.fingerprintsRelPath ??
-      state.reviewFiles?.[item.fileSha256]?.fingerprintsRelPath ??
-      reviewFingerprintsRelPath(item, item.fileSha256);
-
+    const fpRel = fingerprintPath(state, item);
     const sentPages = await readReviewFingerprints(this.storage, privateRoot, fpRel);
+    const sequence = reviewSequenceOrZero(item.sequence);
 
     for (const p of reviewFingerprints(item)) {
       const known = sentPages[String(p.page)];
 
       // An older review can arrive after a newer one; it must not hide what was sent last.
-      if (!known || known.reviewedAt <= item.createdAt) {
+      if (reviewSequenceOrZero(known?.sequence) <= sequence) {
         sentPages[String(p.page)] = {
           fingerprint: p.fingerprint,
           reviewedAt: item.createdAt,
+          sequence,
         };
       }
     }
@@ -1293,6 +1466,8 @@ export class ReviewOutboxManager {
       noNewMarks: [],
       dropped: [],
       deferred: [],
+      waiting: [],
+      paused: false,
       needsConfirmation: [],
       newlyNeedsConfirmation: [],
       blockedOrigin: [],
@@ -1309,6 +1484,11 @@ export class ReviewOutboxManager {
     let dirty = false;
 
     for (const clientId of snapshotClientIds) {
+      if (!this.canStart() || !this.canDeliver()) {
+        result.paused = true;
+        break;
+      }
+
       const auth: AuthState | null = state.auth;
 
       if (!auth || auth.revoked) {
@@ -1343,6 +1523,13 @@ export class ReviewOutboxManager {
         continue;
       }
 
+      // Check the live queue, including earlier items skipped for backoff. A completed
+      // predecessor has already left it, so its successor can run in this same flush.
+      if (waitsForEarlierReview(state.reviewOutbox ?? [], item)) {
+        result.waiting.push(item);
+        continue;
+      }
+
       if (!opts.forceAll && item.nextRetryAt > currentTime) {
         continue;
       }
@@ -1360,8 +1547,11 @@ export class ReviewOutboxManager {
           onProgress: opts.onProgress,
         });
 
+        // A late response after Unmount must leave the durable draft intact.
+        // On resume its original ID lets us verify the receipt without resubmitting.
+        this.requireMounted();
+
         if (delivered.status === "no_new_marks") {
-          await this.recordFingerprints(state, privateRoot, item);
           await this.removeItem(state, privateRoot, item, persist);
           dirty = false;
           result.noNewMarks.push(item);
@@ -1408,6 +1598,15 @@ export class ReviewOutboxManager {
                 isNetworkError: true,
               });
 
+        if (!this.canDeliver() || (apiErr.status === 0 && apiErr.code === "review_paused")) {
+          result.paused = true;
+          item.state = "pending";
+          item.nextRetryAt = currentTime;
+          await persist();
+          dirty = false;
+          break;
+        }
+
         item.lastHttpStatus = apiErr.status;
         item.lastError = apiErr.message;
 
@@ -1439,14 +1638,6 @@ export class ReviewOutboxManager {
           await persist();
           dirty = false;
           continue;
-        }
-
-        // A rejected erasure must not poison the next scan. Keep image pages unsent.
-        if (
-          item.cleared?.length &&
-          (apiErr.code === "invalid_cleared" || [400, 409, 422].includes(apiErr.status))
-        ) {
-          await this.recordFingerprints(state, privateRoot, { ...item, pages: [] });
         }
 
         await this.removeItem(state, privateRoot, item, persist);

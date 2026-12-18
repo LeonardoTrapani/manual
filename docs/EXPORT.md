@@ -58,7 +58,9 @@ not the reason.)
   `documents`, `revisions`, `renders`, `prompts`, `blobs`, `reviews`), `ink/<promptId>.json` byte
   for byte, and `blobs/<blobId>.png` streamed one blob at a time.
 - **Whole-plan reviews**: submitted reviews are kept in `data/reviews.ndjson`, and each prompt keeps
-  its `review_id` and `review_page`, so the agent still reads the review as one set. Reviews still
+  its `review_id` and `review_page`, so the agent still reads the review as one set. Each review
+  keeps its place in the order reviews were submitted in (`submitted_seq`), which a restore gives
+  back exactly; a backup without it restores that order by the times of submission. Reviews still
   being uploaded, their staged pages, and the record of review PDFs (`review_files`, made again on
   demand) are left out. A backup made before reviews existed has neither file nor fields and
   restores as before. Review PDFs are not exports: they are served to the tablet only.

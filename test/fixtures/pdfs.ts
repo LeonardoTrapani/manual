@@ -25,6 +25,8 @@ export interface SyntheticPdf {
   readonly seed?: number;
   /** What the page tree root's `/Count` says instead of the page count, such as `4 0 R`. */
   readonly count?: string;
+  /** Written in the page tree root just before its `/Count` key: comments, strings, other keys. */
+  readonly beforeCount?: string;
 }
 
 const concat = (parts: ReadonlyArray<Uint8Array>) => {
@@ -83,7 +85,7 @@ export const syntheticPdf = (options: SyntheticPdf): Uint8Array => {
     `<< /Type /Pages /Kids [${Arr.join(
       Arr.map(pageIds, (id) => `${id} 0 R`),
       " ",
-    )}] /Count ${options.count ?? String(pages)} >>`,
+    )}] ${options.beforeCount ?? ""}/Count ${options.count ?? String(pages)} >>`,
   );
   object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 

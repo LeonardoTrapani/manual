@@ -14,7 +14,7 @@ import {
 } from "manual/src/api/web.ts";
 import { AppError } from "manual/src/core/errors.ts";
 import { jsonText } from "manual/src/core/json.ts";
-import { FILES_PATH } from "manual/src/files/links.ts";
+import { deadFileLink, FILES_PATH } from "manual/src/files/links.ts";
 import { SERVER_VERSION } from "manual/src/mcp/server.ts";
 import { LIMITS, PairRequest, PLUGIN_VERSION_HEADER } from "manual/src/protocol/device.ts";
 
@@ -169,7 +169,7 @@ export class Gateway extends Context.Service<
       }
 
       return Option.match(parseToken(raw), {
-        onNone: () => failWith(401, "unauthorized", "A valid file link is required"),
+        onNone: () => deadFileLink(request),
         onSome: ({ secret, space }) => {
           const target = new URL(request.url);
 

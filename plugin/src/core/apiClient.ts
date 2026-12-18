@@ -27,6 +27,7 @@ export class ManualApiError extends Error {
   readonly isAuthRevoked: boolean;
   readonly isRetryable: boolean;
   readonly missingPages?: number[];
+  readonly pages?: number[];
 
   constructor(params: {
     status: number;
@@ -34,6 +35,7 @@ export class ManualApiError extends Error {
     message: string;
     isNetworkError?: boolean;
     missingPages?: number[];
+    pages?: number[];
   }) {
     super(params.message);
     this.name = "ManualApiError";
@@ -48,6 +50,7 @@ export class ManualApiError extends Error {
       params.status === 408 ||
       (params.status >= 200 && params.status < 300);
     this.missingPages = params.missingPages;
+    this.pages = params.pages;
   }
 }
 
@@ -105,6 +108,11 @@ interface HttpErrorBody {
   code: string;
   message: string;
   missingPages?: number[];
+  pages?: number[];
+}
+
+function pageNumbers(value?: number[]): number[] | undefined {
+  return Array.isArray(value) ? value.filter((n) => Number.isInteger(n) && n >= 0) : undefined;
 }
 
 function parseErrorBodyText(status: number, bodyText: string): HttpErrorBody {
@@ -112,20 +120,19 @@ function parseErrorBodyText(status: number, bodyText: string): HttpErrorBody {
     try {
       // SAFETY: JSON.parse output is validated field-by-field before returning.
       const json = JSON.parse(bodyText) as {
-        error?: { code?: string; message?: string; details?: { missing?: number[] } };
+        error?: {
+          code?: string;
+          message?: string;
+          details?: { missing?: number[]; pages?: number[] };
+        };
       };
 
       if (json?.error?.code) {
-        const rawMissing = json.error.details?.missing;
-
-        const missingPages = Array.isArray(rawMissing)
-          ? rawMissing.filter((n) => Number.isInteger(n) && n >= 0)
-          : undefined;
-
         return {
           code: String(json.error.code),
           message: String(json.error.message || json.error.code),
-          missingPages,
+          missingPages: pageNumbers(json.error.details?.missing),
+          pages: pageNumbers(json.error.details?.pages),
         };
       }
     } catch {
@@ -230,9 +237,8 @@ function parseNativeHttpJson<T>(res: NativeHttpResponse, token?: string): JsonAn
     const err = parseErrorBodyText(res.status, res.body);
     throw new ManualApiError({
       status: res.status,
-      code: err.code,
+      ...err,
       message: redactToken(err.message, token),
-      missingPages: err.missingPages,
     });
   }
 
@@ -384,9 +390,8 @@ export class ManualApiClient {
         const err = await parseErrorBody(res);
         throw new ManualApiError({
           status: res.status,
-          code: err.code,
+          ...err,
           message: redactToken(err.message, token),
-          missingPages: err.missingPages,
         });
       }
 

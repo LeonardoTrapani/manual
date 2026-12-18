@@ -9,7 +9,7 @@ import { generateClientId, normalizeDevicePath } from "./crypto";
 import { buildReviewInkJson, inspectDocPageInk, isThreeByFourPage } from "./docInk";
 import { getErrorMessage } from "./errors";
 import type { SentPages } from "./reviewFile";
-import type { QueuedPageFingerprint } from "./reviewOutbox";
+import { reviewSequenceOrZero, type QueuedPageFingerprint } from "./reviewOutbox";
 
 export interface ScannedReviewPage {
   page: number;
@@ -225,7 +225,9 @@ export async function scanReviewPages(params: {
     const rawQueued = params.queuedFingerprints.get(page);
 
     const queued =
-      rawQueued && (!sent || rawQueued.createdAt >= sent.reviewedAt) ? rawQueued : undefined;
+      rawQueued && rawQueued.sequence > reviewSequenceOrZero(sent?.sequence)
+        ? rawQueued
+        : undefined;
 
     if (queued && queued.fingerprint === inspection.fingerprint) {
       alreadyQueuedPages.push(page);
@@ -296,7 +298,7 @@ export async function scanReviewPages(params: {
 
     const queued = params.queuedFingerprints.get(page);
 
-    if (queued?.fingerprint === "" && queued.createdAt >= sent.reviewedAt) {
+    if (queued?.fingerprint === "" && queued.sequence > reviewSequenceOrZero(sent.sequence)) {
       if (queued.replaceable) queuedClears.push(page);
       alreadyQueuedPages.push(page);
     } else {

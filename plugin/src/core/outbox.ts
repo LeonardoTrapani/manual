@@ -54,6 +54,7 @@ export class OutboxManager {
     private readonly api: ManualApiClient,
     private readonly storage: NativeStorageBridge,
     private readonly now: () => number = () => Date.now(),
+    private readonly canStart: () => boolean = () => true,
   ) {}
 
   async flush(
@@ -94,6 +95,8 @@ export class OutboxManager {
     let dirty = false;
 
     for (const itemId of snapshotIds) {
+      if (!this.canStart()) break;
+
       const auth: AuthState | null = state.auth;
 
       if (!auth || auth.revoked) {

@@ -216,6 +216,8 @@ only says which pages the user erased counts as one unread note until `manual_an
 - After a disconnection the client opens the stream again. If there are unread notes newer than the
   last event it received (`Last-Event-ID`), it gets an event at once. The subscription survives a
   restart of Manual.
+- An event id is opaque. An id saved from an older Manual is still taken: at worst it brings one
+  event more, never one fewer.
 - A session belongs to the agent token that started it. Another token gets 404 `session_not_found`,
   and a revoked one hears nothing more, also on an open stream: it ends at once. A browser page of
   another origin gets 403.

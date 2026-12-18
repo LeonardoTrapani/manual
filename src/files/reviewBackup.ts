@@ -41,6 +41,11 @@ export const ReviewRecord = Schema.Struct({
   created_at: Schema.Finite,
   updated_at: Schema.Finite,
   submitted_at: Schema.Finite,
+  /**
+   * The review's place in the order reviews were submitted in, which the times can not always tell;
+   * left out by backups made before reviews had one.
+   */
+  submitted_seq: Positive.pipe(Schema.NullOr, Schema.optionalKey),
 });
 
 export type ReviewRecord = typeof ReviewRecord.Type;
@@ -86,7 +91,8 @@ export const reviewRecords = (
      )
      SELECT r.id, r.device_id, r.client_id, r.request_hash, r.state, r.document_id, r.session_id, r.revision,
             r.file_sha256, r.page_count, r.pages_map_json, r.expected_json, r.unreadable_json,
-            r.cleared_json, r.device_created_at, r.created_at, r.updated_at, r.submitted_at
+            r.cleared_json, r.device_created_at, r.created_at, r.updated_at, r.submitted_at,
+            r.submitted_seq
        FROM reviews r
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?

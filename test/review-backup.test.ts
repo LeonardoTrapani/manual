@@ -281,7 +281,12 @@ describe("reviews across versions of Manual", () => {
         );
 
         assert.equal(version?.v, MIGRATION_RECORDS.length);
-        assert.deepEqual(tableNames(h), ["review_files", "review_pages", "reviews"]);
+        assert.deepEqual(tableNames(h), [
+          "review_files",
+          "review_pages",
+          "review_sequence",
+          "reviews",
+        ]);
         const columns = yield* reviewColumns(h);
 
         assert.deepEqual(

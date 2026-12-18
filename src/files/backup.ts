@@ -33,6 +33,7 @@ import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
 import { canonicalJson, createSha256, newId, sha256 } from "../core/ids.ts";
 import { parseJson } from "../core/json.ts";
+import { NUMBER_RESTORED_REVIEWS } from "../core/reviews.ts";
 import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../onboarding/sample.ts";
 import { LIMITS, SHA256_HEX } from "../protocol/device.ts";
 import { pngInfo } from "../render/png.ts";
@@ -2426,13 +2427,16 @@ export class WorkspaceBackup extends Context.Service<
               `INSERT INTO reviews
                  (id, device_id, client_id, request_hash, state, document_id, session_id, revision,
                   file_sha256, page_count, pages_map_json, expected_json, unreadable_json,
-                  cleared_json, device_created_at, created_at, updated_at, submitted_at)
+                  cleared_json, device_created_at, created_at, updated_at, submitted_at, submitted_seq)
                SELECT ${fields(["id", "device_id", "client_id", "request_hash", "state", "document_id", "session_id", "revision", "file_sha256", "page_count", "pages_map_json", "expected_json", "unreadable_json"])},
                       coalesce(${field("cleared_json")}, '[]'),
-                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at"])}
+                      ${fields(["device_created_at", "created_at", "updated_at", "submitted_at", "submitted_seq"])}
                ${fromStaged("reviews")}`,
               restoreId,
             );
+            // Restored reviews take places in the submission order after every one given here, in
+            // the order the backup kept.
+            db.sql.exec(NUMBER_RESTORED_REVIEWS);
 
             db.sql.exec(
               `INSERT INTO prompts (id, device_id, client_id, request_hash, session_id, kind, document_id, revision, section_id,

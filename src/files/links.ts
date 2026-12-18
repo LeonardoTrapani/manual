@@ -175,6 +175,74 @@ const pageResponse = (view: PdfPickerView, status: number) => {
   return new Response(page.html, { status, headers: page.headers });
 };
 
+/** How much a client wants `type`, by its Accept header's most specific range (RFC 9110). */
+const qualityOf = (accept: string, type: string) => {
+  const [major] = Str.split("/")(type);
+
+  const ranges = Arr.map(Str.split(",")(accept), (part) => {
+    const [range = "", ...parameters] = Arr.map(Str.split(";")(part), (piece) =>
+      Str.toLowerCase(Str.trim(piece)),
+    );
+
+    const weight = pipe(
+      Arr.findFirst(parameters, Str.startsWith("q=")),
+      Option.map((parameter) => Number(Str.slice(2)(parameter))),
+      Option.getOrElse(() => 1),
+    );
+
+    // A weight that is no weight from 0 to 1 says nothing: the range is passed over.
+    return { range, weight: weight >= 0 && weight <= 1 ? weight : -1 };
+  });
+
+  const weightOf = (range: string) =>
+    pipe(
+      Arr.findFirst(ranges, (entry) => entry.range === range && entry.weight >= 0),
+      Option.map((entry) => entry.weight),
+    );
+
+  return pipe(
+    weightOf(type),
+    Option.orElse(() => weightOf(`${major ?? ""}/*`)),
+    Option.orElse(() => weightOf("*/*")),
+    Option.getOrElse(() => 0),
+  );
+};
+
+/**
+ * A browser opening a link, or sending the picker's form: a GET or a form POST whose Accept
+ * header prefers HTML to JSON. An agent or a script asks for JSON, for anything (a tie goes to
+ * JSON), or for nothing, and gets JSON; a PUT is always an agent's.
+ */
+const wantsPage = (request: Request) => {
+  const form =
+    request.method === "POST" &&
+    mediaTypeOf(request.headers.get("content-type") ?? "") === "multipart/form-data";
+
+  return (
+    (request.method === "GET" || form) &&
+    Option.exists(Option.fromNullOr(request.headers.get("accept")), (accept) => {
+      const html = qualityOf(accept, "text/html");
+
+      return html > 0 && html > qualityOf(accept, "application/json");
+    })
+  );
+};
+
+/**
+ * What a link answers when it is expired, used, revoked or unknown: a plain page for a person who
+ * opened it, the JSON 401 for everyone else. The Cloud gateway and a space that does not exist
+ * answer with it too, so that a link to no space looks like any other dead link.
+ */
+export const deadFileLink = (request: Request) =>
+  wantsPage(request)
+    ? Effect.succeed(
+        pageResponse(
+          { kind: "unavailable", message: "This link has expired or was already used." },
+          401,
+        ),
+      )
+    : invalidLink;
+
 const notAllowed = (allow: string) =>
   Effect.map(
     jsonResponse({ error: { code: "method_not_allowed", message: `Use ${allow}` } }, 405),
@@ -443,7 +511,7 @@ export class FileLinks extends Context.Service<
      * A pdf-upload link: GET shows the picker, a multipart/form-data POST sends its file (both
      * answered as pages), and a PUT of the bytes with Content-Type application/pdf sends the PDF and
      * is answered in JSON. Every other method and content type is refused before a byte is read, so
-     * a form envelope can never be stored as the PDF. A form POST from another site's page is
+     * a form envelope can never be stored as the PDF. Either upload from another site's page is
      * refused too; a request without Origin (curl, an agent) is not a browser's and stays allowed.
      */
     const handlePdfUpload = (
@@ -468,21 +536,6 @@ export class FileLinks extends Context.Service<
             },
             error.status,
           );
-
-        if (row.used_at !== null) {
-          yield* releaseUnread(request);
-
-          return browser
-            ? pageResponse(
-                {
-                  kind: "refused",
-                  message: "This link was already used: the PDF it was for is in your workspace.",
-                  retry: false,
-                },
-                401,
-              )
-            : yield* invalidLink;
-        }
 
         if (request.method === "GET") {
           return yield* attempt(() => store.pdfs.describe(target)).pipe(
@@ -520,16 +573,18 @@ export class FileLinks extends Context.Service<
           );
         }
 
-        if (form && !sameOrigin(request)) {
+        // A browser page of another site may send neither the form nor the bytes; a request without
+        // Origin (curl, an agent) is no browser's.
+        if (!sameOrigin(request)) {
           yield* releaseUnread(request);
 
-          return refusedPage(
-            new AppError({
-              status: 403,
-              code: "origin_not_allowed",
-              message: "A form from another site may not send a PDF here",
-            }),
-          );
+          const foreign = new AppError({
+            status: 403,
+            code: "origin_not_allowed",
+            message: "A page of another site may not send a PDF here",
+          });
+
+          return form ? refusedPage(foreign) : yield* foreign;
         }
 
         const boundary = form ? multipartBoundary(contentType) : Option.none<string>();
@@ -567,15 +622,23 @@ export class FileLinks extends Context.Service<
       });
 
     const handle = Effect.fn("FileLinks.handle")(function* (request: Request, token: string) {
-      if (token.length === 0) return yield* invalidLink;
+      if (token.length === 0) return yield* deadFileLink(request);
 
       const now = yield* Clock.currentTimeMillis;
       const tokenHash = sha256(token);
       const found = yield* attempt(() => lookupActiveLink(db, tokenHash, now));
 
-      if (Option.isNone(found)) return yield* invalidLink;
+      if (Option.isNone(found)) return yield* deadFileLink(request);
 
       const row = found.value;
+
+      // Spent: answered as any dead link is, before its kind or the method is looked at, so that
+      // nothing tells a used link from an expired or unknown one.
+      if (row.used_at !== null) {
+        yield* releaseUnread(request);
+
+        return yield* deadFileLink(request);
+      }
 
       const payload = yield* decodePayload(row.payload_json).pipe(
         Effect.mapError(
