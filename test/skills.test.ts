@@ -272,6 +272,25 @@ describe("What an agent is told, with or without the skill", () => {
           has(described(name), "none of that review's ids", "resolves the whole review"),
         );
         has(described("manual_annotations"), "erasuresNext");
+
+        // Notes and erasures page on their own: no `next` does not end the erasures.
+        const { description: afterOf } = yield* Arr.findFirst(
+          tools,
+          (tool) => tool.name === "manual_annotations",
+        ).pipe(
+          Option.flatMap((tool) => Option.fromUndefinedOr(tool.inputSchema.properties?.["after"])),
+          Option.getOrUndefined,
+          Schema.decodeUnknownEffect(Schema.Struct({ description: Schema.String })),
+        );
+
+        // The skill as one line: Markdown wraps its sentences anywhere.
+        const flat = Str.replace(/\s+/gu, " ")(repo.text);
+
+        has(flat, "`erasuresNext` as `after`", "No `next` does not mean no more erasures");
+        assert.ok(!Str.includes("until `next` is absent)")(flat), "no stop at the end of `next`");
+        has(instructions, "erasuresNext");
+        has(described("manual_annotations"), "its `erasuresNext` for erasures");
+        has(afterOf, "erasuresNext", "rvw_");
       }),
     ));
 });
