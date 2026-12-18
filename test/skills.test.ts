@@ -252,6 +252,26 @@ describe("What an agent is told, with or without the skill", () => {
           "unresolved",
         );
         has(described("manual_setup"), "one pairing code at a time", '{"newCode": true}');
+
+        // One note resolved is the whole review resolved: an ambiguous page holds back all of it.
+        has(
+          repo.text,
+          "Resolving any annotation of a review resolves the whole review",
+          "pass **none** of that review's ids",
+        );
+        has(
+          instructions,
+          "pass none of that review's ids in resolves",
+          "resolves the whole review",
+        );
+        assert.ok(
+          Buffer.byteLength(instructions) < 2048,
+          "the server instructions stay under 2 KB",
+        );
+        Arr.forEach(["manual_upload_pdf", "manual_update", "manual_annotations"], (name) =>
+          has(described(name), "none of that review's ids", "resolves the whole review"),
+        );
+        has(described("manual_annotations"), "erasuresNext");
       }),
     ));
 });
