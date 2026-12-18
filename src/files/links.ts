@@ -175,15 +175,58 @@ const pageResponse = (view: PdfPickerView, status: number) => {
   return new Response(page.html, { status, headers: page.headers });
 };
 
-/**
- * A browser opening a link: a GET that asks for HTML. An agent or a script asks for anything else,
- * or for nothing, and gets JSON.
- */
-const wantsPage = (request: Request) =>
-  request.method === "GET" &&
-  Option.exists(Option.fromNullOr(request.headers.get("accept")), (accept) =>
-    Arr.some(Str.split(",")(accept), (part) => mediaTypeOf(part) === "text/html"),
+/** How much a client wants `type`, by its Accept header's most specific range (RFC 9110). */
+const qualityOf = (accept: string, type: string) => {
+  const [major] = Str.split("/")(type);
+
+  const ranges = Arr.map(Str.split(",")(accept), (part) => {
+    const [range = "", ...parameters] = Arr.map(Str.split(";")(part), (piece) =>
+      Str.toLowerCase(Str.trim(piece)),
+    );
+
+    const weight = pipe(
+      Arr.findFirst(parameters, Str.startsWith("q=")),
+      Option.map((parameter) => Number(Str.slice(2)(parameter))),
+      Option.getOrElse(() => 1),
+    );
+
+    // A weight that is no weight from 0 to 1 says nothing: the range is passed over.
+    return { range, weight: weight >= 0 && weight <= 1 ? weight : -1 };
+  });
+
+  const weightOf = (range: string) =>
+    pipe(
+      Arr.findFirst(ranges, (entry) => entry.range === range && entry.weight >= 0),
+      Option.map((entry) => entry.weight),
+    );
+
+  return pipe(
+    weightOf(type),
+    Option.orElse(() => weightOf(`${major ?? ""}/*`)),
+    Option.orElse(() => weightOf("*/*")),
+    Option.getOrElse(() => 0),
   );
+};
+
+/**
+ * A browser opening a link, or sending the picker's form: a GET or a form POST whose Accept
+ * header prefers HTML to JSON. An agent or a script asks for JSON, for anything (a tie goes to
+ * JSON), or for nothing, and gets JSON; a PUT is always an agent's.
+ */
+const wantsPage = (request: Request) => {
+  const form =
+    request.method === "POST" &&
+    mediaTypeOf(request.headers.get("content-type") ?? "") === "multipart/form-data";
+
+  return (
+    (request.method === "GET" || form) &&
+    Option.exists(Option.fromNullOr(request.headers.get("accept")), (accept) => {
+      const html = qualityOf(accept, "text/html");
+
+      return html > 0 && html > qualityOf(accept, "application/json");
+    })
+  );
+};
 
 /**
  * What a link answers when it is expired, used, revoked or unknown: a plain page for a person who
@@ -194,7 +237,7 @@ export const deadFileLink = (request: Request) =>
   wantsPage(request)
     ? Effect.succeed(
         pageResponse(
-          { kind: "refused", message: "This link has expired or was already used.", retry: false },
+          { kind: "unavailable", message: "This link has expired or was already used." },
           401,
         ),
       )
@@ -486,21 +529,6 @@ export class FileLinks extends Context.Service<
             error.status,
           );
 
-        if (row.used_at !== null) {
-          yield* releaseUnread(request);
-
-          return browser
-            ? pageResponse(
-                {
-                  kind: "refused",
-                  message: "This link was already used: the PDF it was for is in your workspace.",
-                  retry: false,
-                },
-                401,
-              )
-            : yield* invalidLink;
-        }
-
         if (request.method === "GET") {
           return yield* attempt(() => store.pdfs.describe(target)).pipe(
             Effect.map((becomes) =>
@@ -595,6 +623,14 @@ export class FileLinks extends Context.Service<
       if (Option.isNone(found)) return yield* deadFileLink(request);
 
       const row = found.value;
+
+      // Spent: answered as any dead link is, before its kind or the method is looked at, so that
+      // nothing tells a used link from an expired or unknown one.
+      if (row.used_at !== null) {
+        yield* releaseUnread(request);
+
+        return yield* deadFileLink(request);
+      }
 
       const payload = yield* decodePayload(row.payload_json).pipe(
         Effect.mapError(

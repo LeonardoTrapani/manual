@@ -30,6 +30,11 @@ export type PdfPickerView =
       readonly message: string;
       /** Whether the same link may be used again. */
       readonly retry: boolean;
+    }
+  | {
+      readonly kind: "unavailable";
+      /** Why any link, not only this picker's, can no longer be used: expired, used or unknown. */
+      readonly message: string;
     };
 
 const CSS = Str.trim(`
@@ -111,8 +116,17 @@ const bodyOf = (view: PdfPickerView) => {
       return `<h1>Not sent</h1>
 <p>${escapeHtml(view.message)}</p>
 <p class="quiet">${view.retry ? "Go back and choose another PDF before the link expires." : "Ask your agent for a new link."}</p>`;
+
+    case "unavailable":
+      return `<h1>Link unavailable</h1>
+<p>${escapeHtml(view.message)}</p>
+<p class="quiet">Ask your agent for a new link.</p>`;
   }
 };
+
+/** A dead link's page is about the link, which may have been a download: it names no upload. */
+const titleOf = (view: PdfPickerView) =>
+  view.kind === "unavailable" ? "Link unavailable" : "Send a PDF to Manual";
 
 /** The page, with the headers that must go with it. */
 export const pdfPickerPage = (view: PdfPickerView) => ({
@@ -122,7 +136,7 @@ export const pdfPickerPage = (view: PdfPickerView) => ({
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Send a PDF to Manual</title>
+<title>${titleOf(view)}</title>
 <style>${CSS}</style>
 </head>
 <body>

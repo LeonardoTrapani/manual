@@ -392,11 +392,14 @@ A link from `manual_upload_pdf` takes the PDF once: a `PUT` of the bytes with
 `multipart/form-data` `POST` (answered as a page). The picker and any client match the refusal by
 its `code`, which stays stable; the message is plain words for a person and may change.
 
-A `GET` that accepts `text/html` (a person opening the link in a browser) on an unknown, expired,
-revoked or used link gets a plain 401 page instead of the JSON: "This link has expired or was
-already used. Ask your agent for a new link." It carries the picker's security headers. Any other
-request keeps the JSON `401 unauthorized`. This holds for every `/v1/files/` link, a download link
-included, and on Manual Cloud for a link that names no space or a space that does not exist.
+A dead link (unknown, expired, revoked, or used once already, whatever its kind) answers the same
+way before its kind or the method is looked at, so nothing tells a used link from an expired one.
+A `GET`, or the picker's `multipart/form-data` `POST`, whose `Accept` prefers `text/html` to
+`application/json` by its quality weights (a person in a browser) gets a plain 401 "Link
+unavailable" page: "This link has expired or was already used. Ask your agent for a new link." It
+carries the picker's security headers. Every other request keeps the JSON `401 unauthorized`: no
+`Accept`, `*/*` (a tie goes to JSON), `text/html;q=0`, and any `PUT`. On Manual Cloud the same holds
+for a link that names no space or a space that does not exist.
 
 | HTTP | code                     | when                                                                             |
 | ---- | ------------------------ | -------------------------------------------------------------------------------- |

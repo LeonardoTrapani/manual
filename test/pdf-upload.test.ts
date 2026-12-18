@@ -40,6 +40,8 @@ const Uploaded = Schema.Struct({
 
 const Refusal = Schema.Struct({ error: Schema.Struct({ code: Schema.String }) });
 
+const RestoreLink = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
+
 const ToolRefusal = Schema.Struct({ error: Schema.String });
 
 const PdfReviewFile = Schema.Struct({
@@ -351,6 +353,21 @@ describe("PDF documents handed over by link", () => {
           );
 
         const browser = Option.some("text/html,application/xhtml+xml,*/*;q=0.8");
+
+        // A restore link is issued only into an empty workspace: taken first, then spent.
+        const restoreUrl = yield* Effect.flatMap(called("manual_restore", {}), ({ data }) =>
+          Effect.map(Schema.decodeUnknownEffect(RestoreLink)(data), (link) => link.upload.url),
+        );
+
+        h.app.db.run(
+          "UPDATE file_links SET used_at = 1 WHERE token_hash = ?",
+          sha256(
+            Str.slice(Str.lastIndexOf("/")(restoreUrl).pipe(Option.getOrElse(() => 0)) + 1)(
+              restoreUrl,
+            ),
+          ),
+        );
+
         const used = yield* linkFor({ title: "Used", projectKey: "locus" });
 
         assert.equal((yield* put(used.upload.url, pdf)).status, 201);
@@ -379,7 +396,56 @@ describe("PDF documents handed over by link", () => {
         });
 
         assert.match(textOf(expiredPage), /This link has expired or was already used\./u);
+        // Neutral words: a used link may have worked, and a download link sent nothing.
+        assert.match(textOf(expiredPage), /<title>Link unavailable<\/title>/u);
+        assert.match(textOf(expiredPage), /<h1>Link unavailable<\/h1>/u);
+        assert.doesNotMatch(textOf(expiredPage), /Not sent|Send a PDF/u);
         assert.equal(textOf(unknownPage), textOf(expiredPage));
+
+        // Spent, whatever its kind and whatever is asked of it: it answers as an expired link
+        // does, and does not say that it was used.
+        const form = new FormData();
+
+        form.set("file", new Blob([new Uint8Array(pdf)], { type: "application/pdf" }), "x.pdf");
+
+        const resent = yield* send(
+          HttpClientRequest.bodyFormData(HttpClientRequest.post(used.picker.url), form).pipe(
+            HttpClientRequest.setHeader("accept", "text/html,*/*;q=0.8"),
+          ),
+        );
+
+        const restorePage = yield* opened(restoreUrl, browser);
+
+        assert.deepEqual([usedPage.status, resent.status, restorePage.status], [401, 401, 401]);
+        assert.equal(textOf(usedPage), textOf(expiredPage));
+        assert.equal(textOf(resent), textOf(expiredPage));
+        assert.equal(textOf(restorePage), textOf(expiredPage));
+
+        // Only a page the client prefers, by its quality weights, is a page.
+        const weighed = yield* Effect.forEach(
+          [
+            "application/json, text/html;q=0",
+            "text/html;q=0.5, application/json",
+            "text/*;q=0.2, */*;q=0.9",
+          ],
+          (accept) => Effect.flatMap(opened(unknown, Option.some(accept)), codeOf),
+          { concurrency: 1 },
+        );
+
+        assert.deepEqual(
+          weighed,
+          Arr.makeBy(3, () => [401, "unauthorized"] as const),
+        );
+
+        const preferred = yield* Effect.forEach(
+          ["application/json;q=0.5, text/html", "TEXT/HTML", "text/*, application/json;q=0.9"],
+          (accept) => opened(unknown, Option.some(accept)),
+          { concurrency: 1 },
+        );
+
+        Arr.forEach(preferred, (page) => {
+          assert.equal(textOf(page), textOf(expiredPage));
+        });
 
         // An agent, a script or curl: whatever it accepts but HTML, or a PUT, keeps the JSON 401.
         const api = yield* Effect.forEach(
@@ -387,6 +453,8 @@ describe("PDF documents handed over by link", () => {
             opened(expiring.upload.url, Option.none()),
             opened(unknown, Option.some("application/json")),
             opened(unknown, Option.some("*/*")),
+            opened(used.picker.url, Option.some("application/json")),
+            opened(restoreUrl, Option.some("application/json")),
             send(
               HttpClientRequest.bodyUint8Array(
                 HttpClientRequest.put(unknown).pipe(
@@ -403,7 +471,7 @@ describe("PDF documents handed over by link", () => {
 
         assert.deepEqual(
           api,
-          Arr.makeBy(4, () => [401, "unauthorized"] as const),
+          Arr.makeBy(6, () => [401, "unauthorized"] as const),
         );
       }),
     ));
@@ -448,8 +516,12 @@ describe("PDF documents handed over by link", () => {
           [[sha256(pdf), 3]],
         );
 
-        // The page again, once used.
-        const again = yield* send(HttpClientRequest.get(link.picker.url));
+        // The page again, once used, in a browser.
+        const again = yield* send(
+          HttpClientRequest.get(link.picker.url).pipe(
+            HttpClientRequest.setHeader("accept", "text/html"),
+          ),
+        );
 
         assert.equal(again.status, 401);
         assert.match(textOf(again), /already used/u);
