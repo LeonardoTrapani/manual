@@ -35,6 +35,8 @@ export const ReviewRecord = Schema.Struct({
   pages_map_json: Schema.String,
   expected_json: Schema.String,
   unreadable_json: Schema.String,
+  /** The pages the user erased; left out by backups made before reviews of PDFs. */
+  cleared_json: Schema.optionalKey(Schema.String),
   device_created_at: Schema.NullOr(Schema.String),
   created_at: Schema.Finite,
   updated_at: Schema.Finite,
@@ -65,7 +67,8 @@ export const reviewRecords = (
        SELECT rowid, created_at, id,
               length(CAST(pages_map_json AS BLOB))
                 + length(CAST(expected_json AS BLOB))
-                + length(CAST(unreadable_json AS BLOB)) + 512 AS approx_bytes
+                + length(CAST(unreadable_json AS BLOB))
+                + length(CAST(cleared_json AS BLOB)) + 512 AS approx_bytes
          FROM reviews
         WHERE state = 'submitted'
         ORDER BY created_at, id
@@ -82,7 +85,7 @@ export const reviewRecords = (
      )
      SELECT r.id, r.device_id, r.client_id, r.request_hash, r.state, r.document_id, r.session_id, r.revision,
             r.file_sha256, r.page_count, r.pages_map_json, r.expected_json, r.unreadable_json,
-            r.device_created_at, r.created_at, r.updated_at, r.submitted_at
+            r.cleared_json, r.device_created_at, r.created_at, r.updated_at, r.submitted_at
        FROM reviews r
        JOIN sized s ON s.rowid = r.rowid
       WHERE s.rn = 1 OR s.running_bytes <= ?
@@ -105,11 +108,17 @@ const ReviewJson = Schema.Struct({
     Schema.Array,
     Schema.fromJsonString,
   ),
+  cleared_json: Schema.Struct({ page: PageIndex }).pipe(
+    Schema.Array,
+    Schema.fromJsonString,
+    Schema.optionalKey,
+  ),
 });
 
 interface ExpectedPageSpec {
   readonly clientId: string;
-  readonly sectionId: string;
+  /** None for a review of a PDF document or a local PDF, whose pages are no sections. */
+  readonly sectionId: string | SqlNull;
 }
 
 /** The expected per-page contract (clientId + sectionId) for each page of a review. */
@@ -124,6 +133,7 @@ const pagesOf = (row: ReviewRecord) =>
     const mapped = Arr.map(json.pages_map_json, ({ page }) => page);
     const expectedSet = new Set(expected);
     const mappedSet = new Set(mapped);
+    const sectionless = mapped.length === 0;
 
     if (expected.length === 0) return yield* invalid(`Review ${row.id} has no pages`);
 
@@ -136,9 +146,10 @@ const pagesOf = (row: ReviewRecord) =>
     }
 
     if (
-      mappedSet.size !== mapped.length ||
-      mappedSet.size !== expectedSet.size ||
-      Arr.some(expected, (page) => !mappedSet.has(page))
+      !sectionless &&
+      (mappedSet.size !== mapped.length ||
+        mappedSet.size !== expectedSet.size ||
+        Arr.some(expected, (page) => !mappedSet.has(page)))
     ) {
       return yield* invalid(`Review ${row.id} maps other pages than it expects`);
     }
@@ -154,7 +165,7 @@ const pagesOf = (row: ReviewRecord) =>
     const pages = new Map<number, ExpectedPageSpec>();
 
     for (const { clientId, page } of json.expected_json) {
-      const sectionId = sectionByPage.get(page);
+      const sectionId = sectionless ? null : sectionByPage.get(page);
 
       if (sectionId === undefined) {
         return yield* invalid(`Review ${row.id} maps other pages than it expects`);

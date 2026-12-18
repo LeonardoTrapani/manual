@@ -37,6 +37,7 @@ const PdfUploadTarget = Schema.Union([
     title: Schema.String,
     sessionId: Schema.NullOr(Schema.String),
     projectKey: Schema.NullOr(Schema.String),
+    resolves: Schema.String.pipe(Schema.Array, Schema.optionalKey),
     note: Schema.NullOr(Schema.String),
   }),
   Schema.Struct({
@@ -108,6 +109,7 @@ const targetOf = (target: PdfUploadTarget): PdfTarget =>
         ...target,
         sessionId: Option.fromNullOr(target.sessionId),
         projectKey: Option.fromNullOr(target.projectKey),
+        resolves: target.resolves ?? [],
       }
     : target;
 

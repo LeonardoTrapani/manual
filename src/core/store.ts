@@ -123,8 +123,11 @@ export type AnnotationImages = Pick<PromptRow, "id" | "kind" | "image_blob_id" |
 /** A plan of sections the server renders, a PDF an agent handed over, or a tablet's own PDF. */
 export type DocumentKind = "plan" | "pdf" | "local";
 
-/** What a device or an agent lists unless it asks for other kinds. */
+/** What a device lists unless it asks for other kinds. */
 export const LISTED_KINDS: ReadonlyArray<DocumentKind> = ["plan", "pdf"];
+
+/** What an agent lists: a local PDF's document too, which its reviews' notes belong to. */
+export const ALL_KINDS: ReadonlyArray<DocumentKind> = ["plan", "pdf", "local"];
 
 interface DocumentRow {
   id: string;
@@ -700,11 +703,101 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       documentId,
     );
 
+  /**
+   * The document standing for a PDF only this tablet has: one per file (by its digest), in a session
+   * of its own like a blank page's, in the workspace's first allowlisted project. Its title follows
+   * the name the user last confirmed.
+   */
+  const localDocument = (
+    deviceId: string,
+    file: { readonly sha256: string; readonly title: string; readonly pageCount: number },
+  ) => {
+    const known = db.get<{ readonly document_id: string }>(
+      "SELECT document_id FROM local_files WHERE device_id = ? AND sha256 = ?",
+      deviceId,
+      file.sha256,
+    );
+
+    const t = now();
+    const source = canonicalJson({ title: file.title, sections: [] });
+
+    if (known !== undefined) {
+      const doc = getDocumentRow(known.document_id) ?? notFound("Document");
+
+      if (doc.title !== file.title) {
+        db.run(
+          "UPDATE documents SET title = ?, updated_at = ? WHERE id = ?",
+          file.title,
+          t,
+          doc.id,
+        );
+        db.run(
+          "UPDATE revisions SET source_json = ? WHERE document_id = ? AND revision = 1",
+          source,
+          doc.id,
+        );
+      }
+
+      return doc;
+    }
+
+    const p =
+      config.projects[0] ??
+      unprocessable(
+        "project_required",
+        "Reviews of local PDFs go to the workspace's first allowlisted project, and it has none",
+      );
+
+    const sessionId = newId("ses");
+    const id = newId("doc");
+
+    db.run(
+      "INSERT INTO sessions (id, project_key, title, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      sessionId,
+      p.key,
+      `Nomad: ${p.label} [${sessionId}]`,
+      deviceId,
+      t,
+      t,
+    );
+    db.run(
+      "INSERT INTO documents (id, session_id, title, latest_revision, created_at, updated_at, kind) VALUES (?, ?, ?, 1, ?, ?, 'local')",
+      id,
+      sessionId,
+      file.title,
+      t,
+      t,
+    );
+    db.run(
+      "INSERT INTO revisions (document_id, revision, base_revision, source_json, note, resolves_json, merged, created_at) VALUES (?, 1, NULL, ?, NULL, '[]', 0, ?)",
+      id,
+      source,
+      t,
+    );
+    db.run(
+      "INSERT INTO local_files (document_id, device_id, sha256, page_count, created_at) VALUES (?, ?, ?, ?, ?)",
+      id,
+      deviceId,
+      file.sha256,
+      file.pageCount,
+      t,
+    );
+
+    return getDocumentRow(id) ?? notFound("Document");
+  };
+
   const reviews = reviewTables(db, now, {
     requireRevision,
     putBlob,
     promptView,
     unreadCount: (sessionId) => unreadCount(sessionId),
+    documentKind: (documentId) => (getDocumentRow(documentId) ?? notFound("Document")).kind,
+    pdfFile: (documentId, revision) =>
+      Option.map(Option.fromUndefinedOr(pdfs.fileRow(documentId, revision)), (row) => ({
+        sha256: row.sha256,
+        pageCount: row.page_count,
+      })),
+    localDocument,
   });
 
   // ---------------------------------------------------------------- agent side
@@ -1295,8 +1388,9 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
         pendingAnnotations: s.pending,
         /** Read by an agent but not resolved yet (e.g. the turn was interrupted). */
         seenUnresolvedAnnotations: s.seen,
-        documents: Arr.map(listDocuments(s.id), (d) => ({
+        documents: Arr.map(listDocuments(s.id, ALL_KINDS), (d) => ({
           documentId: d.id,
+          kind: d.kind,
           title: d.title,
           latestRevision: d.latestRevision,
         })),
@@ -1325,6 +1419,15 @@ const makeStore = (db: Db, config: ServiceConfig, now: () => number) => {
       revisions: revisionList(doc.id),
       annotations: anns,
     };
+
+    if (doc.kind === "local") {
+      return {
+        ...shared,
+        local: {
+          note: "A PDF only on the user's tablet: Manual has the pages they marked and confirmed, never the file. Answer in a session message or a new document.",
+        },
+      };
+    }
 
     if (doc.kind === "pdf") {
       const file = pdfs.file(doc.id, row.revision);

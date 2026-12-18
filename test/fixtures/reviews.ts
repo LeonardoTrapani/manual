@@ -71,6 +71,7 @@ const Review = Schema.Struct({
   received: Schema.Array(Schema.Int),
   missing: Schema.Array(Schema.Int),
   unreadable: Schema.Array(Unreadable),
+  cleared: Schema.Array(Schema.Int),
   prompts: Schema.Array(Prompt),
   resolvedRevision: Schema.NullOr(Schema.Int),
   createdAt: Schema.String,
@@ -104,7 +105,8 @@ export const ReviewedNotes = Schema.Struct({
           pageCount: Schema.Int,
           pages: Schema.Array(Schema.Int),
           unreadable: Schema.Array(Unreadable),
-          source: ReviewPage,
+          /** Left out for a review of a PDF, whose pages are no sections. */
+          source: Schema.optional(ReviewPage),
         }),
       ),
     }),

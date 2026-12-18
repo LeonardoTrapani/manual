@@ -1,0 +1,453 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { Effect, Schema, type Scope } from "effect";
+import * as Arr from "effect/Array";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as Str from "effect/String";
+
+import { sha256 } from "../src/core/ids.ts";
+import { jsonText } from "../src/core/json.ts";
+import { syntheticPdf } from "./fixtures/pdfs.ts";
+import {
+  overHttp,
+  parsed,
+  refused,
+  ReviewAnswer,
+  ReviewedNotes,
+  reviewRoutes,
+  SubmitAnswer,
+  type Answer,
+} from "./fixtures/reviews.ts";
+import { Canvas } from "./fixtures/synth.ts";
+import { readZipIndependent } from "./fixtures/zipRead.ts";
+import { startHarness, tool, type Harness } from "./helpers.ts";
+
+/**
+ * A review of a PDF: of one the agent handed over, which Manual keeps, and of one that never left
+ * the tablet, of which Manual only ever gets the pages the user confirmed sending.
+ */
+
+const ONE = { concurrency: 1 } as const;
+
+const UploadLink = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
+
+const Uploaded = Schema.Struct({
+  documentId: Schema.String,
+  revision: Schema.Int,
+  sha256: Schema.String,
+  pageCount: Schema.NullOr(Schema.Int),
+});
+
+const Detail = Schema.Struct({
+  documentId: Schema.String,
+  kind: Schema.String,
+  title: Schema.String,
+  sessionId: Schema.String,
+});
+
+const Notes = Schema.Struct({
+  annotations: Schema.Array(
+    Schema.Struct({ id: Schema.String, status: Schema.optional(Schema.String) }),
+  ),
+});
+
+const BackupFile = Schema.Struct({ file: Schema.Struct({ url: Schema.String }) });
+
+const RestoreUpload = Schema.Struct({ upload: Schema.Struct({ url: Schema.String }) });
+
+const ToolError = Schema.Struct({ error: Schema.String });
+
+/** A page as the tablet renders it: the PDF's own size, here US Letter at 2x, with a circle. */
+const circled = (page: number) => {
+  const canvas = new Canvas(612, 792);
+
+  canvas.line(80, 100 + page * 20, 300, 100 + page * 20, 3);
+  canvas.line(80, 140 + page * 20, 300, 140 + page * 20, 3);
+
+  return canvas.png();
+};
+
+const inkOf = (page: number) => `{"strokes":[[[${page},1],[2,3]]]}`;
+
+/** The texts of a tool answer, which the agent reads besides its JSON. */
+const textsOf = (result: {
+  readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+}) =>
+  Arr.join(
+    Arr.map(
+      Arr.filter(result.content, (item) => item.type === "text"),
+      (item) => item.text ?? "",
+    ),
+    "\n",
+  );
+
+describe("a review of a PDF", () => {
+  let h: Harness;
+
+  beforeEach(() =>
+    startHarness({}).then((started) => {
+      h = started;
+    }),
+  );
+
+  afterEach(() => h.close());
+
+  const run = <A, E>(program: Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient>) =>
+    program.pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer), Effect.runPromise);
+
+  const called = <S extends Schema.Top & Schema.Decoder<unknown>>(
+    on: Harness,
+    name: string,
+    args: Readonly<Record<string, Schema.Json>>,
+    schema: S,
+  ) =>
+    Effect.promise(() => tool(on, name, args)).pipe(
+      Effect.flatMap(({ data }) =>
+        Schema.decodeUnknownEffect(schema, { onExcessProperty: "ignore" })(data),
+      ),
+    );
+
+  const tablet = (on: Harness = h) => overHttp(on.url, on.deviceToken);
+
+  const routes = (on: Harness = h) => reviewRoutes(tablet(on));
+
+  const uploadPdf = (args: Readonly<Record<string, Schema.Json>>, bytes: Uint8Array) =>
+    Effect.gen(function* () {
+      const { upload } = yield* called(h, "manual_upload_pdf", args, UploadLink);
+
+      const response = yield* HttpClient.execute(
+        HttpClientRequest.bodyUint8Array(
+          HttpClientRequest.put(upload.url),
+          bytes,
+          "application/pdf",
+        ),
+      );
+
+      const text = yield* response.text;
+
+      assert.equal(response.status, 201, text);
+
+      return yield* Schema.decodeEffect(Schema.fromJsonString(Uploaded))(text);
+    });
+
+  /** Sends one page at the PDF's own size, not Nomad's. */
+  const sendPage = (reviewId: string, page: number, clientId: string) =>
+    Effect.gen(function* () {
+      const meta = yield* jsonText({ clientId, page: { width: 612, height: 792 } });
+      const form = new FormData();
+
+      form.set("meta", meta);
+      form.set("image", new Blob([new Uint8Array(circled(page))], { type: "image/png" }), "p.png");
+      form.set("ink", inkOf(page));
+
+      const answer = yield* tablet()(`/v1/device/reviews/${reviewId}/pages/${page}`, {
+        method: "POST",
+        form,
+      });
+
+      assert.ok(
+        answer.status === 202 || answer.status === 200,
+        new TextDecoder().decode(answer.bytes),
+      );
+    });
+
+  const begin = (body: Readonly<Record<string, Schema.Json>>) => routes().begin(body);
+
+  const review = (body: Readonly<Record<string, Schema.Json>>, pages: ReadonlyArray<number>) =>
+    Effect.gen(function* () {
+      const answer = yield* begin(body);
+
+      assert.equal(answer.status, 201, new TextDecoder().decode(answer.bytes));
+
+      const begun = yield* parsed(answer, ReviewAnswer);
+
+      yield* Effect.forEach(
+        pages,
+        (page) => sendPage(begun.review.id, page, `${String(body["clientId"])}-p${page}`),
+        ONE,
+      );
+
+      return yield* Effect.flatMap(routes().submit(begun.review.id), (answer) =>
+        parsed(answer, SubmitAnswer),
+      );
+    });
+
+  const announced = (
+    clientId: string,
+    pages: ReadonlyArray<number>,
+    extra: Readonly<Record<string, Schema.Json>>,
+  ) => ({
+    clientId,
+    createdAt: "2026-12-18T10:00:00Z",
+    pages: Arr.map(pages, (page) => ({ page, clientId: `${clientId}-p${page}` })),
+    ...extra,
+  });
+
+  const codeOf = (answer: Answer) =>
+    Effect.map(refused(answer), ({ status, code }) => [status, code]);
+
+  it("reviews a handed-over PDF by its page numbers and resolves the notes with version 2", () =>
+    run(
+      Effect.gen(function* () {
+        const v1 = syntheticPdf({ pages: 4, seed: 3 });
+        const first = yield* uploadPdf({ title: "Field guide", projectKey: "locus" }, v1);
+
+        assert.equal(first.pageCount, 4);
+
+        const of = { documentId: first.documentId, revision: 1 };
+
+        // The file must be the one Manual has, and both sides must count the same pages.
+        const wrongFile = yield* Effect.flatMap(
+          begin(announced("wrong-file", [1], { ...of, fileSha256: Str.repeat(64)("0") })),
+          codeOf,
+        );
+
+        const wrongCount = yield* Effect.flatMap(
+          begin(announced("wrong-count", [1], { ...of, fileSha256: first.sha256, pageCount: 5 })),
+          codeOf,
+        );
+
+        const bothKinds = yield* Effect.flatMap(
+          begin(
+            announced("both-kinds", [1], {
+              ...of,
+              fileSha256: first.sha256,
+              source: "local",
+              title: "x",
+              pageCount: 4,
+            }),
+          ),
+          codeOf,
+        );
+
+        assert.deepEqual(wrongFile, [409, "review_file_unknown"]);
+        assert.deepEqual(wrongCount, [409, "page_count_mismatch"]);
+        assert.deepEqual(bothKinds, [422, "invalid_review"]);
+
+        const { review: sent } = yield* review(
+          announced("guide-v1", [1, 3], { ...of, fileSha256: first.sha256, pageCount: 4 }),
+          [1, 3],
+        );
+
+        assert.equal(sent.state, "submitted");
+        assert.deepEqual(sent.expected, [1, 3]);
+        assert.deepEqual(sent.cleared, []);
+        assert.deepEqual(
+          Arr.map(sent.prompts, (prompt) => prompt.sectionId),
+          [null, null],
+        );
+
+        const answer = yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+        const read = yield* Schema.decodeUnknownEffect(ReviewedNotes)(answer.data);
+        const ids = Arr.map(sent.prompts, (prompt) => prompt.id);
+
+        assert.deepEqual(
+          read.annotations,
+          Arr.map([1, 3], (page, index) => ({
+            id: ids[index] ?? "",
+            review: {
+              id: sent.id,
+              page,
+              pageCount: 4,
+              pages: [1, 3],
+              unreadable: [],
+            },
+          })),
+        );
+
+        const said = textsOf(answer.result);
+
+        assert.ok(Str.includes('"Field guide" v1')(said), said);
+        assert.ok(
+          Arr.some(answer.result.content, (item: { type: string }) => item.type === "image"),
+          "each page reaches the agent as an image with its ink",
+        );
+
+        // Version 2 answers the review: the notes are resolved by the upload itself.
+        const v2 = yield* uploadPdf(
+          { documentId: first.documentId, baseRevision: 1, resolves: [sent.id] },
+          syntheticPdf({ pages: 4, seed: 4 }),
+        );
+
+        assert.equal(v2.revision, 2);
+
+        const after = yield* Effect.flatMap(routes().get(sent.id), (got) =>
+          parsed(got, ReviewAnswer),
+        );
+
+        assert.equal(after.review.resolvedRevision, 2);
+      }),
+    ));
+
+  it("files a local PDF's review in a session of its own, by the file, and says what was shared", () =>
+    run(
+      Effect.gen(function* () {
+        const local = {
+          source: "local",
+          title: "Field guide",
+          pageCount: 36,
+          fileSha256: Str.repeat(64)("a"),
+        } as const;
+
+        const { pageCount: _count, ...uncounted } = local;
+
+        const noCount = yield* Effect.flatMap(
+          begin(announced("no-count-local", [1], uncounted)),
+          codeOf,
+        );
+
+        assert.deepEqual(noCount, [422, "invalid_review"]);
+
+        const { review: first } = yield* review(announced("local-first", [1], local), [1]);
+
+        const detail = yield* called(h, "manual_list", { documentId: first.documentId }, Detail);
+
+        assert.equal(detail.kind, "local");
+        assert.equal(detail.title, "Field guide");
+        assert.equal(first.revision, 1);
+        assert.equal(first.pageCount, 36);
+
+        const answer = yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+        const said = textsOf(answer.result);
+
+        assert.ok(Str.includes('"Field guide" (local PDF)')(said), said);
+        assert.ok(Str.includes("they confirmed sending only these pages")(said), said);
+        assert.ok(Str.includes("Manual never had the PDF itself")(said), said);
+
+        // Its notes are answered in the document's session: the agent cannot export the file.
+        const exported = yield* called(
+          h,
+          "manual_export",
+          { documentId: first.documentId, format: "pdf" },
+          ToolError,
+        );
+
+        assert.equal(exported.error, "local_document");
+
+        // The same file again is the same document, renamed if the tablet calls it otherwise now;
+        // the page erased since is said so.
+        const { review: second } = yield* review(
+          announced("local-second", [2], {
+            ...local,
+            title: "Field guide (field copy)",
+            cleared: [{ page: 1 }],
+          }),
+          [2],
+        );
+
+        assert.equal(second.documentId, first.documentId);
+        assert.equal(second.sessionId, first.sessionId);
+        assert.deepEqual(second.cleared, [1]);
+
+        const renamed = yield* called(h, "manual_list", { documentId: first.documentId }, Detail);
+
+        assert.equal(renamed.title, "Field guide (field copy)");
+
+        const again = yield* Effect.promise(() => tool(h, "manual_annotations", {}));
+        const erased = textsOf(again.result);
+
+        assert.ok(Str.includes("Erased pages 2")(erased), erased);
+
+        // Another file is another document.
+        const { review: other } = yield* review(
+          announced("local-third", [0], { ...local, fileSha256: Str.repeat(64)("b") }),
+          [0],
+        );
+
+        assert.notEqual(other.documentId, first.documentId);
+      }),
+    ));
+
+  it("backs up and restores PDF documents byte for byte, with their reviews", () =>
+    run(
+      Effect.gen(function* () {
+        const v1 = syntheticPdf({ pages: 5, minBytes: 9 * 1024 * 1024, seed: 9 });
+        const first = yield* uploadPdf({ title: "Big guide", projectKey: "locus" }, v1);
+
+        yield* review(
+          announced("pdf-review", [0, 4], {
+            documentId: first.documentId,
+            revision: 1,
+            fileSha256: first.sha256,
+          }),
+          [0, 4],
+        );
+
+        const { review: localReview } = yield* review(
+          announced("local-review", [2], {
+            source: "local",
+            title: "Pocket notes",
+            pageCount: 12,
+            fileSha256: Str.repeat(64)("c"),
+            cleared: [{ page: 5 }],
+          }),
+          [2],
+        );
+
+        const { file } = yield* called(h, "manual_backup", {}, BackupFile);
+
+        const zip = yield* Effect.flatMap(
+          HttpClient.execute(HttpClientRequest.get(file.url)),
+          (r) => Effect.map(r.arrayBuffer, (buffer) => new Uint8Array(buffer)),
+        );
+
+        const paths = Arr.fromIterable(readZipIndependent(zip).keys());
+        const pieces = Arr.filter(paths, (path) => /^blobs\/.+\.pdf$/u.test(path));
+
+        assert.equal(pieces.length, 3, "9 MiB is kept in three 4 MiB pieces");
+        assert.ok(Arr.contains(paths, "data/pdf_files.ndjson"));
+        assert.ok(Arr.contains(paths, "data/local_files.ndjson"));
+
+        const target = yield* Effect.promise(() => startHarness({}));
+
+        yield* Effect.addFinalizer(() => Effect.promise(() => target.close()));
+
+        const { upload } = yield* called(target, "manual_restore", {}, RestoreUpload);
+
+        const restored = yield* HttpClient.execute(
+          HttpClientRequest.bodyUint8Array(
+            HttpClientRequest.put(upload.url),
+            zip,
+            "application/zip",
+          ),
+        );
+
+        const restoredText = yield* restored.text;
+
+        assert.equal(restored.status, 200, restoredText);
+
+        const original = yield* tablet(target)(
+          `/v1/device/documents/${first.documentId}/revisions/1/original.pdf`,
+        );
+
+        assert.equal(original.status, 200);
+        assert.equal(original.bytes.byteLength, v1.byteLength);
+        assert.equal(sha256(original.bytes), sha256(v1));
+
+        const pdfDoc = yield* called(
+          target,
+          "manual_list",
+          { documentId: first.documentId },
+          Detail,
+        );
+
+        const localDoc = yield* called(
+          target,
+          "manual_list",
+          { documentId: localReview.documentId },
+          Detail,
+        );
+
+        assert.equal(pdfDoc.kind, "pdf");
+        assert.equal(localDoc.kind, "local");
+
+        const answer = yield* Effect.promise(() => tool(target, "manual_annotations", {}));
+        const notes = yield* Schema.decodeUnknownEffect(Notes)(answer.data);
+        const said = textsOf(answer.result);
+
+        assert.equal(notes.annotations.length, 3);
+        assert.ok(Str.includes('"Pocket notes" (local PDF)')(said), said);
+        assert.ok(Str.includes("Erased pages 6")(said), said);
+      }),
+    ));
+});

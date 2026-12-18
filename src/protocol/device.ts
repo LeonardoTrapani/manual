@@ -79,13 +79,24 @@ export const ReviewPageSchema = Schema.Struct({
 
 export type ReviewPage = typeof ReviewPageSchema.Type;
 
-/** Body of `POST /v1/device/reviews`. */
+/**
+ * Body of `POST /v1/device/reviews`: a review of a Manual document (documentId and revision), or of
+ * a PDF that is only on the tablet (`source: "local"`, its confirmed `title` and `pageCount`).
+ */
 export const ReviewCreateRequest = Schema.Struct({
   clientId: ClientId,
   createdAt: Schema.optional(Schema.String.check(Schema.isMaxLength(40))),
-  documentId: Id,
-  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  documentId: Schema.optional(Id),
+  revision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  source: Schema.optional(Schema.Literal("local")),
+  title: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
+  /** The tablet's own count of the file's pages. */
+  pageCount: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   fileSha256: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+  /** Pages that had ink in this tablet's earlier review of the same revision and have none now. */
+  cleared: Schema.optional(
+    Schema.Array(Schema.Struct({ page: NonNegInt })).check(Schema.isMaxLength(200)),
+  ),
   pages: Schema.Array(
     Schema.Struct({
       page: NonNegInt,

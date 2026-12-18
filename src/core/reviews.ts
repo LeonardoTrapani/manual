@@ -56,10 +56,15 @@ interface ReviewRow {
   readonly pages_map_json: string;
   readonly expected_json: string;
   readonly unreadable_json: string;
+  /** Pages erased since this tablet's earlier review of the same revision. */
+  readonly cleared_json: string;
   readonly device_created_at: string | SqlNull;
   readonly created_at: number;
   readonly submitted_at: number | SqlNull;
 }
+
+/** What a review is of: a plan, a PDF an agent handed over, or a PDF only on the tablet. */
+type ReviewedKind = "plan" | "pdf" | "local";
 
 interface ReviewPageMetaRow {
   readonly client_id: string;
@@ -103,6 +108,17 @@ interface ReviewStorePorts<PromptView> {
   readonly putBlob: (blob: StagedBlob) => string;
   readonly promptView: (row: PromptSummaryRow) => PromptView;
   readonly unreadCount: (sessionId: string) => number;
+  readonly documentKind: (documentId: string) => ReviewedKind;
+  /** The uploaded PDF of a pdf document's revision: its digest, and its pages when known. */
+  readonly pdfFile: (
+    documentId: string,
+    revision: number,
+  ) => Option.Option<{ readonly sha256: string; readonly pageCount: number | SqlNull }>;
+  /** The document that stands for a PDF only this tablet has, made the first time it is reviewed. */
+  readonly localDocument: (
+    deviceId: string,
+    file: { readonly sha256: string; readonly title: string; readonly pageCount: number },
+  ) => { readonly id: string; readonly session_id: string };
 }
 
 const pageMapOf = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(ReviewPageSchema)));
@@ -114,6 +130,14 @@ type ExpectedPage = typeof ExpectedPage.Type;
 const expectedPagesOf = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(ExpectedPage)),
 );
+
+const clearedOf = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Struct({ page: Schema.Int }))),
+);
+
+/** The pages a review says were erased; none in reviews from before `cleared` existed. */
+const clearedPagesOf = (review: Pick<ReviewRow, "cleared_json">) =>
+  Arr.map(stored(clearedOf(review.cleared_json)), ({ page }) => page);
 
 const unreadablePagesOf = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ page: Schema.Int, reason: Schema.String }))),
@@ -146,7 +170,8 @@ const hasRepeats = (values: ReadonlyArray<string | number>) => new Set(values).s
 const normalized = (body: ReviewCreateRequest) => {
   const pages = Arr.sort(body.pages, byPage);
   const unreadable = Arr.sort(body.unreadable ?? [], byPage);
-  const named = Arr.map([...pages, ...unreadable], (entry) => entry.page);
+  const cleared = Arr.sort(body.cleared ?? [], byPage);
+  const named = Arr.map([...pages, ...unreadable, ...cleared], (entry) => entry.page);
 
   if (hasRepeats(named)) return unprocessable("invalid_review", "A page is named twice");
 
@@ -154,20 +179,25 @@ const normalized = (body: ReviewCreateRequest) => {
     return unprocessable("invalid_review", "Two pages have the same clientId");
   }
 
-  const { createdAt, documentId, fileSha256, revision } = body;
+  const { createdAt, documentId, fileSha256, pageCount, revision, source, title } = body;
 
+  // Fields older tablets never send stay out of the hash, so that their retries match.
   const hash = sha256(
     canonicalJson({
       createdAt: createdAt ?? null,
       documentId,
       revision,
+      source,
+      title,
+      pageCount,
       fileSha256,
       pages,
       unreadable,
+      cleared: body.cleared === undefined ? undefined : cleared,
     }),
   );
 
-  return { pages, unreadable, lastPage: Math.max(...named), hash };
+  return { pages, unreadable, cleared, lastPage: Math.max(...named), hash };
 };
 
 const uploadHash = ({ image, ink, meta }: ReviewPageUpload) =>
@@ -295,6 +325,7 @@ export const reviewTables = <PromptView>(
       received,
       missing: Arr.difference(expected, received),
       unreadable: stored(unreadablePagesOf(review.unreadable_json)),
+      cleared: clearedPagesOf(review),
       prompts: Arr.map(prompts, ports.promptView),
       resolvedRevision: resolved ? Math.max(...revisions) : null,
       createdAt: iso(review.created_at),
@@ -390,6 +421,122 @@ export const reviewTables = <PromptView>(
   const touch = (id: string) =>
     db.run("UPDATE reviews SET state = 'uploading', updated_at = ? WHERE id = ?", now(), id);
 
+  /** The tablet's page count, checked against the server's when both are known. */
+  const pagesOf = (server: number | SqlNull, device: Option.Option<number>) => {
+    if (server === null) {
+      return Option.getOrElse(device, () =>
+        unprocessable(
+          "page_count_required",
+          "The server could not count this PDF's pages: send pageCount, the tablet's own count",
+        ),
+      );
+    }
+
+    if (Option.exists(device, (count) => count !== server)) {
+      return conflict(
+        "page_count_mismatch",
+        `The PDF has ${server} pages, not ${Option.getOrElse(device, () => server)}: the tablet's file is not this revision`,
+      );
+    }
+
+    return server;
+  };
+
+  /** What a review is of: its document, session, revision, file and pages, by its source. */
+  const reviewTarget = (deviceId: string, body: ReviewCreateRequest) => {
+    if (body.source === "local") {
+      if (body.documentId !== undefined || body.revision !== undefined) {
+        return unprocessable(
+          "invalid_review",
+          "A review of a local PDF has no documentId or revision",
+        );
+      }
+
+      if (body.title === undefined || body.pageCount === undefined) {
+        return unprocessable(
+          "invalid_review",
+          "A review of a local PDF names its title and pageCount",
+        );
+      }
+
+      const doc = ports.localDocument(deviceId, {
+        sha256: body.fileSha256,
+        title: body.title,
+        pageCount: body.pageCount,
+      });
+
+      return {
+        documentId: doc.id,
+        sessionId: doc.session_id,
+        revision: 1,
+        fileSha256: body.fileSha256,
+        pageCount: body.pageCount,
+        pageMap: [],
+      };
+    }
+
+    if (body.documentId === undefined || body.revision === undefined) {
+      return unprocessable(
+        "invalid_review",
+        'Name documentId and revision, or send source "local" for a PDF that is only on the tablet',
+      );
+    }
+
+    const { doc } = ports.requireRevision(body.documentId, body.revision);
+    const kind = ports.documentKind(doc.id);
+
+    if (kind === "local") {
+      return unprocessable(
+        "invalid_review",
+        'A local PDF is reviewed with source "local", its title and fileSha256',
+      );
+    }
+
+    if (kind === "pdf") {
+      const pdf = Option.getOrElse(
+        Option.filter(
+          ports.pdfFile(doc.id, body.revision),
+          (file) => file.sha256 === body.fileSha256,
+        ),
+        () =>
+          conflict(
+            "review_file_unknown",
+            "fileSha256 is not the PDF of this document and revision",
+          ),
+      );
+
+      return {
+        documentId: doc.id,
+        sessionId: doc.session_id,
+        revision: body.revision,
+        fileSha256: pdf.sha256,
+        pageCount: pagesOf(pdf.pageCount, Option.fromUndefinedOr(body.pageCount)),
+        pageMap: [],
+      };
+    }
+
+    const file =
+      db.get<ReviewFileRow>(
+        "SELECT * FROM review_files WHERE sha256 = ? AND document_id = ? AND revision = ?",
+        body.fileSha256,
+        doc.id,
+        body.revision,
+      ) ??
+      conflict(
+        "review_file_unknown",
+        "fileSha256 is not a review PDF of this document and revision",
+      );
+
+    return {
+      documentId: doc.id,
+      sessionId: doc.session_id,
+      revision: body.revision,
+      fileSha256: file.sha256,
+      pageCount: pagesOf(file.page_count, Option.fromUndefinedOr(body.pageCount)),
+      pageMap: stored(pageMapOf(file.pages_json)),
+    };
+  };
+
   /** Announces a review. The same request again is the same review, reopened if it had expired. */
   const begin = (deviceId: string, body: ReviewCreateRequest) =>
     db.tx(() => {
@@ -411,52 +558,38 @@ export const reviewTables = <PromptView>(
         return { review: get(deviceId, existing.id), replayed: true };
       }
 
-      const { doc } = ports.requireRevision(body.documentId, body.revision);
+      const target = reviewTarget(deviceId, body);
 
-      const file =
-        db.get<ReviewFileRow>(
-          "SELECT * FROM review_files WHERE sha256 = ? AND document_id = ? AND revision = ?",
-          body.fileSha256,
-          doc.id,
-          body.revision,
-        ) ??
-        conflict(
-          "review_file_unknown",
-          "fileSha256 is not a review PDF of this document and revision",
-        );
-
-      if (request.lastPage >= file.page_count) {
-        return unprocessable("invalid_review", `The PDF has ${file.page_count} pages`);
+      if (request.lastPage >= target.pageCount) {
+        return unprocessable("invalid_review", `The PDF has ${target.pageCount} pages`);
       }
 
       for (const page of request.pages) requireUnusedClientId(deviceId, page);
 
       const expected = new Set(Arr.map(request.pages, ({ page }) => page));
-
-      const pageMap = Arr.filter(stored(pageMapOf(file.pages_json)), ({ page }) =>
-        expected.has(page),
-      );
-
+      const pageMap = Arr.filter(target.pageMap, ({ page }) => expected.has(page));
       const id = newId("rvw");
       const t = now();
 
       db.run(
         `INSERT INTO reviews
            (id, device_id, client_id, request_hash, state, document_id, session_id, revision, file_sha256,
-            page_count, pages_map_json, expected_json, unreadable_json, device_created_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            page_count, pages_map_json, expected_json, unreadable_json, cleared_json, device_created_at,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         deviceId,
         body.clientId,
         request.hash,
-        doc.id,
-        doc.session_id,
-        body.revision,
-        file.sha256,
-        file.page_count,
+        target.documentId,
+        target.sessionId,
+        target.revision,
+        target.fileSha256,
+        target.pageCount,
         canonicalJson(pageMap),
         canonicalJson(request.pages),
         canonicalJson(request.unreadable),
+        canonicalJson(request.cleared),
         body.createdAt ?? null,
         t,
         t,
@@ -533,7 +666,7 @@ export const reviewTables = <PromptView>(
     });
 
   /** Makes one uploaded page an annotation, copying ink_json and image_blob_id inside SQL. */
-  const promptFrom = (review: ReviewRow, page: number, sectionId: string, t: number) => {
+  const promptFrom = (review: ReviewRow, page: number, sectionId: string | SqlNull, t: number) => {
     const uploaded = db.get<ReviewPageMetaRow>(
       "SELECT client_id, width, height FROM review_pages WHERE review_id = ? AND page = ?",
       review.id,
@@ -602,8 +735,20 @@ export const reviewTables = <PromptView>(
       const t = now();
       const pageMap = stored(pageMapOf(review.pages_map_json));
 
+      // A plan's pages belong to its sections; a PDF's pages to no section.
+      const sections: ReadonlyArray<{
+        readonly page: number;
+        readonly sectionId: string | SqlNull;
+      }> =
+        pageMap.length > 0
+          ? pageMap
+          : Arr.map(stored(expectedPagesOf(review.expected_json)), ({ page }) => ({
+              page,
+              sectionId: null,
+            }));
+
       // Every expected page is staged; copy them one by one without pulling ink_json into JS.
-      const prompts = Arr.map(pageMap, ({ page, sectionId }) =>
+      const prompts = Arr.map(sections, ({ page, sectionId }) =>
         promptFrom(review, page, sectionId, t),
       );
 
@@ -647,6 +792,16 @@ export const reviewTables = <PromptView>(
       const id = yield* Option.fromNullOr(prompt.review_id);
       const review = yield* Option.fromUndefinedOr(reviewRow(id));
       const pageMap = stored(pageMapOf(review.pages_map_json));
+      const unreadable = stored(unreadablePagesOf(review.unreadable_json));
+
+      // A PDF's pages are no sections: the page number is all there is to say.
+      if (Arr.isReadonlyArrayEmpty(pageMap)) {
+        const pages = Arr.map(stored(expectedPagesOf(review.expected_json)), ({ page }) => page);
+        const page = yield* Arr.findFirst(pages, (page) => page === prompt.review_page);
+
+        return { id, page, pageCount: review.page_count, pages, unreadable };
+      }
+
       const source = yield* Arr.findFirst(pageMap, ({ page }) => page === prompt.review_page);
 
       return {
@@ -654,7 +809,7 @@ export const reviewTables = <PromptView>(
         page: source.page,
         pageCount: review.page_count,
         pages: Arr.map(pageMap, ({ page }) => page),
-        unreadable: stored(unreadablePagesOf(review.unreadable_json)),
+        unreadable,
         source,
       };
     });
@@ -964,8 +1119,9 @@ export const reviewTables = <PromptView>(
         },
       );
 
-      const doc = `"${title}" v${review.revision}`;
-      const head = `${doc} · review ${id}`;
+      const local = ports.documentKind(review.document_id) === "local";
+      const doc = local ? `the local PDF "${title}"` : `"${title}" v${review.revision}`;
+      const head = `${local ? `"${title}" (local PDF)` : doc} · review ${id}`;
 
       for (const page of pages) {
         const compared = Option.match(
@@ -1001,8 +1157,19 @@ export const reviewTables = <PromptView>(
           ? ""
           : ` The tablet could not read pages ${pageList(Arr.map(unreadable, ({ page }) => page))}: ask the user about them.`;
 
+      const cleared = clearedPagesOf(review);
+
+      const erased =
+        cleared.length === 0
+          ? ""
+          : ` Erased pages ${pageList(cleared)}: they had ink in the review this tablet sent before of the same ${local ? "file" : "revision"}, and have none now.`;
+
+      const shared = local
+        ? ` The file is only on the user's tablet: they confirmed sending only these pages, as images with their ink, and Manual never had the PDF itself.`
+        : "";
+
       summaries.push(
-        `Review ${id} of ${doc}, ${review.page_count} pages: marked pages ${pageList(marked)}.${comparison}${left}`,
+        `Review ${id} of ${doc}, ${review.page_count} pages: marked pages ${pageList(marked)}.${comparison}${erased}${left}${shared}`,
       );
     }
 

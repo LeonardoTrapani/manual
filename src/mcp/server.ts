@@ -13,7 +13,13 @@ import { Blobs } from "../core/blobs.ts";
 import { normalizeSource, parseTypeface } from "../core/document.ts";
 import { jsonText } from "../core/json.ts";
 import { AppError, attempt, toAppError } from "../core/errors.ts";
-import { Repository, type AnnotationImages, type PromptRow, type Store } from "../core/store.ts";
+import {
+  ALL_KINDS,
+  Repository,
+  type AnnotationImages,
+  type PromptRow,
+  type Store,
+} from "../core/store.ts";
 import { FileTools } from "../files/mcp.ts";
 import { SetupTools } from "../onboarding/mcp.ts";
 import { Inbox, INBOX_URI } from "./inbox.ts";
@@ -796,7 +802,7 @@ const makeTools = (
         });
       }
 
-      const documents = yield* attempt(() => store.listDocuments(sessionId.value));
+      const documents = yield* attempt(() => store.listDocuments(sessionId.value, ALL_KINDS));
 
       return yield* json({ sessionId: sessionId.value, documents });
     }

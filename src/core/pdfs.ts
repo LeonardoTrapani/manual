@@ -22,6 +22,8 @@ export type PdfTarget =
       readonly title: string;
       readonly sessionId: Option.Option<string>;
       readonly projectKey: Option.Option<string>;
+      /** Notes of the session this new document answers, as for manual_publish. */
+      readonly resolves: ReadonlyArray<string>;
       readonly note: string | SqlNull;
     }
   | {
@@ -208,6 +210,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
   const newDocument = (target: Extract<PdfTarget, { kind: "new" }>, actorId: string, t: number) => {
     const title = pdfTitle(target.title);
     const sessionId = ports.sessionFor(target.sessionId, target.projectKey, actorId);
+    const resolves = ports.expandResolves(sessionId, Option.none(), target.resolves);
     const id = newId("doc");
 
     db.run(
@@ -219,7 +222,7 @@ export const pdfTables = (db: Db, now: () => number, ports: PdfStorePorts) => {
       t,
     );
 
-    return { documentId: id, sessionId, title, revision: 1, base: null, resolves: [] };
+    return { documentId: id, sessionId, title, revision: 1, base: null, resolves };
   };
 
   const nextRevision = (target: Extract<PdfTarget, { kind: "next" }>, t: number) => {

@@ -51,7 +51,7 @@ export const FILE_TOOLS = [
           items: { type: "string" },
           maxItems: 200,
           description:
-            "With documentId: annotation ids (`ann_…`) or review ids (`rvw_…`) this revision addresses. Leave out notes whose meaning you asked the user about and that this revision does not address yet.",
+            "Annotation ids (`ann_…`) or review ids (`rvw_…`) this PDF addresses: of its document's session with documentId, or of sessionId for a new document (as for a review of a PDF only on the tablet). Leave out notes whose meaning you asked the user about and that this revision does not address yet.",
         },
         note: {
           type: "string",
@@ -170,11 +170,9 @@ const uploadTargetOf = (args: typeof UploadPdfArgs.Type) => {
     );
   }
 
-  if (args.baseRevision !== undefined || args.resolves !== undefined) {
+  if (args.baseRevision !== undefined) {
     return Effect.fail(
-      invalidArguments(
-        "baseRevision and resolves go with documentId, for a document's next revision",
-      ),
+      invalidArguments("baseRevision goes with documentId, for a document's next revision"),
     );
   }
 
@@ -183,6 +181,7 @@ const uploadTargetOf = (args: typeof UploadPdfArgs.Type) => {
     title: args.title,
     sessionId: args.sessionId ?? null,
     projectKey: args.projectKey ?? null,
+    resolves: args.resolves ?? [],
     note,
   });
 };
@@ -289,6 +288,14 @@ export class FileTools extends Context.Service<
       const rev = input.revision ?? undefined;
       const baseUrl = resolveBaseUrl(requestBaseUrl);
       const detail = yield* attempt(() => store.documentDetail(input.documentId));
+
+      if (detail.kind === "local") {
+        return yield* new AppError({
+          status: 422,
+          code: "local_document",
+          message: `Document ${detail.id} is a PDF that stays on the user's tablet: Manual never had the file, only the pages the user confirmed sending, which manual_get shows with their notes`,
+        });
+      }
 
       if (detail.kind === "pdf") {
         if (input.format !== "pdf") {

@@ -495,6 +495,19 @@ const MIGRATIONS: ReadonlyArray<string> = [
   ALTER TABLE file_links_next RENAME TO file_links;
   CREATE INDEX file_links_expires ON file_links(expires_at);
   `,
+  // Reviews of PDFs: the pages a tablet says were erased since its earlier review, and the PDFs only
+  // a tablet has, known by their digest (src/core/store.ts localDocument).
+  `
+  ALTER TABLE reviews ADD COLUMN cleared_json TEXT NOT NULL DEFAULT '[]';
+  CREATE TABLE local_files (
+    document_id TEXT PRIMARY KEY REFERENCES documents(id),
+    device_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX local_files_device_sha ON local_files(device_id, sha256);
+  `,
 ];
 
 interface VersionRow {
