@@ -23,6 +23,7 @@ import { INTERNAL_AGENT_HEADER } from "../space/contract.ts";
 import { parsePairingCode, parseToken, routedToken, type SpaceId } from "../spaceId.ts";
 import { AuthPages } from "./authPages.ts";
 import { AuthService } from "./betterAuth.ts";
+import { faviconResponse } from "./favicon.ts";
 import { Operator, OPERATOR_PATH } from "./operator.ts";
 import { CONNECTOR_PATH, refuseConnector } from "./removed.ts";
 import { Spaces } from "./spaces.ts";
@@ -252,6 +253,13 @@ export class Gateway extends Context.Service<
             headers: { location: `${info.origin}${pathname}${search}` },
           });
         }
+      }
+
+      if (
+        (pathname === "/favicon.svg" || pathname === "/favicon.ico") &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        return faviconResponse(pathname, request.method);
       }
 
       if (pathname === "/mcp") return yield* mcp(request, workerUrl);

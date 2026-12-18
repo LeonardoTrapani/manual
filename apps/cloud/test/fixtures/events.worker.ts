@@ -26,6 +26,8 @@ export default GatewayWorker.make(
     observability: OBSERVABILITY,
     workersDev: { enabled: true, previewsEnabled: false },
     dev: { host: "localhost" },
+    // From this folder to the repository root, where the `manual` skill is (see SKILL_RULE).
+    rules: [{ type: "Text", globs: ["../../../../skills/**/*.md"] }],
   },
   Effect.gen(function* () {
     const selfUrl = yield* Cloudflare.Worker.URL;

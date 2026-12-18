@@ -24,6 +24,9 @@ const EVENTS = { "manual-events": "inbox" };
 
 const INBOX = "manual://inbox";
 
+/** MCP's code for an unknown resource (src/mcp/server.ts). */
+const RESOURCE_NOT_FOUND = -32002;
+
 const ONE = { concurrency: 1 } as const;
 
 const Inbox = Schema.Struct({
@@ -197,27 +200,35 @@ describe("MCP events (official SDK client)", () => {
       }),
     ));
 
-  it("changes nothing for a client that did not ask", () =>
+  it("gives no inbox, subscription or session to a client that did not ask", () =>
     run(
       Effect.gen(function* () {
         const fetch = yield* FetchHttpClient.Fetch;
         const { client, transport } = yield* connected({});
 
-        assert.equal(client.getServerCapabilities()?.resources, undefined);
+        // Resources only for the `manual` skill (test/skills.test.ts): nothing to subscribe to.
+        assert.deepEqual(client.getServerCapabilities()?.resources, { listChanged: false });
         assert.equal(transport.sessionId, undefined);
 
-        const refused = yield* Effect.promise(() =>
-          client.readResource({ uri: INBOX }).then(
-            () => 0,
-            (cause: McpError) => cause.code,
-          ),
-        );
+        const code = (attempt: Promise<unknown>) =>
+          Effect.promise(() =>
+            attempt.then(
+              () => 0,
+              (cause: McpError) => cause.code,
+            ),
+          );
+
+        const unread = yield* code(client.readResource({ uri: INBOX }));
+        const unsubscribed = yield* code(client.subscribeResource({ uri: INBOX }));
 
         const stream = yield* Effect.promise(() =>
           fetch(`${h.url}/mcp`, { headers: { authorization: `Bearer ${h.agentToken}` } }),
         );
 
-        assert.deepEqual([refused, stream.status], [ErrorCode.MethodNotFound, 405]);
+        assert.deepEqual(
+          [unread, unsubscribed, stream.status],
+          [RESOURCE_NOT_FOUND, ErrorCode.MethodNotFound, 405],
+        );
       }),
     ));
 

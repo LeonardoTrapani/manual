@@ -8,6 +8,12 @@
     "manual": "./bin/manual.js"
   },
   "type": "module",
+  "imports": {
+    "#manual-skill": {
+      "workerd": "./src/mcp/skillText.workerd.ts",
+      "default": "./test/fixtures/skillText.node.ts"
+    }
+  },
   "scripts": {
     "prepare": "vp config --no-agent",
     "start": "node bin/manual.js",

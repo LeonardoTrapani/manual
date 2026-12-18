@@ -59,7 +59,8 @@ keeps editing.
 
 Components in this repo: the portable core (TypeScript, Effect), Manual Cloud on Cloudflare with its
 [Alchemy](https://alchemy.run) stack ([CLOUD.md](CLOUD.md)), the portable `manual` agent skill
-([skills/manual/SKILL.md](../skills/manual/SKILL.md)), the device protocol ([PROTOCOL.md](PROTOCOL.md)),
+([skills/manual/SKILL.md](../skills/manual/SKILL.md), also served by `/mcp` through the MCP Skills
+extension as `skill://manual/SKILL.md`), the device protocol ([PROTOCOL.md](PROTOCOL.md)),
 the Supernote Nomad plugin ([plugin/README.md](../plugin/README.md)) and a simulated Supernote
 (`packages/supernote-simulator`).
 
@@ -257,6 +258,8 @@ In the test process (`test/`):
   versions (one with T3 fields), and refused restores.
 - `cloudflare.test.ts`, `r2Blobs.test.ts`: the core over Durable-Object-shaped storage and R2.
 - `mcp-events.test.ts`, `webhook-events.test.ts`, `event-egress.test.ts`: events.
+- `skills.test.ts`: the `manual` skill over MCP (`skills/list`, `skills/get`, `resources/read`),
+  byte for byte the repository's SKILL.md, and the same clients as before for the rest.
 - `cli.test.ts`: the message of the removed `manual` command, and the skill's frontmatter.
 
 Export the synthetic scenario's inputs and the real renders of both revisions (plus measurements)
