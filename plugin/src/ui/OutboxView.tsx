@@ -10,6 +10,7 @@ import { EINK, sharedStyles } from "./theme";
 
 interface OutboxViewProps {
   snap: ControllerSnapshot;
+  onReview: () => void;
   onRetryAll: () => void;
   onRemoveReview: (clientId: string) => void;
   onDismissOutboxItem: (id: string) => void;
@@ -20,7 +21,7 @@ const reviewState = {
   sending: "Sending this review.",
   error: "Couldn’t send this review. Check your connection and try again.",
   blocked_origin_mismatch: "This review belongs to a different pairing. Manual can’t send it here.",
-  auth_required: "Pair again in Settings, then send your review from the PDF.",
+  auth_required: "Pair again in Manual, then send your review from the PDF.",
   needs_confirmation:
     "A newer version is available. Tap Retry now to open the next confirmation — this review won’t be sent until you confirm.",
 };
@@ -112,6 +113,7 @@ function QueuedReview({
 
 export function OutboxView({
   snap,
+  onReview,
   onRetryAll,
   onRemoveReview,
   onDismissOutboxItem,
@@ -120,7 +122,7 @@ export function OutboxView({
   const pending = snap.outbox.length + snap.reviewOutbox.length;
 
   const canRetry =
-    snap.outbox.length > 0 ||
+    snap.outbox.some((item) => item.state === "pending" || item.state === "error") ||
     snap.reviewOutbox.some(
       (review) =>
         review.state === "pending" ||
@@ -151,6 +153,11 @@ export function OutboxView({
           ) : null}
         </View>
 
+        {snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? (
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onReview}>
+            <Text style={sharedStyles.secondaryBtnText}>Review details</Text>
+          </Pressable>
+        ) : null}
         <Text style={sharedStyles.mutedText}>Manual retries only with the original pairing.</Text>
         {snap.reviewOutbox.map((review) => (
           <QueuedReview

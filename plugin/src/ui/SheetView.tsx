@@ -46,7 +46,6 @@ interface SheetViewProps extends ReviewActions {
     forceFreshCopy?: boolean;
   }) => void;
   onOpenRecentNote: (notePath: string) => void;
-  onGoToSettings: () => void;
 }
 
 function OpenPlan({
@@ -114,7 +113,7 @@ function OpenPlan({
           disabled={snap.busy}
           onPress={onSendPage}
         >
-          <Text style={sharedStyles.secondaryBtnText}>Send page</Text>
+          <Text style={sharedStyles.secondaryBtnText}>Send this page</Text>
         </Pressable>
       </View>
     </View>
@@ -137,7 +136,6 @@ export function SheetView({
   onDismissDocNotice,
   onOpenSectionNote,
   onOpenRecentNote,
-  onGoToSettings,
 }: SheetViewProps): React.JSX.Element {
   const [previewTab, setPreviewTab] = useState<PreviewTab>("latest");
 
@@ -207,22 +205,6 @@ export function SheetView({
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
-      {!snap.auth || snap.auth.revoked ? (
-        <View style={sharedStyles.card}>
-          <Text style={sharedStyles.eyebrow}>PAIRING REQUIRED</Text>
-          <Text style={sharedStyles.sectionTitle}>Pair Nomad with Manual</Text>
-          <Text style={sharedStyles.bodyText}>
-            {snap.auth?.revoked
-              ? "This device token was revoked on the server. Pair Nomad again with a new code; items from the old outbox are not transferred and must be re-sent from the original sheet."
-              : "The drawing is the prompt. Pair this device over HTTPS with a one-time code to send pages or Lasso selections."}
-          </Text>
-          <View style={styles.spacer} />
-          <Pressable style={sharedStyles.primaryBtn} onPress={onGoToSettings}>
-            <Text style={sharedStyles.primaryBtnText}>Open Settings</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       {snap.reviewFile ? (
         <OpenPlan
           snap={snap}
@@ -262,7 +244,7 @@ export function SheetView({
             </Text>
           ) : (
             <Text style={sharedStyles.mutedText}>
-              Open a plan from Plans, or write in a notebook and tap Send.
+              Open a plan from Manual, or write in a notebook and tap Send.
             </Text>
           )}
 
@@ -277,7 +259,7 @@ export function SheetView({
               onPress={onSendPage}
             >
               <Text style={sharedStyles.primaryBtnText}>
-                {page?.fileKind === "NOTE" ? "Send" : "Send page"}
+                {page?.fileKind === "NOTE" ? "Send" : "Send this page"}
               </Text>
             </Pressable>
           </View>
@@ -363,8 +345,8 @@ export function SheetView({
           </Text>
           <Text style={sharedStyles.bodyText}>
             Section "{sectionSelection.removedSectionTitle || sectionSelection.removedSectionId}" is
-            no longer in v{sectionSelection.removedInRevision} of {latestRevision.title}. Open the
-            Plans tab to choose another section.
+            no longer in v{sectionSelection.removedInRevision} of {latestRevision.title}. Open
+            Earlier versions to choose another section.
           </Text>
         </View>
       ) : null}

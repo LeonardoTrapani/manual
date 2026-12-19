@@ -173,7 +173,7 @@ a chat or a command line that lands in your shell history:
 export MANUAL_OPERATOR_TOKEN_SHA256=…        # 64 hex digits; without it the stack refuses to start
 export MANUAL_WORKER_NAME=manual             # optional: choose before first deploy
 export MANUAL_PUBLIC_URL=https://manual.<account>.workers.dev
-export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg  # v<PLUGIN_RELEASE>, src/protocol/device.ts
+export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.5/Manual.snplg  # v<PLUGIN_RELEASE>, src/protocol/device.ts
 export BETTER_AUTH_SECRET="$(cat /path/to/better-auth-secret)"      # e.g. openssl rand -base64 32, once
 export GOOGLE_CLIENT_ID="$(cat /path/to/google-client-id)"
 export GOOGLE_CLIENT_SECRET="$(cat /path/to/google-client-secret)"
@@ -206,7 +206,8 @@ Manual runs on Cloudflare only. To run your own, deploy this stack to your own C
 your own Google OAuth client, your own `BETTER_AUTH_SECRET` and your own domain (or `workers.dev`
 address), as above. Nothing is shared with the hosted alpha: not its users, data, secrets or Google
 client. Change the MCP URL your agents use to `https://<your origin>/mcp`, and the server URL in the
-plugin's **Settings**.
+**Pair with Manual** screen. On an already paired tablet use **Plugins > Manual > ••• > Device**
+and expand **Advanced**. On alpha.4 or alpha.3 use **⚙ Settings**.
 
 ## Workspaces and operator commands
 

@@ -229,7 +229,12 @@ describe("What an agent is told, with or without the skill", () => {
           "lets it sync and taps Open",
         );
 
-        has(repo.text, "**Home** shows the latest", "Open ›", "Review of\nv1 sent");
+        has(
+          repo.text,
+          "**Plugins > Manual** lists every document, newest first",
+          "<title>  vN  Open ›",
+          "Review of v1 sent",
+        );
         has(repo.text, '{"newCode": true}', "one pairing code at a time");
         has(repo.text, "**A PDF is the default**", "**Optional compatibility path.**");
         has(
@@ -311,6 +316,15 @@ describe("What an agent is told, with or without the skill", () => {
         has(
           flat,
           "tap **Plugins > Open latest** for v2",
+          "Plugins > Manual > ••• > Send this page",
+          "Plugins > Manual > ••• > Earlier versions",
+          "Plugins > Manual > ••• > Device",
+          "Pair with Manual",
+          "Review of v1 queued on this device",
+          "Updating from 0.1.0-alpha.4 is optional",
+          "On alpha.4, **Plugins > Open latest** still works. Home shows the latest document",
+          "**Sheet > Send page**",
+          "**Outbox** and **Documents**",
           "On alpha.3, use **Plugins > Manual > Open ›** on Home",
           "it downloads only when the user taps **Open latest**, a title in its list, or **Open ›**",
           "These rules hold per tablet.",

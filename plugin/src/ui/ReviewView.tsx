@@ -273,7 +273,7 @@ function Result({
     if (failed) return "Not sent: " + reason;
 
     if (outcome === "auth_required") {
-      return revoked ? "Pair this device again" : "Pair this device in Settings";
+      return revoked ? "Pair this device again" : "Pair this device in Manual";
     }
 
     return message;
@@ -325,7 +325,7 @@ function Result({
             onPress={() => onFinishReview(settings ? "settings" : "outbox")}
           >
             <Text style={sharedStyles.secondaryBtnText}>
-              {settings ? "Open Settings" : "Open Outbox"}
+              {settings ? "Open Device" : "Open Outbox"}
             </Text>
           </Pressable>
         ) : null}

@@ -289,7 +289,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
       method: "GET",
       redirect: "manual",
       headers: {
-        "X-Manual-Plugin-Version": "0.1.0-alpha.4",
+        "X-Manual-Plugin-Version": "0.1.0-alpha.5",
         Authorization: `Bearer ${params.bearerToken}`,
         Accept: "application/pdf",
       },
@@ -514,7 +514,7 @@ export class NodeNativeStorage implements NativeStorageBridge {
       method: "GET",
       redirect: "manual",
       headers: {
-        "X-Manual-Plugin-Version": "0.1.0-alpha.4",
+        "X-Manual-Plugin-Version": "0.1.0-alpha.5",
         Authorization: `Bearer ${bearerToken}`,
         Accept: "image/png",
       },

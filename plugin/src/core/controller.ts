@@ -746,6 +746,8 @@ export class ManualController {
           documentId: entry.documentId,
           revision: entry.revision,
           path: entry.localPath,
+          updatedAt: entry.updatedAt,
+          kind: entry.kind,
           title: entry.title,
         });
       }
@@ -1443,7 +1445,7 @@ export class ManualController {
       );
 
       if (!hasNet) {
-        throw new Error("Network permission denied. Enable INTERNET in plugin settings.");
+        throw new Error("Network permission denied. Enable INTERNET under Advanced.");
       }
 
       const releaseBusy = this.beginBusy(false);
@@ -1808,7 +1810,7 @@ export class ManualController {
     const pendingPick = this.pendingProjectPick;
 
     if (!this.state.auth) {
-      const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
+      const msg = "Open Plugins > Manual and pair this device first.";
       this.setBanner("warn", msg);
 
       return { outcome: "auth_required", message: msg };
@@ -1816,7 +1818,7 @@ export class ManualController {
 
     if (this.state.auth.revoked) {
       const msg =
-        "Token revoked: pair this device again in Settings, then re-send from the original sheet.";
+        "Token revoked: pair this device again in Manual, then re-send from the original sheet.";
 
       this.setBanner("error", msg);
 
@@ -1990,7 +1992,7 @@ export class ManualController {
           await this.persist();
 
           const msg =
-            "Session revoked: pair Nomad again in Settings, then re-send from the original sheet.";
+            "Session revoked: pair Nomad again in Manual, then re-send from the original sheet.";
 
           this.setBanner("error", msg);
 
@@ -2382,7 +2384,7 @@ export class ManualController {
 
       if (flush.authRevoked) {
         const msg =
-          "Token revoked: pair Nomad again in Settings and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
+          "Token revoked: pair Nomad again in Manual and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
 
         this.setBanner("error", msg);
 
@@ -2699,7 +2701,7 @@ export class ManualController {
     } else if (anyAuthRevoked) {
       this.setBanner(
         "error",
-        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+        "Token revoked: pair this device again in Manual and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (res.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(res.dropped[0].error));
@@ -2863,7 +2865,7 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
+          "INTERNET permission is required to sync updates and the outbox. Enable it in Manual > ••• > Device > Advanced.",
         );
 
         return false;
@@ -2938,7 +2940,7 @@ export class ManualController {
     } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
       this.setBanner(
         "error",
-        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+        "Token revoked: pair this device again in Manual and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
@@ -2986,7 +2988,7 @@ export class ManualController {
           await this.persist();
           this.setBanner(
             "error",
-            "Token revoked: pair again in Settings, then re-send any queued items from the original sheet.",
+            "Token revoked: pair again in Manual, then re-send any queued items from the original sheet.",
           );
         });
 

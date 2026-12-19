@@ -372,6 +372,8 @@ export interface ReviewNotice {
 }
 
 export interface LocalPlanEntry {
+  updatedAt?: string;
+  kind?: "plan" | "pdf";
   documentId: string;
   revision: number;
   path: string;

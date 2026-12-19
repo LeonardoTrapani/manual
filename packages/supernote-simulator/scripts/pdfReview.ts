@@ -41,7 +41,7 @@ import {
   toScenarioError,
 } from "./reviewEvidence.ts";
 import { proveInkReceived } from "./inkProof.ts";
-import { showPlanCard } from "./planNavigation.ts";
+import { showList, showPlanCard } from "./planNavigation.ts";
 
 /** Display pages 2, 6 and 11. */
 export const MARKED_PAGES = [1, 5, 10] as const;
@@ -141,12 +141,11 @@ export interface TabletAuth {
   readonly token: string;
 }
 
-/** Pairs a booted tablet through the real Settings screen and reads back its token. */
+/** Pairs a booted tablet through the pairing screen and reads back its token. */
 export const pairTablet = (device: SupernoteDevice, origin: string, code: string) =>
   Effect.gen(function* () {
-    yield* device.waitForText("Settings");
-    yield* device.tap("Settings");
-    yield* device.waitForText("Connect Manual server");
+    yield* device.waitForText("Pair with Manual");
+    yield* device.tap("Advanced");
     yield* device.type("https://manual.example.com", origin);
     yield* device.type("HA6S-JSAY", code);
     yield* device.type("Nomad", device.name);
@@ -212,8 +211,7 @@ export const inspectReceipt = (device: SupernoteDevice) =>
     yield* check(!device.core.isPluginViewVisible(), "successful send leaves the PDF open");
     yield* device.pressToolbarButton("Manual");
     yield* device.waitForText("Review of v1 sent");
-    yield* device.tap("⚙");
-    yield* device.tap("Sheet");
+    yield* device.tap("Review details");
   });
 
 /** Presses Open on the latest document and waits until Supernote shows the PDF. */
@@ -230,7 +228,7 @@ export const openPlanPdf = (params: {
 
     yield* ensurePluginVisible(device);
     yield* device.emitLifeState(2);
-    yield* device.tap("Manual");
+    yield* showList(device);
     yield* device.waitForText(params.planTitleMatch);
     yield* device.waitForText(params.versionLabel);
 
@@ -239,10 +237,10 @@ export const openPlanPdf = (params: {
     yield* evidence.ui(
       device,
       `plans-${params.versionLabel}`,
-      `Home with "${params.button}"`,
-      `Home is visible with "${params.button}" ready for ${params.versionLabel}`,
+      `Manual with "${params.button}"`,
+      `Manual is visible with "${params.button}" ready for ${params.versionLabel}`,
     );
-    yield* device.tap(params.button);
+    yield* device.tapWithin(params.planTitleMatch, params.button);
 
     yield* device.waitFor(
       () =>
@@ -780,7 +778,7 @@ export const runMainPath = (params: {
       { concurrency: 1 },
     );
 
-    // Reopen v1 via Documents and render page 2 with its original ink to prove v1 and its .mark survived.
+    // Reopen v1 via Earlier versions and render page 2 with its original ink to prove v1 and its .mark survived.
     yield* ensurePluginVisible(device);
     yield* showPlanCard({
       device,

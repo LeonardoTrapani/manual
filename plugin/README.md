@@ -6,7 +6,7 @@ React `19.0.0`, and pinned `sn-plugin-lib@0.2.5`, following [docs/PROTOCOL.md](.
 **Setting up a tablet? Follow the [Nomad quick start](../docs/NOMAD.md).** This page is the technical
 reference.
 
-## Tablet shortcuts in 0.1.0-alpha.4
+## Tablet shortcuts in 0.1.0-alpha.5
 
 - **Open latest** checks your paired workspace once. One new or revised PDF normally opens directly.
   When several arrive, choose a title marked **New** or **Updated · vN**. If Manual cannot identify
@@ -18,17 +18,23 @@ reference.
 - **Send review** sends marked pages to your workspace. Acknowledged reviews leave the PDF open.
   A queued review opens its status with pages, destination and **Retry**. A notebook uses its existing
   page send and destination checks. Lasso selections still have their own **Send**.
-- **Manual** opens Home for browsing and status. Use **⚙** for settings, **Documents**,
-  **Sheet** (including **Send page** on a PDF), and **Outbox**. Existing copies open offline.
+- **Plugins > Manual** opens one list of all documents, newest update first, with one `<title>  vN  Open ›` row per ID.
+  Downloaded copies open offline. The panel checks for updates while open. Use **Retry** beside a queued review or
+  **Details** to inspect it. Use **Plugins > Manual > ••• > Send this page** for one PDF page.
+- New and revoked tablets open **Pair with Manual**. Enter the server address and code, then tap **Pair**.
+  **Plugins > Manual > ••• > Device** handles pairing again and switching workspace. **Advanced** reveals server
+  configuration, device details, the HTTPS check and permissions.
 
 Tap once. Manual silently ignores rapid duplicate taps and additional **Open latest** or
 **Send review** taps while either shortcut is running.
 
-Alpha.3 uses **Manual → Open ›** and separate **Send** and **Send page** actions. It still reviews PDFs;
+On alpha.4, **Plugins > Open latest** and **Plugins > Send review** work the same way. **Home** shows one document.
+Use **⚙** for **Settings**, **Documents**, **Sheet > Send page** and **Outbox**. Updating from alpha.4 is optional.
+Alpha.3 uses **Manual > Open ›** on Home and separate **Send** and **Send page** actions. It still reviews PDFs;
 updating to this release is optional and keeps pairing and the private outbox. The first state load treats the
 highest cached revision of each document in this pairing as opened. Alpha.3 stored downloads before
 opening, so retry an old failed open from **Manual**. Subsequent opens record the highest revision
-only after SDK success, including opens from Home or Documents. Each revision has its own PDF
+only after SDK success, including opens from the list or Earlier versions. Each revision has its own PDF
 in `Document/Manual/`. Previous files and their ink stay in place. If the server supports erasures,
 the next review identifies previously sent pages whose ink was cleared.
 
@@ -36,8 +42,8 @@ For a PDF from outside Manual, check the exact pages and recipient before confir
 a plan PDF copied via USB or downloaded from the web, even if Manual has its own identical copy.
 Only files opened through Manual are registered for one-tap reviews. The original
 PDF stays on the tablet. Manual sends the filename, file digest, page count, marked page images
-and their ink only after confirmation. Erasing marks in local PDFs leaves earlier reviews unchanged. Use **⚙ › Documents** to revisit earlier versions, or
-**⚙ › Outbox** to check queued reviews. Reopen **Manual** when connected to retry queued reviews.
+and their ink only after confirmation. Erasing marks in local PDFs leaves earlier reviews unchanged. Use **Plugins > Manual > ••• > Earlier versions** to revisit earlier PDFs, plans or section notes.
+Reopen **Manual** when connected to retry queued reviews.
 
 Nomad and Manta require Chauvet 3.30.45 or later. We recommend 3.32.46 or later. A5 X and A6 X
 are untested and unsupported.
@@ -183,9 +189,9 @@ following Supernote firmware behaviors must be verified directly on physical Nom
 3. **Cold and warm starts**. Try all three sidebar actions and **Lasso › Send** in notebooks
    and PDFs. Check that a successful review leaves the PDF open and a local PDF shows the privacy
    prompt. Test **Open latest** with zero, one and several arrivals. Verify the SDK page index on
-   v2, an offline retry after restart, and **Send page** from **Sheet**.
+   v2, an offline retry after restart, and **Send this page** from **•••**.
 4. **Custom PNG templates in `createNote` / `insertNotePage`**: open a published section (including
-   a tall section > 1872 px) via **⚙ › Documents › Sections › Open section note**. Confirm Supernote renders
+   a tall section > 1872 px) via **••• > Earlier versions > Sections > Open section note**. Confirm Supernote renders
    the tiled PNGs from
    `MyStyle/Manual/` cleanly inside `Note/Manual/<docId>/<sectionId>_r<rev>.note` without error
    `802`, and that drawing on it and tapping **Send review** sends the combined template + ink.

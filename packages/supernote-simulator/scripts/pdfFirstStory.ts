@@ -110,12 +110,12 @@ const connect = (legacyUnsignedInk: boolean) =>
     const paired = yield* manualSetup(agent);
 
     yield* check(
-      paired.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.4" &&
+      paired.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.5" &&
         paired.pairedTablets[0].pluginCurrent ===
           (String(PLUGIN_RELEASE) === paired.pairedTablets[0].pluginVersion) &&
         paired.pairingCode.code === null &&
         !paired.pairingCode.new,
-      "paired Nomad reported the alpha.4 plugin",
+      "paired Nomad reported the alpha.5 plugin",
     );
 
     const get = overHttp(url, tablet.token);
@@ -610,8 +610,8 @@ const roundTrip = (evidence: ReviewEvidence, v1: Uint8Array, v2: Uint8Array, leg
     yield* check(
       Arr.some(ws.network.traffic, (r) => r.path === "/v1/pair") &&
         Arr.some(ws.network.traffic, (r) => Str.startsWith("/v1/device/")(r.path)) &&
-        Arr.every(ws.network.traffic, (r) => r.version === "0.1.0-alpha.4"),
-      "pairing and every tablet request report the alpha.4 plugin version",
+        Arr.every(ws.network.traffic, (r) => r.version === "0.1.0-alpha.5"),
+      "pairing and every tablet request report the alpha.5 plugin version",
     );
 
     return { ...result, ...extra };

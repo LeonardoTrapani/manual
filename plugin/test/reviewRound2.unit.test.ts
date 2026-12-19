@@ -1155,7 +1155,7 @@ describe("review round 2: P11 cap review at server limit of 200 pages", () => {
       const res = await plan.controller.sendReview();
       assert.equal(res.outcome, "error");
       assert.match(res.message, /200/);
-      assert.match(res.message, /Send page for some pages/i);
+      assert.match(res.message, /Send this page for some pages/i);
       assert.equal(plan.controller.getSnapshot().reviewOutbox.length, 0);
       assert.equal(plan.outboxFiles().length, 0);
       assert.equal(plan.server.submittedReviews.length, 0);

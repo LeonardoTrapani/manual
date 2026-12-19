@@ -873,7 +873,14 @@ describe("review: what the screens rely on", () => {
       plan.server.offline = true;
       const restarted = await plan.restart();
       assert.deepEqual(restarted.getSnapshot().localPlans, [
-        { documentId: PLAN_ID, revision: 1, path: plan.path, title: "Open plan" },
+        {
+          documentId: PLAN_ID,
+          revision: 1,
+          path: plan.path,
+          title: "Open plan",
+          kind: "plan",
+          updatedAt: Object.values(readState(plan).reviewFiles)[0].updatedAt,
+        },
       ]);
     });
   });

@@ -605,7 +605,7 @@ describe("review round 3: Q3 plain wording, no internal codes, open held omitted
       assert.equal(markedRes.outcome, "error");
       assert.equal(
         markedRes.message,
-        "This review has 205 marked pages. Up to 200 can be sent at once. Use Send page for some pages, or send before marking more.",
+        "This review has 205 marked pages. Up to 200 can be sent at once. Use Send this page for some pages, or send before marking more.",
       );
 
       // Unreadable variant: 205 unreadable pages.
@@ -619,7 +619,7 @@ describe("review round 3: Q3 plain wording, no internal codes, open held omitted
       assert.equal(unreadableRes.outcome, "error");
       assert.equal(
         unreadableRes.message,
-        "This review has 205 unreadable pages. Up to 200 can be sent at once. Use Send page for some pages, or send before marking more.",
+        "This review has 205 unreadable pages. Up to 200 can be sent at once. Use Send this page for some pages, or send before marking more.",
       );
     });
   });

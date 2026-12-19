@@ -47,6 +47,7 @@ import { NetworkController } from "../src/network.ts";
 import { ProofRecorder } from "../src/proof.ts";
 import type { StrokeInput } from "../src/types.ts";
 import { renderUiPng } from "../src/uiCapture.ts";
+import { showList } from "./planNavigation.ts";
 import { proveInkReceived } from "./inkProof.ts";
 
 /** Configuration only: nothing downloads it. */
@@ -83,11 +84,10 @@ const setupAt = (agent: Client, status: SetupAnswer["status"]) =>
     check(setup.status === status, `Expected manual_setup to say ${status}, got ${setup.status}`),
   );
 
-const openSettings = (tablet: SupernoteDevice) =>
+const openPairing = (tablet: SupernoteDevice) =>
   Effect.gen(function* () {
-    yield* tablet.waitForText("Settings");
-    yield* tablet.tap("Settings");
-    yield* tablet.waitForText("Connect Manual server");
+    yield* tablet.waitForText("Pair with Manual");
+    yield* tablet.tap("Advanced");
   });
 
 const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer: RegExp) =>
@@ -101,7 +101,7 @@ const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer
 
 /**
  * What setup must say for the tier of the version the tablet reports (src/protocol/pluginVersion.ts):
- * the current plugin gets Open latest and Home and no download; alpha.3 Home and an optional
+ * the current plugin gets Open latest and the list and no download; alpha.4 and alpha.3 get Home and an optional
  * update; an older plugin, or one with no version, the Plans tab and an install.
  */
 const describesOpen = (answer: SetupAnswer, version: string) => {
@@ -110,10 +110,8 @@ const describesOpen = (answer: SetupAnswer, version: string) => {
   const tier = pluginTier(reported);
   const current = answer.pairedTablets[0]?.pluginCurrent === (tier === "current");
 
-  const home =
-    Str.includes("Home")(said) &&
+  const documentRow =
     Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(said) &&
-    Str.includes("tap Open ›")(said) &&
     !/Open (?:plan|v[0-9]+) PDF|tap Refresh|Plans/u.test(said);
 
   const plans =
@@ -127,15 +125,25 @@ const describesOpen = (answer: SetupAnswer, version: string) => {
     case "current":
       return (
         current &&
-        home &&
+        documentRow &&
+        Str.includes(
+          `tap Plugins > Manual and Open › next to "${SAMPLE_DOCUMENT.title}" ${version}`,
+        )(said) &&
+        Str.includes("list of every document, newest first")(said) &&
+        !Str.includes("Home")(said) &&
         Str.includes("Plugins > Open latest")(said) &&
         !/\b(?:download|install|downgrade)/iu.test(said)
       );
     case "supported":
       return (
         current &&
-        home &&
-        Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(said) &&
+        documentRow &&
+        Str.includes("Home")(said) &&
+        Str.includes("tap Open ›")(said) &&
+        (answer.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.4"
+          ? Str.includes("Plugins > Open latest")(said) &&
+            Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds a list of every document`)(said)
+          : Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(said)) &&
         Str.includes("Optional, mention it at most once")(said) &&
         Str.includes("is up to the user")(said) &&
         !/cannot review PDFs|first ask the user to install|ask the user to install|\bmust\b/u.test(
@@ -155,22 +163,22 @@ const openSample = (tablet: SupernoteDevice, recorder: ProofRecorder, version: "
     const label = `${SAMPLE_DOCUMENT.title} ${version} Open ›`;
 
     yield* tablet.emitLifeState(2);
-    yield* tablet.tap("Manual");
+    yield* showList(tablet);
     yield* tablet.waitForText(label, 30_000);
 
     if (version === "v2") yield* tablet.waitForText("Review of v1 answered", 30_000);
 
     recorder.record({
       id: `sample-home-${version}`,
-      title: `Home shows ${version}`,
+      title: `Manual shows ${version}`,
       actor: "tablet",
-      summary: "The latest document appears automatically on Home.",
+      summary: "The latest document appears automatically in Manual.",
       imageFile: `home-${version}.png`,
-      pngBytes: renderUiPng(tablet.ui, { title: "Nomad · Home" }),
+      pngBytes: renderUiPng(tablet.ui, { title: "Nomad · Manual" }),
       assertions: [label],
     });
 
-    yield* tablet.tap("Open ›");
+    yield* tablet.tapWithin(SAMPLE_DOCUMENT.title, "Open ›");
     yield* tablet.waitFor(
       () =>
         !tablet.core.isPluginViewVisible() &&
@@ -282,7 +290,7 @@ const pairTablet = ({ agent, first, origin, recorder, space, tablet, network }: 
       ],
     });
 
-    yield* openSettings(tablet);
+    yield* openPairing(tablet);
     yield* enterCode(tablet, origin, `${space}-AAAA-BBBB`, REFUSED);
     yield* enterCode(tablet, origin, first.pairingCode.code, REFUSED);
     yield* enterCode(tablet, origin, replacement.pairingCode.code, /Paired with/u);
@@ -301,7 +309,8 @@ const pairTablet = ({ agent, first, origin, recorder, space, tablet, network }: 
       id: "pair-tablet-1",
       title: "Pair the tablet with the replacement code",
       actor: "tablet",
-      summary: "Settings refused a wrong code and the replaced code, then accepted the new one.",
+      summary:
+        "The pairing screen refused a wrong code and the replaced code, then accepted the new one.",
       assertions: [
         "The tablet rejected both invalid codes and paired with the latest code",
         `Registered toolbar & lasso buttons: ${tablet.registeredButtons().length}`,
@@ -330,8 +339,10 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
       `Expected setup instructions and Plugins > Send review after pairing, got: ${paired.nextStep}`,
     );
     yield* check(
-      Str.includes("Home shows Welcome to Manual v2. Tap Open ›")(SAMPLE_DOCUMENT.sections[0].body),
-      "The sample should lead back to Home for v2",
+      Str.includes(
+        "Tap Plugins > Manual. The newest document is at the top: Welcome to Manual v2. Tap Open ›.",
+      )(SAMPLE_DOCUMENT.sections[0].body),
+      "The sample should lead back to Manual for v2",
     );
 
     const firstPdf = yield* openSample(tablet, recorder, "v1");
@@ -358,15 +369,14 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     yield* check(!tablet.core.isPluginViewVisible(), "Send leaves the sample PDF open");
     yield* tablet.pressToolbarButton("Manual");
     yield* tablet.waitForText("Review of v1 sent");
-    yield* tablet.tap("⚙");
-    yield* tablet.tap("Sheet");
+    yield* tablet.tap("Review details");
     yield* tablet.waitForText("Sent", 60_000);
     yield* tablet.waitForText("Page 1 → My workspace");
     const waiting = yield* setupAt(agent, "sample_note_waiting");
 
     yield* check(
       Str.includes('"resolves"')(waiting.nextStep) && describesOpen(waiting, "v2"),
-      `Expected sample_note_waiting to name resolves and Open › on Home for v2, got: ${waiting.nextStep}`,
+      `Expected sample_note_waiting to name resolves and Open › in Manual for v2, got: ${waiting.nextStep}`,
     );
 
     recorder.record({
@@ -434,14 +444,14 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
 
     yield* check(
       describesOpen(ready, "v2") && Str.includes("manual_upload_pdf")(ready.nextStep),
-      `Expected ready to name Open › on Home for v2 and manual_upload_pdf, got: ${ready.nextStep}`,
+      `Expected ready to name Open › in Manual for v2 and manual_upload_pdf, got: ${ready.nextStep}`,
     );
 
     recorder.record({
       id: "open-sample-v2",
       title: "See the answer on the tablet",
       actor: "tablet",
-      summary: "The tablet opened version 2 from Home. The card now says 5 days.",
+      summary: "The tablet opened version 2 from Manual. The card now says 5 days.",
       imageFile: "00d-sample-v2.png",
       pngBytes: yield* tablet.renderPagePng(secondPdf, 0, true),
       assertions: ["Version 1 kept its handwriting", "manual_setup says ready"],
@@ -522,7 +532,7 @@ export const runExpiredCode = Effect.fn("Onboarding.expiredCode")(function* (
 
   yield* later;
   yield* tablet.start();
-  yield* openSettings(tablet);
+  yield* openPairing(tablet);
   yield* enterCode(tablet, origin, expired.pairingCode.code, REFUSED);
 
   const fresh = yield* setupWithCode(agent);
