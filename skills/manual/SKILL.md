@@ -38,23 +38,44 @@ trigger: do not call Manual tools.
 
 - **Tablet**: Supernote Nomad or Manta with firmware 3.30.45 or later
   (3.32.46 or later recommended). A5 X and A6 X are not supported.
-- **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.3 (or the
+- **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.4 (or the
   `plugin.downloadUrl` setup returns). `pairedTablets[].pluginVersion` is what
-  each tablet reported. When any paired tablet has `pluginCurrent: true`, never
-  ask for the download or install again, even if an older tablet is also
-  paired. Only when no paired tablet is current, ask for the update; pairing
-  stays, and setup's `nextStep` then describes that older plugin's screens.
-  Never say the plugin is installed unless a tablet reported it. Never guess a
-  download link.
+  each tablet reported. `nextStep` and `plugin.installed` describe the tablet
+  in use (the one seen last); their aside says what each other paired tablet
+  needs: mention it only when the user uses that tablet. These rules hold per
+  tablet. On a tablet with `pluginCurrent: true` (0.1.0-alpha.4 or later),
+  never ask for the download or install again, and never suggest a downgrade.
+  A tablet on 0.1.0-alpha.3 already reviews PDFs: updating it is optional. A
+  tablet with a plugin before 0.1.0-alpha.3 cannot review PDFs and must
+  install the release, even when another paired tablet is current. Updating
+  keeps pairing. Never say the plugin is installed unless a tablet reported
+  it. Never guess a download link.
 - Never ask the user to paste a password or sign-in code into chat.
 
-`sampleDocument` is the user's first review. On the tablet they open any
-notebook or PDF and tap **Plugins > Manual**: **Home** shows the latest
-document as `<Title>  v1  Open ›`. They tap **Open ›**, write on it by hand and
-tap **Plugins > Send review**. Home then shows the truthful status: "Review of
-v1 sent", "queued on this device" with **Retry** while offline, and "answered"
-once you reply. You read the notes and answer with v2; once Manual has
-synced, Home shows `<Title>  v2  Open ›`. Nothing downloads by itself.
+`sampleDocument` is the user's first review. From any notebook or PDF on
+alpha.4, tap **Plugins > Open latest**. One arrival normally opens directly.
+For several, choose a title marked **New** or **Updated · vN**. If Manual
+cannot identify the open file, tap a title even for one arrival to download
+and open it on page 1. With no arrivals or if you switch files during an
+automatic download, Manual leaves the current file open without a message.
+Write by hand and tap **Plugins > Send review** once. Manual silently ignores
+rapid duplicate taps and additional **Open latest** or **Send review** taps
+while either shortcut is running.
+A successful send leaves the PDF open. A local PDF requires confirmation of
+the pages and destination. Nothing is sent just because the user wrote on it.
+
+Check **Plugins > Manual** for documents, settings and review status.
+**Home** shows the latest document as `<Title>  v1  Open ›`, then "Review of
+v1 sent", "queued on this device" with **Retry** while offline, and
+"answered" once you reply. Only a server acknowledgement means sent. If
+queued, reconnect and use **Retry**. After you reply with v2, tap
+**Open latest** again. A verified previous version resumes on the same page
+when available. Earlier ink stays with v1. The tablet does not download v2 by
+itself: it downloads only when the user taps **Open latest**, a title in its
+list, or **Open ›**.
+
+On alpha.3, use **Plugins > Manual > Open ›** on Home for each version.
+Both builds keep earlier versions under **⚙ > Documents**.
 
 ## Safety rules (always)
 
@@ -95,8 +116,8 @@ your own tools (any PDF writer you have).
 3. **Never** paste a PDF's bytes or base64 into a tool call, fetch a PDF from a
    URL, or clone a repository to get or build one. If you cannot reach the
    file, use the picker link. Encrypted PDFs and files over 50 MiB are refused.
-4. On the tablet the user taps **Plugins > Manual**: Home shows the new
-   document as `<Title>  v1  Open ›` (earlier ones are under **Documents**).
+4. Ask the user to tap **Plugins > Open latest** on alpha.4 or
+   **Plugins > Manual > Open ›** on alpha.3.
 
 **Optional compatibility path.** Only when you cannot make a PDF, compose the
 document as sections: `manual_publish` with `projectKey` (or `sessionId`),
@@ -161,9 +182,12 @@ which marks are handwriting, or what a mark means, ask one short question.
   addressed) and a one-line `note`:
   - **PDF**: make the revised PDF, then `manual_upload_pdf` with `documentId`,
     `baseRevision` (its latest revision), `resolves` and `note`, and PUT the
-    file as above. The tablet does not download v2 by itself: if it still
-    shows the older version, or a review you expected has not come, tell the
-    user to open **Plugins > Manual**, let it sync, and tap **Open** next to
+    file as above. Ask the user to tap **Plugins > Open latest** for v2
+    (alpha.3 uses **Plugins > Manual > Open ›**). Nothing switches while
+    they write. The tablet does not download v2 by itself: if it still shows
+    the older version, or a review you expected has not come, tell the user
+    to tap **Plugins > Open latest**, or to open **Plugins > Manual**,
+    let it sync, and tap **Open** next to
     v2 when it appears. A review still queued on the tablet may pause while
     the plugin is not in the foreground: they check the network and reopen
     Manual, tap **Retry** only if needed, and do not send it again.

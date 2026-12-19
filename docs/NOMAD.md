@@ -39,9 +39,10 @@ The agent then tells you the next step, and gives you a different, short **Devic
 
 ## 3. Install the plugin
 
-1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg),
-   the asset of the v0.1.0-alpha.3 prerelease. It replaces an earlier Manual plugin and keeps its pairing. The agent
-   knows which version each paired tablet runs, so it asks for this step only when it is needed.
+1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg),
+   the asset of the v0.1.0-alpha.4 prerelease. It replaces an earlier Manual plugin and keeps its pairing. The agent
+   knows which version each paired tablet runs, so it asks for this step only when it is needed: on alpha.3 it is
+   optional.
 2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
 3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg`, tap
    **Install**, and make sure **Manual** is enabled.
@@ -61,7 +62,16 @@ Allow network access when Manual asks.
 
 ## 5. Your first review
 
-Every new workspace starts with the sample document **Welcome to Manual**. On the Supernote:
+Every new workspace starts with **Welcome to Manual**. The download above is alpha.4: tap
+**Plugins → Open latest** instead of steps 1 and 2, and again for v2.
+One PDF normally opens directly. For several, pick a title marked **New** or **Updated · vN**.
+If Manual cannot identify the open file, it shows the list even for one PDF. Tap the title to
+download it and start on page 1. If you switch files during an automatic download, Manual
+leaves your chosen file open without a message.
+With no arrivals, you stay on the current file. A revised PDF resumes the same page when Manual can
+verify the open copy and that page still exists. New documents start on page 1.
+
+If you kept alpha.3, follow all four steps.
 
 1. Open any notebook or PDF and tap **Plugins → Manual**. **Home** shows your latest document:
    **Welcome to Manual v1 Open ›**.
@@ -69,8 +79,8 @@ Every new workspace starts with the sample document **Welcome to Manual**. On th
 3. On the card, cross out **3** and write **5**.
 4. Tap **Plugins → Send review**. Nothing is sent before you do.
 
-Home then shows the truthful status: **Review of v1 sent**. If you are offline it shows **Review of v1 queued on this
-device** with **Retry**, and Manual sends it once you are online. Removing a queued review from **Outbox** stops the
+A successful alpha.4 send leaves the PDF open. Check **Plugins → Manual** for **Review of v1 sent**.
+If you see **Review of v1 queued on this device**, reopen Manual when online and tap **Retry** if needed. Removing a queued review from **Outbox** stops the
 retries, but it cannot recall notes that may already have reached the server.
 
 Then tell your agent:
@@ -79,7 +89,7 @@ Then tell your agent:
 Read my notes and revise the plan.
 ```
 
-Back on the Supernote, tap **Plugins → Manual**. While it is open, Manual checks for new versions by itself: Home shows
+On alpha.3, tap **Plugins → Manual**. While it is open, Manual checks for new versions by itself: Home shows
 **Welcome to Manual v2 Open ›** and **Review of v1 answered**. Tap **Open ›**. Your old ink stays on v1.
 
 ## Review a PDF
@@ -93,8 +103,7 @@ Put the field guide PDF on Manual.
 
 An agent with access to your files sends the PDF itself. Otherwise it gives you a one-time link: open it, choose the
 PDF and tap **Send**. Agents never paste a PDF into the chat, download it from a web address or clone a repository
-for it. On the Supernote, tap **Plugins → Manual**: Home shows the PDF with **Open ›** (earlier documents are under
-**Documents**). Mark it by hand, then tap **Plugins → Send review**. Each page you marked reaches the agent as an image
+for it. Use **Plugins → Open latest** on alpha.4 or **Plugins → Manual → Open ›** on alpha.3. Mark it by hand, then tap **Plugins → Send review**. Each page you marked reaches the agent as an image
 with your ink drawn in red.
 
 If a mark is ambiguous, or the agent cannot tell your ink from red already in the PDF, it asks you one short question in
@@ -107,8 +116,9 @@ The agent finds that review in a session of its own. Erasing ink on such a PDF d
 sent: to withdraw a mark, tell your agent.
 
 To write on one section of a document your agent composed in sections, tap **Sections** under it in **Documents**,
-then **Open section note**. Outside Manual's documents, notebooks have **Send**, PDFs have **Send page**, and both have
-**Lasso › Send** for a selection.
+then **Open section note**. On alpha.4 **Send review** sends the current notebook page. For one PDF page,
+use **Manual → ⚙ → Sheet → Send page**. Alpha.3 has **Send** and **Send page** on the toolbar.
+Both builds have **Lasso › Send** for a selection.
 
 An older Manual plugin (before v0.1.0-alpha.3) has a **Plans** tab instead of Home: install the current one (step 3).
 

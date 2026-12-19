@@ -20,13 +20,14 @@ import {
   ReviewsAnswer,
   SubmitAnswer,
 } from "../../../test/fixtures/reviews.ts";
+import { PLUGIN_RELEASE } from "../../../src/protocol/device.ts";
 import { SupernoteDevice } from "../src/device.ts";
 import { markSidecarPathFor } from "../src/marks.ts";
 import { NetworkController, type RawHttpRequest } from "../src/network.ts";
 import { inspectPdfBytes } from "../src/pdf.ts";
 import { decodePng } from "../src/png.ts";
 import { manualSetup, setupWithCode } from "./onboarding.ts";
-import { decodeJson, openPlanPdf, pairTablet } from "./pdfReview.ts";
+import { decodeJson, inspectReceipt, openPlanPdf, pairTablet } from "./pdfReview.ts";
 import {
   captureWhileHeld,
   check,
@@ -109,11 +110,12 @@ const connect = (legacyUnsignedInk: boolean) =>
     const paired = yield* manualSetup(agent);
 
     yield* check(
-      paired.pairedTablets[0]?.pluginCurrent === true &&
-        paired.pairedTablets[0].pluginVersion === "0.1.0-alpha.3" &&
+      paired.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.4" &&
+        paired.pairedTablets[0].pluginCurrent ===
+          (String(PLUGIN_RELEASE) === paired.pairedTablets[0].pluginVersion) &&
         paired.pairingCode.code === null &&
         !paired.pairingCode.new,
-      "paired Nomad reported the current plugin",
+      "paired Nomad reported the alpha.4 plugin",
     );
 
     const get = overHttp(url, tablet.token);
@@ -262,11 +264,12 @@ const send = (ws: Workspace, evidence: ReviewEvidence, offline: boolean) =>
       name: "sending",
       caption: "Sending",
       proves: "Submission held in flight before the server acknowledges the review",
-      action: Effect.andThen(
-        offline ? device.tap("Retry") : device.pressToolbarButton("Send review"),
-        device.waitForText("Sending"),
-      ),
+      action: offline
+        ? Effect.andThen(device.tap("Retry"), device.waitForText("Sending"))
+        : device.pressToolbarButton("Send review"),
     });
+
+    if (!offline) yield* inspectReceipt(device);
 
     yield* device.waitForText("Sent", 30_000);
     yield* device.waitForText(destination);
@@ -607,8 +610,8 @@ const roundTrip = (evidence: ReviewEvidence, v1: Uint8Array, v2: Uint8Array, leg
     yield* check(
       Arr.some(ws.network.traffic, (r) => r.path === "/v1/pair") &&
         Arr.some(ws.network.traffic, (r) => Str.startsWith("/v1/device/")(r.path)) &&
-        Arr.every(ws.network.traffic, (r) => r.version === "0.1.0-alpha.3"),
-      "pairing and every tablet request report the alpha.3 plugin version",
+        Arr.every(ws.network.traffic, (r) => r.version === "0.1.0-alpha.4"),
+      "pairing and every tablet request report the alpha.4 plugin version",
     );
 
     return { ...result, ...extra };

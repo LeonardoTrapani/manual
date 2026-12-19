@@ -128,7 +128,10 @@ async function mount(t, extra, overrides = () => ({})) {
     },
     init: async () => {},
     panel: { closePluginView: async () => actions.push("close") },
-    openPlanForReview: async () => actions.push("open"),
+    openPlanForReview: async (_params, _isCurrent, onOpened) => {
+      actions.push("open");
+      onOpened();
+    },
     checkPermissions: async () => ({}),
     refreshActivePage: async () => {},
     pollOnce: async () => {},
@@ -681,6 +684,24 @@ for (const type of ["send_page", "send_lasso", "open_settings"]) {
     assert.equal(tick(), 1);
   });
 }
+
+it("ends polling on SDK open success even when the host restarted the panel", async (t) => {
+  const sdk = Promise.withResolvers();
+
+  const { ui, tick } = await mountPollingPanel(t, {
+    openPlanForReview: async (_params, _isCurrent, onOpened) => {
+      await sdk.promise;
+      onOpened();
+    },
+  });
+
+  await ui.press("Open ›");
+  await ui.life(2);
+  assert.equal(tick(), 1);
+  await React.act(async () => sdk.resolve());
+  assert.equal(ui.inForeground(), false);
+  assert.equal(tick(), 0);
+});
 
 it("keeps polling for a Send that arrived during a pending Open", async (t) => {
   const opening = Promise.withResolvers();

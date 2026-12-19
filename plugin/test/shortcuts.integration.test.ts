@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { it } from "node:test";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, Layer } from "effect";
+import { FetchHttpClient } from "effect/http";
+import { SupernoteDevice } from "../../packages/supernote-simulator/src/device.ts";
+import { bootPluginProcess } from "../../packages/supernote-simulator/src/runtime.ts";
+import { pairTablet } from "../../packages/supernote-simulator/scripts/pdfReview.ts";
+import { syntheticPdf } from "../../test/fixtures/pdfs.ts";
+import { startHarness, tool } from "../../test/helpers.ts";
+
+async function publish(h, title, documentId?) {
+  const target = documentId ? { documentId, baseRevision: 1 } : { title, projectKey: "locus" };
+  const { data } = await tool(h, "manual_upload_pdf", target);
+
+  const response = await fetch(data.upload.url, {
+    method: "PUT",
+    body: syntheticPdf({ pages: 4, firstPageText: title }),
+    headers: { "content-type": "application/pdf" },
+  });
+
+  assert.equal(response.status, 201);
+
+  return response.json();
+}
+
+it("simulator: cold toolbar → real workspace → review → same-page v2 → chooser, offline and restart", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.close());
+
+  await Effect.gen(function* () {
+    const device = yield* SupernoteDevice.make();
+    const { core, storage, network, ui } = device;
+    const origin = "https://manual.sim.local";
+
+    const disk = () =>
+      JSON.parse(readFileSync(join(storage.privateRoot, "state/manual-state.json"), "utf8"));
+
+    const cold = () =>
+      Effect.gen(function* () {
+        yield* device.kill();
+
+        return yield* Effect.acquireRelease(
+          bootPluginProcess({ core, nativeStorage: storage, isIntervalsPaused: () => true }),
+          (process) => process.dispose,
+        );
+      });
+
+    const press = (id: number, lifeState?: number) =>
+      Effect.promise(() => {
+        const actions = core.emitButtonPress(id);
+
+        if (lifeState !== undefined) core.emitLifeState(lifeState);
+
+        return Promise.all(actions);
+      });
+
+    network.mapOrigin(origin, h.url);
+    device.setIntervalsPaused(true);
+    device.open(yield* device.createNotebook("Note/start.note"));
+    yield* device.start();
+    yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
+    yield* cold();
+
+    const sidebar = () => device.visibleButtons(1).map(({ name, showType }) => [name, showType]);
+
+    const expected = [
+      ["Open latest", 0],
+      ["Send review", 0],
+      ["Manual", 1],
+    ];
+
+    assert.deepEqual(sidebar(), expected);
+    yield* press(105);
+    assert.match(device.currentFile().filePath, /start.note$/);
+    assert.equal(core.isPluginViewVisible(), false);
+
+    const notebook = yield* cold();
+    const beforeNote = network.getLog().length;
+    yield* press(102, 4); // Unmount while the notebook destination is being checked.
+    assert.equal(core.isPluginViewVisible(), true);
+    yield* ui.mount(notebook.RootComponent);
+    yield* device.waitForText("NEW PAGE");
+    assert.match(device.text(), /Choose a project.*Locus locus.*Atlas atlas/);
+    assert.equal(
+      network
+        .getLog()
+        .slice(beforeNote)
+        .some((entry) => entry.method === "POST"),
+      false,
+    );
+
+    const first = yield* Effect.promise(() => publish(h, "Trail guide"));
+    yield* cold();
+    yield* press(105);
+    const v1 = device.currentFile().filePath;
+    assert.match(v1, /Trail guide v1/);
+    assert.equal(device.currentFile().page, 0);
+    assert.deepEqual(sidebar(), expected);
+    assert.equal(disk().openedRevisions[first.documentId], 1);
+    yield* device.goToPage(2);
+    yield* device.writeOn(2, [
+      {
+        id: "pen",
+        points: [
+          { x: 100, y: 150 },
+          { x: 260, y: 170 },
+        ],
+      },
+    ]);
+    const ink = readFileSync(v1 + ".mark");
+
+    yield* cold();
+    assert.equal(ui.isMounted(), false);
+    yield* press(103, 5); // Destroy the panel while Send is in flight.
+    assert.equal(core.isPluginViewVisible(), false);
+    assert.equal(ui.isMounted(), false);
+    assert.deepEqual(disk().reviewOutbox, []);
+    assert.deepEqual(disk().recentReviews[0].pages, [2]);
+    assert.equal(
+      network.getLog().filter((entry) => entry.url.endsWith("/submit") && entry.status === 200)
+        .length,
+      1,
+    );
+
+    yield* Effect.promise(() => publish(h, "Revised", first.documentId));
+    yield* press(105, 3); // Stop during the check for v2.
+    const v2 = device.currentFile();
+    assert.match(v2.filePath, /v2/);
+    assert.equal(v2.page, 2);
+    assert.deepEqual(readFileSync(v1 + ".mark"), ink);
+    assert.equal(core.isPluginViewVisible(), false);
+
+    yield* cold();
+    const start = network.getLog().length;
+    yield* press(105);
+    assert.equal(network.getLog().length, start + 1);
+    assert.deepEqual(device.currentFile(), v2);
+    assert.equal(core.isPluginViewVisible(), false);
+
+    const problem = yield* cold();
+    network.setOffline(true);
+    yield* press(105);
+    assert.equal(core.isPluginViewVisible(), true);
+    assert.deepEqual(device.currentFile(), v2);
+    yield* ui.mount(problem.RootComponent);
+    yield* device.waitForText(/offline|network|connect/i);
+
+    network.setOffline(false);
+    yield* Effect.promise(() => publish(h, "Birds"));
+    yield* Effect.promise(() => publish(h, "Trees"));
+    const chooser = yield* cold();
+    yield* press(105);
+    assert.equal(core.isPluginViewVisible(), true);
+    assert.deepEqual(device.currentFile(), v2);
+    yield* ui.mount(chooser.RootComponent);
+    yield* device.waitForText("Birds");
+    assert.match(device.text(), /Trees/);
+    assert.equal(device.text().match(/New/g)?.length, 2);
+    assert.doesNotMatch(device.text(), /Refresh|Open ›/);
+    yield* device.tap(/Birds/);
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "chooser opened Birds" });
+    assert.match(device.currentFile().filePath, /Birds v1/);
+    assert.equal(device.currentFile().page, 0);
+
+    const single = yield* cold();
+    core.openFile(""); // The SDK cannot identify the current file.
+    const beforeCheck = network.getLog().length;
+    yield* press(105);
+    assert.equal(network.getLog().length, beforeCheck + 1);
+    assert.equal(core.isPluginViewVisible(), true);
+    yield* ui.mount(single.RootComponent);
+    yield* device.waitForText("Trees");
+    assert.equal(device.text().match(/New/g)?.length, 1);
+    assert.doesNotMatch(device.text(), /Birds|Refresh|Open ›/);
+    yield* device.tap(/Trees/);
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "chooser opened Trees" });
+    assert.match(device.currentFile().filePath, /Trees v1/);
+    assert.equal(device.currentFile().page, 0);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),
+    Effect.runPromise,
+  );
+});

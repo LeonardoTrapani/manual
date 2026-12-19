@@ -104,6 +104,38 @@ describe("The tablet's guides", () => {
         Arr.forEach(links, (link) => assert.equal(link, `releases/download/v${PLUGIN_RELEASE}`));
         assert.ok(Str.includes("code that lasts 15 minutes")(setup));
 
+        // Every plugin download any guide names, the self-host example included, is the release.
+        const guides = yield* Effect.forEach(
+          ["docs/NOMAD.md", "docs/CLOUD.md", "docs/OVERVIEW.md", "README.md"],
+          (path) => Effect.map(text(path), (page) => [path, page] as const),
+          { concurrency: 4 },
+        );
+
+        const plugins = Arr.flatMap(guides, ([path, page]) =>
+          Arr.map(
+            Str.match(/releases\/download\/v[^/]+\/Manual\.snplg/gu)(page).pipe(
+              Option.getOrElse(() => []),
+            ),
+            (link) => [path, String(link)] as const,
+          ),
+        );
+
+        assert.ok(
+          Arr.contains(
+            Arr.map(plugins, ([path]) => path),
+            "docs/CLOUD.md",
+          ),
+        );
+        assert.ok(
+          Arr.contains(
+            Arr.map(plugins, ([path]) => path),
+            "docs/NOMAD.md",
+          ),
+        );
+        Arr.forEach(plugins, ([path, link]) =>
+          assert.equal(link, `releases/download/v${PLUGIN_RELEASE}/Manual.snplg`, path),
+        );
+
         // The plugin sends no erasures of a local PDF: "Erasing local ink does not update earlier reviews".
         assert.ok(!Str.includes("the agent hears that the page was erased")(nomad));
         assert.ok(Str.includes("does not update reviews you already\nsent")(nomad));
@@ -123,14 +155,14 @@ describe("The Supernote plugin's version", () => {
           { concurrency: 2 },
         );
 
-        assert.equal(config["versionName"], "0.1.0-alpha.3");
+        assert.equal(config["versionName"], "0.1.0-alpha.4");
         Arr.forEach(others, (other) => {
           assert.equal(other["version"], config["versionName"]);
         });
 
         // The same id and a higher code make it an update. The installed 0.1.0 has code 1.
         assert.equal(config["pluginID"], "manualnomad00001");
-        assert.equal(config["versionCode"], "4");
+        assert.equal(config["versionCode"], "5");
       }),
     ));
 });

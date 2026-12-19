@@ -15,3 +15,6 @@ https://manual.leotrapani.com/mcp
 and guide me through my first
 Supernote review.
 ```
+
+With the [alpha.4 plugin](docs/NOMAD.md), tap **Plugins → Open latest**, mark the PDF and tap **Send review**.
+Open **Manual** to browse, check status or retry. Alpha.3 opens PDFs from **Manual → Open ›**; updating it is optional.

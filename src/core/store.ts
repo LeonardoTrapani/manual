@@ -322,26 +322,28 @@ const makeStore = (db: SpaceSql, config: ServiceConfig, now: () => number) => {
     });
 
   /**
-   * Remembers the plugin version a device reports, writing only when it changed. A missing or odd
-   * header changes nothing: an old plugin sends none.
+   * Remembers the plugin version a device reports, writing only when it changed. No header at all
+   * forgets the version: every request of 0.1.0-alpha.3 and later sends one (the plugin's fetch and
+   * all of its native connections), so a tablet without it runs an older plugin, downgraded
+   * perhaps. A malformed or over-long header changes nothing: it says nothing reliable.
    */
-  const notePluginVersion = (deviceId: string, version: Option.Option<string>) =>
-    Option.match(
-      Option.filter(version, (value) => PLUGIN_VERSION.test(value)),
-      {
-        onNone: () => undefined,
-        onSome: (value) => {
-          db.sql.exec(
-            `UPDATE credentials SET plugin_version = ?, plugin_version_at = ?
-            WHERE id = ? AND kind = 'device' AND plugin_version IS NOT ?`,
-            value,
-            now(),
-            deviceId,
-            value,
-          );
-        },
-      },
-    );
+  const notePluginVersion = (deviceId: string, version: Option.Option<string>) => {
+    const write = (value: string | SqlNull) => {
+      db.sql.exec(
+        `UPDATE credentials SET plugin_version = ?, plugin_version_at = ?
+        WHERE id = ? AND kind = 'device' AND plugin_version IS NOT ?`,
+        value,
+        now(),
+        deviceId,
+        value,
+      );
+    };
+
+    Option.match(version, {
+      onNone: () => write(null),
+      onSome: (value) => (PLUGIN_VERSION.test(value) ? write(value) : undefined),
+    });
+  };
 
   const redeemPairingCode = (
     code: string,

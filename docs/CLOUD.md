@@ -173,7 +173,7 @@ a chat or a command line that lands in your shell history:
 export MANUAL_OPERATOR_TOKEN_SHA256=…        # 64 hex digits; without it the stack refuses to start
 export MANUAL_WORKER_NAME=manual             # optional: choose before first deploy
 export MANUAL_PUBLIC_URL=https://manual.<account>.workers.dev
-export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.2/Manual.snplg
+export MANUAL_PLUGIN_URL=https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg  # v<PLUGIN_RELEASE>, src/protocol/device.ts
 export BETTER_AUTH_SECRET="$(cat /path/to/better-auth-secret)"      # e.g. openssl rand -base64 32, once
 export GOOGLE_CLIENT_ID="$(cat /path/to/google-client-id)"
 export GOOGLE_CLIENT_SECRET="$(cat /path/to/google-client-secret)"

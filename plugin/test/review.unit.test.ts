@@ -18,7 +18,7 @@ import { ManualApiClient } from "../build/test-dist/core/apiClient.js";
 import { ManualController } from "../build/test-dist/core/controller.js";
 import {
   BUTTON_ID_MANUAL,
-  BUTTON_ID_SEND_DOC_PAGE,
+  BUTTON_ID_OPEN_LATEST,
   BUTTON_ID_SEND_LASSO,
   BUTTON_ID_SEND_PAGE,
   BUTTON_ID_SEND_REVIEW,
@@ -251,26 +251,23 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
     clock += 500;
     queue.pushButton(BUTTON_ID_SEND_REVIEW);
     clock += 500;
-    queue.pushButton(BUTTON_ID_SEND_DOC_PAGE);
+    queue.pushButton(104); // Retired DOC page shortcut.
+    clock += 500;
+    queue.pushButton(BUTTON_ID_OPEN_LATEST); // No shortcut handler installed.
     clock += 500;
     queue.pushButton(BUTTON_ID_SEND_LASSO);
 
     const actions: string[] = [];
     const detach = queue.attach((a) => actions.push(a.type));
-    assert.deepEqual(actions, [
-      "open_panel",
-      "send_page",
-      "send_review",
-      "send_page",
-      "send_lasso",
-    ]);
+    assert.deepEqual(actions, ["open_panel", "send_page", "send_review", "send_lasso"]);
     detach();
 
     const indexSrc = readFileSync(join(PLUGIN_ROOT, "index.js"), "utf8");
     assert.match(indexSrc, /BUTTON_ID_SEND_REVIEW/);
-    assert.match(indexSrc, /BUTTON_ID_SEND_DOC_PAGE/);
+    assert.match(indexSrc, /BUTTON_ID_OPEN_LATEST/);
     assert.match(indexSrc, /name:\s*"Send review"/);
-    assert.match(indexSrc, /name:\s*"Send page"/);
+    assert.match(indexSrc, /name:\s*"Open latest"/);
+    assert.doesNotMatch(indexSrc, /name:\s*"Send page"/);
 
     const storage = new NodeNativeStorage(join(tmpDir, "files"), join(tmpDir, "external"));
     const host = new FakeSupernoteHost(storage.pluginDir);

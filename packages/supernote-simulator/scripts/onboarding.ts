@@ -39,6 +39,9 @@ import { SetupEnvironment } from "../../../src/onboarding/mcp.ts";
 import { FIGURE_ITEMS, SAMPLE_DOCUMENT } from "../../../src/onboarding/sample.ts";
 import { resvgRasterizerLayer } from "../../../test/fixtures/node/resvg.ts";
 import { SetupAnswer, SetupResult } from "../../../test/fixtures/setup.ts";
+import { PLUGIN_RELEASE } from "../../../src/protocol/device.ts";
+import { pluginTier } from "../../../src/protocol/pluginVersion.ts";
+import pluginConfig from "../../../plugin/PluginConfig.json" with { type: "json" };
 import { SupernoteDevice } from "../src/device.ts";
 import { NetworkController } from "../src/network.ts";
 import { ProofRecorder } from "../src/proof.ts";
@@ -96,11 +99,55 @@ const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer
     yield* tablet.waitForText(answer);
   });
 
-const describesHome = (answer: SetupAnswer, version: string) =>
-  Str.includes("Home")(answer.nextStep) &&
-  Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(answer.nextStep) &&
-  Str.includes("tap Open ›")(answer.nextStep) &&
-  !/Open (?:plan|v[0-9]+) PDF|tap Refresh/u.test(answer.nextStep);
+/**
+ * What setup must say for the tier of the version the tablet reports (src/protocol/pluginVersion.ts):
+ * the current plugin gets Open latest and Home and no download; alpha.3 Home and an optional
+ * update; an older plugin, or one with no version, the Plans tab and an install.
+ */
+const describesOpen = (answer: SetupAnswer, version: string) => {
+  const said = answer.nextStep;
+  const reported = Option.fromNullOr(answer.pairedTablets[0]?.pluginVersion ?? null);
+  const tier = pluginTier(reported);
+  const current = answer.pairedTablets[0]?.pluginCurrent === (tier === "current");
+
+  const home =
+    Str.includes("Home")(said) &&
+    Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(said) &&
+    Str.includes("tap Open ›")(said) &&
+    !/Open (?:plan|v[0-9]+) PDF|tap Refresh|Plans/u.test(said);
+
+  const plans =
+    Str.includes(`install Manual.snplg ${PLUGIN_RELEASE}`)(said) &&
+    Str.includes(
+      `open Plugins > Manual > Plans, tap Refresh, and tap Open ${version} PDF under "${SAMPLE_DOCUMENT.title}"`,
+    )(said) &&
+    !Str.includes("Open latest")(said);
+
+  switch (tier) {
+    case "current":
+      return (
+        current &&
+        home &&
+        Str.includes("Plugins > Open latest")(said) &&
+        !/\b(?:download|install|downgrade)/iu.test(said)
+      );
+    case "supported":
+      return (
+        current &&
+        home &&
+        Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(said) &&
+        Str.includes("Optional, mention it at most once")(said) &&
+        Str.includes("is up to the user")(said) &&
+        !/cannot review PDFs|first ask the user to install|ask the user to install|\bmust\b/u.test(
+          said,
+        )
+      );
+    case "legacy":
+      return current && plans && Str.includes("cannot review PDFs")(said);
+    case "unrecognised":
+      return current && plans && !Str.includes("older than")(said);
+  }
+};
 
 const openSample = (tablet: SupernoteDevice, recorder: ProofRecorder, version: "v1" | "v2") =>
   Effect.gen(function* () {
@@ -271,16 +318,16 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const sample = yield* Effect.mapError(Effect.fromNullishOr(paired.sampleDocument), failed);
 
     yield* check(
-      paired.pairedTablets[0]?.pluginCurrent === true &&
-        paired.pairedTablets[0].pluginVersion === "0.1.0-alpha.3" &&
+      // The version the simulated plugin reports: its own, from plugin/PluginConfig.json.
+      paired.pairedTablets[0]?.pluginVersion === pluginConfig.versionName &&
         !paired.pairingCode.new &&
         paired.pairingCode.code === null &&
         paired.pairingCode.issuedAt === null &&
         paired.pairingCode.expiresAt === null &&
-        describesHome(paired, "v1") &&
+        describesOpen(paired, "v1") &&
         Str.includes("Plugins > Send review")(paired.nextStep) &&
         !/Plugins > Send(?! review)/u.test(paired.nextStep),
-      `Expected alpha.3 Home, Open › and Plugins > Send review after pairing, got: ${paired.nextStep}`,
+      `Expected setup instructions and Plugins > Send review after pairing, got: ${paired.nextStep}`,
     );
     yield* check(
       Str.includes("Home shows Welcome to Manual v2. Tap Open ›")(SAMPLE_DOCUMENT.sections[0].body),
@@ -305,15 +352,20 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const marked = yield* tablet.renderPagePng(firstPdf, 0, true);
 
     yield* tablet.pressToolbarButton("Send review");
-    yield* tablet.waitForText("Sent", 60_000);
-    yield* tablet.waitForText("Page 1 → My workspace");
     yield* tablet.waitFor(() => Arr.some(network.getLog(), isDelivered), {
       label: "deliver the note on the sample",
     });
+    yield* check(!tablet.core.isPluginViewVisible(), "Send leaves the sample PDF open");
+    yield* tablet.pressToolbarButton("Manual");
+    yield* tablet.waitForText("Review of v1 sent");
+    yield* tablet.tap("⚙");
+    yield* tablet.tap("Sheet");
+    yield* tablet.waitForText("Sent", 60_000);
+    yield* tablet.waitForText("Page 1 → My workspace");
     const waiting = yield* setupAt(agent, "sample_note_waiting");
 
     yield* check(
-      Str.includes('"resolves"')(waiting.nextStep) && describesHome(waiting, "v2"),
+      Str.includes('"resolves"')(waiting.nextStep) && describesOpen(waiting, "v2"),
       `Expected sample_note_waiting to name resolves and Open › on Home for v2, got: ${waiting.nextStep}`,
     );
 
@@ -381,7 +433,7 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const ready = yield* setupAt(agent, "ready");
 
     yield* check(
-      describesHome(ready, "v2") && Str.includes("manual_upload_pdf")(ready.nextStep),
+      describesOpen(ready, "v2") && Str.includes("manual_upload_pdf")(ready.nextStep),
       `Expected ready to name Open › on Home for v2 and manual_upload_pdf, got: ${ready.nextStep}`,
     );
 

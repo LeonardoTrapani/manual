@@ -333,7 +333,18 @@ export const captureWhileHeld = <A, E, R>(params: {
     const result = yield* params.action;
 
     yield* params.device.waitFor(() => held, { label: `request ${params.pathMatch} held` });
-    yield* params.evidence.ui(params.device, params.name, params.caption, params.proves);
+
+    if (params.device.core.isPluginViewVisible()) {
+      yield* params.evidence.ui(params.device, params.name, params.caption, params.proves);
+    } else {
+      const page = yield* params.device.renderPagePng();
+
+      yield* params.evidence.png(params.name, page, params.caption, {
+        kind: "device-render",
+        proves: params.proves,
+      });
+    }
+
     yield* Deferred.succeed(gate, undefined);
 
     return result;

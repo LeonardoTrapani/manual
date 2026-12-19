@@ -198,6 +198,24 @@ const ensurePluginVisible = (device: SupernoteDevice) =>
     });
   });
 
+/** Inspect a receipt only after the non-visual gesture is acknowledged. */
+export const inspectReceipt = (device: SupernoteDevice) =>
+  Effect.gen(function* () {
+    yield* device.waitFor(
+      () =>
+        Arr.some(
+          device.network.getLog(),
+          (entry) => Str.endsWith("/submit")(entry.url) && entry.status === 200,
+        ),
+      { label: "review acknowledged", timeoutMs: 60_000 },
+    );
+    yield* check(!device.core.isPluginViewVisible(), "successful send leaves the PDF open");
+    yield* device.pressToolbarButton("Manual");
+    yield* device.waitForText("Review of v1 sent");
+    yield* device.tap("⚙");
+    yield* device.tap("Sheet");
+  });
+
 /** Presses Open on the latest document and waits until Supernote shows the PDF. */
 export const openPlanPdf = (params: {
   readonly device: SupernoteDevice;
@@ -560,7 +578,7 @@ export const runMainPath = (params: {
         ", ",
       )}`,
       proves:
-        "DOC toolbar lists Manual (101), Send review (103) and Send page (104) while the PDF is open; Send review (103) is pressed",
+        "DOC toolbar lists Open latest (105), Send review (103) and Manual (101) while the PDF is open; Send review (103) is pressed",
       pressedButtonId: 103,
       totalPages: verified.pageCount,
     });
@@ -574,10 +592,11 @@ export const runMainPath = (params: {
       pathMatch: "/submit",
       name: "sending",
       caption: "Send review pressed: sending in progress",
-      proves: "Plugin shows active sending progress while the review submit request is in flight",
+      proves: "The PDF stays visible while submission is in flight",
       action: device.pressToolbarButton(103),
     });
 
+    yield* inspectReceipt(device);
     yield* device.waitForText("Sent", 60_000);
     yield* device.waitForText("Pages 2, 6, 11 → My workspace");
     yield* evidence.ui(

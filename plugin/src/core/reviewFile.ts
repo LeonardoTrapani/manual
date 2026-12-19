@@ -261,8 +261,15 @@ async function pickFreeReviewFilename(params: {
 
     const absPath = `${dir}/${relPath}`;
 
-    // A failed check is not "taken": the native move refuses to replace a file either way.
-    if (!(await params.host.exists(absPath).catch(() => false))) {
+    // The native move protects the PDF if its lookup fails. It cannot protect
+    // orphaned ink, so either sidecar lookup must abort on error.
+    // Java File.exists() can return false for unreadable paths, so openPdf
+    // checks FILE permissions first.
+    if (
+      !(await params.host.exists(absPath).catch(() => false)) &&
+      !(await params.host.exists(absPath + ".mark")) &&
+      !(await params.host.exists(absPath.slice(0, -4) + ".mark"))
+    ) {
       return { relPath, copyNum };
     }
   }
@@ -284,6 +291,14 @@ async function tryReuseExistingLocalPdf(params: {
 
   if (!existing || !isSameOriginAndDevice(existing, params.auth) || !existing.localPath) {
     return null;
+  }
+
+  if (
+    existing.documentId !== params.reviewFile.documentId ||
+    existing.revision !== params.reviewFile.revision ||
+    existing.sha256 !== params.reviewFile.sha256
+  ) {
+    throw new Error("The cached PDF belongs to another document or version.");
   }
 
   const exists = await params.host.exists(existing.localPath).catch(() => false);
@@ -320,14 +335,6 @@ async function tryReuseExistingLocalPdf(params: {
 
   await params.persist();
 
-  const opened = await params.host.openFile(existing.localPath, 0);
-
-  if (!opened?.success) {
-    throw new Error(opened?.error?.message || "Could not open the existing plan PDF.");
-  }
-
-  await params.host.closePluginView().catch(() => {});
-
   return {
     path: existing.localPath,
     documentId: params.reviewFile.documentId,
@@ -340,8 +347,8 @@ async function tryReuseExistingLocalPdf(params: {
   };
 }
 
-/** Opens a recorded review PDF without any network call, or returns null when none is intact. */
-export async function openRecordedReviewPdf(params: {
+/** Verifies a recorded review PDF without any network call, or returns null when none is intact. */
+export async function prepareRecordedReviewPdf(params: {
   state: PersistedState;
   auth: AuthState;
   documentId: string;
@@ -372,14 +379,6 @@ export async function openRecordedReviewPdf(params: {
     return null;
   }
 
-  const opened = await params.host.openFile(candidate.localPath, 0);
-
-  if (!opened?.success) {
-    throw new Error(opened?.error?.message || "Could not open the cached plan PDF.");
-  }
-
-  await params.host.closePluginView().catch(() => {});
-
   return {
     path: candidate.localPath,
     documentId: candidate.documentId,
@@ -392,7 +391,7 @@ export async function openRecordedReviewPdf(params: {
   };
 }
 
-export async function openPlanForReviewFile(params: {
+export async function prepareReviewPdf(params: {
   auth: AuthState;
   host: SupernoteHostBridge;
   storage: NativeStorageBridge;
@@ -419,7 +418,7 @@ export async function openPlanForReviewFile(params: {
       }
 
       if (err.isRetryable) {
-        const offlineResult = await openRecordedReviewPdf({
+        const offlineResult = await prepareRecordedReviewPdf({
           state: params.state,
           auth: params.auth,
           documentId: params.documentId,
@@ -435,6 +434,13 @@ export async function openPlanForReviewFile(params: {
     }
 
     throw err;
+  }
+
+  if (
+    reviewFile.documentId !== params.documentId ||
+    (params.revision !== "latest" && reviewFile.revision !== params.revision)
+  ) {
+    throw new Error("The requested PDF version does not match.");
   }
 
   // An intact copy holds the user's ink, so it always wins over a new download.
@@ -482,6 +488,14 @@ export async function openPlanForReviewFile(params: {
         externalRoot: params.externalRoot,
         relPath: candidate.relPath,
       });
+
+      if (
+        normalizeDevicePath(dl.path) !== `${docDir}/${candidate.relPath}` ||
+        dl.sha256 !== activeFile.sha256 ||
+        dl.byteLength !== activeFile.byteLength
+      ) {
+        throw new Error("Could not verify the downloaded PDF.");
+      }
 
       downloadedPath = normalizeDevicePath(dl.path);
       break;
@@ -578,14 +592,6 @@ export async function openPlanForReviewFile(params: {
   };
 
   await params.persist();
-
-  const opened = await params.host.openFile(binding.localPath, 0);
-
-  if (!opened?.success) {
-    throw new Error(opened?.error?.message || "Plan PDF downloaded, but could not be opened.");
-  }
-
-  await params.host.closePluginView().catch(() => {});
 
   return {
     path: binding.localPath,

@@ -396,7 +396,10 @@ export const runLongPlanScenario = (
             yield* device.withIntervalsPaused(
               Effect.gen(function* () {
                 network.setOffline(true);
-                yield* device.tap("Send");
+                yield* device.pressToolbarButton("Send review");
+                yield* device.waitFor(() => device.core.isPluginViewVisible(), {
+                  label: "queued note",
+                });
                 yield* device.tap("⚙");
                 yield* device.waitForText("Outbox (1)");
 
@@ -421,7 +424,7 @@ export const runLongPlanScenario = (
             });
           } else {
             const committedBefore = countPromptPost202(network);
-            yield* device.tap("Send");
+            yield* device.pressToolbarButton("Send review");
 
             yield* device.waitFor(() => countPromptPost202(network) > committedBefore, {
               label: `long plan Send #${idx + 1} (${target.sectionId}) committed`,

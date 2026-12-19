@@ -3,12 +3,14 @@
 
 import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
+import * as Order from "effect/Order";
 import * as Str from "effect/String";
 
 import { Database, type SpaceSql } from "../core/sql.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { PLUGIN_RELEASE } from "../protocol/device.ts";
+import { HOME_RELEASE, pluginTier, type PluginTier } from "../protocol/pluginVersion.ts";
 import { decodeArgs, jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
 import { findSample, publishSampleOnce } from "./sample.ts";
 
@@ -262,23 +264,41 @@ const numbered = (steps: ReadonlyArray<string>) =>
 
 type Sample = Option.Option.Value<ReturnType<typeof findSample>>;
 
-/** Which plugin screens to describe: alpha.3's Home, or the older Plans tab a tablet still runs. */
-type PluginUi = "current" | "legacy";
+/**
+ * Which plugin screens to describe: the current plugin's Open latest shortcut next to Manual's
+ * Home, Home alone from 0.1.0-alpha.3, or the Plans tab of a plugin before it.
+ */
+type PluginUi = "latest" | "home" | "plans";
+
+const homeOpen = (title: string, revision: number) =>
+  `Plugins > Manual: Home shows the latest document, "${title}  v${revision}  Open ›" (earlier ones are under Documents); tap Open ›`;
 
 /**
- * How the user opens a document's latest version on the tablet. The open panel checks for new
+ * How the user opens a document's latest version on the tablet. Manual's Home checks for new
  * versions by itself; only the plugin before 0.1.0-alpha.3 had a Plans tab to refresh by hand.
  */
-const openLatest = (ui: PluginUi, title: string, revision: number) =>
-  ui === "current"
-    ? `open any notebook or PDF and tap Plugins > Manual: Home shows the latest document, "${title}  v${revision}  Open ›" (earlier ones are under Documents); tap Open ›`
+const openLatest = (ui: PluginUi, title: string, revision: number) => {
+  if (ui === "latest") {
+    return `open any notebook or PDF and tap Plugins > Open latest: it opens "${title}" v${revision} (if a list appears, tap "${title}", whatever its badge). If nothing opens, as when it was opened before, open ${homeOpen(title, revision)}`;
+  }
+
+  return ui === "home"
+    ? `open any notebook or PDF and tap ${homeOpen(title, revision)}`
     : `open Plugins > Manual > Plans, tap Refresh, and tap Open v${revision} PDF under "${title}" (or Open plan PDF, if that is what its button says)`;
+};
 
 /** How the user sends their handwriting, and what the tablet says afterwards. */
-const sendReview = (ui: PluginUi, revision: number) =>
-  ui === "current"
-    ? `write on it by hand and tap Plugins > Send review. Manual's Home then shows "Review of v${revision} sent" (or "queued on this device" with Retry while offline), and "answered" once you reply`
+const sendReview = (ui: PluginUi, revision: number) => {
+  const status = `Manual's Home then shows "Review of v${revision} sent" (or "queued on this device" with Retry while offline), and "answered" once you reply`;
+
+  if (ui === "latest") {
+    return `write on it by hand and tap Plugins > Send review once: a successful send leaves the PDF open. ${status}`;
+  }
+
+  return ui === "home"
+    ? `write on it by hand and tap Plugins > Send review. ${status}`
     : "write on it by hand and tap Plugins > Send review";
+};
 
 /** What the red in page images is, and what to do when it is unclear. */
 const RED_INK =
@@ -395,7 +415,8 @@ const pairedTablets = (store: Store) => {
         lastUsedAt,
         /** What its plugin last reported; null for a plugin older than 0.1.0-alpha.3. */
         pluginVersion: Option.getOrNull(reported),
-        pluginCurrent: Option.contains(reported, PLUGIN_RELEASE),
+        /** PLUGIN_RELEASE or later (src/protocol/pluginVersion.ts). */
+        pluginCurrent: pluginTier(reported) === "current",
       };
     },
   );
@@ -416,43 +437,132 @@ const withAnotherTablet = <P extends { readonly status: string; readonly nextSte
       }
     : progress;
 
-/** Some paired tablet runs the current plugin: then never ask for the download again. */
-const anyCurrent = (tablets: ReadonlyArray<Tablet>) =>
-  Arr.some(tablets, (tablet) => tablet.pluginCurrent);
+const tierOf = (tablet: Tablet) => pluginTier(Option.fromNullOr(tablet.pluginVersion));
 
-const olderNames = (tablets: ReadonlyArray<Tablet>) =>
+/** How well a tablet's plugin works, for a tie between tablets seen at the same time. */
+const RANK: Readonly<Record<PluginTier, number>> = {
+  current: 3,
+  supported: 2,
+  unrecognised: 1,
+  legacy: 0,
+};
+
+/** When a tablet was last seen: its last request, else its pairing. ISO times order as text. */
+const lastSeen = (tablet: Tablet) => tablet.lastUsedAt ?? tablet.pairedAt ?? "";
+
+const InUseOrder: Order.Order<Tablet> = Order.combine(
+  Order.mapInput(Order.String, lastSeen),
+  Order.mapInput(Order.Number, (tablet: Tablet) => RANK[tierOf(tablet)]),
+);
+
+/** The tablet in use: the one seen last; of two seen at once, the one whose plugin works best. */
+const inUse = (tablets: ReadonlyArray<Tablet>): Option.Option<Tablet> =>
+  Arr.isReadonlyArrayNonEmpty(tablets) ? Option.some(Arr.max(tablets, InUseOrder)) : Option.none();
+
+/** The tier setup describes: the tablet in use's, or legacy screens with no tablet paired. */
+const leadingTier = (tablets: ReadonlyArray<Tablet>): PluginTier =>
+  Option.match(inUse(tablets), { onNone: (): PluginTier => "legacy", onSome: tierOf });
+
+const ORDERED: ReadonlyArray<PluginTier> = ["current", "supported", "unrecognised", "legacy"];
+
+const UI: Readonly<Record<PluginTier, PluginUi>> = {
+  current: "latest",
+  supported: "home",
+  unrecognised: "plans",
+  legacy: "plans",
+};
+
+const label = (tablet: Tablet) =>
+  tierOf(tablet) === "unrecognised"
+    ? `"${tablet.name}" (reports "${tablet.pluginVersion ?? ""}")`
+    : `"${tablet.name}" (${tablet.pluginVersion ?? `older than ${HOME_RELEASE}`})`;
+
+const labels = (tablets: ReadonlyArray<Tablet>, tier: PluginTier) =>
   Arr.join(
     Arr.map(
-      Arr.filter(tablets, (tablet) => !tablet.pluginCurrent),
-      (tablet) => `"${tablet.name}" (${tablet.pluginVersion ?? "older than 0.1.0-alpha.3"})`,
+      Arr.filter(tablets, (tablet) => tierOf(tablet) === tier),
+      label,
     ),
     ", ",
   );
 
-/** Asks for the current plugin first, only when no paired tablet runs it. */
+/** What each other paired tablet needs, for an aside the agent mentions only if it is used. */
+const aside = (others: ReadonlyArray<Tablet>) => {
+  const notes: Readonly<Record<PluginTier, string>> = {
+    current: `runs ${PLUGIN_RELEASE} or later; never ask it to install or downgrade`,
+    supported: `reviews PDFs; updating to ${PLUGIN_RELEASE} is optional`,
+    legacy: `cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed`,
+    unrecognised: `a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step`,
+  };
+
+  const parts = Arr.filter(
+    Arr.map(ORDERED, (tier) => {
+      const named = labels(others, tier);
+
+      return named === "" ? "" : `${named}: ${notes[tier]}`;
+    }),
+    (part) => part !== "",
+  );
+
+  return parts.length === 0
+    ? ""
+    : ` (aside: ${Arr.join(parts, "; ")}; mention it only if the user uses that tablet)`;
+};
+
+/**
+ * Scoped to the tablet in use: asks it for the current plugin first only when it cannot review
+ * PDFs, offers the update as optional when it can, and never asks a current one for a download.
+ */
 const withPluginUpdate = <P extends { readonly status: string; readonly nextStep: string }>(
   progress: P,
   tablets: ReadonlyArray<Tablet>,
 ): P =>
-  anyCurrent(tablets)
-    ? progress
-    : {
-        ...progress,
-        nextStep: `The paired tablet runs a Manual plugin older than ${PLUGIN_RELEASE}, which cannot review PDFs: first ask the user to install Manual.snplg ${PLUGIN_RELEASE} (plugin.installSteps; no new pairing needed). Until they do, the old plugin's screens apply: ${progress.nextStep}`,
-      };
+  Option.match(inUse(tablets), {
+    onNone: () => progress,
+    onSome: (tablet): P => {
+      const used = `The tablet in use ("${tablet.name}")`;
 
-/** What the paired tablets say of the plugin, so the agent asks for a download only when needed. */
-const pluginStatus = (tablets: ReadonlyArray<Tablet>) => {
-  if (tablets.length === 0) return "unknown (no tablet is paired)";
+      switch (tierOf(tablet)) {
+        case "current":
+          return progress;
+        case "supported":
+          return {
+            ...progress,
+            nextStep: `${progress.nextStep} Optional, mention it at most once: the Manual plugin on the tablet in use ("${tablet.name}") already reviews PDFs, and Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest shortcut and a one-tap Plugins > Send review; updating (plugin.installSteps) keeps pairing and is up to the user.`,
+          };
+        case "legacy":
+          return {
+            ...progress,
+            nextStep: `${used} runs a Manual plugin older than ${HOME_RELEASE}, which cannot review PDFs: first ask the user to install Manual.snplg ${PLUGIN_RELEASE} (plugin.installSteps; no new pairing needed). Until they do, the old plugin's screens apply: ${progress.nextStep}`,
+          };
+        case "unrecognised":
+          return {
+            ...progress,
+            nextStep: `${used} reports a Manual plugin version this server does not recognise: ask the user to install Manual.snplg ${PLUGIN_RELEASE} (plugin.installSteps; no new pairing needed). Until they do, describe the Plans screens of plugins before ${HOME_RELEASE}: ${progress.nextStep}`,
+          };
+      }
+    },
+  });
 
-  if (anyCurrent(tablets)) {
-    const older = olderNames(tablets);
+/** The plugin on the tablet in use, then what the others need: a download only where needed. */
+const pluginStatus = (tablets: ReadonlyArray<Tablet>) =>
+  Option.match(inUse(tablets), {
+    onNone: () => "unknown (no tablet is paired)",
+    onSome: (tablet) => {
+      const others = aside(Arr.filter(tablets, (other) => other !== tablet));
 
-    return `current: a paired tablet reports ${PLUGIN_RELEASE}, so never ask for the download or install again${older === "" ? "" : ` (aside: ${older} still has an older plugin; mention it only if the user uses that tablet)`}`;
-  }
-
-  return `outdated on ${olderNames(tablets)}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays`;
-};
+      switch (tierOf(tablet)) {
+        case "current":
+          return `current: ${label(tablet)} runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again on that tablet, and never suggest a downgrade${others}`;
+        case "supported":
+          return `supported, update optional, on ${label(tablet)}: it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest and a one-tap Send review); pairing stays${others}`;
+        case "unrecognised":
+          return `unrecognised on ${label(tablet)}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays${others}`;
+        case "legacy":
+          return `outdated on ${label(tablet)}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays${others}`;
+      }
+    },
+  });
 
 const SetupArgs = Schema.Struct({ newCode: Schema.optionalKey(Schema.Boolean) });
 
@@ -507,7 +617,7 @@ export class SetupTools extends Context.Service<
         code: Option.map(found.issued.code, environment.formatPairingCode),
       };
 
-      const ui: PluginUi = anyCurrent(found.tablets) ? "current" : "legacy";
+      const ui = UI[leadingTier(found.tablets)];
       const steps = installSteps(pluginUrl);
       const project = Arr.head(found.projects);
 

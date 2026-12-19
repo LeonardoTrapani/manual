@@ -1,9 +1,38 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
-import type { OpenPlanForReviewParams } from "../core/types";
+import type { Arrival, OpenPlanForReviewParams } from "../core/types";
 import { availablePlans, reviewStatus, waitingReview } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
+
+export function ArrivalChooser({
+  choices,
+  onOpen,
+  busy,
+}: {
+  choices: Arrival[];
+  onOpen: (choice: Arrival) => void;
+  busy: boolean;
+}): React.JSX.Element {
+  return (
+    <ScrollView contentContainerStyle={styles.body}>
+      {choices.map((choice) => (
+        <Pressable
+          key={choice.documentId}
+          accessibilityRole="button"
+          disabled={busy}
+          style={[styles.row, styles.choice]}
+          onPress={() => onOpen(choice)}
+        >
+          <Text style={[styles.title, styles.flex]}>{choice.title}</Text>
+          <Text style={styles.status}>
+            {choice.updated ? "Updated · v" + choice.revision : "New"}
+          </Text>
+        </Pressable>
+      ))}
+    </ScrollView>
+  );
+}
 
 interface HomeProps {
   snap: ControllerSnapshot;
@@ -75,6 +104,7 @@ export function HomeView({
 const styles = StyleSheet.create({
   body: { paddingHorizontal: 24, paddingVertical: 18 },
   row: { flexDirection: "row", alignItems: "center", gap: 18 },
+  choice: { minHeight: 76, borderBottomWidth: 1, borderBottomColor: EINK.hairline },
   empty: { gap: 20, alignItems: "flex-start" },
   flex: { flex: 1 },
   title: { color: EINK.fg, fontSize: 24, lineHeight: 34, fontWeight: "700" },

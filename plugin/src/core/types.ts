@@ -463,6 +463,17 @@ export interface LocalWrittenPdfRecord {
   updatedAt: string;
 }
 
+export interface Arrival {
+  documentId: string;
+  revision: number;
+  title: string;
+  updated: boolean;
+  /** The shortcut could not identify the reader's file at tap time. */
+  startAtFirstPage?: boolean;
+  origin: string;
+  deviceId: string;
+}
+
 export interface OpenPlanForReviewParams {
   documentId: string;
   revision?: number | "latest";
@@ -519,6 +530,8 @@ export interface PersistedState {
   cachedSectionPngs: Record<string, CachedImageInfo>;
   cachedPromptImages: Record<string, string>;
   reviewFiles?: Record<string, ReviewFileBinding>;
+  /** Highest SDK-confirmed open per document in this pairing, independent of file eviction. */
+  openedRevisions?: Record<string, number>;
   reviewCreatedPaths?: Record<string, CreatedReviewPathRecord>;
   /** Account-free safety record: path -> SHA-256 that Manual wrote there. Survives re-pairing. */
   localWrittenPdfs?: Record<string, LocalWrittenPdfRecord>;

@@ -7,6 +7,7 @@ import { Effect, Match, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { HttpClient, HttpClientRequest, type HttpMethod } from "effect/http";
 import { jsonText } from "manual/src/core/json.ts";
+import { PLUGIN_RELEASE, PLUGIN_VERSION_HEADER } from "manual/src/protocol/device.ts";
 
 import { OPERATOR_TOKEN } from "./stack.ts";
 
@@ -128,8 +129,12 @@ export const provisioned = (url: string, label: string) =>
 
 // ------------------------------------------------------------------ tablet
 
-export const deviceGet = (url: string, token: string, path: string) =>
-  request(`${url}/v1/device${path}`, { token });
+export const deviceGet = (
+  url: string,
+  token: string,
+  path: string,
+  headers: Readonly<Record<string, string>> = {},
+) => request(`${url}/v1/device${path}`, { token, headers });
 
 interface Note {
   readonly meta: Json;
@@ -152,10 +157,12 @@ export const sendNote = (url: string, token: string, { image, ink, meta, page }:
 
     if (ink !== undefined) form.set("ink", ink);
 
+    // The plugin's native multipart upload reports its version, as every device request does.
     return yield* request(`${url}/v1/device/prompts`, {
       method: "POST",
       token,
       body: form,
+      headers: { [PLUGIN_VERSION_HEADER]: PLUGIN_RELEASE },
     });
   });
 

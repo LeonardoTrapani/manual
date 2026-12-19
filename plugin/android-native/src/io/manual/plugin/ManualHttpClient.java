@@ -130,7 +130,7 @@ public final class ManualHttpClient {
     }
 
     static void reportVersion(HttpURLConnection conn) {
-        conn.setRequestProperty("X-Manual-Plugin-Version", "0.1.0-alpha.3");
+        conn.setRequestProperty("X-Manual-Plugin-Version", "0.1.0-alpha.4");
     }
 
     private ManualHttpClient() {}

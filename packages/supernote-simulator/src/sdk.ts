@@ -106,7 +106,7 @@ const PersistedDocJson = Schema.fromJsonString(
 type DocPage = typeof DocPageSchema.Type;
 
 interface ButtonListener {
-  onButtonPress(event: { readonly id: number }): void;
+  onButtonPress(event: { readonly id: number }): void | Promise<void>;
 }
 
 interface ConfigButtonListener {
@@ -867,18 +867,22 @@ export class SupernoteDeviceCore {
     this.activeLasso = Option.none();
   }
 
-  emitButtonPress(buttonId: number): void {
+  emitButtonPress(buttonId: number) {
     const event = { id: buttonId };
     this.lastButtonEvent = Option.some(event);
 
     // `showType` 0 runs the button without the plugin's view; the default is 1.
     if (this.registeredButtons.get(buttonId)?.showType !== 0) this.pluginViewVisible = true;
 
-    for (const listener of this.buttonListeners.values()) {
-      listener.onButtonPress(event);
-    }
+    // Normal taps are fire-and-forget. A headless test can also await completion
+    // when there is no UI commit or file switch to observe.
+    const actions = Arr.map(Arr.fromIterable(this.buttonListeners.values()), (listener) =>
+      listener.onButtonPress(event),
+    );
 
     this.notifyStateChange();
+
+    return actions;
   }
 
   emitConfigButtonPress(): void {
