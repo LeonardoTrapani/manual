@@ -51,9 +51,10 @@ import {
 
 type BannerKind = "info" | "warn" | "error" | "ok";
 
-const NOT_PAIRED = "Pair Nomad with an HTTPS Manual server in Settings first.";
+const NOT_PAIRED = "Open Plugins > Manual and pair this device first.";
 
-const REVOKED = "Token revoked: pair Nomad again in Settings, then send again from the PDF.";
+export const REVOKED_REVIEW_MESSAGE =
+  "Token revoked: pair Nomad again in Manual, then send again from the PDF.";
 
 const QUEUED_OFFLINE_MESSAGE =
   "Delivery unconfirmed: this review is saved on this device and Manual will retry while it is open. Removing it from Outbox stops the retries, but can't recall pages that may already have been sent.";
@@ -797,7 +798,7 @@ export class ReviewSender {
 
     if (!auth || auth.revoked) {
       return {
-        refused: this.finish("auth_required", auth ? REVOKED : NOT_PAIRED, {
+        refused: this.finish("auth_required", auth ? REVOKED_REVIEW_MESSAGE : NOT_PAIRED, {
           banner: auth ? "error" : "warn",
         }),
       };
@@ -935,7 +936,7 @@ export class ReviewSender {
     }
 
     if (reconciled.authRevoked) {
-      return this.finish("auth_required", REVOKED, { banner: "error" });
+      return this.finish("auth_required", REVOKED_REVIEW_MESSAGE, { banner: "error" });
     }
 
     const scan = await this.scan(auth, target);
@@ -1132,7 +1133,7 @@ export class ReviewSender {
     if (scan.readyPages.length + scan.clearedPages.length > MAX_REVIEW_PAGES) {
       return this.finish(
         "error",
-        `This review has ${scan.readyPages.length} marked pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send page for some pages, or send before marking more.`,
+        `This review has ${scan.readyPages.length} marked pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send this page for some pages, or send before marking more.`,
         {
           banner: "warn",
           title: target.binding.title,
@@ -1147,7 +1148,7 @@ export class ReviewSender {
     if (scan.unreadablePages.length > MAX_REVIEW_PAGES) {
       return this.finish(
         "error",
-        `This review has ${scan.unreadablePages.length} unreadable pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send page for some pages, or send before marking more.`,
+        `This review has ${scan.unreadablePages.length} unreadable pages. Up to ${MAX_REVIEW_PAGES} can be sent at once. Use Send this page for some pages, or send before marking more.`,
         {
           banner: "warn",
           title: target.binding.title,
@@ -1236,7 +1237,7 @@ export class ReviewSender {
     }
 
     if (flush.authRevoked) {
-      return this.finish("auth_required", REVOKED, {
+      return this.finish("auth_required", REVOKED_REVIEW_MESSAGE, {
         banner: "error",
         title: item.title,
         revision: item.revision,
@@ -1440,7 +1441,7 @@ export class ReviewSender {
       const allHeld = flush.needsConfirmation.map((h) => toHeldReviewDetail(h));
 
       if (flush.authRevoked) {
-        return this.finish("auth_required", REVOKED, {
+        return this.finish("auth_required", REVOKED_REVIEW_MESSAGE, {
           banner: "error",
           title: binding.title,
           revision: binding.revision,
@@ -1828,7 +1829,7 @@ export class ReviewSender {
     }
 
     if (flush.authRevoked) {
-      return this.finish("auth_required", REVOKED, {
+      return this.finish("auth_required", REVOKED_REVIEW_MESSAGE, {
         banner: "error",
         title,
         revision,

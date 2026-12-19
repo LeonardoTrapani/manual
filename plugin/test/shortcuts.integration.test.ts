@@ -185,3 +185,146 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
     Effect.runPromise,
   );
 });
+
+it("simulator: rapid arrivals, earlier PDF, offline restart and revoked pairing preserve the draft", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  const first = await publish(h, "Order emails");
+
+  await Effect.gen(function* () {
+    const device = yield* SupernoteDevice.make();
+    const { core, network } = device;
+    const origin = "https://manual.sim.local";
+    network.mapOrigin(origin, h.url);
+    device.setIntervalsPaused(true);
+    device.open(yield* device.createNotebook("Note/start.note"));
+    yield* device.start();
+    yield* device.waitForText("Pair with Manual");
+    assert.doesNotMatch(device.text(), /•••|Settings|Check HTTPS/);
+    const auth = yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
+    yield* device.waitForText("Order emails v1 Open ›");
+    assert.doesNotMatch(device.text(), /Delivery architecture/);
+    yield* Effect.promise(() => publish(h, "Delivery architecture"));
+    device.setIntervalsPaused(false);
+    yield* device.waitForText("Delivery architecture v1 Open ›", 16_000);
+    assert.match(device.text(), /Delivery architecture v1 Open › Order emails v1 Open ›/);
+    yield* Effect.promise(() => publish(h, "Order emails revised", first.documentId));
+    yield* device.waitForText("Order emails v2 Open ›", 16_000);
+    device.setIntervalsPaused(true);
+    assert.match(device.text(), /Order emails v2 Open › Delivery architecture v1 Open ›/);
+    assert.equal(device.text().match(/Order emails/g)?.length, 1);
+    assert.doesNotMatch(device.text(), /Home|Sheet|Documents|Outbox|⚙/);
+
+    yield* device.tap("•••");
+    yield* device.tap("Earlier versions");
+    yield* device.tapWithin("Order emails", "Open v1");
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "earlier PDF opened" });
+    assert.match(device.currentFile().filePath, /Order emails v1/);
+    yield* device.pressToolbarButton("Manual");
+    yield* device.waitForText("•••");
+    yield* device.tapWithin("Delivery architecture", "Open ›");
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "second PDF opened" });
+    const path = device.currentFile().filePath;
+    assert.match(path, /Delivery architecture v1/);
+    yield* device.writeOn(0, [
+      {
+        id: "pen",
+        points: [
+          { x: 100, y: 150 },
+          { x: 260, y: 170 },
+        ],
+      },
+    ]);
+    const ink = readFileSync(path + ".mark");
+    network.setOffline(true);
+    yield* device.pressToolbarButton("Send review");
+    yield* device.waitForText("Queued on this device");
+    yield* device.tap("‹ Back");
+    yield* device.waitForText("Review of v1 queued on this device");
+    yield* device.kill();
+    yield* device.start();
+    yield* device.waitForText("Offline");
+    assert.match(
+      device.text(),
+      /Delivery architecture v1 Open › Review of v1 queued on this device Retry/,
+    );
+    yield* device.tapWithin("Order emails", "Open ›");
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "offline copy opened" });
+    assert.match(device.currentFile().filePath, /Order emails v1/);
+
+    h.app.store.revokeCredential(auth.deviceId);
+    network.setOffline(false);
+    yield* device.pressToolbarButton("Manual");
+    yield* device.waitForText("Access was revoked");
+    assert.match(device.text(), /Pair with Manual/);
+    network.clearLog();
+    yield* device.tap("‹ Back");
+    yield* device.waitForText("Access revoked");
+    assert.match(
+      device.text(),
+      /Pair again.*Delivery architecture v1 Open ›.*Order emails v1 Open ›/,
+    );
+    assert.doesNotMatch(device.text(), /Retry|Order emails v2/);
+    yield* device.tap("Details");
+    assert.doesNotMatch(device.text(), /Retry now/);
+    yield* device.tap("Remove from outbox");
+    yield* device.waitForText("The PDF and your ink stay on this device.");
+    yield* device.tap("Cancel");
+    yield* device.tap("‹ Back");
+    yield* device.tapWithin("Delivery architecture", "Open ›");
+    yield* device.waitFor(() => !core.isPluginViewVisible(), {
+      label: "revoked local copy opened",
+    });
+    assert.equal(device.currentFile().filePath, path);
+    assert.deepEqual(readFileSync(path + ".mark"), ink);
+    // The host ignores duplicate toolbar events for 350 ms. This is a new human press.
+    yield* Effect.sleep("400 millis");
+    yield* device.pressToolbarButton("Manual");
+    yield* device.waitForText("Access was revoked");
+    yield* device.tap("‹ Back");
+    yield* device.tap("Pair again");
+    yield* device.waitForText("Pair with Manual");
+
+    for (const action of ["Send review", "Open latest"]) {
+      yield* device.tap("✕");
+      yield* device.waitFor(() => !core.isPluginViewVisible(), {
+        label: "closed before " + action,
+      });
+      yield* device.pressToolbarButton(action);
+      yield* device.waitForText("Pair with Manual");
+      yield* device.waitForText(
+        "Token revoked: pair Nomad again in Manual, then send again from the PDF.",
+      );
+      assert.doesNotMatch(device.text(), /Open ›|Open Device/);
+      yield* device.tap("‹ Back");
+      yield* device.waitForText("Access revoked");
+      assert.match(device.text(), /Delivery architecture v1 Open ›/);
+      assert.doesNotMatch(device.text(), /Token revoked:|Retry/);
+      assert.deepEqual(network.getLog(), []);
+    }
+
+    yield* device.tap("Pair again");
+    yield* device.waitForText("Pair with Manual");
+    assert.deepEqual(network.getLog(), []);
+    const replacement = yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
+    assert.notEqual(replacement.deviceId, auth.deviceId);
+    yield* device.waitForText("blocked after pairing again");
+    yield* device.tap("Details");
+    assert.doesNotMatch(device.text(), /Retry now/);
+    yield* device.tap("Remove from outbox");
+    yield* device.waitForText("The PDF and your ink stay on this device.");
+    yield* device.tap(/^Remove$/u);
+    yield* device.waitForText("No pending sends");
+    assert.deepEqual(readFileSync(path + ".mark"), ink);
+    assert.deepEqual(
+      network
+        .getLog()
+        .flatMap((entry) => (entry.method === "POST" ? [new URL(entry.url).pathname] : [])),
+      ["/v1/pair"],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),
+    Effect.runPromise,
+  );
+});

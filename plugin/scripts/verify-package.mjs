@@ -66,6 +66,8 @@ export function verifySnplg(snplgPath = join(PLUGIN_ROOT, "build", "outputs", "M
   const rootCfg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "PluginConfig.json"), "utf8"));
   const cfg = JSON.parse(unzipEntry(snplgPath, "PluginConfig.json").toString("utf8"));
   const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "package.json"), "utf8"));
+  assert.equal(cfg.versionName, "0.1.0-alpha.5");
+  assert.equal(cfg.versionCode, "6");
   assert.equal(cfg.versionName, pkg.version);
   assert.equal(cfg.versionName, rootCfg.versionName);
   assert.equal(cfg.versionCode, rootCfg.versionCode);

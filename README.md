@@ -16,5 +16,6 @@ and guide me through my first
 Supernote review.
 ```
 
-With the [alpha.4 plugin](docs/NOMAD.md), tap **Plugins → Open latest**, mark the PDF and tap **Send review**.
-Open **Manual** to browse, check status or retry. Alpha.3 opens PDFs from **Manual → Open ›**; updating it is optional.
+With the [alpha.5 plugin](docs/NOMAD.md), tap **Plugins > Open latest**, mark the PDF and tap **Plugins > Send review**.
+**Plugins > Manual** lists every document, newest first. Tap **Open ›** beside a title or check its review status.
+Alpha.4 keeps **Open latest** and Home. Alpha.3 uses **Manual > Open ›** on Home. Updating either is optional.

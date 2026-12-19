@@ -26,8 +26,12 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 
 1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers signing in, the plugin and pairing.
 2. **On your computer**, ask your agent to put a PDF on Manual: one you have, or one it writes for you.
-3. **On the Nomad**, tap **Plugins → Open latest** on alpha.4 or **Plugins → Manual → Open ›** on alpha.3. Write on the PDF and tap **Plugins → Send review**. Check **Manual** for status.
-4. **Back in chat**, ask the agent: "Read my notes and revise it." Use **Open latest** again for v2, or open it from Home. Your old ink stays on v1.
+3. **On the Nomad**, tap **Plugins > Open latest** on alpha.5 or alpha.4 or **Plugins → Manual → Open ›** on alpha.3. Write on the PDF and tap **Plugins > Send review**. On alpha.5, **Plugins > Manual** lists every document, newest first, with its review status.
+4. **Back in chat**, ask the agent: "Read my notes and revise it." Use **Open latest** again for v2, or tap **Open ›** beside its title in Manual. Your old ink stays on v1.
+
+On alpha.5, use **Plugins > Manual > ••• > Earlier versions** to reopen v1 or a section note,
+**Plugins > Manual > ••• > Send this page** for one PDF page and **Plugins > Manual > ••• > Device**
+to switch workspaces. Updating from alpha.4 or alpha.3 is optional.
 
 Any MCP client that can read images works, T3 Code included. After the one-time plugin copy, reviews need no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them.
 
@@ -89,8 +93,8 @@ there".
    `manual_update {documentId, baseRevision, sections, resolves}` for the next revision.
 
 The session lives in Manual, not in the client: any later conversation, or another client, can pick
-it up. On the Nomad such a note shows **Sent**, then **Seen by agent** once read. A plan review shows
-**Sent**, then **Read by agent**. To start from the computer, call `manual_publish` with `projectKey`
+it up. On the Nomad such a note shows **Sent**, then **Seen by agent** once read. In **Recent sends**, a plan review
+shows **Sent**, then **Read by agent**. To start from the computer, call `manual_publish` with `projectKey`
 alone.
 
 ## MCP tools (agent side)

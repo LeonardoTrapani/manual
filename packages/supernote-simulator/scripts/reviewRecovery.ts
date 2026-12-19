@@ -144,8 +144,7 @@ export const runInterruptedReview = (params: {
         const restartLogStart = network.getLog().length;
 
         yield* device.start();
-        yield* device.tap("⚙");
-        yield* device.waitForText("Outbox (1)", 30_000);
+        yield* device.waitForText("queued on this device", 30_000);
         yield* device.waitFor(
           () =>
             Arr.some(
@@ -159,9 +158,10 @@ export const runInterruptedReview = (params: {
           device,
           "restarted",
           "Plugin restarted from disk: review still queued",
-          "After process kill and cold start, plugin restores persisted Outbox (1) badge from disk",
+          "After process kill and cold start, plugin restores persisted queued status from disk",
         );
-        yield* device.tap(/^Outbox/u);
+        yield* device.tap(/^Details$/u);
+        yield* device.waitForText("1 pending send");
         yield* device.waitFor(
           () => {
             const retryBtn = device.ui.findPressable("Retry now");
@@ -225,7 +225,7 @@ export const runInterruptedReview = (params: {
       "Idempotent retry clears Outbox without duplicating the committed review and shows one grouped Recent sends entry",
     );
 
-    yield* device.tap("Sheet");
+    yield* device.tap("Review details");
     yield* device.waitForText("Sent", 10_000);
 
     const retryReceiptText = device.text();
@@ -242,7 +242,7 @@ export const runInterruptedReview = (params: {
       device,
       "retry-receipt",
       "Retry delivered: Sent receipt",
-      "Retry now ends on Sheet with 'Sent', the workspace destination, and no 'Queued on this device' text",
+      "Retry now ends on the review screen with 'Sent', the workspace destination, and no 'Queued on this device' text",
     );
     yield* device.tap("Done");
 
@@ -370,7 +370,7 @@ export const runInterruptedReview = (params: {
       }),
     };
 
-    // Automatic foreground poll delivery: queue a review offline while staying on Sheet, then
+    // Automatic foreground poll delivery: queue a review offline while staying on the review screen, then
     // reconnect and verify the automatic poll replaces "Queued on this device" with "Sent".
     evidence.setScene("poll");
 
@@ -416,11 +416,11 @@ export const runInterruptedReview = (params: {
       device,
       "poll-receipt",
       "Automatic poll delivered: Sent receipt",
-      "Automatic foreground poll delivers the queued review and updates Sheet to 'Sent' with the workspace destination and no 'Queued on this device'",
+      "Automatic foreground poll delivers the queued review and updates the review screen to 'Sent' with the workspace destination and no 'Queued on this device'",
     );
 
-    yield* device.tap("⚙");
-    yield* device.tap(/^Outbox/u);
+    yield* device.tap("‹ Back");
+    yield* device.tapWithin(POLL_PLAN_TITLE, /Review of v1 (sent|read by agent)/u);
     yield* device.waitForText("No pending sends", 10_000);
 
     const outboxAfterPoll = device.text();

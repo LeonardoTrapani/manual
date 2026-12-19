@@ -652,14 +652,14 @@ export async function identifyOpenReviewPdf(params: {
   if (!params.auth) {
     return {
       status: "auth_required",
-      message: "Pair Nomad with an HTTPS Manual server in Settings first.",
+      message: "Open Plugins > Manual and pair this device first.",
     };
   }
 
   if (params.auth.revoked) {
     return {
       status: "auth_required",
-      message: "Token revoked: pair Nomad again in Settings, then send again from the PDF.",
+      message: "Token revoked: pair Nomad again in Manual, then send again from the PDF.",
     };
   }
 
@@ -684,7 +684,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Manual or use Send this page.",
       previousRecord: createdRec,
     };
   }
@@ -695,7 +695,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Manual or use Send this page.",
     };
   }
 
@@ -710,7 +710,7 @@ export async function identifyOpenReviewPdf(params: {
     return {
       status: "file_changed",
       message:
-        "This PDF has changed since download. Open a fresh copy from Documents or use Send page.",
+        "This PDF has changed since download. Open a fresh copy from Manual or use Send this page.",
     };
   }
 
@@ -786,7 +786,7 @@ export async function identifyOpenReviewPdf(params: {
 
           return {
             status: "auth_required",
-            message: "Token revoked: pair Nomad again in Settings, then send again from the PDF.",
+            message: "Token revoked: pair Nomad again in Manual, then send again from the PDF.",
           };
         }
         // Offline or transient failure: continue using the verified local binding.
@@ -831,7 +831,7 @@ export async function identifyOpenReviewPdf(params: {
       return {
         status: "not_a_plan",
         message:
-          "This PDF is not a Manual plan for this workspace. Use Send page for the whole page or Lasso › Send for a selection.",
+          "This PDF is not a Manual plan for this workspace. Use Send this page for the whole page or Lasso › Send for a selection.",
       };
     }
 
@@ -872,7 +872,7 @@ export async function identifyOpenReviewPdf(params: {
 
         return {
           status: "auth_required",
-          message: "Token revoked: pair Nomad again in Settings, then send again from the PDF.",
+          message: "Token revoked: pair Nomad again in Manual, then send again from the PDF.",
         };
       }
 

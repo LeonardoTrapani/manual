@@ -179,7 +179,13 @@ const expectNoSubmission = (params: NoSubmission) =>
     const after = yield* draftOf(device, pdfPath);
 
     yield* check(sameDraft(before, after), `${params.name}: the PDF or its ink changed`);
-    yield* device.tap(Str.includes("(private)")(params.title) ? "Cancel" : "Done");
+
+    if (params.name === "unpaired" || params.name === "revoked") {
+      yield* device.waitForText("Pair with Manual");
+      yield* device.tap("✕");
+    } else {
+      yield* device.tap(Str.includes("(private)")(params.title) ? "Cancel" : "Done");
+    }
 
     return { name: params.name, title: params.title, lookups };
   });
@@ -458,7 +464,7 @@ export const runReviewCases = (params: {
       ws,
       device: unpaired,
       pdfPath: copyPath,
-      title: "Pair this device in Settings",
+      title: "Pair with Manual",
       name: "unpaired",
       caption: "Send review on a tablet that was never paired",
       lookups: 0,
@@ -593,7 +599,7 @@ export const runReviewCases = (params: {
       ws,
       device,
       pdfPath: main.v1Path,
-      title: "Pair this device again",
+      title: "Access was revoked",
       name: "revoked",
       caption: "Send review after the tablet was revoked",
       lookups: 1,

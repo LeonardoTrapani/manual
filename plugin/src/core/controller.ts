@@ -193,7 +193,7 @@ export interface ControllerSnapshot {
   activeRevisionView: RevisionView | null;
   previousRevisionView: RevisionView | null;
   activeSession: SessionView | null;
-  outbox: OutboxItem[];
+  outbox: (OutboxItem & { sourceTitle?: string })[];
   activePrompts: PromptRecord[];
   recentNotes: RecentNoteEntry[];
   cachedSectionPngs: PersistedState["cachedSectionPngs"];
@@ -665,6 +665,13 @@ export class ManualController {
 
     const { progress, prompt, notice } = this.reviewSender;
 
+    // Join local titles by the original page key. Never persist them in send metadata.
+    const bindings = new Map(
+      this.state.outbox.length
+        ? Object.values(this.state.bindings).map((binding) => [binding.pageKey, binding] as const)
+        : [],
+    );
+
     return {
       initialized: this.initialized,
       stateLoadFailed: this.stateLoadFailed,
@@ -681,7 +688,22 @@ export class ManualController {
       activeRevisionView: this.activeRevisionView,
       previousRevisionView: this.previousRevisionView,
       activeSession: this.activeSession,
-      outbox: this.state.outbox.map((item) => ({ ...item })),
+      outbox: this.state.outbox.map((item) => {
+        const binding =
+          this.state.auth && isSameOriginAndDevice(item, this.state.auth)
+            ? bindings.get(item.meta.target.pageKey)
+            : undefined;
+
+        return binding
+          ? {
+              ...item,
+              sourceTitle:
+                binding.docTitle?.trim() ||
+                binding.projectLabel?.trim() ||
+                basenameOf(binding.notePath),
+            }
+          : { ...item };
+      }),
       activePrompts: prompts,
       recentNotes: [...this.state.recentNotes],
       cachedSectionPngs: { ...this.state.cachedSectionPngs },
@@ -746,6 +768,8 @@ export class ManualController {
           documentId: entry.documentId,
           revision: entry.revision,
           path: entry.localPath,
+          createdAt: entry.createdAt,
+          kind: entry.kind,
           title: entry.title,
         });
       }
@@ -1443,7 +1467,9 @@ export class ManualController {
       );
 
       if (!hasNet) {
-        throw new Error("Network permission denied. Enable INTERNET in plugin settings.");
+        throw new Error(
+          "Network permission denied. Enable INTERNET in Manual > ••• > Device > Advanced.",
+        );
       }
 
       const releaseBusy = this.beginBusy(false);
@@ -1808,7 +1834,7 @@ export class ManualController {
     const pendingPick = this.pendingProjectPick;
 
     if (!this.state.auth) {
-      const msg = "Pair Nomad with an HTTPS Manual server in Settings first.";
+      const msg = "Open Plugins > Manual and pair this device first.";
       this.setBanner("warn", msg);
 
       return { outcome: "auth_required", message: msg };
@@ -1816,7 +1842,7 @@ export class ManualController {
 
     if (this.state.auth.revoked) {
       const msg =
-        "Token revoked: pair this device again in Settings, then re-send from the original sheet.";
+        "Token revoked: pair this device again in Manual, then re-send from the original sheet.";
 
       this.setBanner("error", msg);
 
@@ -1864,7 +1890,9 @@ export class ManualController {
       this.pendingProjectPick = null;
 
       const msg =
-        "The active page changed while choosing a destination. Return to the page you want and try again.";
+        isConfirmingChoice || this.toolbarSend
+          ? "The active page changed while choosing a destination. Return to the page you want and try again."
+          : "The page changed. Go to the page you want and tap ••• > Send this page again.";
 
       this.setBanner("warn", msg);
 
@@ -1990,7 +2018,7 @@ export class ManualController {
           await this.persist();
 
           const msg =
-            "Session revoked: pair Nomad again in Settings, then re-send from the original sheet.";
+            "Session revoked: pair Nomad again in Manual, then re-send from the original sheet.";
 
           this.setBanner("error", msg);
 
@@ -2382,7 +2410,7 @@ export class ManualController {
 
       if (flush.authRevoked) {
         const msg =
-          "Token revoked: pair Nomad again in Settings and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
+          "Token revoked: pair Nomad again in Manual and re-send from the original sheet (the old outbox stays blocked and is not transferred to the new account).";
 
         this.setBanner("error", msg);
 
@@ -2699,7 +2727,7 @@ export class ManualController {
     } else if (anyAuthRevoked) {
       this.setBanner(
         "error",
-        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+        "Token revoked: pair this device again in Manual and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (res.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(res.dropped[0].error));
@@ -2863,7 +2891,7 @@ export class ManualController {
         this.pollNetPromptedThisSession = true;
         this.setBanner(
           "warn",
-          "INTERNET permission is required to sync updates and the outbox. Enable it in Settings.",
+          "INTERNET permission is required to sync updates and the outbox. Enable it in Manual > ••• > Device > Advanced.",
         );
 
         return false;
@@ -2938,7 +2966,7 @@ export class ManualController {
     } else if (reviewFlush.authRevoked || outboxFlush.authRevoked) {
       this.setBanner(
         "error",
-        "Token revoked: pair this device again in Settings and re-send from the original sheet (the old outbox stays blocked).",
+        "Token revoked: pair this device again in Manual and re-send from the original sheet (the old outbox stays blocked).",
       );
     } else if (outboxFlush.dropped[0]) {
       this.setBanner("error", formatSendPageRefusalMessage(outboxFlush.dropped[0].error));
@@ -2986,7 +3014,7 @@ export class ManualController {
           await this.persist();
           this.setBanner(
             "error",
-            "Token revoked: pair again in Settings, then re-send any queued items from the original sheet.",
+            "Token revoked: pair again in Manual, then re-send any queued items from the original sheet.",
           );
         });
 
@@ -3741,7 +3769,10 @@ export class ManualController {
 
   private opening = false;
 
-  private async withOpenLock<T>(work: (auth: AuthState) => Promise<T>): Promise<T> {
+  private async withOpenLock<T>(
+    work: (auth: AuthState) => Promise<T>,
+    { allowRecorded = false } = {},
+  ): Promise<T> {
     if (this.opening) throw new Error("Already opening a PDF.");
     this.opening = true;
 
@@ -3751,7 +3782,8 @@ export class ManualController {
       return await this.runSerialized(async () => {
         const auth = this.state.auth;
 
-        if (!auth || auth.revoked) throw new Error("Pair this device before opening a plan.");
+        if (!auth || (auth.revoked && !allowRecorded))
+          throw new Error("Pair this device before opening a plan.");
 
         return work(auth);
       });
@@ -3833,8 +3865,12 @@ export class ManualController {
     isCurrent: () => boolean = () => true,
     onOpened?: () => void,
   ): Promise<OpenPlanForReviewResult> {
-    return this.withOpenLock((auth) =>
-      this.openPdf(auth, params, { kind: "explicit", resume: false, onOpened }, isCurrent),
+    return this.withOpenLock(
+      (auth) =>
+        this.openPdf(auth, params, { kind: "explicit", resume: false, onOpened }, isCurrent),
+      // Only a specific saved revision can be opened without current access.
+      // "latest" still requires an authorized server lookup.
+      { allowRecorded: params.revision !== undefined && params.revision !== "latest" },
     );
   }
 
@@ -3860,10 +3896,9 @@ export class ManualController {
       throw new Error("FILE:READ and FILE:WRITE permissions are required to open the plan PDF.");
     }
 
-    const hasNet = await this.ensurePermission(
-      PERM_INTERNET,
-      "Manual downloads the plan PDF over HTTPS.",
-    );
+    const hasNet =
+      !auth.revoked &&
+      (await this.ensurePermission(PERM_INTERNET, "Manual downloads the plan PDF over HTTPS."));
 
     const releaseBusy = this.beginBusy(false);
     this.setBanner("info", PREPARING_PLAN_PDF_MESSAGE);
@@ -3890,6 +3925,9 @@ export class ManualController {
         : await prepareRecordedReviewPdf(source);
 
       if (!result) {
+        if (auth.revoked)
+          throw new Error("No verified copy on this device. Pair again to download this PDF.");
+
         throw new Error("INTERNET permission is required to download the plan PDF.");
       }
 

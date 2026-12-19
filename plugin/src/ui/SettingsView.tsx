@@ -52,6 +52,7 @@ export function SettingsView({
   onUnpair,
   onRequestPermission,
 }: SettingsViewProps): React.JSX.Element {
+  const [advanced, setAdvanced] = useState(false);
   const [customOrigin, setOrigin] = useState<string>();
   const origin = customOrigin ?? snap.pairingOrigin;
   const hosted = isManualCloudOrigin(origin);
@@ -119,55 +120,54 @@ export function SettingsView({
 
   return (
     <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
-      {snap.auth ? (
-        <View style={sharedStyles.card}>
-          <Text style={sharedStyles.eyebrow}>PAIRED DEVICE</Text>
-          <Text style={sharedStyles.sectionTitle}>{formatOriginHost(snap.auth.origin)}</Text>
-          <Text style={sharedStyles.mutedText}>Pinned origin: {snap.auth.origin}</Text>
-          <Text style={sharedStyles.mutedText}>
-            Device ID: {snap.auth.deviceId} · Status:{" "}
-            {snap.auth.revoked ? "Revoked (pair again)" : "Active"}
-          </Text>
-          <View style={styles.spacer} />
-          <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleUnpair}>
-            <Text style={sharedStyles.secondaryBtnText}>Unpair device</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       <View style={sharedStyles.card}>
-        <Text style={sharedStyles.eyebrow}>
-          {hosted ? "Manual Cloud · private alpha" : "Custom server"}
-        </Text>
         <Text style={sharedStyles.sectionTitle}>
-          {snap.auth ? "Re-pair or switch server" : "Connect Manual server"}
+          {!snap.auth || snap.auth.revoked ? "Pair with Manual" : "Device"}
         </Text>
-        <Text style={sharedStyles.mutedText}>
-          Enter the one-time code from your agent. It expires in 10 minutes.
-        </Text>
-
+        {snap.auth?.revoked ? (
+          <Text style={styles.errorText}>
+            Access was revoked. Pair again with a new code. Old queued items stay blocked.
+          </Text>
+        ) : snap.auth ? (
+          <>
+            <Text style={sharedStyles.bodyText}>
+              {snap.auth.deviceName} · {formatOriginHost(snap.auth.origin)}
+            </Text>
+            <Text style={styles.label}>Pair again or switch workspace</Text>
+          </>
+        ) : null}
+        <Text style={sharedStyles.mutedText}>Enter the one-time code from your agent.</Text>
         {snap.stateLoadFailed ? (
           <Text style={styles.errorText}>
             Couldn’t load saved settings. Reopen Manual to try again.
           </Text>
         ) : null}
 
-        <Text style={styles.label}>Server HTTPS URL · edit to use your own server</Text>
-        <TextInput
-          style={styles.input}
-          value={origin}
-          editable={!busy}
-          onChangeText={(value) => {
-            setOrigin(value);
-            setLocalError(null);
-            setHealthStatus(null);
-          }}
-          placeholder="https://manual.example.com"
-          placeholderTextColor={EINK.muted}
-          autoCapitalize="none"
-          autoCorrect={false}
-        />
+        {!snap.auth || snap.auth.revoked || advanced ? (
+          <>
+            <Text style={styles.label}>Server address · HTTPS</Text>
+            <TextInput
+              style={styles.input}
+              value={origin}
+              editable={!busy}
+              onChangeText={(value) => {
+                setOrigin(value);
+                setLocalError(null);
+                setHealthStatus(null);
+              }}
+              placeholder="https://manual.example.com"
+              placeholderTextColor={EINK.muted}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
 
+            <Text style={sharedStyles.mutedText}>
+              {hosted ? "Manual Cloud · private alpha" : "Custom server"}
+            </Text>
+          </>
+        ) : (
+          <Text style={sharedStyles.mutedText}>Server: {origin}</Text>
+        )}
         <Text style={styles.label}>Device code</Text>
         <TextInput
           style={styles.input}
@@ -181,16 +181,6 @@ export function SettingsView({
           placeholderTextColor={EINK.muted}
           autoCapitalize="characters"
           autoCorrect={false}
-        />
-
-        <Text style={styles.label}>Device name</Text>
-        <TextInput
-          style={styles.input}
-          value={deviceName}
-          editable={!busy}
-          onChangeText={setDeviceName}
-          placeholder="Nomad"
-          placeholderTextColor={EINK.muted}
         />
 
         {localError ? <Text style={styles.errorText}>{localError}</Text> : null}
@@ -208,55 +198,94 @@ export function SettingsView({
           >
             <Text style={sharedStyles.primaryBtnText}>{pairing ? "Pairing…" : "Pair"}</Text>
           </Pressable>
-          <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleHealth}>
-            <Text style={sharedStyles.secondaryBtnText}>Check HTTPS</Text>
-          </Pressable>
         </View>
       </View>
 
-      <View style={sharedStyles.card}>
-        <Text style={sharedStyles.eyebrow}>SUPERNOTE PERMISSIONS</Text>
-        <Text style={sharedStyles.mutedText}>
-          Manual declares permissions in its manifest and requests them only when needed.
-        </Text>
-
-        {[
-          {
-            key: PERM_INTERNET,
-            title: "HTTPS network (INTERNET)",
-            status: permissions.internet,
-            rationale: "Needed to pair Nomad and communicate with the Manual server over HTTPS.",
-          },
-          {
-            key: PERM_FILE_READ,
-            title: "Read files (FILE:READ)",
-            status: permissions.fileRead,
-            rationale: "Needed to capture the page or handwriting you choose to send.",
-          },
-          {
-            key: PERM_FILE_WRITE,
-            title: "Save PDFs and notes (FILE:WRITE)",
-            status: permissions.fileWrite,
-            rationale:
-              "Needed to save plan PDFs and create notes you can write on without changing your originals.",
-          },
-        ].map((item) => (
-          <View key={item.key} style={styles.permRow}>
-            <View style={styles.flex1}>
-              <Text style={sharedStyles.bodyText}>{item.title}</Text>
-              <Text style={sharedStyles.mutedText}>{permLabel(item.status)}</Text>
-            </View>
-            {item.status === 0 ? (
-              <Pressable
-                style={sharedStyles.secondaryBtn}
-                onPress={() => handleRequestPermission(item.key, item.rationale)}
-              >
-                <Text style={sharedStyles.secondaryBtnText}>Request</Text>
-              </Pressable>
-            ) : null}
+      <Pressable
+        accessibilityState={{ expanded: advanced }}
+        style={sharedStyles.secondaryBtn}
+        onPress={() => setAdvanced(!advanced)}
+      >
+        <Text style={sharedStyles.secondaryBtnText}>{advanced ? "Hide advanced" : "Advanced"}</Text>
+      </Pressable>
+      {advanced ? (
+        <View style={styles.spacer}>
+          <View style={sharedStyles.card}>
+            <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleHealth}>
+              <Text style={sharedStyles.secondaryBtnText}>Check HTTPS</Text>
+            </Pressable>
+            <Text style={styles.label}>Device name</Text>
+            <TextInput
+              style={styles.input}
+              value={deviceName}
+              editable={!busy}
+              onChangeText={setDeviceName}
+              placeholder="Nomad"
+              placeholderTextColor={EINK.muted}
+            />
           </View>
-        ))}
-      </View>
+          {snap.auth ? (
+            <View style={sharedStyles.card}>
+              <Text style={sharedStyles.eyebrow}>PAIRED DEVICE</Text>
+              <Text style={sharedStyles.sectionTitle}>{formatOriginHost(snap.auth.origin)}</Text>
+              <Text style={sharedStyles.mutedText}>Pinned origin: {snap.auth.origin}</Text>
+              <Text style={sharedStyles.mutedText}>
+                Device ID: {snap.auth.deviceId} · Status:{" "}
+                {snap.auth.revoked ? "Revoked (pair again)" : "Active"}
+              </Text>
+              <View style={styles.spacer} />
+              <Pressable style={sharedStyles.secondaryBtn} disabled={busy} onPress={handleUnpair}>
+                <Text style={sharedStyles.secondaryBtnText}>Unpair device</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          <View style={sharedStyles.card}>
+            <Text style={sharedStyles.eyebrow}>SUPERNOTE PERMISSIONS</Text>
+            <Text style={sharedStyles.mutedText}>
+              Manual declares permissions in its manifest and requests them only when needed.
+            </Text>
+
+            {[
+              {
+                key: PERM_INTERNET,
+                title: "HTTPS network (INTERNET)",
+                status: permissions.internet,
+                rationale:
+                  "Needed to pair Nomad and communicate with the Manual server over HTTPS.",
+              },
+              {
+                key: PERM_FILE_READ,
+                title: "Read files (FILE:READ)",
+                status: permissions.fileRead,
+                rationale: "Needed to capture the page or handwriting you choose to send.",
+              },
+              {
+                key: PERM_FILE_WRITE,
+                title: "Save PDFs and notes (FILE:WRITE)",
+                status: permissions.fileWrite,
+                rationale:
+                  "Needed to save plan PDFs and create notes you can write on without changing your originals.",
+              },
+            ].map((item) => (
+              <View key={item.key} style={styles.permRow}>
+                <View style={styles.flex1}>
+                  <Text style={sharedStyles.bodyText}>{item.title}</Text>
+                  <Text style={sharedStyles.mutedText}>{permLabel(item.status)}</Text>
+                </View>
+                {item.status === 0 ? (
+                  <Pressable
+                    style={sharedStyles.secondaryBtn}
+                    onPress={() => handleRequestPermission(item.key, item.rationale)}
+                  >
+                    <Text style={sharedStyles.secondaryBtnText}>Request</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
     </ScrollView>
   );
 }

@@ -306,7 +306,7 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.waitForText("Pages 1, 3 → My workspace (private)");
         yield* device.emitLifeState(3);
         yield* device.pressToolbarButton("Manual");
-        yield* device.waitForText("Your latest document will appear here.");
+        yield* device.waitForText("Your documents will appear here.");
         assert.doesNotMatch(device.text(), /Reading notes|Pages 1, 3/);
         yield* device.waitFor(() => network.getLog().length > 0, { label: "home poll" });
 
@@ -462,7 +462,7 @@ describe("SupernoteDevice simulator core", () => {
       }),
     ));
 
-  it("keeps Settings usable without replacing unreadable saved data", () =>
+  it("keeps pairing usable without replacing unreadable saved data", () =>
     runTest(
       Effect.gen(function* () {
         const device = yield* SupernoteDevice.make({ name: "Nomad" });
@@ -474,7 +474,7 @@ describe("SupernoteDevice simulator core", () => {
         yield* device.start();
         yield* device.waitForText("Local state is corrupted");
         yield* device.tap("Dismiss");
-        yield* device.tap("Settings");
+        yield* device.waitForText("Pair with Manual");
         yield* device.waitForText("Couldn’t load saved settings. Reopen Manual to try again.");
         assert.equal(device.ui.findTextInputs()[0]?.value, "https://manual.leotrapani.com");
         yield* device.type("https://manual.example.com", "https://manual.sim.local");
@@ -515,8 +515,10 @@ describe("SupernoteDevice simulator core", () => {
         );
         assert.ok(Arr.some(buttons, (b) => b.type === 2 && b.name === "Send"));
 
-        yield* device.tap("Settings");
-        yield* device.waitForText("Connect Manual server");
+        yield* device.waitForText("Pair with Manual");
+        assert.doesNotMatch(device.text(), /SUPERNOTE PERMISSIONS|Check HTTPS|Device ID|•••/);
+        assert.equal(device.ui.findTextInputs().length, 2);
+        yield* device.tap("Advanced");
         yield* device.waitForText("Always allowed");
 
         const requests = () =>

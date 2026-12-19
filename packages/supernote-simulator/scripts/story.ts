@@ -279,9 +279,8 @@ const pairDeviceViaUi = (params: {
 > =>
   Effect.gen(function* () {
     const { device } = params;
-    yield* device.waitForText("Settings");
-    yield* device.tap("Settings");
-    yield* device.waitForText("Connect Manual server");
+    yield* device.waitForText("Pair with Manual");
+    yield* device.tap("Advanced");
     yield* device.type("https://manual.example.com", params.origin);
     yield* device.type("HA6S-JSAY", params.code);
     yield* device.type("Nomad", params.deviceName);
@@ -454,7 +453,7 @@ export const runSimulationStory = (
     const netA = new NetworkController();
     const wsA = yield* connect({ stackUrl, network: netA, label: "Workspace A" });
 
-    // ---- Scene 1: manual_setup, pairing via real Settings UI, and the sample's full round ----
+    // ---- Scene 1: manual_setup, pairing via pairing screen, and the sample's full round ----
     const tablet1 = yield* SupernoteDevice.make({ name: "Nomad", deviceType: 4, network: netA });
     yield* tablet1.start();
 
@@ -538,8 +537,8 @@ export const runSimulationStory = (
     netA.setOffline(true);
     yield* tablet1.pressToolbarButton("Send review");
     yield* tablet1.waitFor(() => tablet1.core.isPluginViewVisible(), { label: "queued note" });
-    yield* tablet1.tap("⚙");
-    yield* tablet1.waitForText("Outbox (1)");
+    yield* tablet1.tap("‹ Back");
+    yield* tablet1.waitForText("queued on this device");
 
     yield* tablet1.kill();
 
@@ -548,8 +547,7 @@ export const runSimulationStory = (
         const restartLogStart = netA.getLog().length;
 
         yield* tablet1.start();
-        yield* tablet1.tap("⚙");
-        yield* tablet1.waitForText("Outbox (1)");
+        yield* tablet1.waitForText("queued on this device");
         yield* tablet1.waitFor(
           () =>
             Arr.some(
@@ -560,7 +558,8 @@ export const runSimulationStory = (
           { label: "startup poll finished while offline" },
         );
 
-        yield* tablet1.tap(/^Outbox/u);
+        yield* tablet1.tap(/^Details$/u);
+        yield* tablet1.waitForText("1 pending send");
         yield* tablet1.waitFor(
           () => {
             const retryBtn = tablet1.ui.findPressable("Retry now");
@@ -583,7 +582,7 @@ export const runSimulationStory = (
         "Tapped Send while offline (queued in private outbox), killed and cold-started the plugin process, restored network, and flushed Outbox via Retry now.",
       assertions: [
         "Offline Send queued 1 item in private outbox without data loss",
-        "Outbox (1) persisted across full process kill and cold start",
+        "One queued note persisted across full process kill and cold start",
         "Online Retry now delivered the note and cleared the outbox",
       ],
     });
@@ -933,10 +932,11 @@ export const runSimulationStory = (
 
         yield* tablet1.pressToolbarButton("Send review");
         yield* tablet1.waitFor(() => tablet1.core.isPluginViewVisible(), { label: "queued note" });
-        yield* tablet1.tap("⚙");
-        yield* tablet1.waitForText("Outbox (1)");
+        yield* tablet1.tap("‹ Back");
+        yield* tablet1.waitForText("queued on this device");
 
-        yield* tablet1.tap(/^Outbox/u);
+        yield* tablet1.tap(/^Details$/u);
+        yield* tablet1.waitForText("1 pending send");
         yield* tablet1.waitFor(
           () => {
             const retryBtn = tablet1.ui.findPressable("Retry now");
@@ -1022,8 +1022,7 @@ export const runSimulationStory = (
     });
 
     yield* tablet2.emitLifeState(2);
-    yield* tablet2.tap("⚙");
-    yield* tablet2.tap("Documents");
+    yield* tablet2.waitForText("•••");
     yield* tablet2.waitForText("RELEASE PLAN");
     yield* tablet2.waitForText("FIELD NOTES");
 
@@ -1035,7 +1034,7 @@ export const runSimulationStory = (
         "Paired a second simulated Supernote Manta into Workspace A; it immediately listed both v2 documents.",
       assertions: [
         "Manta paired independently with its own credential",
-        "Documents screen lists both RELEASE PLAN v2 and FIELD NOTES v2",
+        "Manual lists both RELEASE PLAN v2 and FIELD NOTES v2",
       ],
     });
 
@@ -1060,8 +1059,7 @@ export const runSimulationStory = (
     });
 
     yield* tabletB.emitLifeState(2);
-    yield* tabletB.tap("⚙");
-    yield* tabletB.tap("Documents");
+    yield* tabletB.waitForText("•••");
     yield* tabletB.waitForText("Welcome to Manual");
 
     const wsBSessions = yield* callMcp(wsB.agent, "manual_list", {}, SessionsList);
@@ -1184,7 +1182,8 @@ export const runSimulationStory = (
     // ---- Scene 10: Revoked device ----
     yield* wsA.revokeCredential(auth2.deviceId);
     yield* tablet2.emitLifeState(2);
-    yield* tablet2.waitForText("Token revoked");
+    yield* tablet2.waitForText("Access was revoked");
+    yield* tablet2.waitForText("Pair with Manual");
 
     recorder.record({
       id: "revoked-device",
@@ -1193,7 +1192,7 @@ export const runSimulationStory = (
       summary:
         "Operator revoked Manta's credential in workerd; on returning to Manual the plugin immediately marked the token revoked.",
       assertions: [
-        'Manta header displays "Token revoked"',
+        'Manta opens Pair with Manual and displays "Access was revoked"',
         "Revoked credential cannot access workspace",
       ],
     });

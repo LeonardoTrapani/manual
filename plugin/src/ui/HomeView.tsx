@@ -1,8 +1,8 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ControllerSnapshot } from "../core/controller";
-import type { Arrival, OpenPlanForReviewParams } from "../core/types";
-import { availablePlans, reviewStatus, waitingReview } from "./PlansView";
+import type { Arrival, OpenPlanForReviewParams, OutboxState } from "../core/types";
+import { availablePlans, reviewStatus } from "./PlansView";
 import { EINK, sharedStyles } from "./theme";
 
 export function ArrivalChooser({
@@ -37,78 +37,165 @@ export function ArrivalChooser({
 interface HomeProps {
   snap: ControllerSnapshot;
   onOpen: (params: OpenPlanForReviewParams) => void;
-  onSettings: () => void;
+  onPair: () => void;
   onRetry: () => void;
   onOpenOutbox: () => void;
+  onReview: () => void;
 }
+
+const states: Record<OutboxState, string> = {
+  pending: "queued on this device",
+  sending: "sending",
+  error: "failed",
+  auth_required: "needs pairing",
+  needs_confirmation: "needs confirmation",
+  blocked_origin_mismatch: "blocked after pairing again",
+};
 
 export function HomeView({
   snap,
   onOpen,
-  onSettings,
+  onPair,
   onRetry,
   onOpenOutbox,
+  onReview,
 }: HomeProps): React.JSX.Element {
-  const latest = availablePlans(snap)[0];
-  const status = latest && reviewStatus(snap, latest.documentId);
+  const plans = availablePlans(snap);
+  const visible = new Set(plans.map((plan) => plan.documentId));
 
-  const waiting = latest && waitingReview(snap, latest.documentId);
+  const pending = [
+    ...snap.reviewOutbox.map((item) => ({
+      id: "review-" + item.clientId,
+      documentId: item.documentId,
+      title: item.title,
+      label: item.source === "local" ? "Review" : "Review of v" + item.revision,
+      state: item.state,
+    })),
+    ...snap.outbox.map((item) => ({
+      id: "page-" + item.id,
+      documentId: item.meta.target.documentId,
+      title: item.sourceTitle || "Unlisted document",
+      label: (item.kind === "lasso" ? "Selection on page " : "Page ") + (item.meta.page.page + 1),
+      state: item.state,
+    })),
+  ];
+
+  const rows = new Map<string | undefined, React.JSX.Element[]>();
+
+  for (const { id, documentId, state, title, label } of pending) {
+    const target =
+      documentId && visible.has(documentId) && state !== "blocked_origin_mismatch"
+        ? documentId
+        : undefined;
+
+    const items = rows.get(target) ?? [];
+    items.push(
+      <View key={id} style={styles.statusRow}>
+        <Text style={[styles.status, styles.flex]}>
+          {!target && title ? title + " · " : ""}
+          {label} {states[state]}
+        </Text>
+        {!snap.auth?.revoked && (state === "pending" || state === "error") ? (
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onRetry} disabled={snap.busy}>
+            <Text style={sharedStyles.secondaryBtnText}>Retry</Text>
+          </Pressable>
+        ) : null}
+        <Pressable style={styles.open} onPress={onOpenOutbox}>
+          <Text style={sharedStyles.secondaryBtnText}>
+            {state === "needs_confirmation" ? "Open Outbox" : "Details"}
+          </Text>
+        </Pressable>
+      </View>,
+    );
+    rows.set(target, items);
+  }
 
   return (
     <ScrollView contentContainerStyle={styles.body}>
-      {!snap.auth || snap.auth.revoked ? (
-        <View style={styles.empty}>
-          <Text style={styles.title}>
-            {snap.auth?.revoked ? "Pair this device again" : "Connect to My workspace"}
-          </Text>
-          <Pressable onPress={onSettings} style={sharedStyles.primaryBtn}>
-            <Text style={sharedStyles.primaryBtnText}>Settings</Text>
+      {snap.auth?.revoked ? (
+        <View style={styles.statusRow}>
+          <Text style={[styles.status, styles.flex]}>Access revoked</Text>
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onPair}>
+            <Text style={sharedStyles.secondaryBtnText}>Pair again</Text>
           </Pressable>
         </View>
-      ) : latest ? (
-        <View>
-          <View style={styles.row}>
-            <Text style={[styles.title, styles.flex]}>{latest.title}</Text>
-            <Text style={styles.version}>v{latest.revision}</Text>
-            <Pressable
-              style={styles.open}
-              disabled={snap.busy}
-              onPress={() => onOpen({ documentId: latest.documentId, revision: latest.revision })}
-            >
-              <Text style={styles.title}>Open ›</Text>
-            </Pressable>
-          </View>
-          {status ? (
+      ) : null}
+      {rows.get(undefined)}
+      {plans.map(({ documentId, title, revision }) => {
+        const waiting = rows.get(documentId);
+        const status = waiting ? null : reviewStatus(snap, documentId);
+
+        return (
+          <View key={documentId} style={styles.document}>
             <View style={styles.row}>
-              <Text style={[styles.status, styles.flex]}>{status}</Text>
-              {waiting?.state === "needs_confirmation" ? (
-                <Pressable style={sharedStyles.secondaryBtn} onPress={onOpenOutbox}>
-                  <Text style={sharedStyles.secondaryBtnText}>Open Outbox</Text>
-                </Pressable>
-              ) : null}
-              {waiting?.state === "pending" ? (
-                <Pressable style={sharedStyles.secondaryBtn} onPress={onRetry} disabled={snap.busy}>
-                  <Text style={sharedStyles.secondaryBtnText}>Retry</Text>
-                </Pressable>
-              ) : null}
+              <Text style={[styles.title, styles.flex]}>{title}</Text>
+              <Text style={styles.version}>v{revision}</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={"Open " + title + " v" + revision}
+                style={styles.open}
+                disabled={snap.busy}
+                onPress={() => onOpen({ documentId, revision })}
+              >
+                <Text style={styles.action}>Open ›</Text>
+              </Pressable>
             </View>
-          ) : null}
-        </View>
-      ) : (
-        <Text style={styles.status}>Your latest document will appear here.</Text>
-      )}
+            {waiting}
+            {status ? (
+              <Pressable style={styles.open} onPress={onOpenOutbox}>
+                <Text style={styles.status}>{status}</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        );
+      })}
+      {!plans.length && !pending.length ? (
+        <Text style={styles.status}>Your documents will appear here.</Text>
+      ) : null}
+      {snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? (
+        <Pressable style={styles.open} onPress={onReview}>
+          <Text style={styles.action}>Review details</Text>
+        </Pressable>
+      ) : null}
+    </ScrollView>
+  );
+}
+
+export function Menu({
+  onPage,
+  onEarlier,
+  onDevice,
+}: {
+  onPage?: () => void;
+  onEarlier: () => void;
+  onDevice: () => void;
+}): React.JSX.Element {
+  const item = (label: string, onPress: () => void) => (
+    <Pressable accessibilityRole="button" onPress={onPress} style={[styles.row, styles.choice]}>
+      <Text style={[styles.title, styles.flex]}>{label}</Text>
+      <Text style={styles.action}>›</Text>
+    </Pressable>
+  );
+
+  return (
+    <ScrollView contentContainerStyle={styles.body}>
+      {onPage ? item("Send this page", onPage) : null}
+      {item("Earlier versions", onEarlier)}
+      {item("Device", onDevice)}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  body: { paddingHorizontal: 24, paddingVertical: 18 },
-  row: { flexDirection: "row", alignItems: "center", gap: 18 },
-  choice: { minHeight: 76, borderBottomWidth: 1, borderBottomColor: EINK.hairline },
-  empty: { gap: 20, alignItems: "flex-start" },
+  body: { paddingHorizontal: 17, paddingBottom: 18 },
+  row: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 68, paddingVertical: 6 },
+  statusRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6 },
+  document: { borderBottomWidth: 1, borderBottomColor: EINK.hairline },
+  choice: { minHeight: 57, borderBottomWidth: 1, borderBottomColor: EINK.hairline },
   flex: { flex: 1 },
-  title: { color: EINK.fg, fontSize: 24, lineHeight: 34, fontWeight: "700" },
-  version: { color: EINK.fg, fontSize: 22 },
-  status: { color: EINK.fg, fontSize: 19, lineHeight: 28 },
-  open: { minHeight: 60, justifyContent: "center", paddingLeft: 12 },
+  title: { color: EINK.fg, fontSize: 18, lineHeight: 23, fontWeight: "700" },
+  action: { color: EINK.fg, fontSize: 17, fontWeight: "700" },
+  version: { color: EINK.fg, fontSize: 16 },
+  status: { color: EINK.fg, fontSize: 16, lineHeight: 22 },
+  open: { minHeight: 50, justifyContent: "center" },
 });

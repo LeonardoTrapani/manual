@@ -437,7 +437,9 @@ function layoutContainer(
   const radius = num(style, "borderRadius");
   const disabled = node.disabled;
   const centeredX = str(style, "alignItems", "stretch") === "center";
-  const centeredY = pressable || str(style, "justifyContent", "flex-start") === "center";
+
+  const centeredY =
+    pressable || (row ? centeredX : str(style, "justifyContent", "flex-start") === "center");
 
   const offsetX =
     centeredX && !row ? Math.max(0, (width - pad.left - pad.right - contentWidth) / 2) : 0;
@@ -463,6 +465,16 @@ function layoutContainer(
         laid.draw(x + pad.left + offsetX + dx, y + pad.top + offsetY + dy),
       );
 
+      const bottom = num(style, "borderBottomWidth");
+
+      if (bottom > 0) {
+        const edge = y + height - bottom / 2;
+        const color = str(style, "borderBottomColor", borderColor);
+        box.push(
+          `<line x1="${x}" y1="${edge}" x2="${x + width}" y2="${edge}" stroke="${color}" stroke-width="${bottom}"/>`,
+        );
+      }
+
       const body = [...box, ...inner];
 
       return disabled ? [`<g opacity="0.45">`, ...body, "</g>"] : body;
@@ -476,9 +488,9 @@ function isJsonList(
   return Arr.isArray(tree);
 }
 
-function rasterizeSvg(svg: ReadonlyArray<string>): Uint8Array {
+function rasterizeSvg(svg: ReadonlyArray<string>, pixels = SCREEN_WIDTH * 2): Uint8Array {
   const png = new Resvg(Arr.join(svg, "\n"), {
-    fitTo: { mode: "width", value: SCREEN_WIDTH * 2 },
+    fitTo: { mode: "width", value: pixels },
     font: { loadSystemFonts: true, defaultFontFamily: "Helvetica" },
   })
     .render()
@@ -488,10 +500,15 @@ function rasterizeSvg(svg: ReadonlyArray<string>): Uint8Array {
 }
 
 /**
- * Renders the mounted, visible plugin UI as a wireframe PNG `SCREEN_WIDTH * 2` pixels wide.
+ * Renders the mounted, visible plugin UI at an optional logical width (1×), otherwise at 702 (2×).
  * Labels every image as a wireframe of the React tree (not device pixels).
  */
-export function renderUiPng(host: HeadlessReactHost, opts: { readonly title: string }): Uint8Array {
+export function renderUiPng(
+  host: HeadlessReactHost,
+  opts: { readonly title: string; readonly width?: number },
+): Uint8Array {
+  const width = opts.width ?? SCREEN_WIDTH;
+
   const roots = Option.match(host.tree(), {
     onNone: (): ReadonlyArray<ReactTestRendererJSON> => [],
     onSome: (tree) => (isJsonList(tree) ? tree : [tree]),
@@ -504,7 +521,7 @@ export function renderUiPng(host: HeadlessReactHost, opts: { readonly title: str
       ["fontWeight", "700"],
       ["color", "#1A1A1A"],
     ]),
-    SCREEN_WIDTH - 32,
+    width - 32,
   );
 
   const disclaimer = layoutText(
@@ -513,13 +530,13 @@ export function renderUiPng(host: HeadlessReactHost, opts: { readonly title: str
       ["fontSize", 11],
       ["color", "#555555"],
     ]),
-    SCREEN_WIDTH - 32,
+    width - 32,
   );
 
   const body = layoutContainer(
     { children: roots, pressable: false, disabled: false },
     NO_STYLE,
-    SCREEN_WIDTH,
+    width,
     NO_STYLE,
     false,
   );
@@ -532,18 +549,21 @@ export function renderUiPng(host: HeadlessReactHost, opts: { readonly title: str
     onSome: (laid) => laid.draw(0, top),
   });
 
-  const height = Math.max(936, top + bodyHeight + 16);
+  const height = Math.max(Math.round((width * 4) / 3), top + bodyHeight + 16);
 
-  return rasterizeSvg([
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${SCREEN_WIDTH}" height="${height}" viewBox="0 0 ${SCREEN_WIDTH} ${height}">`,
-    `<rect width="100%" height="100%" fill="#FFFFFF"/>`,
-    `<rect x="0" y="0" width="${SCREEN_WIDTH}" height="${top - 4}" fill="#F4F4F4"/>`,
-    ...header.draw(16, 8),
-    ...disclaimer.draw(16, 10 + header.height),
-    `<line x1="0" y1="${top - 4}" x2="${SCREEN_WIDTH}" y2="${top - 4}" stroke="#BDBDBD"/>`,
-    ...bodyLines,
-    "</svg>",
-  ]);
+  return rasterizeSvg(
+    [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+      `<rect width="100%" height="100%" fill="#FFFFFF"/>`,
+      `<rect x="0" y="0" width="${width}" height="${top - 4}" fill="#F4F4F4"/>`,
+      ...header.draw(16, 8),
+      ...disclaimer.draw(16, 10 + header.height),
+      `<line x1="0" y1="${top - 4}" x2="${width}" y2="${top - 4}" stroke="#BDBDBD"/>`,
+      ...bodyLines,
+      "</svg>",
+    ],
+    opts.width,
+  );
 }
 
 export interface ToolbarButtonSummary {

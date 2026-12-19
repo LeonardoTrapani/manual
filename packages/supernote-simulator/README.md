@@ -16,6 +16,8 @@ For a focused run with synthetic PDFs and the real local HTTP backend, use
 `cd plugin && node --test test/shortcuts.integration.test.ts` from the repository root.
 It boots the real toolbar before React, verifies headless submission and same-page v2,
 then exercises restart, an empty list, offline errors and chooser navigation.
+The rapid arrivals case opens an earlier PDF and another title from the list, reads a local copy
+offline and checks that pairing again leaves the old draft blocked and removable.
 
 Run the full end-to-end story against real `workerd` (Durable Object SQLite + R2) and the official MCP SDK client:
 
@@ -58,15 +60,28 @@ Run the simulator unit & JVM conformance tests:
 pnpm --filter @manual/supernote-simulator test
 ```
 
+In alpha.5, **Plugins > Manual** opens every document in one list. To open a specific row in a scenario,
+use `yield* device.tapWithin("Delivery architecture", "Open ›")`. Use **Plugins > Manual > ••• > Send this page**
+for one PDF page. Pass `{ title: "Manual", width: 360 }` or `width: 728` to `renderUiPng` for a 1× wireframe.
+
 ## Scenario API
 
 ```ts
 const device = yield * SupernoteDevice.make({ name: "Nomad", network });
+device.open(yield * device.createNotebook("Note/start.note"));
 yield * device.start();
-yield * device.tap("Settings");
+yield * device.waitForText("Pair with Manual");
 yield * device.type("https://manual.example.com", "https://manual.sim.local");
 yield * device.type("HA6S-JSAY", pairingCode);
 yield * device.tap("Pair");
+yield * device.waitForText("•••");
+yield * device.tap("•••");
+yield * device.tap("Earlier versions");
+yield * device.tap("‹ Back");
+yield * device.tap("Device");
+yield * device.tap("Advanced");
+yield * device.tap("‹ Back");
+yield * device.tap("‹ Back");
 yield * device.writeOn(0, rolloutInk);
 device.lasso({ left: 420, top: 740, right: 1150, bottom: 1300 });
 yield * device.pressLassoButton("Send");

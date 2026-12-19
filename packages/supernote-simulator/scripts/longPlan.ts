@@ -356,7 +356,7 @@ export const runLongPlanScenario = (
             id: `longplan-open-v1-${target.fileTag}`,
             title: `Long plan: open section ${target.indexLabel}/12 (${target.sectionId}) v1`,
             actor: "tablet",
-            summary: `Opened section ${target.indexLabel} of the 12-section plan from Documents as its own .note file.`,
+            summary: `Opened section ${target.indexLabel} of the 12-section plan from Earlier versions as its own .note file.`,
             imageFile: `longplan-${target.fileTag}-v1.png`,
             pngBytes: v1CanvasPng,
             assertions: [
@@ -400,10 +400,11 @@ export const runLongPlanScenario = (
                 yield* device.waitFor(() => device.core.isPluginViewVisible(), {
                   label: "queued note",
                 });
-                yield* device.tap("⚙");
-                yield* device.waitForText("Outbox (1)");
+                yield* device.tap("‹ Back");
+                yield* device.waitForText("queued on this device");
 
-                yield* device.tap(/^Outbox/u);
+                yield* device.tap(/^Details$/u);
+                yield* device.waitForText("1 pending send");
                 yield* device.waitForText("Retry now");
                 network.setOffline(false);
                 yield* device.tap("Retry now");
@@ -418,7 +419,7 @@ export const runLongPlanScenario = (
               summary:
                 "Connection dropped between section 6 (Send #2) and section 11 (Send #3). Send #3 queued in private outbox and delivered cleanly on Retry now.",
               assertions: [
-                "Send #3 queued in Outbox (1) while offline",
+                "Send #3 showed one queued note while offline",
                 "Retry now cleared Outbox with zero lost or duplicated notes",
               ],
             });

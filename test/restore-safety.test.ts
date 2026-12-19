@@ -11,7 +11,7 @@ import { normalizeSource } from "../src/core/document.ts";
 import { canonicalJson } from "../src/core/ids.ts";
 import type { AppError } from "../src/core/errors.ts";
 import { WorkspaceBackup } from "../src/files/backup.ts";
-import { SAMPLE_SOURCES } from "../src/onboarding/sample.ts";
+import { SAMPLE_DOCUMENT, SAMPLE_SOURCES } from "../src/onboarding/sample.ts";
 import { pngOfSize } from "./fixtures/memory.ts";
 import { cursor as rowsCursor } from "./fixtures/sqlite.ts";
 import { bodyOf, credentials, inWorker, rpc, send, upload, workerHost } from "./fixtures/worker.ts";
@@ -290,6 +290,27 @@ describe("untouched sample exemption", () => {
       ),
     ));
 
+  /**
+   * The sample bodies earlier releases published, pinned here rather than read from
+   * src/onboarding/sample.ts, so a wording change there cannot quietly stop a restore recognising them.
+   */
+  const PUBLISHED_SAMPLE_BODIES = [
+    // Plugins 0.1.0-alpha.3 and alpha.4, whose Plugins > Manual opened on Home (b2447c0).
+    `This page is ready for your pen. Try the whole loop once:
+
+1. Change the card above by hand: cross out 3 and write 5.
+2. Tap Plugins > Send review. Nothing is sent before you do.
+3. Ask your agent, "Read my notes and revise the plan."
+4. Tap Plugins > Manual: Home shows Welcome to Manual v2. Tap Open ›. Your handwriting stays on version 1.`,
+    // Plugins before 0.1.0-alpha.3, with the Plans tab (17003bc^).
+    `This page is ready for your pen. Try the whole loop once:
+
+1. Change the card above by hand: cross out 3 and write 5.
+2. Tap Plugins > Send review. Nothing is sent before you do.
+3. Ask your agent, "Read my notes and revise the plan."
+4. Open Plugins > Manual > Plans, tap Refresh and tap Open v2 PDF. Your handwriting stays on version 1.`,
+  ] as const;
+
   it("still counts a sample an earlier release published, in its old wording, as untouched", () =>
     inWorker(
       Effect.gen(function* () {
@@ -298,19 +319,49 @@ describe("untouched sample exemption", () => {
         const service = yield* WorkspaceBackup;
         const setupRes = yield* rpc(agent, "manual_setup", {});
         const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result.structuredContent;
-        const legacy = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 1));
+        const home = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 1));
+        const legacy = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 2));
 
+        assert.equal(SAMPLE_SOURCES.length, 3);
+        assert.ok(Str.includes("Home shows Welcome to Manual v2")(home.sections[0].body));
         assert.ok(Str.includes("tap Refresh")(legacy.sections[0].body));
 
-        db.sql.exec(
-          "UPDATE revisions SET source_json = ? WHERE document_id = ?",
-          canonicalJson(normalizeSource(legacy.title, legacy.sections)),
-          sampleDocument.documentId,
-        );
+        const withBody = (body: string) => {
+          db.sql.exec(
+            "UPDATE revisions SET source_json = ? WHERE document_id = ?",
+            canonicalJson(
+              normalizeSource(SAMPLE_DOCUMENT.title, [{ ...SAMPLE_DOCUMENT.sections[0], body }]),
+            ),
+            sampleDocument.documentId,
+          );
 
-        const empty = yield* service.isEmpty;
+          return service.isEmpty;
+        };
 
-        assert.equal(empty, true);
+        // The wording for plugins 0.1.0-alpha.3 and alpha.4 (Home), then the one before them.
+        for (const earlier of [home, legacy]) {
+          db.sql.exec(
+            "UPDATE revisions SET source_json = ? WHERE document_id = ?",
+            canonicalJson(normalizeSource(earlier.title, earlier.sections)),
+            sampleDocument.documentId,
+          );
+
+          const empty = yield* service.isEmpty;
+
+          assert.equal(empty, true);
+        }
+
+        // Each body as it was published, byte for byte, independent of the source file.
+        for (const published of PUBLISHED_SAMPLE_BODIES) {
+          const empty = yield* withBody(published);
+
+          assert.equal(empty, true, published);
+        }
+
+        // An edited body is the user's work, not the sample: the comparison is not vacuous.
+        const edited = yield* withBody(`${PUBLISHED_SAMPLE_BODIES[0]} Edited.`);
+
+        assert.equal(edited, false);
       }),
     ));
 });

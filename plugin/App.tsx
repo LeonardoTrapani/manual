@@ -1,11 +1,12 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
 import { ManualController, type ControllerSnapshot } from "./src/core/controller";
 import type { Arrival, OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
-import { ArrivalChooser, HomeView } from "./src/ui/HomeView";
+import { REVOKED_REVIEW_MESSAGE } from "./src/core/reviewSend";
+import { ArrivalChooser, HomeView, Menu } from "./src/ui/HomeView";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
   createNativeHttpBridge,
@@ -19,7 +20,7 @@ import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
 
-type MainTab = "latest" | "home" | "sheet" | "plans" | "outbox" | "settings";
+type Screen = "menu" | "latest" | "home" | "sheet" | "plans" | "outbox" | "settings";
 
 const FOREGROUND_POLL_MS = 6_000;
 
@@ -44,9 +45,14 @@ function App(): React.JSX.Element {
   const [choices, setChoices] = useState<Arrival[]>([]);
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
-  const [tab, setTab] = useState<MainTab>(
-    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
+  // Host actions start a new path. In-panel navigation keeps the caller for Back.
+  const [path, setPath] = useState<Screen[]>(
+    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? ["sheet"] : [],
   );
+
+  const setScreen = useCallback((key: Screen) => {
+    setPath(key === "home" ? [] : [key]);
+  }, []);
 
   const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
@@ -100,16 +106,21 @@ function App(): React.JSX.Element {
       if (action.type === "shortcut_result") {
         const { panel } = action;
 
-        if (panel.tab === "latest") setChoices(panel.choices);
-        setTab(panel.tab);
+        const revoked = controller.getSnapshot().auth?.revoked;
+        const destination = revoked ? "settings" : panel.tab;
 
-        if (panel.tab === "settings") setPermissions(await controller.checkPermissions());
+        if (revoked && panel.tab !== "settings") controller.setErrorBanner(REVOKED_REVIEW_MESSAGE);
+
+        if (!revoked && panel.tab === "latest") setChoices(panel.choices);
+        setScreen(destination);
+
+        if (destination === "settings") setPermissions(await controller.checkPermissions());
 
         return;
       }
 
       if (action.type === "open_settings") {
-        setTab("settings");
+        setScreen("settings");
         const perms = await controller.checkPermissions();
         setPermissions(perms);
 
@@ -121,7 +132,7 @@ function App(): React.JSX.Element {
           await controller.cancelReview();
         }
 
-        setTab("home");
+        setScreen(controller.getSnapshot().auth?.revoked ? "settings" : "home");
         controller.clearBanner();
         await refreshOnOpen();
         setPermissions(await controller.checkPermissions());
@@ -131,29 +142,29 @@ function App(): React.JSX.Element {
 
       if (action.type === "send_review") {
         controller.clearBanner();
-        setTab("sheet");
+        setScreen("sheet");
         await controller.sendReview({ returnWhenSaved: true });
 
         return;
       }
 
       if (action.type === "send_page") {
-        setTab("sheet");
+        setScreen("sheet");
         const res = await controller.sendGesture("page");
 
         if (res.outcome === "auth_required") {
-          setTab("settings");
+          setScreen("settings");
         }
 
         return;
       }
 
       if (action.type === "send_lasso") {
-        setTab("sheet");
+        setScreen("sheet");
         const res = await controller.sendGesture("lasso");
 
         if (res.outcome === "auth_required") {
-          setTab("settings");
+          setScreen("settings");
         }
       }
     };
@@ -187,11 +198,15 @@ function App(): React.JSX.Element {
       unsubscribe();
       controller.onForegroundSessionEnd();
     };
-  }, [controller]);
+  }, [controller, setScreen]);
 
-  const pending = snap.outbox.length + snap.reviewOutbox.length;
+  const screen = !snap.auth ? "settings" : (path[path.length - 1] ?? "home");
   const authToken = snap.auth?.token ?? null;
   const authRevoked = Boolean(snap.auth?.revoked);
+
+  useLayoutEffect(() => {
+    if (authRevoked) setScreen("settings");
+  }, [authRevoked, setScreen]);
 
   // Foreground-only polling: active strictly while plugin view is mounted and foreground.
   // Depends on primitive authToken/authRevoked rather than snap.auth object identity.
@@ -210,7 +225,7 @@ function App(): React.JSX.Element {
   }, [controller, isForeground, authToken, authRevoked]);
 
   // clearReviewNotice also clears refusals for standalone errors. Closing the
-  // result card must leave those refusals available on every tab.
+  // result card must leave those refusals available on every screen.
   const [closedError, setClosedError] = useState<string | null>(null);
 
   const error =
@@ -234,7 +249,7 @@ function App(): React.JSX.Element {
     if (closedError !== error) setClosedError(null);
 
     const showingResult =
-      tab === "sheet" && !snap.reviewPrompt && !snap.reviewProgress && !hideError;
+      screen === "sheet" && !snap.reviewPrompt && !snap.reviewProgress && !hideError;
 
     if (
       refusalSummary ||
@@ -247,7 +262,7 @@ function App(): React.JSX.Element {
     }
   }, [
     controller,
-    tab,
+    screen,
     bannerText,
     snap.reviewNotice?.message,
     snap.reviewNotice?.outcome,
@@ -318,27 +333,52 @@ function App(): React.JSX.Element {
       .then(() => {
         const current = controller.getSnapshot();
 
-        if (current.reviewPrompt || current.reviewNotice) setTab("sheet");
+        if (!current.auth?.revoked && (current.reviewPrompt || current.reviewNotice))
+          navigate("sheet");
       })
       .catch((err) => controller.setErrorBanner(getErrorMessage(err, "Could not retry.")));
   };
 
   const settings = () => {
-    sessionGeneration.current++;
-
-    if (tab === "sheet") dismissReview();
-    setTab("settings");
+    navigate("settings");
     controller
       .checkPermissions()
       .then(setPermissions)
       .catch(() => {});
   };
 
-  const navigate = (key: MainTab) => {
+  const navigate = (key: Screen) => {
     sessionGeneration.current++;
 
-    if (tab === "sheet" && key !== tab) dismissReview();
-    setTab(key);
+    if (screen === key) return;
+
+    const leavingResult = screen === "sheet" && snap.reviewNotice;
+
+    if (screen === "sheet") dismissReview();
+    setPath((previous) => {
+      // A dismissed result cannot be revisited. Its caller may already be the destination.
+      const parents = leavingResult ? previous.slice(0, -1) : previous;
+
+      return parents[parents.length - 1] === key ? parents : [...parents, key];
+    });
+  };
+
+  const sendPage = () => {
+    if (screen !== "sheet") dismissReview();
+    navigate("sheet");
+    controller.sendGesture("page", { expectedSlotKey: snap.activePage?.slotKey }).catch((err) => {
+      controller.setErrorBanner(getErrorMessage(err, "Could not send page."));
+    });
+  };
+
+  const back = () => {
+    if (screen === "sheet") {
+      if (snap.pendingProjectPick) controller.cancelProjectPick();
+      dismissReview();
+    }
+
+    sessionGeneration.current++;
+    setPath((previous) => previous.slice(0, -1));
   };
 
   return (
@@ -346,48 +386,30 @@ function App(): React.JSX.Element {
       <StatusBar barStyle="dark-content" backgroundColor={EINK.bg} />
 
       <View style={styles.topBar}>
-        <Pressable style={styles.titleBlock} onPress={() => navigate("home")}>
+        <View style={styles.titleBlock}>
           <Text style={styles.brand}>Manual</Text>
-          {isForeground && !authRevoked && tab === "home" && snap.homeSync ? (
+          {isForeground && !authRevoked && screen === "home" && snap.homeSync ? (
             <Text style={styles.syncStatus}>{snap.homeSync}</Text>
           ) : null}
-        </Pressable>
-        <Pressable accessibilityLabel="Settings" style={styles.headerBtn} onPress={settings}>
-          <Text style={styles.headerBtnText}>⚙</Text>
-        </Pressable>
+        </View>
+        {snap.auth &&
+          (screen === "home" ? (
+            <Pressable
+              accessibilityLabel="Menu"
+              style={styles.headerBtn}
+              onPress={() => navigate("menu")}
+            >
+              <Text style={styles.headerBtnText}>•••</Text>
+            </Pressable>
+          ) : (
+            <Pressable style={[styles.headerBtn, styles.backButton]} onPress={back}>
+              <Text style={styles.back}>‹ Back</Text>
+            </Pressable>
+          ))}
         <Pressable accessibilityLabel="Close" style={styles.headerBtn} onPress={handleClose}>
           <Text style={styles.headerBtnText}>✕</Text>
         </Pressable>
       </View>
-      {authRevoked ? (
-        <Pressable
-          accessibilityRole="button"
-          style={[styles.banner, { minHeight: 52 }]}
-          onPress={settings}
-        >
-          <Text style={sharedStyles.sectionTitle} accessibilityLiveRegion="polite">
-            Token revoked
-          </Text>
-          <Text style={sharedStyles.secondaryBtnText}>Pair again ›</Text>
-        </Pressable>
-      ) : null}
-      {tab === "settings" || tab === "outbox" || tab === "plans" || snap.reviewRefusals.length ? (
-        <View style={styles.navBar}>
-          <Pressable style={styles.navTab} onPress={() => navigate("home")}>
-            <Text style={styles.navTabText}>Home</Text>
-          </Pressable>
-          <Pressable style={styles.navTab} onPress={() => navigate("plans")}>
-            <Text style={styles.navTabText}>Documents</Text>
-          </Pressable>
-          <Pressable style={styles.navTab} onPress={() => navigate("sheet")}>
-            <Text style={styles.navTabText}>Sheet</Text>
-          </Pressable>
-          <Pressable style={styles.navTab} onPress={() => navigate("outbox")}>
-            <Text style={styles.navTabText}>{pending ? "Outbox (" + pending + ")" : "Outbox"}</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       {openingPlan ? (
         <View style={styles.banner}>
           <Text style={styles.bannerText} accessibilityLiveRegion="polite">
@@ -395,9 +417,18 @@ function App(): React.JSX.Element {
           </Text>
         </View>
       ) : snap.banner &&
-        !(tab === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
         !(
-          tab === "home" &&
+          screen === "settings" &&
+          bannerText === "Open Plugins > Manual and pair this device first."
+        ) &&
+        !(
+          authRevoked &&
+          !(screen === "settings" && bannerText === REVOKED_REVIEW_MESSAGE) &&
+          (bannerText?.startsWith("Token revoked:") || bannerText?.startsWith("Session revoked:"))
+        ) &&
+        !(screen === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
+        !(
+          screen === "home" &&
           snap.banner.kind === "ok" &&
           !snap.banner.text.startsWith("Paired with")
         ) ? (
@@ -421,7 +452,7 @@ function App(): React.JSX.Element {
 
       <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
-        {tab === "latest" ? (
+        {screen === "latest" ? (
           <ArrivalChooser
             choices={choices}
             onOpen={handleOpenPlan}
@@ -429,17 +460,25 @@ function App(): React.JSX.Element {
           />
         ) : null}
 
-        {tab === "home" ? (
+        {screen === "home" ? (
           <HomeView
             snap={snap}
             onOpen={handleOpenPlan}
-            onSettings={settings}
+            onReview={() => navigate("sheet")}
+            onPair={settings}
             onRetry={retry}
             onOpenOutbox={() => navigate("outbox")}
           />
         ) : null}
 
-        {tab === "sheet" ? (
+        {screen === "menu" ? (
+          <Menu
+            onPage={!authRevoked && snap.activePage && !snap.busy ? sendPage : undefined}
+            onEarlier={() => navigate("plans")}
+            onDevice={settings}
+          />
+        ) : null}
+        {screen === "sheet" ? (
           <SheetView
             snap={hideError ? { ...snap, reviewNotice: null } : snap}
             onOpenPlan={handleOpenPlan}
@@ -450,21 +489,17 @@ function App(): React.JSX.Element {
                 .confirmReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
-            onCancelReview={() => navigate("home")}
+            onCancelReview={back}
             onFinishReview={(destination) => {
-              dismissReview();
-              setTab(destination === "sheet" ? "home" : destination);
+              if (destination === "sheet") back();
+              else navigate(destination);
             }}
             onSendReview={() => {
               controller
                 .sendReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
-            onSendPage={() => {
-              controller.sendGesture("page").catch((err) => {
-                controller.setErrorBanner(getErrorMessage(err, "Could not send page."));
-              });
-            }}
+            onSendPage={sendPage}
             onSelectProject={(projectKey) => {
               const kind = snap.pendingProjectPick?.kind ?? "page";
               const expectedSlotKey = snap.pendingProjectPick?.context.slotKey;
@@ -498,13 +533,17 @@ function App(): React.JSX.Element {
                 controller.setErrorBanner(getErrorMessage(err, "Could not open selected note."));
               });
             }}
-            onGoToSettings={() => setTab("settings")}
           />
         ) : null}
 
-        {tab === "plans" ? (
+        {screen === "plans" ? (
           <PlansView
             snap={snap}
+            onShowPage={() => {
+              dismissReview();
+              navigate("sheet");
+            }}
+            onRecentSends={() => navigate("outbox")}
             checkingSections={openingCheck !== null}
             onSelectDocument={(docId) => {
               controller.loadDocument(docId).catch((err) => {
@@ -522,15 +561,16 @@ function App(): React.JSX.Element {
           />
         ) : null}
 
-        {tab === "outbox" ? (
+        {screen === "outbox" ? (
           <OutboxView
             snap={snap}
+            onReview={() => navigate("sheet")}
             onRetryAll={() => {
               controller
                 .flushOutbox(true)
                 .then(() => {
                   if (controller.getSnapshot().reviewPrompt) {
-                    setTab("sheet");
+                    navigate("sheet");
                   }
                 })
                 .catch((err) => {
@@ -554,7 +594,7 @@ function App(): React.JSX.Element {
           />
         ) : null}
 
-        {tab === "settings" ? (
+        {screen === "settings" ? (
           <SettingsView
             snap={snap}
             permissions={permissions}
@@ -564,7 +604,7 @@ function App(): React.JSX.Element {
             onPair={async (origin, code, deviceName) => {
               await controller.pairDevice(origin, code, deviceName);
               setPermissions(await controller.checkPermissions());
-              setTab("home");
+              setScreen("home");
             }}
             onUnpair={async () => {
               await controller.unpairDevice();
@@ -590,7 +630,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 6,
     borderBottomWidth: 1.5,
     borderBottomColor: EINK.border,
     backgroundColor: EINK.bg,
@@ -601,34 +641,15 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingLeft: 8,
+    paddingLeft: 2,
+    justifyContent: "flex-start",
   },
   syncStatus: { fontSize: 17, color: EINK.fg },
-  brand: { fontSize: 26, fontWeight: "700", color: EINK.fg },
+  brand: { fontSize: 23, fontWeight: "700", color: EINK.fg },
   headerBtn: { width: 58, minHeight: 56, alignItems: "center", justifyContent: "center" },
-  headerBtnText: { fontSize: 28, color: EINK.fg },
-  navBar: {
-    flexDirection: "row",
-    borderBottomWidth: 1.5,
-    borderBottomColor: EINK.border,
-    backgroundColor: EINK.surface,
-  },
-  navTab: {
-    flex: 1,
-    minHeight: 46,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 6,
-    borderRightWidth: 1,
-    borderRightColor: EINK.hairline,
-  },
-
-  navTabText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: EINK.fg,
-  },
-
+  headerBtnText: { fontSize: 22, color: EINK.fg },
+  backButton: { width: 76 },
+  back: { fontSize: 17, fontWeight: "700", color: EINK.fg },
   dismissBtn: {
     ...sharedStyles.secondaryBtn,
     minHeight: sharedStyles.primaryBtn.minHeight,

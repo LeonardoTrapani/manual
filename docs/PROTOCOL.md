@@ -27,7 +27,7 @@ POST /v1/pair
 429 pairing_locked            10 failures in 10 minutes: every outstanding code is revoked
 ```
 
-Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.4`) on `/v1/pair` and on
+Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.5`) on `/v1/pair` and on
 every `/v1/device/*` request. The server keeps the latest well-formed value per device
 (`[0-9A-Za-z][0-9A-Za-z.+-]{0,39}`; a malformed or longer value is ignored). A `/v1/device/*`
 request without the header forgets it: plugins before 0.1.0-alpha.3 send none, so the device counts

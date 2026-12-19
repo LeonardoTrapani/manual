@@ -11,6 +11,8 @@ import { sharedStyles } from "./theme";
 
 interface PlansViewProps {
   checkingSections: boolean;
+  onShowPage: () => void;
+  onRecentSends: () => void;
   snap: ControllerSnapshot;
   onSelectDocument: (documentId: string) => void;
   onOpenPlan: (params: OpenPlanForReviewParams) => void;
@@ -27,14 +29,23 @@ interface Plan {
   title: string;
   revision: number;
   saved: Set<number>;
+  updated: number;
+  kind?: "plan" | "pdf";
+  published: number;
 }
 
 // The server list can be empty on a cold start offline. Keep downloaded versions reachable.
 export function availablePlans(snap: ControllerSnapshot): Plan[] {
   const plans = new Map<string, Plan>();
 
-  for (const doc of snap.documents) {
+  for (const doc of snap.auth?.revoked ? [] : snap.documents) {
+    const previous = plans.get(doc.id);
+
+    if (previous && previous.revision >= doc.latestRevision) continue;
     plans.set(doc.id, {
+      published: doc.latestRevision,
+      kind: doc.kind,
+      updated: Date.parse(doc.updatedAt) || 0,
       documentId: doc.id,
       title: doc.title,
       revision: doc.latestRevision,
@@ -53,6 +64,7 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
       if (revision > plan.revision) {
         plan.revision = revision;
         plan.title = title;
+        plan.updated = Date.parse(local.createdAt) || 0;
       }
     } else {
       plans.set(documentId, {
@@ -60,14 +72,17 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
         title,
         revision,
         saved: new Set([revision]),
+        updated: Date.parse(local.createdAt) || 0,
+        published: 0,
+        kind: local.kind,
       });
     }
   }
 
-  return [...plans.values()];
+  return [...plans.values()].sort((a, b) => b.updated - a.updated);
 }
 
-export function waitingReview(snap: ControllerSnapshot, documentId: string) {
+function waitingReview(snap: ControllerSnapshot, documentId: string) {
   return snap.reviewOutbox.find(
     (item) => item.documentId === documentId && item.state !== "blocked_origin_mismatch",
   );
@@ -83,6 +98,8 @@ export function reviewStatus(snap: ControllerSnapshot, documentId: string): stri
 
     if (waiting.state === "auth_required") return "Not sent: pair this device again";
 
+    if (waiting.state === "error") return name + " failed";
+
     if (waiting.state === "sending") return name + " sending";
 
     return name + " queued on this device";
@@ -92,9 +109,11 @@ export function reviewStatus(snap: ControllerSnapshot, documentId: string): stri
 
   if (!review) return null;
 
-  return (
-    "Review of v" + review.revision + (review.resolvedRevision == null ? " sent" : " answered")
-  );
+  const name = "Review of v" + review.revision;
+
+  if (review.resolvedRevision != null) return name + " answered";
+
+  return name + " sent";
 }
 
 interface SectionProps extends Pick<
@@ -158,6 +177,8 @@ export function PlansView({
   snap,
   checkingSections,
   onSelectDocument,
+  onShowPage,
+  onRecentSends,
   onOpenPlan,
   onOpenSectionNote,
 }: PlansViewProps): React.JSX.Element {
@@ -185,12 +206,31 @@ export function PlansView({
 
   return (
     <ScrollView contentContainerStyle={styles.scroll}>
+      <Text style={sharedStyles.sectionTitle}>Earlier versions</Text>
+      <View style={[sharedStyles.row, styles.actions]}>
+        <Pressable style={sharedStyles.secondaryBtn} onPress={onShowPage}>
+          <Text style={sharedStyles.secondaryBtnText}>Current page and notes</Text>
+        </Pressable>
+        {snap.activePrompts.length || snap.reviews.length ? (
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onRecentSends}>
+            <Text style={sharedStyles.secondaryBtnText}>Recent sends</Text>
+          </Pressable>
+        ) : null}
+      </View>
       {plans.length === 0 ? <Text style={sharedStyles.bodyText}>No documents yet</Text> : null}
-      {plans.map(({ documentId, revision, title, saved }) => {
+      {plans.map(({ documentId, revision, title, saved, published, kind }) => {
         const current = rev?.documentId === documentId && rev.revision === revision;
         const visible = expanded === documentId && current;
         const sectionsLabel = requested === documentId ? "Sections…" : "Sections";
-        const earlier = [...saved].filter((v) => v < revision).sort((a, b) => b - a);
+
+        // Server revisions are consecutive. Offline, offer only recorded copies.
+        const versions = new Set(saved);
+
+        if (snap.homeSync !== "Offline") {
+          for (let v = 1; v < published; v++) versions.add(v);
+        }
+
+        const earlier = [...versions].filter((v) => v < revision).sort((a, b) => b - a);
         const status = reviewStatus(snap, documentId);
 
         return (
@@ -211,7 +251,7 @@ export function PlansView({
               >
                 <Text style={sharedStyles.primaryBtnText}>Open ›</Text>
               </Pressable>
-              {snap.documents.find((doc) => doc.id === documentId)?.kind !== "pdf" ? (
+              {kind !== "pdf" ? (
                 <Pressable
                   style={sharedStyles.secondaryBtn}
                   accessibilityState={{ expanded: visible }}
@@ -260,6 +300,7 @@ export function PlansView({
 const styles = StyleSheet.create({
   scroll: { padding: 16, paddingBottom: 32 },
 
+  actions: { marginBottom: 14 },
   plan: { gap: 10 },
   flex1: { flex: 1 },
 });
