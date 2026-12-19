@@ -3,12 +3,11 @@ import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "reac
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
 import { ManualController, type ControllerSnapshot } from "./src/core/controller";
-import type { OpenPlanForReviewParams } from "./src/core/types";
+import type { Arrival, OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
-import { HomeView } from "./src/ui/HomeView";
+import { ArrivalChooser, HomeView } from "./src/ui/HomeView";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
-  attachSupernoteListeners,
   createNativeHttpBridge,
   createNativeStorageBridge,
   createSupernoteHostBridge,
@@ -20,24 +19,29 @@ import { SettingsView } from "./src/ui/SettingsView";
 import { SheetView } from "./src/ui/SheetView";
 import { EINK, sharedStyles } from "./src/ui/theme";
 
-type MainTab = "home" | "sheet" | "plans" | "outbox" | "settings";
+type MainTab = "latest" | "home" | "sheet" | "plans" | "outbox" | "settings";
 
 const FOREGROUND_POLL_MS = 6_000;
 
-function App(): React.JSX.Element {
-  const controllerRef = useRef<ManualController | null>(null);
+// One state writer for the SDK process, including presses before the first
+// React mount and after the view has closed.
+let sharedController: ManualController | undefined;
 
-  if (!controllerRef.current) {
-    attachSupernoteListeners();
+export function pluginController(): ManualController {
+  if (!sharedController) {
     const host = createSupernoteHostBridge();
     const storage = createNativeStorageBridge();
     const nativeHttp = createNativeHttpBridge();
     const api = new ManualApiClient({ allowLoopbackHttp: false, nativeHttp });
-    controllerRef.current = new ManualController(host, storage, api);
+    sharedController = new ManualController(host, storage, api);
   }
 
-  const controller = controllerRef.current;
+  return sharedController;
+}
 
+function App(): React.JSX.Element {
+  const controller = pluginController();
+  const [choices, setChoices] = useState<Arrival[]>([]);
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   const [tab, setTab] = useState<MainTab>(
@@ -83,6 +87,7 @@ function App(): React.JSX.Element {
           await refreshOnOpen();
           setPermissions(await controller.checkPermissions());
         } else if (action.state === 3 || action.state === 4 || action.state === 5) {
+          sessionGeneration.current++;
           setIsForeground(false);
           controller.onForegroundSessionEnd({ suspended: action.state !== 3 });
         }
@@ -91,6 +96,17 @@ function App(): React.JSX.Element {
       }
 
       startPanelSession();
+
+      if (action.type === "shortcut_result") {
+        const { panel } = action;
+
+        if (panel.tab === "latest") setChoices(panel.choices);
+        setTab(panel.tab);
+
+        if (panel.tab === "settings") setPermissions(await controller.checkPermissions());
+
+        return;
+      }
 
       if (action.type === "open_settings") {
         setTab("settings");
@@ -166,6 +182,7 @@ function App(): React.JSX.Element {
     })().catch((err) => reportError(err, "Could not initialize the Manual plugin."));
 
     return () => {
+      sessionGeneration.current++;
       detachQueue();
       unsubscribe();
       controller.onForegroundSessionEnd();
@@ -269,24 +286,32 @@ function App(): React.JSX.Element {
   };
 
   const handleClose = () => {
+    sessionGeneration.current++;
     dismissReview();
     endPanelSession();
     PluginManager.closePluginView().catch(() => {});
   };
 
-  const handleOpenPlan = (params: OpenPlanForReviewParams) => {
+  const handleOpenPlan = (params: OpenPlanForReviewParams | Arrival) => {
     if (openingPlan) return;
 
     const generation = sessionGeneration.current;
     setOpeningPlan(true);
-    controller
-      .openPlanForReview(params)
+    const isCurrent = () => generation === sessionGeneration.current;
+
+    const opening =
+      "updated" in params
+        ? controller.openArrival(params, isCurrent)
+        : controller.openPlanForReview(params, isCurrent);
+
+    opening
       .then(() => {
         // The host may omit Stop or start a new session before close resolves.
         if (generation === sessionGeneration.current) endPanelSession();
       })
       .catch((err) => {
-        controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
+        if (isCurrent())
+          controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));
       })
       .finally(() => setOpeningPlan(false));
   };
@@ -303,6 +328,8 @@ function App(): React.JSX.Element {
   };
 
   const settings = () => {
+    sessionGeneration.current++;
+
     if (tab === "sheet") dismissReview();
     setTab("settings");
     controller
@@ -312,6 +339,8 @@ function App(): React.JSX.Element {
   };
 
   const navigate = (key: MainTab) => {
+    sessionGeneration.current++;
+
     if (tab === "sheet" && key !== tab) dismissReview();
     setTab(key);
   };
@@ -396,6 +425,14 @@ function App(): React.JSX.Element {
 
       <ReviewRefusals items={snap.reviewRefusals} onDismiss={dismissRefusals} />
       <View style={styles.content}>
+        {tab === "latest" ? (
+          <ArrivalChooser
+            choices={choices}
+            onOpen={handleOpenPlan}
+            busy={openingPlan || snap.busy}
+          />
+        ) : null}
+
         {tab === "home" ? (
           <HomeView
             snap={snap}

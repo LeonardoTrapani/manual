@@ -536,7 +536,8 @@ export const runSimulationStory = (
     });
 
     netA.setOffline(true);
-    yield* tablet1.tap("Send");
+    yield* tablet1.pressToolbarButton("Send review");
+    yield* tablet1.waitFor(() => tablet1.core.isPluginViewVisible(), { label: "queued note" });
     yield* tablet1.tap("⚙");
     yield* tablet1.waitForText("Outbox (1)");
 
@@ -930,7 +931,8 @@ export const runSimulationStory = (
           remaining: 1,
         });
 
-        yield* tablet1.tap("Send");
+        yield* tablet1.pressToolbarButton("Send review");
+        yield* tablet1.waitFor(() => tablet1.core.isPluginViewVisible(), { label: "queued note" });
         yield* tablet1.tap("⚙");
         yield* tablet1.waitForText("Outbox (1)");
 
@@ -1207,7 +1209,7 @@ export const runSimulationStory = (
 
     tablet1.setPermission("plugin.permission.FILE:WRITE", "deny_once");
     tablet1.open(rolloutV2NotePath, 0);
-    yield* tablet1.pressToolbarButton("Send");
+    yield* tablet1.pressToolbarButton("Send review");
     yield* tablet1.waitForText("FILE:WRITE permission is required");
 
     yield* assertStory(
@@ -1216,7 +1218,7 @@ export const runSimulationStory = (
     );
 
     tablet1.setPermission("plugin.permission.FILE:WRITE", "deny");
-    yield* tablet1.pressToolbarButton("Send");
+    yield* tablet1.pressToolbarButton("Send review");
     yield* tablet1.waitForText("FILE:WRITE permission is required");
 
     yield* assertStory(

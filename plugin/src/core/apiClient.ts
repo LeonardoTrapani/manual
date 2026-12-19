@@ -371,7 +371,7 @@ export class ManualApiClient {
     try {
       const reqInit: FetchRequestInit = {
         ...init,
-        headers: { ...init.headers, "X-Manual-Plugin-Version": "0.1.0-alpha.3" },
+        headers: { ...init.headers, "X-Manual-Plugin-Version": "0.1.0-alpha.4" },
         redirect: "manual",
         signal: controller?.signal,
       };

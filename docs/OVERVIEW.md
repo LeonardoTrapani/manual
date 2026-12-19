@@ -26,8 +26,8 @@ _These are real Manual page renders with simulated handwriting and scripted revi
 
 1. **Connect** Manual to your agent as a remote MCP server and ask: "Help me set up Manual." The [setup guide](NOMAD.md) covers signing in, the plugin and pairing.
 2. **On your computer**, ask your agent to put a PDF on Manual: one you have, or one it writes for you.
-3. **On the Nomad**, tap **Plugins → Manual**. Home shows the document with **Open ›**: open it, write on it by hand, and tap **Plugins → Send review**. Home then says **Review of v1 sent**.
-4. **Back in chat**, ask the agent: "Read my notes and revise it." Home then shows **v2 Open ›**. Your old ink stays on v1.
+3. **On the Nomad**, tap **Plugins → Open latest** on alpha.4 or **Plugins → Manual → Open ›** on the hosted alpha.3. Write on the PDF and tap **Plugins → Send review**. Check **Manual** for status.
+4. **Back in chat**, ask the agent: "Read my notes and revise it." Use **Open latest** again for v2, or open it from Home. Your old ink stays on v1.
 
 Any MCP client that can read images works, T3 Code included. After the one-time plugin copy, reviews need no Drive sync. To have a note wake an agent without a chat message, use [MCP Events](EVENTS.md) where the server offers them.
 
@@ -44,7 +44,7 @@ Nomad plugin ──HTTPS──▶ Manual on Cloudflare (Worker + one Durable Obj
                  agent (any MCP client) ◀── MCP /mcp: annotations (images), publish, update, list
 ```
 
-1. Draw on a blank page (or lasso something) and tap **Send** in the plugin.
+1. Draw on a notebook page and tap **Send review** (**Send** on alpha.3), or select part of it and tap **Lasso › Send**.
 2. Manual stores the image durably. The note waits until an MCP client reads it; a client that asked
    for [events](EVENTS.md) hears about it at once.
 3. The agent reads the drawing through Manual's MCP tools, does the work and publishes a document.

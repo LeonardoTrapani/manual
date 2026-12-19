@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { it } from "node:test";
+
+import {
+  BUTTON_ID_MANUAL,
+  BUTTON_ID_SEND_REVIEW,
+  HostActionQueue,
+} from "../build/test-dist/bridge/eventBus.js";
+import { installShortcuts } from "../build/test-dist/bridge/shortcuts.js";
+import { openTestPlan } from "./reviewFixtures.ts";
+
+async function session(t) {
+  const plan = await openTestPlan("plan");
+  t.after(() => plan.close());
+  let clock = 0;
+  const queue = new HostActionQueue(() => (clock += 500));
+  installShortcuts(queue, plan.controller, plan.host);
+  plan.draw(2);
+
+  return { ...plan, queue };
+}
+
+it("delivers a cold Send once, even after Stop, without opening a view or starting a poll", async (t) => {
+  const { queue, server, controller, host } = await session(t);
+  queue.pushLifeState(3);
+  const first = queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  await first;
+  assert.equal(server.submittedReviews.length, 1);
+  assert.equal(host.callLog.includes("showPluginView"), false);
+  assert.equal(controller.getSnapshot().reviewNotice.outcome, "sent");
+  const actions = [];
+  queue.attach((action) => actions.push(action.type));
+  assert.deepEqual(actions, ["life_state"]);
+  const count = server.requests.length;
+  await controller.pollOnce();
+  assert.equal(server.requests.length, count);
+});
+
+it("queues offline and shows the saved pages once without replaying Send on mount", async (t) => {
+  const { queue, server, controller, host } = await session(t);
+  server.offline = true;
+  await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  assert.equal(host.callLog.at(-1), "showPluginView");
+  const actions = [];
+  queue.attach((action) => actions.push(action.panel.tab));
+  assert.deepEqual(actions, ["sheet"]);
+  const snap = controller.getSnapshot();
+  assert.equal(snap.reviewNotice.outcome, "queued_offline");
+  assert.deepEqual(snap.reviewNotice.pages, [2]);
+  assert.equal(snap.reviewOutbox.length, 1);
+  server.offline = false;
+  controller.onForegroundSessionStart();
+  await controller.flushOutbox(true);
+  assert.equal(controller.getSnapshot().reviewNotice.outcome, "sent");
+  assert.equal(server.submittedReviews.length, 1);
+});
+
+it("shows a local privacy prompt before any request and never confirms by replay", async (t) => {
+  const { queue, server, controller, host, path, pdf } = await session(t);
+  host.currentFilePath = path + ".copy.pdf";
+  writeFileSync(host.currentFilePath, pdf);
+  const count = server.requests.length;
+  await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  assert.equal(host.callLog.at(-1), "showPluginView");
+  const actions = [];
+  queue.attach((action) => actions.push(action.panel.tab));
+  assert.deepEqual(actions, ["sheet"]);
+  assert.ok(controller.getSnapshot().reviewPrompt.reason.includes("local"));
+  assert.deepEqual(controller.getSnapshot().reviewPrompt.readyPages, [2]);
+  assert.equal(server.requests.length, count);
+});
+
+it("does not bring an old error over a newer Manual press", async (t) => {
+  const { queue, server, host } = await session(t);
+  server.offline = true;
+  const send = queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  await queue.pushButton(BUTTON_ID_MANUAL);
+  await send;
+  assert.equal(host.callLog.includes("showPluginView"), false);
+  const actions = [];
+  queue.attach((action) => actions.push(action.type));
+  assert.deepEqual(actions, ["open_panel"]);
+});
+
+it("does not switch files when the reader moves on during a download", async (t) => {
+  const { controller, host, server, storage } = await session(t);
+
+  server.registerRevision({
+    documentId: "doc_other",
+    sessionId: "ses_other",
+    title: "Other",
+    revision: 1,
+    latestRevision: 1,
+    pdfBytes: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+
+  const download = storage.downloadPdfToPublic.bind(storage);
+
+  storage.downloadPdfToPublic = async (args) => {
+    host.currentFilePath = "/another.note";
+
+    return download(args);
+  };
+
+  await assert.rejects(controller.openLatest(), /open file changed/);
+  assert.equal(host.currentFilePath, "/another.note");
+  await controller.openLatest();
+  assert.match(host.currentFilePath, /Other v1/);
+});
+
+it("cannot send a different registered PDF if the file switches before capture", async (t) => {
+  const { queue, server, controller, host } = await session(t);
+  const original = host.currentFilePath;
+
+  server.registerRevision({
+    documentId: "doc_other",
+    sessionId: "ses_other",
+    title: "Other",
+    revision: 1,
+    latestRevision: 1,
+    pdfBytes: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+
+  const other = await controller.openPlanForReview({ documentId: "doc_other" });
+  host.currentFilePath = original;
+  const sending = queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  host.currentFilePath = other.path;
+  await sending;
+  assert.equal(controller.getSnapshot().reviewNotice.outcome, "file_changed");
+  assert.equal(server.submittedReviews.length, 0);
+});
+
+it("refuses a cold send if the SDK cannot identify the file at tap time", async (t) => {
+  const { queue, server, host } = await session(t);
+  const read = host.getCurrentFilePath.bind(host);
+
+  host.getCurrentFilePath = async () => {
+    host.getCurrentFilePath = read;
+
+    return { success: false };
+  };
+
+  await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+  assert.equal(host.callLog.at(-1), "showPluginView");
+  assert.equal(server.submittedReviews.length, 0);
+});

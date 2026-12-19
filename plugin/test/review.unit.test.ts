@@ -268,9 +268,10 @@ describe("whole-plan PDF review: identity table, renamed file, and toolbar event
 
     const indexSrc = readFileSync(join(PLUGIN_ROOT, "index.js"), "utf8");
     assert.match(indexSrc, /BUTTON_ID_SEND_REVIEW/);
-    assert.match(indexSrc, /BUTTON_ID_SEND_DOC_PAGE/);
+    assert.match(indexSrc, /BUTTON_ID_OPEN_LATEST/);
     assert.match(indexSrc, /name:\s*"Send review"/);
-    assert.match(indexSrc, /name:\s*"Send page"/);
+    assert.match(indexSrc, /name:\s*"Open latest"/);
+    assert.doesNotMatch(indexSrc, /name:\s*"Send page"/);
 
     const storage = new NodeNativeStorage(join(tmpDir, "files"), join(tmpDir, "external"));
     const host = new FakeSupernoteHost(storage.pluginDir);

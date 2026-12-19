@@ -12,6 +12,11 @@ Manual's production plugin code (`plugin/index.js`, `plugin/App.tsx`, `plugin/sr
 
 ## Quick start
 
+For a focused run with synthetic PDFs and the real local HTTP backend, use
+`cd plugin && node --test test/shortcuts.integration.test.ts` from the repository root.
+It boots the real toolbar before React, verifies headless submission and same-page v2,
+then exercises restart, an empty list, offline errors and chooser navigation.
+
 Run the full end-to-end story against real `workerd` (Durable Object SQLite + R2) and the official MCP SDK client:
 
 ```bash

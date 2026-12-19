@@ -6,18 +6,32 @@ React `19.0.0`, and pinned `sn-plugin-lib@0.2.5`, following [docs/PROTOCOL.md](.
 **Setting up a tablet? Follow the [Nomad quick start](../docs/NOMAD.md).** This page is the technical
 reference.
 
-Open **Manual** and tap **Open ›** beside the latest document. Each revision has its own PDF
-in `Document/Manual/`. Earlier revisions and their ink stay in place. Write in the PDF, then tap
-**Send review**. Manual sends page images with ink to your paired workspace. When previously
-sent ink is erased, the next review identifies the cleared pages without sending blank images
-if the server supports erasures.
+## Tablet shortcuts in 0.1.0-alpha.4
+
+- **Open latest** checks your paired workspace once. One new or revised PDF opens directly.
+  Choose a title marked **New** or **Updated · vN** when several arrive. An empty list leaves
+  the current file open. New documents start on page 1. An update resumes the page of an intact
+  earlier version at its registered path when the index fits the new PDF. Otherwise it starts on page 1.
+- **Send review** sends marked pages to your workspace. Acknowledged reviews leave the PDF open.
+  A queued review opens its status with pages, destination and **Retry**. A notebook uses its existing
+  page send and destination checks. Lasso selections still have their own **Send**.
+- **Manual** opens Home for browsing and status. Use **⚙** for settings, **Documents**,
+  **Sheet** (including **Send page** on a PDF), and **Outbox**. Existing copies open offline.
+
+The hosted alpha.3 package uses **Manual → Open ›** and separate **Send** and **Send page** actions.
+Installing this build over it keeps pairing and the private outbox. The first state load treats the
+highest cached revision of each document in this pairing as opened. Alpha.3 stored downloads before
+opening, so retry an old failed open from **Manual**. Subsequent opens record the highest revision
+only after SDK success, including opens from Home or Documents. Each revision has its own PDF
+in `Document/Manual/`. Previous files and their ink stay in place. If the server supports erasures,
+the next review identifies previously sent pages whose ink was cleared.
 
 For a PDF from outside Manual, check the exact pages and recipient before confirming. This includes
 a plan PDF copied via USB or downloaded from the web, even if Manual has its own identical copy.
 Only files opened through Manual are registered for one-tap reviews. The original
 PDF stays on the tablet. Manual sends the filename, file digest, page count, marked page images
 and their ink only after confirmation. Erasing marks in local PDFs leaves earlier reviews unchanged. Use **⚙ › Documents** to revisit earlier versions, or
-**⚙ › Outbox** to check queued reviews. Notebook **Send** and **Lasso › Send** remain separate.
+**⚙ › Outbox** to check queued reviews. Reopen **Manual** when connected to retry queued reviews.
 
 Nomad and Manta require Chauvet 3.30.45 or later. We recommend 3.32.46 or later. A5 X and A6 X
 are untested and unsupported.
@@ -26,10 +40,15 @@ are untested and unsupported.
 
 - **Entry & SDK wiring** (`index.js`, `src/runtime/supernoteBridge.ts`, `src/bridge/eventBus.ts`):
   - Registers component `Manual` via `AppRegistry.registerComponent`, initializes `PluginManager.init()`,
-    and registers sidebar actions `Manual`, `Send` (notebooks), `Send review` and `Send page` (PDFs),
+    and registers `Open latest` and `Send review` as [non-visual buttons](https://docs.supernote.com/en/first-plugin)
+    (`showType: 0`), `Manual` as the full-screen entry,
     `Lasso › Send` (on `NOTE` and `DOC` with `editDataTypes: [0, 1, 2, 3, 4, 5]`, including geometric shapes), and the plugin config button.
-  - Attaches button, config-button, and lifecycle listeners at module load via `HostActionQueue` so
-    both cold-start and warm-start button presses are delivered reliably without duplicates.
+  - Before attaching SDK listeners, `src/bridge/shortcuts.ts` installs the non-visual handlers.
+    The controller and serial operation queue live for the JS process. A cold send can persist and
+    deliver a review before React mounts. Only an action requiring UI calls `showPluginView`.
+    The queue buffers navigation until mount without replaying the send. Stop allows the current
+    delivery to finish. Unmount or process death can interrupt it, leaving the durable outbox for retry.
+    Only the open panel polls. No background timer checks for arrivals or opens files.
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
     user gesture (full drawn page or lasso selection), never per single stroke.
 - **Core protocol, outbox & DOC ink engine** (`src/core/`):
@@ -52,7 +71,7 @@ are untested and unsupported.
     recommendation whenever ink state is ambiguous.
   - `controller.ts`: coordinates pairing, allowlisted project selection on unbound pages, explicit
     destination confirmation on free `.note` notebooks (where Supernote exposes no stable page ID
-    across insertions/deletions/reorders) while preserving one-tap **Send** on unaltered dedicated
+    across insertions/deletions/reorders) while preserving one-tap **Send review** on unaltered dedicated
     Manual section notes verified via `getNoteTotalPageNum`, NOTE `saveCurrentNote()` +
     `generateNotePng()`, Lasso `generateLassoPreview()` + `getLassoRect()` with full-page context
     (no OCR/text sent), foreground-only polling (`stop`/`unmounted` pauses), and non-destructive
@@ -71,7 +90,7 @@ are untested and unsupported.
     Default Accessible Scope (`files/plugins/<pluginID>/data`, `0700`/`0600`), canonically
     verifying the `PluginManager.getPluginDirPath()` root against `Context.getFilesDir()` +
     `plugins` + the manifest `pluginID` (`manualnomad00001`, without hardcoding `/data/data` or
-    the host package), and restricts shared writes strictly to `Note/Manual` and `MyStyle/Manual`.
+    the host package), and restricts shared writes to `Document/Manual`, `Note/Manual` and `MyStyle/Manual`.
   - `OriginGuard` + `ManualHttpClient` enforce HTTPS origin pinning and
     `HttpURLConnection.setInstanceFollowRedirects(false)` BEFORE following any 3xx redirect for
     all production JSON calls, pairing, file-streamed multipart prompt uploads (streaming private
@@ -89,7 +108,7 @@ when a previous "Allow this time only" session expires):
 - `plugin.permission.INTERNET` — HTTPS pairing, prompt uploads, status polling, and section PNG
   downloads. On plugin reopen, requested at most once per foreground session if missing (never
   looping automatic dialogs on periodic polling ticks).
-- `plugin.permission.FILE:READ` — reading the active page/elements when the user taps **Send**.
+- `plugin.permission.FILE:READ` — checking registered PDFs and reading ink for an explicit send.
 - `plugin.permission.FILE:WRITE` — saving the active note (`PluginNoteAPI.saveCurrentNote()`)
   before NOTE capture, and creating dedicated annotatable `.note` files in `Note/Manual/` plus
   page-sized PNG templates in `MyStyle/Manual/` without touching user originals.
@@ -154,14 +173,15 @@ following Supernote firmware behaviors must be verified directly on physical Nom
 2. **Permissions flow**: verify the Supernote host prompts for `INTERNET`, `FILE:READ`, and
    `FILE:WRITE` when declared under `uses-permissions`, including "Allow once", "Always allow", and
    recovery after "Don't allow".
-3. **Cold-start & warm-start triggers**: test **Manual** and **Lasso › Send** in notebooks and PDFs,
-   **Send** in notebooks, and **Send review** and **Send page** in PDFs. Test each action from both
-   a cold plugin process and an already-warm session.
+3. **Cold and warm starts**. Try all three sidebar actions and **Lasso › Send** in notebooks
+   and PDFs. Check that a successful review leaves the PDF open and a local PDF shows the privacy
+   prompt. Test **Open latest** with zero, one and several arrivals. Verify the SDK page index on
+   v2, an offline retry after restart, and **Send page** from **Sheet**.
 4. **Custom PNG templates in `createNote` / `insertNotePage`**: open a published section (including
    a tall section > 1872 px) via **⚙ › Documents › Sections › Open section note**. Confirm Supernote renders
    the tiled PNGs from
    `MyStyle/Manual/` cleanly inside `Note/Manual/<docId>/<sectionId>_r<rev>.note` without error
-   `802`, and that drawing on it and tapping **Send** sends the combined template + ink.
+   `802`, and that drawing on it and tapping **Send review** sends the combined template + ink.
 5. **Real DOC ink alignment**: open an annotated PDF/EPUB, test whether `generateCurrentDocImage`
    omits ink on the current firmware, verify composited strokes align with the underlying document
    pixels (portrait and rotated pages), and confirm ambiguous pages block cleanly and work via

@@ -646,7 +646,7 @@ function buildRequestHeaders(params: {
 }): Readonly<Record<string, string>> {
   const entries: Array<readonly [string, string]> = [
     ["Accept", params.accept],
-    ["X-Manual-Plugin-Version", "0.1.0-alpha.3"],
+    ["X-Manual-Plugin-Version", "0.1.0-alpha.4"],
   ];
 
   if (Option.isSome(params.bearerToken) && params.bearerToken.value.length > 0) {

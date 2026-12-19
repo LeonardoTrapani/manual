@@ -40,7 +40,7 @@ export function attachSupernoteListeners(): void {
   PluginManager.registerButtonListener({
     onButtonPress(event: { id?: number }) {
       if (typeof event?.id === "number") {
-        hostActionQueue.pushButton(event.id);
+        return hostActionQueue.pushButton(event.id);
       }
     },
   });

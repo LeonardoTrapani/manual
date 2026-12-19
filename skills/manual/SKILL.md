@@ -42,19 +42,27 @@ trigger: do not call Manual tools.
   `plugin.downloadUrl` setup returns). `pairedTablets[].pluginVersion` is what
   each tablet reported. When any paired tablet has `pluginCurrent: true`, never
   ask for the download or install again, even if an older tablet is also
-  paired. Only when no paired tablet is current, ask for the update; pairing
-  stays, and setup's `nextStep` then describes that older plugin's screens.
+  paired. If a tablet reports **0.1.0-alpha.4** while setup still targets
+  alpha.3, use the shortcuts below even if setup suggests installing alpha.3.
+  Do not ask them to downgrade. For older builds, updating keeps pairing.
   Never say the plugin is installed unless a tablet reported it. Never guess a
   download link.
 - Never ask the user to paste a password or sign-in code into chat.
 
-`sampleDocument` is the user's first review. On the tablet they open any
-notebook or PDF and tap **Plugins > Manual**: **Home** shows the latest
-document as `<Title>  v1  Open ›`. They tap **Open ›**, write on it by hand and
-tap **Plugins > Send review**. Home then shows the truthful status: "Review of
-v1 sent", "queued on this device" with **Retry** while offline, and "answered"
-once you reply. You read the notes and answer with v2; once Manual has
-synced, Home shows `<Title>  v2  Open ›`. Nothing downloads by itself.
+`sampleDocument` is the user's first review. From any notebook or PDF on
+alpha.4, tap **Plugins > Open latest**. One arrival opens immediately. For
+several, choose a title marked **New** or **Updated · vN**. With none, the
+current file stays open. Write by hand and tap **Plugins > Send review** once.
+A successful send leaves the PDF open. A local PDF requires confirmation of
+the pages and destination. Nothing is sent just because the user wrote on it.
+
+Check **Plugins > Manual** for documents, settings and review status. Only a
+server acknowledgement means sent. If queued, reconnect and use **Retry**.
+After you reply with v2, tap **Open latest** again. A verified previous
+version resumes on the same page when available. Earlier ink stays with v1.
+
+On the hosted alpha.3 build, use **Plugins > Manual > Open ›** on Home for
+each version. Both builds keep earlier versions under **⚙ > Documents**.
 
 ## Safety rules (always)
 
@@ -95,8 +103,8 @@ your own tools (any PDF writer you have).
 3. **Never** paste a PDF's bytes or base64 into a tool call, fetch a PDF from a
    URL, or clone a repository to get or build one. If you cannot reach the
    file, use the picker link. Encrypted PDFs and files over 50 MiB are refused.
-4. On the tablet the user taps **Plugins > Manual**: Home shows the new
-   document as `<Title>  v1  Open ›` (earlier ones are under **Documents**).
+4. Ask the user to tap **Plugins > Open latest** on alpha.4 or
+   **Plugins > Manual > Open ›** on alpha.3.
 
 **Optional compatibility path.** Only when you cannot make a PDF, compose the
 document as sections: `manual_publish` with `projectKey` (or `sessionId`),
@@ -161,10 +169,9 @@ which marks are handwriting, or what a mark means, ask one short question.
   addressed) and a one-line `note`:
   - **PDF**: make the revised PDF, then `manual_upload_pdf` with `documentId`,
     `baseRevision` (its latest revision), `resolves` and `note`, and PUT the
-    file as above. The tablet does not download v2 by itself: if it still
-    shows the older version, or a review you expected has not come, tell the
-    user to open **Plugins > Manual**, let it sync, and tap **Open** next to
-    v2 when it appears. A review still queued on the tablet may pause while
+    file as above. Ask the user to tap **Plugins > Open latest** for v2
+    (alpha.3 uses **Plugins > Manual > Open ›**). Nothing switches while
+    they write. A review still queued on the tablet may pause while
     the plugin is not in the foreground: they check the network and reopen
     Manual, tap **Retry** only if needed, and do not send it again.
   - **Local PDF**: Manual has no file to revise. Answer in the thread, or, if

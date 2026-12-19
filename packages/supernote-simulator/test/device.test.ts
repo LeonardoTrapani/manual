@@ -501,7 +501,18 @@ describe("SupernoteDevice simulator core", () => {
 
         const buttons = device.registeredButtons();
         assert.ok(buttons.length >= 2, `Expected registered plugin buttons, got ${buttons.length}`);
-        assert.ok(Arr.some(buttons, (b) => b.type === 1 && b.name === "Send"));
+        assert.deepEqual(
+          Arr.map(
+            Arr.filter(buttons, (b) => b.type === 1),
+            (b) => [b.id, b.name, b.showType],
+          ),
+          [
+            [105, "Open latest", 0],
+            [103, "Send review", 0],
+            [102, "Send review", 0],
+            [101, "Manual", 1],
+          ],
+        );
         assert.ok(Arr.some(buttons, (b) => b.type === 2 && b.name === "Send"));
 
         yield* device.tap("Settings");

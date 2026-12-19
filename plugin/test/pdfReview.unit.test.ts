@@ -60,7 +60,7 @@ it("opens original mixed-size PDFs, reports the device count and keeps identical
     server.submittedReviews.map((r) => r.revision),
     [1, 2],
   );
-  assert.ok(server.requests.every(({ version }) => version === "0.1.0-alpha.3"));
+  assert.ok(server.requests.every(({ version }) => version === "0.1.0-alpha.4"));
 });
 
 it("queues image-free erasures, retries with the same IDs and recognizes redrawn ink", async (t) => {

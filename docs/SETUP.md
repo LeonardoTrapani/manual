@@ -97,8 +97,12 @@ Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and
 4. In the plugin list, make sure **Manual** is enabled.
 5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
 
-The Plugins menu has **Manual**, which opens the panel. Notebooks also have **Send**; PDFs have **Send review**, for
-Manual's documents, and **Send page**. **Send** is on the Lasso toolbar too.
+The hosted alpha.3 build has **Manual**, notebook **Send**, and PDF **Send review** and **Send page**.
+The alpha.4 source build has **Open latest**, **Send review** and **Manual** on notebooks and documents.
+Until the server targets alpha.4, setup may suggest installing alpha.3 over this build. Keep alpha.4.
+**Open latest** checks once. A single PDF opens immediately. Choose a **New** or **Updated · vN** title
+when several arrive. With none, your file stays open. New PDFs start on page 1. Revisions resume a verified
+earlier copy's page when available. **Send review** leaves the PDF open after success. Open **Manual** for status.
 The panel has four tabs: **Home** (your latest document, with **Open ›** and its review status), **Documents**,
 **Sheet** and **Outbox**; **⚙** at the top opens **Settings**. While the panel is open it checks for new versions by
 itself. (Plugins before v0.1.0-alpha.3 had a **Plans** tab with **Refresh** instead.)
@@ -152,13 +156,14 @@ Make a one-page PDF titled "Pen test" with exactly this text: "Remind me in 3 da
 in the Notes project. Do not create a reminder.
 ```
 
-**2. Open it.** On the Nomad, open any notebook or PDF and tap **Plugins > Manual**. **Home** shows the document with
-**v1** and **Open ›**: tap **Open ›**. Manual saves the PDF in `Document/Manual` and opens it.
+**2. Open it.** On alpha.4 tap **Plugins > Open latest**. If several titles appear, tap yours.
+On alpha.3 tap **Plugins > Manual** and then **Open ›** next to **v1** on Home. Manual saves the PDF in `Document/Manual` and opens it.
 
 **3. Write.** Cross out the **3** and write **5** above it.
 
-**4. Send once.** Tap **Plugins > Send review**. Home then says **Review of v1 sent**. Offline, it says **Review of v1
-queued on this device** with **Retry**: open Manual again once you are online and it sends the review.
+**4. Send once.** Tap **Plugins > Send review**. On alpha.4 a successful send leaves the PDF open.
+Open **Manual** to check **Review of v1 sent**. Offline, look for **Review of v1 queued on this device**
+with **Retry**. Reopen Manual when you are online to retry delivery.
 
 Nothing is sent while you write. Most agents do not start by themselves either: only an agent that subscribed to
 [MCP Events](EVENTS.md) hears about it without you asking.
@@ -169,8 +174,8 @@ Nothing is sent while you write. Most agents do not start by themselves either: 
 Read my notes and revise the plan.
 ```
 
-**6. Check.** On the Nomad, tap **Plugins > Manual**. Home now shows the document at **v2** and **Review of v1
-answered**: tap **Open ›**. The text should read "Remind me in 5 days."
+**6. Check.** On alpha.4 tap **Plugins > Open latest**. If a list appears, choose your title marked **Updated · v2**.
+On alpha.3 tap **Plugins > Manual** and then **Open ›** next to **v2** on Home. The text should read "Remind me in 5 days."
 
 Version 1 stays in `Document/Manual` with your old ink untouched. If v2 needs another change, write on v2 and tap
 **Plugins > Send review** again.
@@ -182,7 +187,7 @@ That is the whole loop.
 - **PDFs first.** Ask your agent to put a PDF on Manual. An agent with a file system sends the file itself (a raw
   `PUT` of its bytes to a one-time link from `manual_upload_pdf`). Any other agent gives you that link: open it, choose
   the PDF, tap **Send**. Agents never paste a PDF into a chat, fetch one from a web address or clone a repository for
-  it. On the Supernote, **Plugins > Manual** shows it on Home; mark it and tap **Plugins > Send review**. The agent answers with
+  it. Open it with **Open latest** (alpha.4) or from **Manual** (alpha.3), mark it and tap **Plugins > Send review**. The agent answers with
   the next version of the PDF, or with one short question when a mark is ambiguous.
 - **A PDF that is only on the Supernote.** Manual can review it too: it lists the marked pages and sends nothing until
   you confirm, then only those pages as images with your ink, never the file.
@@ -190,12 +195,12 @@ That is the whole loop.
   sections (`manual_publish`), a compatibility path.
 - **Whole plan or single section.** On a plan PDF, **Plugins > Send review** sends all pages with new ink. To write on
   one section in a note, tap **Sections** under it in **Documents**, then **Open section note**.
-- **Notebooks, other PDFs and selections.** On notebooks, **Send** sends the current page. On PDFs, **Send page** sends
-  the current page. On both, select with the **Lasso** and tap **Lasso › Send** for a selection (with the full page for
+- **Notebooks, other PDFs and selections.** On alpha.4 use **Send review** for the current notebook page and
+  **Manual > ⚙ > Sheet > Send page** for one PDF page. Alpha.3 uses toolbar **Send** and **Send page**. On both, select with the **Lasso** and tap **Lasso › Send** for a selection (with the full page for
   context).
 - **Partial reviews.** If Manual cannot read some pages of a plan PDF reliably, it lists them before sending so you can
   confirm sending the remaining pages, and send the pages it left out with **Lasso › Send**.
-- **Start from a blank page.** Draw in a notebook, tap **Send** and choose a project. On your own notebooks Manual
+- **Start from a blank page.** Draw in a notebook, tap **Send review** (**Send** on alpha.3) and choose a project. On your own notebooks Manual
   asks where the page should go each time, because pages can move.
 - **Offline.** Unsent reviews and pages wait in **Outbox** and are retried while Manual is open. Tap **Retry now** to
   send them at once. If a newer version of the plan has arrived, Manual asks you to confirm the review first. **Remove

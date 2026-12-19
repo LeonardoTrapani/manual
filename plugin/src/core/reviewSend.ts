@@ -664,8 +664,9 @@ export class ReviewSender {
   send(
     serialize: (fn: () => Promise<ReviewActionResult>) => Promise<ReviewActionResult>,
     returnWhenSaved: boolean,
+    expectedPath?: string,
   ): Promise<ReviewActionResult> {
-    return this.runOnce(serialize, () => this.sendOpenFile(), returnWhenSaved);
+    return this.runOnce(serialize, () => this.sendOpenFile(expectedPath), returnWhenSaved);
   }
 
   confirm(
@@ -815,7 +816,7 @@ export class ReviewSender {
     return { auth };
   }
 
-  private async sendOpenFile(): Promise<ReviewActionResult> {
+  private async sendOpenFile(expectedPath?: string): Promise<ReviewActionResult> {
     const access = await this.checkAccess();
 
     if ("refused" in access) {
@@ -825,11 +826,17 @@ export class ReviewSender {
     const { auth } = access;
     const open = await this.deps.refreshOpenFile();
 
+    if (expectedPath && expectedPath !== open?.filePath) {
+      return this.finish("file_changed", "The open PDF changed. Nothing was sent.", {
+        banner: "warn",
+      });
+    }
+
     if (!open || open.fileKind !== "DOC" || !/\.pdf$/i.test(open.filePath)) {
       return this.finish(
         "not_a_plan",
         open
-          ? "Send review works on PDFs. On notebooks, use Send for a page or Lasso › Send for a selection."
+          ? "Open a PDF to send its marked pages. In a notebook, Send review sends the current page."
           : "Open a PDF before tapping Send review.",
         { banner: "warn" },
       );

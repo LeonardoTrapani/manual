@@ -946,7 +946,7 @@ describe("review: what the screens rely on", () => {
 });
 
 describe("review: native toolbar", () => {
-  it("registers Send review and Send page for documents only, and Send for notes only", () => {
+  it("registers just Open latest, Send review and Manual for each sidebar and keeps Lasso", () => {
     const source = readFileSync(join(PLUGIN_ROOT, "index.js"), "utf8");
 
     const buttons = [
@@ -954,12 +954,16 @@ describe("review: native toolbar", () => {
     ].map(([, type, files, id, name]) => `${type} ${files} ${id} ${name}`);
 
     assert.deepEqual(buttons, [
-      '1 ["NOTE", "DOC"] BUTTON_ID_MANUAL Manual',
-      '1 ["NOTE"] BUTTON_ID_SEND_PAGE Send',
+      '1 ["NOTE", "DOC"] BUTTON_ID_OPEN_LATEST Open latest',
       '1 ["DOC"] BUTTON_ID_SEND_REVIEW Send review',
-      '1 ["DOC"] BUTTON_ID_SEND_DOC_PAGE Send page',
+      '1 ["NOTE"] BUTTON_ID_SEND_PAGE Send review',
+      '1 ["NOTE", "DOC"] BUTTON_ID_MANUAL Manual',
       '2 ["NOTE", "DOC"] BUTTON_ID_SEND_LASSO Send',
     ]);
+    assert.deepEqual(
+      [...source.matchAll(/showType: (\d)/g)].map((match) => match[1]),
+      ["0", "0", "0", "1", "1"],
+    );
     assert.deepEqual(
       [BUTTON_ID_SEND_PAGE, BUTTON_ID_SEND_REVIEW, BUTTON_ID_SEND_DOC_PAGE],
       [102, 103, 104],

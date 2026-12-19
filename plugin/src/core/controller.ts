@@ -560,6 +560,7 @@ export class ManualController {
   private busyCount = 0;
   private reviewDeliveryActive = true;
   private inForeground = true;
+  private toolbarSend = false;
   private releaseReviewBusy: ((emitOnRelease?: boolean) => void) | null = null;
   private retryFlushPromise: Promise<void> | null = null;
 
@@ -574,14 +575,14 @@ export class ManualController {
     private readonly api: ManualApiClient,
     private readonly now: () => number = () => Date.now(),
   ) {
-    this.outbox = new OutboxManager(api, storage, now, () => this.inForeground);
+    this.outbox = new OutboxManager(api, storage, now, () => this.inForeground || this.toolbarSend);
     this.reviewOutbox = new ReviewOutboxManager(
       api,
       storage,
       now,
       (item, previousClientId) => this.reviewSender.onSending(item, previousClientId),
-      () => this.reviewDeliveryActive,
-      () => this.inForeground,
+      () => this.reviewDeliveryActive || this.toolbarSend,
+      () => this.inForeground || this.toolbarSend,
     );
     this.reviewSender = new ReviewSender({
       host,
@@ -2730,6 +2731,7 @@ export class ManualController {
     // Close and Stop allow the current durable send to finish. Only Unmount
     // and Destroy also stop the remaining requests for that item.
     if (suspended) {
+      this.toolbarSend = false;
       this.reviewDeliveryActive = false;
       this.reviewSender.pauseDelivery();
     }
@@ -3759,6 +3761,8 @@ export class ManualController {
   async openLatest(isCurrent: () => boolean = () => true): Promise<Arrival[]> {
     if (this.opening) return [];
 
+    const original = this.host.getCurrentFilePath().catch(() => null);
+
     return this.withOpenLock(async (auth) => {
       if (
         !(await this.ensurePermission(PERM_INTERNET, "Manual checks for new PDFs and revisions."))
@@ -3782,7 +3786,15 @@ export class ManualController {
 
       if (choices.length !== 1 || !isCurrent()) return choices;
 
-      await this.openPdf(auth, choices[0], true, false, isCurrent);
+      const start = await original;
+
+      await this.openPdf(
+        auth,
+        choices[0],
+        "shortcut",
+        isCurrent,
+        start?.success ? start.result : undefined,
+      );
 
       return [];
     });
@@ -3800,7 +3812,7 @@ export class ManualController {
         throw new Error("This list has changed. Tap Open latest again.");
       }
 
-      return this.openPdf(auth, choice, true, true, isCurrent);
+      return this.openPdf(auth, choice, "chooser", isCurrent);
     });
   }
 
@@ -3808,15 +3820,15 @@ export class ManualController {
     params: OpenPlanForReviewParams,
     isCurrent: () => boolean = () => true,
   ): Promise<OpenPlanForReviewResult> {
-    return this.withOpenLock((auth) => this.openPdf(auth, params, false, true, isCurrent));
+    return this.withOpenLock((auth) => this.openPdf(auth, params, "manual", isCurrent));
   }
 
   private async openPdf(
     auth: AuthState,
     params: OpenPlanForReviewParams,
-    latest: boolean,
-    closePanel: boolean,
+    entry: "shortcut" | "chooser" | "manual",
     isCurrent: () => boolean,
+    initialPath?: string,
   ): Promise<OpenPlanForReviewResult> {
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
@@ -3865,7 +3877,18 @@ export class ManualController {
         throw new Error("INTERNET permission is required to download the plan PDF.");
       }
 
-      const page = latest ? await resumePage(result, this.state, auth, this.host, this.storage) : 0;
+      const page =
+        entry === "manual"
+          ? 0
+          : await resumePage(result, this.state, auth, this.host, this.storage);
+
+      if (initialPath) {
+        const current = await this.host.getCurrentFilePath().catch(() => null);
+
+        if (!current?.success || current.result !== initialPath) {
+          throw new Error("The open file changed. Tap Open latest again.");
+        }
+      }
 
       if (!isCurrent()) throw new Error("Opening cancelled.");
 
@@ -3889,7 +3912,7 @@ export class ManualController {
         }
       }
 
-      if (closePanel && isCurrent()) await this.host.closePluginView().catch(() => {});
+      if (entry !== "shortcut" && isCurrent()) await this.host.closePluginView().catch(() => {});
 
       this.reviewFile = {
         path: result.path,
@@ -3922,6 +3945,51 @@ export class ManualController {
       releaseBusy(false);
       this.emit();
     }
+  }
+
+  /** A non-visual gesture can deliver its outbox without starting a foreground poll. */
+  async sendFromToolbar(
+    action: "send_page" | "send_review",
+  ): Promise<ReviewActionResult | SendGestureResult> {
+    // A cold start or an earlier outbox write may delay capture. Bind the tap
+    // to the file under the pen before joining the serialized operation queue.
+    const [file, page] = await Promise.all([
+      this.host.getCurrentFilePath().catch(() => null),
+      action === "send_page" ? this.host.getCurrentPageNum().catch(() => null) : null,
+    ]);
+
+    const path = file?.success && file.result ? normalizeDevicePath(file.result) : undefined;
+    await this.init();
+
+    const deliver = async <T>(work: () => Promise<T>) => {
+      this.toolbarSend = true;
+
+      try {
+        return await work();
+      } finally {
+        this.toolbarSend = false;
+      }
+    };
+
+    if (action === "send_page") {
+      if (!path || detectFileKind(path) !== "NOTE" || !page?.success || page.result === undefined) {
+        throw new Error("Open a notebook page and tap Send review again.");
+      }
+
+      const expectedSlotKey = computePageSlotKey(path, page.result);
+
+      if (this.reviewSender.prompt) await this.cancelReview();
+      this.clearReviewNotice();
+
+      return this.runSerialized(() =>
+        deliver(() => this.sendGestureUnlocked("page", { expectedSlotKey })),
+      );
+    }
+
+    if (!path)
+      throw new Error("Could not verify the open PDF. Nothing was sent. Try Send review again.");
+
+    return this.reviewSender.send((work) => this.runSerialized(() => deliver(work)), false, path);
   }
 
   /** Send review gesture. A second call during capture starts nothing. */
