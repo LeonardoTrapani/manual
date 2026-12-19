@@ -261,7 +261,8 @@ async function pickFreeReviewFilename(params: {
 
     const absPath = `${dir}/${relPath}`;
 
-    // A failed check is not "taken": the native move refuses to replace a file either way.
+    // The native move protects the PDF if its lookup fails. It cannot protect
+    // orphaned ink, so either sidecar lookup must abort on error.
     if (
       !(await params.host.exists(absPath).catch(() => false)) &&
       !(await params.host.exists(absPath + ".mark")) &&

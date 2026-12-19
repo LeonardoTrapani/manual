@@ -115,6 +115,32 @@ it("migrates only cached versions, offers a choice, and rejects stale choices af
   );
 });
 
+for (const entry of ["chooser", "Manual"]) {
+  it(`closes ${entry} after SDK success even if the session changed during openFile`, async (t) => {
+    const plan = await setup(t);
+    const { host, controller } = plan;
+    publish(plan);
+    publish(plan, "doc_two", 1);
+    const [choice] = await controller.openLatest();
+    let current = true;
+    const open = host.openFile.bind(host);
+
+    host.openFile = async (...args) => {
+      current = false;
+
+      return open(...args);
+    };
+
+    host.callLog.length = 0;
+
+    if (entry === "chooser") await controller.openArrival(choice, () => current);
+    else await controller.openPlanForReview(choice, () => current);
+
+    assert.match(host.currentFilePath, /v2/);
+    assert.equal(host.callLog.filter((call) => call === "closePluginView").length, 1);
+  });
+}
+
 for (const reason of ["permission", "hash", "identity", "SDK", "cancelled"]) {
   it("keeps an arrival available after failure and restart: " + reason, async (t) => {
     const plan = await setup(t);

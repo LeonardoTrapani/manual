@@ -48,7 +48,14 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
         );
       });
 
-    const press = (id: number) => Effect.promise(() => Promise.all(core.emitButtonPress(id)));
+    const press = (id: number, lifeState?: number) =>
+      Effect.promise(() => {
+        const actions = core.emitButtonPress(id);
+
+        if (lifeState !== undefined) core.emitLifeState(lifeState);
+
+        return Promise.all(actions);
+      });
 
     network.mapOrigin(origin, h.url);
     device.setIntervalsPaused(true);
@@ -72,7 +79,7 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
 
     const notebook = yield* cold();
     const beforeNote = network.getLog().length;
-    yield* press(102);
+    yield* press(102, 4); // Unmount while the notebook destination is being checked.
     assert.equal(core.isPluginViewVisible(), true);
     yield* ui.mount(notebook.RootComponent);
     yield* device.waitForText("NEW PAGE");
@@ -107,7 +114,7 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
 
     yield* cold();
     assert.equal(ui.isMounted(), false);
-    yield* press(103);
+    yield* press(103, 5); // Destroy the panel while Send is in flight.
     assert.equal(core.isPluginViewVisible(), false);
     assert.equal(ui.isMounted(), false);
     assert.deepEqual(disk().reviewOutbox, []);
@@ -119,7 +126,7 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
     );
 
     yield* Effect.promise(() => publish(h, "Revised", first.documentId));
-    yield* press(105);
+    yield* press(105, 3); // Stop during the check for v2.
     const v2 = device.currentFile();
     assert.match(v2.filePath, /v2/);
     assert.equal(v2.page, 2);

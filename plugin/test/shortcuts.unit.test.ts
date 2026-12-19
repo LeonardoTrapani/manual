@@ -4,11 +4,12 @@ import { it } from "node:test";
 
 import {
   BUTTON_ID_MANUAL,
+  BUTTON_ID_OPEN_LATEST,
   BUTTON_ID_SEND_REVIEW,
   HostActionQueue,
 } from "../build/test-dist/bridge/eventBus.js";
 import { installShortcuts } from "../build/test-dist/bridge/shortcuts.js";
-import { openTestPlan } from "./reviewFixtures.ts";
+import { makeFakePdfBytes, openTestPlan, PLAN_ID } from "./reviewFixtures.ts";
 
 async function session(t) {
   const plan = await openTestPlan("plan");
@@ -56,6 +57,96 @@ it("queues offline and shows the saved pages once without replaying Send on moun
   assert.equal(controller.getSnapshot().reviewNotice.outcome, "sent");
   assert.equal(server.submittedReviews.length, 1);
 });
+
+for (const [name, state] of [
+  ["Stop", 3],
+  ["Unmount", 4],
+  ["Destroy", 5],
+  ["App detach", null],
+] as const) {
+  function interrupt({ queue, controller }) {
+    if (state !== null) {
+      queue.pushLifeState(state);
+    } else {
+      const detach = queue.attach(() => {});
+      detach();
+      controller.onForegroundSessionEnd();
+    }
+  }
+
+  it(`shows the queued pages after ${name} during offline toolbar capture`, async (t) => {
+    const plan = await session(t);
+    const { host, server, controller, queue } = plan;
+    server.offline = true;
+    host.onGenerateDocImage = () => interrupt(plan);
+    await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+    const panels = [];
+    queue.attach((action) => {
+      if (action.type === "shortcut_result") panels.push(action.panel.tab);
+    });
+    assert.deepEqual(panels, ["sheet"]);
+    assert.equal(host.callLog.filter((call) => call === "showPluginView").length, 1);
+    const snap = controller.getSnapshot();
+    assert.equal(snap.reviewNotice.outcome, "queued_offline");
+    assert.deepEqual(snap.reviewNotice.pages, [2]);
+    assert.equal(snap.reviewOutbox.length, 1);
+    assert.equal(server.submittedReviews.length, 0);
+  });
+
+  it(`finishes a toolbar upload once after ${name} without starting polling`, async (t) => {
+    const plan = await session(t);
+    const { host, server, controller, queue } = plan;
+    const upload = controller.api.uploadReviewPage.bind(controller.api);
+
+    controller.api.uploadReviewPage = async (...args) => {
+      const result = await upload(...args);
+      interrupt(plan);
+
+      return result;
+    };
+
+    await queue.pushButton(BUTTON_ID_SEND_REVIEW);
+    assert.equal(server.submittedReviews.length, 1);
+    assert.equal(controller.getSnapshot().reviewNotice.outcome, "sent");
+    assert.deepEqual(controller.getSnapshot().reviewOutbox, []);
+    assert.equal(host.callLog.includes("showPluginView"), false);
+    const count = server.requests.length;
+    await controller.pollOnce();
+    assert.equal(server.requests.length, count);
+  });
+
+  it(`keeps Open latest active across ${name} during download`, async (t) => {
+    const plan = await session(t);
+    const { host, storage, server, queue } = plan;
+    host.currentPage = 3;
+    server.registerRevision({
+      kind: "pdf",
+      documentId: PLAN_ID,
+      sessionId: "ses_open",
+      title: PLAN_ID,
+      revision: 2,
+      latestRevision: 2,
+      pageCount: 12,
+      pdfBytes: makeFakePdfBytes("Updated"),
+    });
+    const download = storage.downloadPdfToPublic.bind(storage);
+
+    storage.downloadPdfToPublic = async (args) => {
+      interrupt(plan);
+
+      return download(args);
+    };
+
+    host.callLog.length = 0;
+    await queue.pushButton(BUTTON_ID_OPEN_LATEST);
+    assert.match(host.currentFilePath, /v2/);
+    assert.equal(host.currentPage, 3);
+    assert.equal(host.callLog.includes("showPluginView"), false);
+    assert.equal(host.callLog.includes("closePluginView"), false);
+    await (await plan.restart()).openLatest();
+    assert.equal(host.openedFiles.length, 2);
+  });
+}
 
 it("shows a local privacy prompt before any request and never confirms by replay", async (t) => {
   const { queue, server, controller, host, path, pdf } = await session(t);

@@ -9,14 +9,18 @@ reference.
 ## Tablet shortcuts in 0.1.0-alpha.4
 
 - **Open latest** checks your paired workspace once. One new or revised PDF opens directly.
-  Choose a title marked **New** or **Updated · vN** when several arrive. An empty list leaves
-  the current file open. New documents start on page 1. An update resumes the page of an intact
-  earlier version at its registered path when the index fits the new PDF. Otherwise it starts on page 1.
+  Choose a title marked **New** or **Updated · vN** when several arrive. If nothing is new,
+  the current file stays open without a message. New documents start on page 1. An update resumes
+  the page of an intact earlier version at its registered path when the index fits the new PDF.
+  Otherwise it starts on page 1.
 - **Send review** sends marked pages to your workspace. Acknowledged reviews leave the PDF open.
   A queued review opens its status with pages, destination and **Retry**. A notebook uses its existing
   page send and destination checks. Lasso selections still have their own **Send**.
 - **Manual** opens Home for browsing and status. Use **⚙** for settings, **Documents**,
   **Sheet** (including **Send page** on a PDF), and **Outbox**. Existing copies open offline.
+
+Tap once. Manual silently ignores rapid duplicate taps and additional **Open latest** or
+**Send review** taps while either shortcut is running.
 
 The hosted alpha.3 package uses **Manual → Open ›** and separate **Send** and **Send page** actions.
 Installing this build over it keeps pairing and the private outbox. The first state load treats the
@@ -46,8 +50,9 @@ are untested and unsupported.
   - Before attaching SDK listeners, `src/bridge/shortcuts.ts` installs the non-visual handlers.
     The controller and serial operation queue live for the JS process. A cold send can persist and
     deliver a review before React mounts. Only an action requiring UI calls `showPluginView`.
-    The queue buffers navigation until mount without replaying the send. Stop allows the current
-    delivery to finish. Unmount or process death can interrupt it, leaving the durable outbox for retry.
+    The queue buffers navigation until mount without replaying the send. Toolbar actions continue
+    across panel Stop, Unmount and Destroy while the JS process lives. Unmount and Destroy pause
+    panel delivery. Process death leaves saved reviews in the outbox for retry.
     Only the open panel polls. No background timer checks for arrivals or opens files.
   - Never registers `PEN_UP` or `MOTION_EVENT` listeners: prompts are sent **only** on an explicit
     user gesture (full drawn page or lasso selection), never per single stroke.

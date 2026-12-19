@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
-  BUTTON_ID_SEND_DOC_PAGE,
+  BUTTON_ID_OPEN_LATEST,
   BUTTON_ID_SEND_PAGE,
   BUTTON_ID_SEND_REVIEW,
   HostActionQueue,
@@ -965,8 +965,8 @@ describe("review: native toolbar", () => {
       ["0", "0", "0", "1", "1"],
     );
     assert.deepEqual(
-      [BUTTON_ID_SEND_PAGE, BUTTON_ID_SEND_REVIEW, BUTTON_ID_SEND_DOC_PAGE],
-      [102, 103, 104],
+      [BUTTON_ID_SEND_PAGE, BUTTON_ID_SEND_REVIEW, BUTTON_ID_OPEN_LATEST],
+      [102, 103, 105],
     );
   });
 

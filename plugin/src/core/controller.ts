@@ -715,7 +715,10 @@ export class ManualController {
       reviewRefusals: this.reviewSender.refusals.map((r) => ({ ...r, pages: [...r.pages] })),
       reviewOutbox: (this.state.reviewOutbox ?? []).map((item) => ({
         ...item,
-        state: !this.reviewDeliveryActive && item.state === "sending" ? "pending" : item.state,
+        state:
+          !this.reviewDeliveryActive && !this.toolbarSend && item.state === "sending"
+            ? "pending"
+            : item.state,
         pages: item.pages.map((p) => ({ ...p })),
         cleared: item.cleared?.map((p) => ({ ...p })),
         unreadable: item.unreadable.map((u) => ({ ...u })),
@@ -2728,12 +2731,12 @@ export class ManualController {
     this.inForeground = false;
     this.cancelPoll();
 
-    // Close and Stop allow the current durable send to finish. Only Unmount
-    // and Destroy also stop the remaining requests for that item.
+    // Unmount and Destroy pause panel delivery. A toolbar gesture owns its
+    // delivery until its serialized work finishes, even without a panel.
     if (suspended) {
-      this.toolbarSend = false;
       this.reviewDeliveryActive = false;
-      this.reviewSender.pauseDelivery();
+
+      if (!this.toolbarSend) this.reviewSender.pauseDelivery();
     }
 
     this.emit();
@@ -3791,9 +3794,8 @@ export class ManualController {
       await this.openPdf(
         auth,
         choices[0],
-        "shortcut",
+        { kind: "shortcut", initialPath: start?.success ? start.result : undefined },
         isCurrent,
-        start?.success ? start.result : undefined,
       );
 
       return [];
@@ -3803,6 +3805,7 @@ export class ManualController {
   async openArrival(
     choice: Arrival,
     isCurrent: () => boolean = () => true,
+    onOpened?: () => void,
   ): Promise<OpenPlanForReviewResult> {
     return this.withOpenLock(async (auth) => {
       if (
@@ -3812,23 +3815,27 @@ export class ManualController {
         throw new Error("This list has changed. Tap Open latest again.");
       }
 
-      return this.openPdf(auth, choice, "chooser", isCurrent);
+      return this.openPdf(auth, choice, { kind: "chooser", onOpened }, isCurrent);
     });
   }
 
   async openPlanForReview(
     params: OpenPlanForReviewParams,
     isCurrent: () => boolean = () => true,
+    onOpened?: () => void,
   ): Promise<OpenPlanForReviewResult> {
-    return this.withOpenLock((auth) => this.openPdf(auth, params, "manual", isCurrent));
+    return this.withOpenLock((auth) =>
+      this.openPdf(auth, params, { kind: "manual", onOpened }, isCurrent),
+    );
   }
 
   private async openPdf(
     auth: AuthState,
     params: OpenPlanForReviewParams,
-    entry: "shortcut" | "chooser" | "manual",
+    entry:
+      | { kind: "shortcut"; initialPath?: string }
+      | { kind: "chooser" | "manual"; onOpened?: () => void },
     isCurrent: () => boolean,
-    initialPath?: string,
   ): Promise<OpenPlanForReviewResult> {
     const hasRead = await this.ensurePermission(
       PERM_FILE_READ,
@@ -3878,14 +3885,14 @@ export class ManualController {
       }
 
       const page =
-        entry === "manual"
+        entry.kind === "manual"
           ? 0
           : await resumePage(result, this.state, auth, this.host, this.storage);
 
-      if (initialPath) {
+      if (entry.kind === "shortcut" && entry.initialPath) {
         const current = await this.host.getCurrentFilePath().catch(() => null);
 
-        if (!current?.success || current.result !== initialPath) {
+        if (!current?.success || current.result !== entry.initialPath) {
           throw new Error("The open file changed. Tap Open latest again.");
         }
       }
@@ -3901,18 +3908,22 @@ export class ManualController {
       const versions = (this.state.openedRevisions ??= {});
       const previous = versions[result.documentId] ?? 0;
 
-      if (result.revision > previous) {
-        versions[result.documentId] = result.revision;
-
-        try {
+      try {
+        if (result.revision > previous) {
+          versions[result.documentId] = result.revision;
           await this.persist();
-        } catch (error) {
-          versions[result.documentId] = previous;
-          throw error;
+        }
+      } catch (error) {
+        versions[result.documentId] = previous;
+        throw error;
+      } finally {
+        // The SDK already switched files. End the panel even if it reported
+        // a lifecycle change during openFile or the receipt could not be saved.
+        if (entry.kind !== "shortcut") {
+          entry.onOpened?.();
+          await this.host.closePluginView().catch(() => {});
         }
       }
-
-      if (entry !== "shortcut" && isCurrent()) await this.host.closePluginView().catch(() => {});
 
       this.reviewFile = {
         path: result.path,

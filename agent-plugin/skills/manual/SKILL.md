@@ -52,7 +52,10 @@ trigger: do not call Manual tools.
 `sampleDocument` is the user's first review. From any notebook or PDF on
 alpha.4, tap **Plugins > Open latest**. One arrival opens immediately. For
 several, choose a title marked **New** or **Updated · vN**. With none, the
-current file stays open. Write by hand and tap **Plugins > Send review** once.
+current file stays open without a message. Write by hand and tap
+**Plugins > Send review** once. Manual silently ignores rapid duplicate taps
+and additional **Open latest** or **Send review** taps while either shortcut
+is running.
 A successful send leaves the PDF open. A local PDF requires confirmation of
 the pages and destination. Nothing is sent just because the user wrote on it.
 

@@ -301,14 +301,10 @@ function App(): React.JSX.Element {
 
     const opening =
       "updated" in params
-        ? controller.openArrival(params, isCurrent)
-        : controller.openPlanForReview(params, isCurrent);
+        ? controller.openArrival(params, isCurrent, endPanelSession)
+        : controller.openPlanForReview(params, isCurrent, endPanelSession);
 
     opening
-      .then(() => {
-        // The host may omit Stop or start a new session before close resolves.
-        if (generation === sessionGeneration.current) endPanelSession();
-      })
       .catch((err) => {
         if (isCurrent())
           controller.setErrorBanner(getErrorMessage(err, "Could not open this PDF."));

@@ -6,8 +6,6 @@ export const BUTTON_ID_SEND_PAGE = 102;
 
 export const BUTTON_ID_SEND_REVIEW = 103;
 
-export const BUTTON_ID_SEND_DOC_PAGE = 104;
-
 export const BUTTON_ID_OPEN_LATEST = 105;
 
 export const BUTTON_ID_SEND_LASSO = 201;
@@ -24,7 +22,6 @@ export type Panel = { tab: "home" | "sheet" | "settings" } | { tab: "latest"; ch
 
 export type HostAction =
   | { type: "shortcut_result"; panel: Panel; timestamp: number }
-  | { type: "open_latest"; timestamp: number }
   | { type: "open_panel"; timestamp: number }
   | { type: "send_page"; timestamp: number }
   | { type: "send_review"; timestamp: number }
@@ -47,6 +44,7 @@ export class HostActionQueue {
 
   private shortcut?: (action: Shortcut, isCurrent: () => boolean) => Promise<Panel | null>;
   private onSuspend?: () => void;
+  // Only an accepted press supersedes a shortcut. Panel lifecycle is independent.
   private generation = 0;
   private running = false;
 
@@ -89,17 +87,13 @@ export class HostActionQueue {
       return;
     }
 
-    this.generation++;
-
-    if (buttonId === BUTTON_ID_OPEN_LATEST) {
-      this.enqueue({ type: "open_latest", timestamp: ts });
-    } else if (buttonId === BUTTON_ID_SEND_PAGE || buttonId === BUTTON_ID_SEND_DOC_PAGE) {
-      this.enqueue({ type: "send_page", timestamp: ts });
-    } else if (buttonId === BUTTON_ID_SEND_REVIEW) {
-      this.enqueue({ type: "send_review", timestamp: ts });
+    if (shortcut === "send_page" || shortcut === "send_review") {
+      this.enqueue({ type: shortcut, timestamp: ts });
     } else if (buttonId === BUTTON_ID_SEND_LASSO) {
+      this.generation++;
       this.enqueue({ type: "send_lasso", timestamp: ts });
     } else if (buttonId === BUTTON_ID_MANUAL) {
+      this.generation++;
       this.enqueue({ type: "open_panel", timestamp: ts });
     }
   }
@@ -110,8 +104,6 @@ export class HostActionQueue {
   }
 
   pushLifeState(state: number): void {
-    if (state === 3 || state === 4 || state === 5) this.generation++;
-
     if (!this.listener && (state === 4 || state === 5)) this.onSuspend?.();
 
     this.enqueue({ type: "life_state", state, timestamp: this.now() });
@@ -141,7 +133,6 @@ export class HostActionQueue {
 
     return () => {
       if (this.listener === listener) {
-        this.generation++;
         this.listener = null;
       }
     };
