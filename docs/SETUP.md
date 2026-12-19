@@ -100,9 +100,12 @@ Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and
 The hosted alpha.3 build has **Manual**, notebook **Send**, and PDF **Send review** and **Send page**.
 The alpha.4 source build has **Open latest**, **Send review** and **Manual** on notebooks and documents.
 Until the server targets alpha.4, setup may suggest installing alpha.3 over this build. Keep alpha.4.
-**Open latest** checks once. A single PDF opens immediately. Choose a **New** or **Updated · vN** title
-when several arrive. With none, your file stays open. New PDFs start on page 1. Revisions resume a verified
-earlier copy's page when available. **Send review** leaves the PDF open after success. Open **Manual** for status.
+**Open latest** checks once. A single PDF normally opens directly. When several arrive, choose a title
+marked **New** or **Updated · vN**. If Manual cannot identify the open file, it shows the list even for
+one PDF. Tap the title to download it and start on page 1. If you switch files during an automatic
+download, Manual leaves your chosen file open without a message.
+With no arrivals, your file stays open. New PDFs start on page 1. Revisions resume a verified earlier
+copy's page when available. **Send review** leaves the PDF open after success. Open **Manual** for status.
 The panel has four tabs: **Home** (your latest document, with **Open ›** and its review status), **Documents**,
 **Sheet** and **Outbox**; **⚙** at the top opens **Settings**. While the panel is open it checks for new versions by
 itself. (Plugins before v0.1.0-alpha.3 had a **Plans** tab with **Refresh** instead.)
@@ -156,7 +159,7 @@ Make a one-page PDF titled "Pen test" with exactly this text: "Remind me in 3 da
 in the Notes project. Do not create a reminder.
 ```
 
-**2. Open it.** On alpha.4 tap **Plugins > Open latest**. If several titles appear, tap yours.
+**2. Open it.** On alpha.4 tap **Plugins > Open latest**. If a list appears, tap your title.
 On alpha.3 tap **Plugins > Manual** and then **Open ›** next to **v1** on Home. Manual saves the PDF in `Document/Manual` and opens it.
 
 **3. Write.** Cross out the **3** and write **5** above it.

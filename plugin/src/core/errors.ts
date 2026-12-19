@@ -1,8 +1,17 @@
 /** The reader moved on while Open latest was preparing the PDF. */
-export const OPEN_FILE_CHANGED = new Error("The open file changed. Tap Open latest again.");
+export class OpenFileChangedError extends Error {
+  constructor() {
+    super("The open file changed. Tap Open latest again.");
+    this.name = "OpenFileChangedError";
+  }
+}
 
 function isNonNullObject(value: unknown): value is object {
   return value !== null && value !== undefined && Object(value) === value;
+}
+
+export function isOpenFileChangedError(value: unknown): value is OpenFileChangedError {
+  return isNonNullObject(value) && OpenFileChangedError.prototype.isPrototypeOf(value);
 }
 
 /**

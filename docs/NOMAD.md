@@ -63,8 +63,11 @@ Allow network access when Manual asks.
 
 Every new workspace starts with **Welcome to Manual**. The download above is alpha.3.
 If you built **alpha.4**, tap **Plugins → Open latest** instead of steps 1 and 2, and again for v2.
-One arrival opens directly. For several, pick a title marked **New** or **Updated · vN**.
-With none, you stay on the current file. A revised PDF resumes the same page when Manual can
+One PDF normally opens directly. For several, pick a title marked **New** or **Updated · vN**.
+If Manual cannot identify the open file, it shows the list even for one PDF. Tap the title to
+download it and start on page 1. If you switch files during an automatic download, Manual
+leaves your chosen file open without a message.
+With no arrivals, you stay on the current file. A revised PDF resumes the same page when Manual can
 verify the open copy and that page still exists. New documents start on page 1.
 
 On alpha.3, follow all four steps.

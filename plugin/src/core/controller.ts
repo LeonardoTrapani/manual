@@ -40,7 +40,7 @@ import {
   utf8ByteLength,
 } from "./crypto";
 import { extractDocPageInk, type DocInkExtractionBlocked } from "./docInk";
-import { getErrorMessage, isErrorValue, OPEN_FILE_CHANGED } from "./errors";
+import { getErrorMessage, isErrorValue, OpenFileChangedError } from "./errors";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
@@ -3901,8 +3901,12 @@ export class ManualController {
       if (entry.kind === "shortcut") {
         const current = await this.host.getCurrentFilePath().catch(() => null);
 
-        if (!current?.success || current.result !== entry.initialPath) {
-          throw OPEN_FILE_CHANGED;
+        if (!current) {
+          throw new Error("Could not confirm the open file. Tap Open latest again.");
+        }
+
+        if (!current.success || current.result !== entry.initialPath) {
+          throw new OpenFileChangedError();
         }
       }
 

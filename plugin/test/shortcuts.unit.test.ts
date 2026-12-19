@@ -224,9 +224,7 @@ it("waits for a chooser tap and starts at page one if the first path read fails"
   assert.deepEqual(openedRevisions(storage), { [PLAN_ID]: 2 });
 });
 
-it("does not switch files when the reader moves on during a download", async (t) => {
-  const { controller, host, server, storage, queue } = await session(t);
-
+function publishOther(server) {
   server.registerRevision({
     documentId: "doc_other",
     sessionId: "ses_other",
@@ -235,7 +233,11 @@ it("does not switch files when the reader moves on during a download", async (t)
     latestRevision: 1,
     pdfBytes: Buffer.from("%PDF-1.4\n%%EOF\n"),
   });
+}
 
+it("does not switch files when the reader moves on during a download", async (t) => {
+  const { controller, host, server, storage, queue } = await session(t);
+  publishOther(server);
   const download = storage.downloadPdfToPublic.bind(storage);
 
   storage.downloadPdfToPublic = async (args) => {
@@ -255,19 +257,47 @@ it("does not switch files when the reader moves on during a download", async (t)
   assert.match(host.currentFilePath, /Other v1/);
 });
 
+for (const outcome of ["throws", "returns success: false"]) {
+  it(`keeps the PDF unopened when the post-download path check ${outcome}`, async (t) => {
+    const { controller, host, server, storage, queue, path } = await session(t);
+    publishOther(server);
+    const download = storage.downloadPdfToPublic.bind(storage);
+
+    storage.downloadPdfToPublic = async (args) => {
+      const result = await download(args);
+
+      host.getCurrentFilePath = async () => {
+        if (outcome === "throws") throw new Error("SDK unavailable");
+
+        return { success: false };
+      };
+
+      return result;
+    };
+
+    host.callLog.length = 0;
+    await queue.pushButton(BUTTON_ID_OPEN_LATEST);
+    assert.equal(host.currentFilePath, path);
+    assert.equal(host.openedFiles.length, 1);
+    assert.deepEqual(openedRevisions(storage), { [PLAN_ID]: 1 });
+    const panels = [];
+    queue.attach((action) => panels.push(action.panel.tab));
+    const failed = outcome === "throws";
+    assert.deepEqual(panels, failed ? ["home"] : []);
+    assert.equal(host.callLog.includes("showPluginView"), failed);
+    assert.deepEqual(
+      controller.getSnapshot().banner,
+      failed
+        ? { kind: "error", text: "Could not confirm the open file. Tap Open latest again." }
+        : null,
+    );
+  });
+}
+
 it("cannot send a different registered PDF if the file switches before capture", async (t) => {
   const { queue, server, controller, host } = await session(t);
   const original = host.currentFilePath;
-
-  server.registerRevision({
-    documentId: "doc_other",
-    sessionId: "ses_other",
-    title: "Other",
-    revision: 1,
-    latestRevision: 1,
-    pdfBytes: Buffer.from("%PDF-1.4\n%%EOF\n"),
-  });
-
+  publishOther(server);
   const other = await controller.openPlanForReview({ documentId: "doc_other" });
   host.currentFilePath = original;
   const sending = queue.pushButton(BUTTON_ID_SEND_REVIEW);

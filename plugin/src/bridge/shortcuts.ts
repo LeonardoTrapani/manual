@@ -1,5 +1,5 @@
 import type { ManualController } from "../core/controller";
-import { getErrorMessage, OPEN_FILE_CHANGED } from "../core/errors";
+import { getErrorMessage, isOpenFileChangedError } from "../core/errors";
 import type { SupernoteHostBridge } from "../core/types";
 import type { HostActionQueue, Panel, Shortcut } from "./eventBus";
 
@@ -42,7 +42,7 @@ export function installShortcuts(
       try {
         panel = await runShortcut(controller, action, isCurrent);
       } catch (error) {
-        if (!isCurrent() || error === OPEN_FILE_CHANGED) return null;
+        if (!isCurrent() || isOpenFileChangedError(error)) return null;
 
         controller.setErrorBanner(getErrorMessage(error, "Could not finish this action."));
         panel = { tab: "home" };
