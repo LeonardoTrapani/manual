@@ -164,6 +164,21 @@ it("simulator: cold toolbar → real workspace → review → same-page v2 → c
     yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "chooser opened Birds" });
     assert.match(device.currentFile().filePath, /Birds v1/);
     assert.equal(device.currentFile().page, 0);
+
+    const single = yield* cold();
+    core.openFile(""); // The SDK cannot identify the current file.
+    const beforeCheck = network.getLog().length;
+    yield* press(105);
+    assert.equal(network.getLog().length, beforeCheck + 1);
+    assert.equal(core.isPluginViewVisible(), true);
+    yield* ui.mount(single.RootComponent);
+    yield* device.waitForText("Trees");
+    assert.equal(device.text().match(/New/g)?.length, 1);
+    assert.doesNotMatch(device.text(), /Birds|Refresh|Open ›/);
+    yield* device.tap(/Trees/);
+    yield* device.waitFor(() => !core.isPluginViewVisible(), { label: "chooser opened Trees" });
+    assert.match(device.currentFile().filePath, /Trees v1/);
+    assert.equal(device.currentFile().page, 0);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer)),

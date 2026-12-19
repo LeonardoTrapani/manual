@@ -1,5 +1,5 @@
 import type { ManualController } from "../core/controller";
-import { getErrorMessage } from "../core/errors";
+import { getErrorMessage, OPEN_FILE_CHANGED } from "../core/errors";
 import type { SupernoteHostBridge } from "../core/types";
 import type { HostActionQueue, Panel, Shortcut } from "./eventBus";
 
@@ -13,7 +13,7 @@ async function runShortcut(
   if (action === "open_latest") {
     const choices = await controller.openLatest(isCurrent);
 
-    return choices.length > 1 ? { tab: "latest", choices } : null;
+    return choices.length ? { tab: "latest", choices } : null;
   }
 
   const result = await controller.sendFromToolbar(action);
@@ -42,7 +42,7 @@ export function installShortcuts(
       try {
         panel = await runShortcut(controller, action, isCurrent);
       } catch (error) {
-        if (!isCurrent()) return null;
+        if (!isCurrent() || error === OPEN_FILE_CHANGED) return null;
 
         controller.setErrorBanner(getErrorMessage(error, "Could not finish this action."));
         panel = { tab: "home" };

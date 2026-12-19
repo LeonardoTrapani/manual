@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { it } from "node:test";
 
 import {
@@ -20,6 +21,25 @@ async function session(t) {
   plan.draw(2);
 
   return { ...plan, queue };
+}
+
+function publishUpdate(server) {
+  server.registerRevision({
+    kind: "pdf",
+    documentId: PLAN_ID,
+    sessionId: "ses_open",
+    title: PLAN_ID,
+    revision: 2,
+    latestRevision: 2,
+    pageCount: 12,
+    pdfBytes: makeFakePdfBytes("Updated"),
+  });
+}
+
+function openedRevisions(storage) {
+  const file = join(storage.privateRoot, "state/manual-state.json");
+
+  return JSON.parse(readFileSync(file, "utf8")).openedRevisions;
 }
 
 it("delivers a cold Send once, even after Stop, without opening a view or starting a poll", async (t) => {
@@ -119,16 +139,7 @@ for (const [name, state] of [
     const plan = await session(t);
     const { host, storage, server, queue } = plan;
     host.currentPage = 3;
-    server.registerRevision({
-      kind: "pdf",
-      documentId: PLAN_ID,
-      sessionId: "ses_open",
-      title: PLAN_ID,
-      revision: 2,
-      latestRevision: 2,
-      pageCount: 12,
-      pdfBytes: makeFakePdfBytes("Updated"),
-    });
+    publishUpdate(server);
     const download = storage.downloadPdfToPublic.bind(storage);
 
     storage.downloadPdfToPublic = async (args) => {
@@ -175,8 +186,46 @@ it("does not bring an old error over a newer Manual press", async (t) => {
   assert.deepEqual(actions, ["open_panel"]);
 });
 
+it("waits for a chooser tap and starts at page one if the first path read fails", async (t) => {
+  const { controller, host, server, storage, queue, path } = await session(t);
+  host.currentPage = 3;
+  publishUpdate(server);
+  const read = host.getCurrentFilePath.bind(host);
+  const download = t.mock.method(storage, "downloadPdfToPublic");
+
+  host.getCurrentFilePath = async () => {
+    host.getCurrentFilePath = read;
+
+    return { success: false };
+  };
+
+  host.callLog.length = 0;
+  await queue.pushButton(BUTTON_ID_OPEN_LATEST);
+  assert.equal(download.mock.callCount(), 0);
+  assert.equal(host.openedFiles.length, 1);
+  assert.equal(host.currentFilePath, path);
+  assert.deepEqual(openedRevisions(storage), { [PLAN_ID]: 1 });
+  assert.equal(host.callLog.filter((call) => call === "showPluginView").length, 1);
+  const panels = [];
+  queue.attach((action) => panels.push(action.panel));
+  assert.deepEqual(
+    panels.map((panel) => panel.tab),
+    ["latest"],
+  );
+  const { choices } = panels[0];
+  assert.deepEqual(
+    choices.map((choice) => choice.documentId),
+    [PLAN_ID],
+  );
+  await controller.openArrival(choices[0]);
+  assert.equal(download.mock.callCount(), 1);
+  assert.match(host.currentFilePath, /v2/);
+  assert.equal(host.currentPage, 0);
+  assert.deepEqual(openedRevisions(storage), { [PLAN_ID]: 2 });
+});
+
 it("does not switch files when the reader moves on during a download", async (t) => {
-  const { controller, host, server, storage } = await session(t);
+  const { controller, host, server, storage, queue } = await session(t);
 
   server.registerRevision({
     documentId: "doc_other",
@@ -195,8 +244,13 @@ it("does not switch files when the reader moves on during a download", async (t)
     return download(args);
   };
 
-  await assert.rejects(controller.openLatest(), /open file changed/);
+  host.callLog.length = 0;
+  await queue.pushButton(BUTTON_ID_OPEN_LATEST);
   assert.equal(host.currentFilePath, "/another.note");
+  assert.equal(host.openedFiles.length, 1);
+  assert.equal(host.callLog.includes("showPluginView"), false);
+  assert.equal(controller.getSnapshot().banner, null);
+  assert.deepEqual(openedRevisions(storage), { [PLAN_ID]: 1 });
   await controller.openLatest();
   assert.match(host.currentFilePath, /Other v1/);
 });

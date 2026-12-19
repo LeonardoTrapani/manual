@@ -1,3 +1,6 @@
+/** The reader moved on while Open latest was preparing the PDF. */
+export const OPEN_FILE_CHANGED = new Error("The open file changed. Tap Open latest again.");
+
 function isNonNullObject(value: unknown): value is object {
   return value !== null && value !== undefined && Object(value) === value;
 }

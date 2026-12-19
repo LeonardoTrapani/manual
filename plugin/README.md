@@ -8,11 +8,13 @@ reference.
 
 ## Tablet shortcuts in 0.1.0-alpha.4
 
-- **Open latest** checks your paired workspace once. One new or revised PDF opens directly.
-  Choose a title marked **New** or **Updated · vN** when several arrive. If nothing is new,
-  the current file stays open without a message. New documents start on page 1. An update resumes
-  the page of an intact earlier version at its registered path when the index fits the new PDF.
-  Otherwise it starts on page 1.
+- **Open latest** checks your paired workspace once. One new or revised PDF normally opens directly.
+  When several arrive, choose a title marked **New** or **Updated · vN**. If Manual cannot identify
+  the open file when you tap, choose a title even for one PDF. It downloads only after you choose
+  and starts on page 1. If you switch files during an automatic download, Manual leaves the new file
+  open without a message. Tap **Open latest** again when ready. An empty list is also silent.
+  New documents start on page 1. An update resumes the page of an intact earlier version at its
+  registered path when the index fits the new PDF. Otherwise it starts on page 1.
 - **Send review** sends marked pages to your workspace. Acknowledged reviews leave the PDF open.
   A queued review opens its status with pages, destination and **Retry**. A notebook uses its existing
   page send and destination checks. Lasso selections still have their own **Send**.

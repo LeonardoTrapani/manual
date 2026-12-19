@@ -263,6 +263,8 @@ async function pickFreeReviewFilename(params: {
 
     // The native move protects the PDF if its lookup fails. It cannot protect
     // orphaned ink, so either sidecar lookup must abort on error.
+    // Java File.exists() can return false for unreadable paths, so openPdf
+    // checks FILE permissions first.
     if (
       !(await params.host.exists(absPath).catch(() => false)) &&
       !(await params.host.exists(absPath + ".mark")) &&

@@ -468,6 +468,8 @@ export interface Arrival {
   revision: number;
   title: string;
   updated: boolean;
+  /** The shortcut could not identify the reader's file at tap time. */
+  startAtFirstPage?: boolean;
   origin: string;
   deviceId: string;
 }

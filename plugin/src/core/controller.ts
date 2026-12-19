@@ -40,7 +40,7 @@ import {
   utf8ByteLength,
 } from "./crypto";
 import { extractDocPageInk, type DocInkExtractionBlocked } from "./docInk";
-import { getErrorMessage, isErrorValue } from "./errors";
+import { getErrorMessage, isErrorValue, OPEN_FILE_CHANGED } from "./errors";
 import { isManualApiError, ManualApiClient, ManualApiError } from "./apiClient";
 import { isSameOriginAndDevice } from "./origin";
 import { OutboxManager } from "./outbox";
@@ -3764,7 +3764,10 @@ export class ManualController {
   async openLatest(isCurrent: () => boolean = () => true): Promise<Arrival[]> {
     if (this.opening) return [];
 
-    const original = this.host.getCurrentFilePath().catch(() => null);
+    const original = this.host
+      .getCurrentFilePath()
+      .then((file) => (file?.success && file.result?.trim() ? file.result : null))
+      .catch(() => null);
 
     return this.withOpenLock(async (auth) => {
       if (
@@ -3787,16 +3790,17 @@ export class ManualController {
       this.emit();
       const choices = arrivals(this.documents, this.state.openedRevisions ?? {}, auth);
 
-      if (choices.length !== 1 || !isCurrent()) return choices;
+      if (!choices.length) return [];
 
-      const start = await original;
+      const initialPath = await original;
 
-      await this.openPdf(
-        auth,
-        choices[0],
-        { kind: "shortcut", initialPath: start?.success ? start.result : undefined },
-        isCurrent,
-      );
+      if (!initialPath) {
+        return choices.map((choice) => ({ ...choice, startAtFirstPage: true }));
+      }
+
+      if (choices.length > 1 || !isCurrent()) return choices;
+
+      await this.openPdf(auth, choices[0], { kind: "shortcut", initialPath }, isCurrent);
 
       return [];
     });
@@ -3815,7 +3819,12 @@ export class ManualController {
         throw new Error("This list has changed. Tap Open latest again.");
       }
 
-      return this.openPdf(auth, choice, { kind: "chooser", onOpened }, isCurrent);
+      return this.openPdf(
+        auth,
+        choice,
+        { kind: "explicit", resume: !choice.startAtFirstPage, onOpened },
+        isCurrent,
+      );
     });
   }
 
@@ -3825,7 +3834,7 @@ export class ManualController {
     onOpened?: () => void,
   ): Promise<OpenPlanForReviewResult> {
     return this.withOpenLock((auth) =>
-      this.openPdf(auth, params, { kind: "manual", onOpened }, isCurrent),
+      this.openPdf(auth, params, { kind: "explicit", resume: false, onOpened }, isCurrent),
     );
   }
 
@@ -3833,8 +3842,8 @@ export class ManualController {
     auth: AuthState,
     params: OpenPlanForReviewParams,
     entry:
-      | { kind: "shortcut"; initialPath?: string }
-      | { kind: "chooser" | "manual"; onOpened?: () => void },
+      | { kind: "shortcut"; initialPath: string }
+      | { kind: "explicit"; resume: boolean; onOpened?: () => void },
     isCurrent: () => boolean,
   ): Promise<OpenPlanForReviewResult> {
     const hasRead = await this.ensurePermission(
@@ -3885,15 +3894,15 @@ export class ManualController {
       }
 
       const page =
-        entry.kind === "manual"
+        entry.kind === "explicit" && !entry.resume
           ? 0
           : await resumePage(result, this.state, auth, this.host, this.storage);
 
-      if (entry.kind === "shortcut" && entry.initialPath) {
+      if (entry.kind === "shortcut") {
         const current = await this.host.getCurrentFilePath().catch(() => null);
 
         if (!current?.success || current.result !== entry.initialPath) {
-          throw new Error("The open file changed. Tap Open latest again.");
+          throw OPEN_FILE_CHANGED;
         }
       }
 
@@ -3919,7 +3928,7 @@ export class ManualController {
       } finally {
         // The SDK already switched files. End the panel even if it reported
         // a lifecycle change during openFile or the receipt could not be saved.
-        if (entry.kind !== "shortcut") {
+        if (entry.kind === "explicit") {
           entry.onOpened?.();
           await this.host.closePluginView().catch(() => {});
         }
