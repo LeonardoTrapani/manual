@@ -37,7 +37,7 @@ The alpha address is `https://manual.leotrapani.com/mcp`. Early access: anyone c
    the code the agent gives you is a short **Device code** for the tablet (like `7K2M9Q-ABCD-EFGH`).
 3. **Ask for setup:** "Help me set up Manual." The agent gives you the plugin link, if the server has one, and a pairing
    code that lasts 15 minutes. On the hosted alpha the link is the
-   [v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
+   [v0.1.0-alpha.4 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg).
 4. **[Install the plugin](#install-the-supernote-plugin).** You copy the file once; reviews after that need no Drive or
    cloud sync.
 5. **Pair.** Open **Plugins → Manual → Settings**. A new tablet shows **Manual Cloud · private alpha** with the hosted
@@ -81,10 +81,10 @@ missing, update the firmware ([changelog](https://support.supernote.com/changelo
 A6 X have plugins from 2.27.42, but Manual does not support them: it is untested there.
 
 You need the file `Manual.snplg`, the asset of the
-[v0.1.0-alpha.3 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg).
+[v0.1.0-alpha.4 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg).
 The plugin reports its version on every request, and `manual_setup` tells the agent which version each paired tablet
-runs, so it asks for a download only when a tablet runs an older one (or one from before 0.1.0-alpha.3, which reports
-none).
+runs. It asks for a download only when no tablet can review PDFs: a plugin from before 0.1.0-alpha.3, which reports
+none. On 0.1.0-alpha.3 updating is optional, and on 0.1.0-alpha.4 or later it never asks again.
 The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
 runs your Manual, or [build it](#build-the-plugin). Plugins from outside Supernote's InkHub are not
 reviewed by Supernote, so do not install one from an unknown source.
@@ -97,9 +97,9 @@ Then ([Supernote's guide](https://support.supernote.com/en_US/how-to-install-and
 4. In the plugin list, make sure **Manual** is enabled.
 5. Open a notebook, tap **Plugins** on the toolbar, then **Manual**.
 
-The hosted alpha.3 build has **Manual**, notebook **Send**, and PDF **Send review** and **Send page**.
-The alpha.4 source build has **Open latest**, **Send review** and **Manual** on notebooks and documents.
-Until the server targets alpha.4, setup may suggest installing alpha.3 over this build. Keep alpha.4.
+Alpha.4 has **Open latest**, **Send review** and **Manual** on notebooks and documents.
+Alpha.3 has **Manual**, notebook **Send**, and PDF **Send review** and **Send page**: it still works, and updating
+adds **Open latest** and a one-tap **Send review**.
 **Open latest** checks once. A single PDF normally opens directly. When several arrive, choose a title
 marked **New** or **Updated · vN**. If Manual cannot identify the open file, it shows the list even for
 one PDF. Tap the title to download it and start on page 1. If you switch files during an automatic

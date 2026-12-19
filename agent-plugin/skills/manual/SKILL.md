@@ -38,15 +38,15 @@ trigger: do not call Manual tools.
 
 - **Tablet**: Supernote Nomad or Manta with firmware 3.30.45 or later
   (3.32.46 or later recommended). A5 X and A6 X are not supported.
-- **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.3 (or the
+- **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.4 (or the
   `plugin.downloadUrl` setup returns). `pairedTablets[].pluginVersion` is what
-  each tablet reported. When any paired tablet has `pluginCurrent: true`, never
-  ask for the download or install again, even if an older tablet is also
-  paired. If a tablet reports **0.1.0-alpha.4** while setup still targets
-  alpha.3, use the shortcuts below even if setup suggests installing alpha.3.
-  Do not ask them to downgrade. For older builds, updating keeps pairing.
-  Never say the plugin is installed unless a tablet reported it. Never guess a
-  download link.
+  each tablet reported. When any paired tablet has `pluginCurrent: true`
+  (0.1.0-alpha.4 or later), never ask for the download or install again, even
+  if an older tablet is also paired, and never suggest a downgrade. A tablet on
+  0.1.0-alpha.3 already reviews PDFs: updating it is optional. A plugin before
+  0.1.0-alpha.3 cannot review PDFs and must install the release. Updating
+  keeps pairing. Never say the plugin is installed unless a tablet reported
+  it. Never guess a download link.
 - Never ask the user to paste a password or sign-in code into chat.
 
 `sampleDocument` is the user's first review. From any notebook or PDF on
@@ -66,8 +66,8 @@ server acknowledgement means sent. If queued, reconnect and use **Retry**.
 After you reply with v2, tap **Open latest** again. A verified previous
 version resumes on the same page when available. Earlier ink stays with v1.
 
-On the hosted alpha.3 build, use **Plugins > Manual > Open ›** on Home for
-each version. Both builds keep earlier versions under **⚙ > Documents**.
+On alpha.3, use **Plugins > Manual > Open ›** on Home for each version.
+Both builds keep earlier versions under **⚙ > Documents**.
 
 ## Safety rules (always)
 

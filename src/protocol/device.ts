@@ -5,8 +5,11 @@ import { Schema } from "effect";
 
 const MIB = 1024 * 1024;
 
-/** The plugin release this server is built for: Manual.snplg of GitHub release v0.1.0-alpha.3. */
-export const PLUGIN_RELEASE = "0.1.0-alpha.3";
+/**
+ * The plugin release this server is built for: Manual.snplg of GitHub release v0.1.0-alpha.4.
+ * Setup compares what each tablet reports with it (src/protocol/pluginVersion.ts).
+ */
+export const PLUGIN_RELEASE = "0.1.0-alpha.4";
 
 /** Sent by the plugin on every /v1/device/* request and on /v1/pair: its versionName. */
 export const PLUGIN_VERSION_HEADER = "X-Manual-Plugin-Version";

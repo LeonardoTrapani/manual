@@ -16,5 +16,5 @@ and guide me through my first
 Supernote review.
 ```
 
-On the [alpha.4 source build](plugin/README.md), tap **Plugins → Open latest**, mark the PDF and tap **Send review**.
-Open **Manual** to browse, check status or retry. The [hosted alpha.3](docs/NOMAD.md) opens PDFs from **Manual → Open ›**.
+With the [alpha.4 plugin](docs/NOMAD.md), tap **Plugins → Open latest**, mark the PDF and tap **Send review**.
+Open **Manual** to browse, check status or retry. Alpha.3 opens PDFs from **Manual → Open ›**; updating it is optional.

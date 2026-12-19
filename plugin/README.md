@@ -24,8 +24,8 @@ reference.
 Tap once. Manual silently ignores rapid duplicate taps and additional **Open latest** or
 **Send review** taps while either shortcut is running.
 
-The hosted alpha.3 package uses **Manual → Open ›** and separate **Send** and **Send page** actions.
-Installing this build over it keeps pairing and the private outbox. The first state load treats the
+Alpha.3 uses **Manual → Open ›** and separate **Send** and **Send page** actions. It still reviews PDFs;
+updating to this release is optional and keeps pairing and the private outbox. The first state load treats the
 highest cached revision of each document in this pairing as opened. Alpha.3 stored downloads before
 opening, so retry an old failed open from **Manual**. Subsequent opens record the highest revision
 only after SDK success, including opens from Home or Documents. Each revision has its own PDF

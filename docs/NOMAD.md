@@ -39,9 +39,10 @@ The agent then tells you the next step, and gives you a different, short **Devic
 
 ## 3. Install the plugin
 
-1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.3/Manual.snplg),
-   the asset of the v0.1.0-alpha.3 prerelease. It replaces an earlier Manual plugin and keeps its pairing. The agent
-   knows which version each paired tablet runs, so it asks for this step only when it is needed.
+1. Download [`Manual.snplg`](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg),
+   the asset of the v0.1.0-alpha.4 prerelease. It replaces an earlier Manual plugin and keeps its pairing. The agent
+   knows which version each paired tablet runs, so it asks for this step only when it is needed: on alpha.3 it is
+   optional.
 2. Copy it into the Supernote's **MyStyle** folder, by USB or Supernote sync.
 3. On the Supernote, open **Settings → Apps → Plugins**, tap **Select Plugin Package**, choose `Manual.snplg`, tap
    **Install**, and make sure **Manual** is enabled.
@@ -61,8 +62,8 @@ Allow network access when Manual asks.
 
 ## 5. Your first review
 
-Every new workspace starts with **Welcome to Manual**. The download above is alpha.3.
-If you built **alpha.4**, tap **Plugins → Open latest** instead of steps 1 and 2, and again for v2.
+Every new workspace starts with **Welcome to Manual**. The download above is alpha.4: tap
+**Plugins → Open latest** instead of steps 1 and 2, and again for v2.
 One PDF normally opens directly. For several, pick a title marked **New** or **Updated · vN**.
 If Manual cannot identify the open file, it shows the list even for one PDF. Tap the title to
 download it and start on page 1. If you switch files during an automatic download, Manual
@@ -70,7 +71,7 @@ leaves your chosen file open without a message.
 With no arrivals, you stay on the current file. A revised PDF resumes the same page when Manual can
 verify the open copy and that page still exists. New documents start on page 1.
 
-On alpha.3, follow all four steps.
+If you kept alpha.3, follow all four steps.
 
 1. Open any notebook or PDF and tap **Plugins → Manual**. **Home** shows your latest document:
    **Welcome to Manual v1 Open ›**.

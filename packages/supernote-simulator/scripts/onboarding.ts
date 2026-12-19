@@ -40,6 +40,7 @@ import { FIGURE_ITEMS, SAMPLE_DOCUMENT } from "../../../src/onboarding/sample.ts
 import { resvgRasterizerLayer } from "../../../test/fixtures/node/resvg.ts";
 import { SetupAnswer, SetupResult } from "../../../test/fixtures/setup.ts";
 import { PLUGIN_RELEASE } from "../../../src/protocol/device.ts";
+import { pluginTier } from "../../../src/protocol/pluginVersion.ts";
 import { SupernoteDevice } from "../src/device.ts";
 import { NetworkController } from "../src/network.ts";
 import { ProofRecorder } from "../src/proof.ts";
@@ -97,15 +98,49 @@ const enterCode = (tablet: SupernoteDevice, origin: string, code: string, answer
     yield* tablet.waitForText(answer);
   });
 
-// Until the server ships alpha.4, it labels any other version as legacy.
-const describesOpen = (answer: SetupAnswer, version: string) =>
-  answer.pairedTablets[0]?.pluginCurrent === false
-    ? Str.includes("install Manual.snplg 0.1.0-alpha.3")(answer.nextStep) &&
-      Str.includes(`Open ${version} PDF under "${SAMPLE_DOCUMENT.title}"`)(answer.nextStep)
-    : Str.includes("Home")(answer.nextStep) &&
-      Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(answer.nextStep) &&
-      Str.includes("tap Open ›")(answer.nextStep) &&
-      !/Open (?:plan|v[0-9]+) PDF|tap Refresh/u.test(answer.nextStep);
+/**
+ * What setup must say for the tier of the version the tablet reports (src/protocol/pluginVersion.ts):
+ * the current plugin gets Open latest and Home and no download; alpha.3 Home and an optional
+ * update; an older plugin, or one with no version, the Plans tab and an install.
+ */
+const describesOpen = (answer: SetupAnswer, version: string) => {
+  const said = answer.nextStep;
+  const reported = Option.fromNullOr(answer.pairedTablets[0]?.pluginVersion ?? null);
+  const tier = pluginTier(reported);
+  const current = answer.pairedTablets[0]?.pluginCurrent === (tier === "current");
+
+  const home =
+    Str.includes("Home")(said) &&
+    Str.includes(`${SAMPLE_DOCUMENT.title}  ${version}  Open ›`)(said) &&
+    Str.includes("tap Open ›")(said) &&
+    !/Open (?:plan|v[0-9]+) PDF|tap Refresh|Plans/u.test(said);
+
+  const plans =
+    Str.includes(`install Manual.snplg ${PLUGIN_RELEASE}`)(said) &&
+    Str.includes(`Open ${version} PDF under "${SAMPLE_DOCUMENT.title}"`)(said) &&
+    !Str.includes("Open latest")(said);
+
+  switch (tier) {
+    case "current":
+      return (
+        current &&
+        home &&
+        Str.includes("Plugins > Open latest")(said) &&
+        !/\b(?:download|install|downgrade)/iu.test(said)
+      );
+    case "supported":
+      return (
+        current &&
+        home &&
+        Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(said) &&
+        !Str.includes("cannot review PDFs")(said)
+      );
+    case "legacy":
+      return current && plans && Str.includes("cannot review PDFs")(said);
+    case "unrecognised":
+      return current && plans && !Str.includes("older than")(said);
+  }
+};
 
 const openSample = (tablet: SupernoteDevice, recorder: ProofRecorder, version: "v1" | "v2") =>
   Effect.gen(function* () {
@@ -277,8 +312,6 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
 
     yield* check(
       paired.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.4" &&
-        paired.pairedTablets[0].pluginCurrent ===
-          (String(PLUGIN_RELEASE) === paired.pairedTablets[0].pluginVersion) &&
         !paired.pairingCode.new &&
         paired.pairingCode.code === null &&
         paired.pairingCode.issuedAt === null &&

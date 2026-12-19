@@ -38,10 +38,28 @@ const issued = (answer: SetupAnswer) => {
 const newCodeFrom = (agent: string, args: { readonly newCode?: boolean } = {}) =>
   Effect.map(setup(agent, args), issued);
 
-const pairWith = (code: string, headers: Readonly<Record<string, string>> = {}) =>
-  Effect.flatMap(jsonText({ code, deviceName: "Nomad" }), (body) =>
+const pairWith = (
+  code: string,
+  headers: Readonly<Record<string, string>> = {},
+  deviceName = "Nomad",
+) =>
+  Effect.flatMap(jsonText({ code, deviceName }), (body) =>
     send("/v1/pair", { method: "POST", body, headers }),
   );
+
+/** Pairs a tablet whose plugin reports `version`, and returns its device token. */
+const pairReporting = (code: string, version: string, deviceName = "Nomad") =>
+  Effect.flatMap(pairWith(code, { "X-Manual-Plugin-Version": version }, deviceName), (response) =>
+    Effect.map(bodyOf(response, Schema.Struct({ token: Schema.String })), ({ token }) => token),
+  );
+
+/** A device request that reports `version`, as the plugin does on every one. */
+const report = (token: string, version: string) =>
+  send("/v1/device/sessions", {
+    headers: { ...bearer(token), "X-Manual-Plugin-Version": version },
+  });
+
+const NO_DOWNLOAD = /\b(download|install|downgrade)/iu;
 
 const refusal = (response: Response) =>
   Effect.map(bodyOf(response, Failure), ({ error }) => [response.status, error.code] as const);
@@ -270,7 +288,10 @@ describe("pairing", () => {
         );
         assert.match(current.plugin.installed, /^current/u);
         assert.equal(current.plugin.current, PLUGIN_RELEASE);
+        assert.equal(PLUGIN_RELEASE, "0.1.0-alpha.4");
         assert.ok(!Str.includes("older than")(current.nextStep));
+        assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
+        assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
 
         // Every device request reports it again; an odd value changes nothing.
         yield* send("/v1/device/sessions", {
@@ -288,6 +309,144 @@ describe("pairing", () => {
         );
         assert.match(older.plugin.installed, /^outdated on "Nomad" \(0\.1\.0-alpha\.2\)/u);
         assert.ok(Str.includes(`install Manual.snplg ${PLUGIN_RELEASE}`)(older.nextStep));
+        assert.ok(
+          Str.includes("older than 0.1.0-alpha.3, which cannot review PDFs")(older.nextStep),
+        );
+        assert.ok(Str.includes("Plans, tap Refresh")(older.nextStep));
+        assert.ok(!Str.includes("Open latest")(older.nextStep));
+      }),
+    ));
+
+  it("sorts what a tablet reports into current, supported, legacy or unrecognised", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const firstCode = yield* newCodeFrom(agent);
+        const token = yield* pairReporting(firstCode, "0.1.0-alpha.3");
+
+        // alpha.3 has Home and reviews PDFs: the update is only offered.
+        const supported = yield* setup(agent);
+
+        assert.equal(supported.pairedTablets[0]?.pluginCurrent, false);
+        assert.match(supported.plugin.installed, /^supported, update optional, on "Nomad"/u);
+        assert.ok(Str.includes("is optional")(supported.plugin.installed));
+        assert.equal(supported.status, "needs_sample_note");
+        assert.ok(Str.includes("Optional, mention it at most once")(supported.nextStep));
+        assert.ok(
+          Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(
+            supported.nextStep,
+          ),
+        );
+        assert.ok(Str.includes("Open ›")(supported.nextStep));
+        assert.ok(Str.includes("Review of v1 sent")(supported.nextStep));
+
+        for (const said of [supported.nextStep, supported.plugin.installed]) {
+          assert.ok(!Str.includes("cannot review PDFs")(said), said);
+          assert.ok(!Str.includes("older than")(said), said);
+          assert.ok(!Str.includes("Plans")(said), said);
+          assert.ok(!Str.includes("Refresh")(said), said);
+        }
+
+        // The release and anything later is current: never a download, never a downgrade.
+        for (const version of [
+          PLUGIN_RELEASE,
+          "0.1.0-alpha.5",
+          "0.1.0-alpha.10",
+          "0.1.0",
+          "0.2.0",
+        ]) {
+          yield* report(token, version);
+          const current = yield* setup(agent);
+
+          assert.equal(current.pairedTablets[0]?.pluginVersion, version);
+          assert.equal(current.pairedTablets[0]?.pluginCurrent, true, version);
+          assert.match(current.plugin.installed, /^current: .*never ask for the download/u);
+          assert.ok(
+            Str.includes(`"Nomad" (${version}) runs ${PLUGIN_RELEASE} or later`)(
+              current.plugin.installed,
+            ),
+          );
+          assert.ok(!Str.includes("install Manual.snplg")(current.plugin.installed));
+          assert.ok(!Str.includes("aside")(current.plugin.installed));
+          assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
+          assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
+          assert.ok(Str.includes("tap the title marked New")(current.nextStep));
+          assert.ok(Str.includes("Home shows the latest document")(current.nextStep));
+          assert.ok(!Str.includes("Refresh")(current.nextStep));
+        }
+
+        // A version that is not semver is neither current nor called older.
+        for (const version of ["nightly", "0.1.0-alpha.03", "1.2"]) {
+          yield* report(token, version);
+          const unknown = yield* setup(agent);
+
+          assert.equal(unknown.pairedTablets[0]?.pluginVersion, version);
+          assert.equal(unknown.pairedTablets[0]?.pluginCurrent, false, version);
+          assert.equal(
+            unknown.plugin.installed,
+            `unrecognised on "Nomad" (reports "${version}"): ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays`,
+          );
+          assert.ok(Str.includes("does not recognise")(unknown.nextStep));
+          assert.ok(Str.includes(`install Manual.snplg ${PLUGIN_RELEASE}`)(unknown.nextStep));
+          assert.ok(Str.includes("Plans, tap Refresh")(unknown.nextStep));
+          assert.ok(!Str.includes("older than")(unknown.nextStep));
+          assert.ok(!Str.includes("cannot review PDFs")(unknown.nextStep));
+          assert.ok(!Str.includes("Open latest")(unknown.nextStep));
+        }
+
+        // Back to a version before alpha.3: legacy again, as before.
+        yield* report(token, "0.1.0-alpha.2");
+        const legacy = yield* setup(agent);
+
+        assert.match(legacy.plugin.installed, /^outdated on "Nomad" \(0\.1\.0-alpha\.2\)/u);
+        assert.ok(Str.includes("cannot review PDFs")(legacy.nextStep));
+      }),
+    ));
+
+  it("names what each other tablet needs in an aside, led by the tablet that works best", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+
+        // A legacy tablet (no version) and one on alpha.3: alpha.3 leads, the update is optional.
+        const oldCode = yield* newCodeFrom(agent);
+
+        assert.equal((yield* pairWith(oldCode, {}, "Old")).status, 201);
+
+        const homeCode = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairReporting(homeCode, "0.1.0-alpha.3", "Home");
+
+        const supported = yield* setup(agent);
+
+        assert.equal(
+          supported.plugin.installed,
+          `supported, update optional, on "Home" (0.1.0-alpha.3): it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest and a one-tap Send review); pairing stays (aside: "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
+        );
+        assert.ok(!Str.includes("cannot review PDFs")(supported.nextStep));
+        assert.ok(!Str.includes("Plans")(supported.nextStep));
+
+        // Then a current tablet and an unrecognised one: the current tablet leads, the rest aside.
+        const newCode = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairReporting(newCode, "0.2.0", "New");
+
+        const oddCode = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairReporting(oddCode, "nightly", "Odd");
+
+        const mixed = yield* setup(agent);
+
+        assert.deepEqual(
+          Arr.map(mixed.pairedTablets, ({ pluginCurrent }) => pluginCurrent),
+          [false, false, true, false],
+        );
+        assert.equal(
+          mixed.plugin.installed,
+          `current: "New" (0.2.0) runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again, and never suggest a downgrade (aside: "Home" (0.1.0-alpha.3): reviews PDFs; updating to ${PLUGIN_RELEASE} is optional; "Odd" (reports "nightly"): a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step; "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
+        );
+        assert.ok(Str.includes("Plugins > Open latest")(mixed.nextStep));
+        assert.ok(!Str.includes("Optional")(mixed.nextStep));
       }),
     ));
 
@@ -320,7 +479,11 @@ describe("pairing", () => {
           [false, true],
         );
         assert.match(mixed.plugin.installed, /^current: .*never ask for the download/u);
-        assert.ok(Str.includes("aside")(mixed.plugin.installed));
+        assert.ok(
+          Str.includes(
+            `(aside: "Nomad" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed;`,
+          )(mixed.plugin.installed),
+        );
 
         for (const said of [mixed.nextStep, mixed.status]) {
           assert.ok(!Str.includes("Manual.snplg")(said), said);
@@ -328,8 +491,9 @@ describe("pairing", () => {
           assert.doesNotMatch(said, /\b(download|install)/iu);
         }
 
-        // The current tablet's screens: Home and Open ›, never the old Plans tab.
+        // The current tablet's screens: Open latest, or Home and Open ›, never the old Plans tab.
         assert.equal(mixed.status, "needs_sample_note");
+        assert.ok(Str.includes("Plugins > Open latest")(mixed.nextStep));
         assert.ok(Str.includes("Open ›")(mixed.nextStep));
         assert.ok(Str.includes("Review of v1 sent")(mixed.nextStep));
         assert.ok(!Str.includes("Refresh")(mixed.nextStep));
