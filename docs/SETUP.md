@@ -215,8 +215,9 @@ That is the whole loop.
   Manual retries while open. Tap **Retry** if needed, or **Details** to inspect the queue. If a newer version has arrived,
   use **Open Outbox** and **Retry now** to check the confirmation. **Remove from outbox** stops retries and cannot recall
   anything already delivered. Sending a page again creates a second note.
-- **Status.** The document row shows **Review of v1 sent**, then **read by agent** and **answered**.
-  Tap the status for recent sends. A page or selection shows **Sent**, **Seen by agent**, then **Resolved in v2**.
+- **Status.** The document row shows **Review of v1 sent** until a reply changes it to **Review of v1 answered**.
+  Tap the status to see **Read by agent** in **Recent sends**. A page or selection shows **Sent**,
+  **Seen by agent**, then **Resolved in v2**.
 - **Handwriting only edits documents.** The skill tells the agent not to run commands or change project
   files because of a drawing. Ask for those in typed text.
 

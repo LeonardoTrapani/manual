@@ -93,8 +93,8 @@ there".
    `manual_update {documentId, baseRevision, sections, resolves}` for the next revision.
 
 The session lives in Manual, not in the client: any later conversation, or another client, can pick
-it up. On the Nomad such a note shows **Sent**, then **Seen by agent** once read. A plan review shows
-**Sent**, then **Read by agent**. To start from the computer, call `manual_publish` with `projectKey`
+it up. On the Nomad such a note shows **Sent**, then **Seen by agent** once read. In **Recent sends**, a plan review
+shows **Sent**, then **Read by agent**. To start from the computer, call `manual_publish` with `projectKey`
 alone.
 
 ## MCP tools (agent side)

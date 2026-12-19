@@ -5,6 +5,7 @@ import { ManualApiClient } from "./src/core/apiClient";
 import { ManualController, type ControllerSnapshot } from "./src/core/controller";
 import type { Arrival, OpenPlanForReviewParams } from "./src/core/types";
 import { getErrorMessage } from "./src/core/errors";
+import { REVOKED_REVIEW_MESSAGE } from "./src/core/reviewSend";
 import { ArrivalChooser, HomeView, Menu } from "./src/ui/HomeView";
 import { hostActionQueue, type HostAction } from "./src/bridge/eventBus";
 import {
@@ -105,10 +106,15 @@ function App(): React.JSX.Element {
       if (action.type === "shortcut_result") {
         const { panel } = action;
 
-        if (panel.tab === "latest") setChoices(panel.choices);
-        setScreen(panel.tab);
+        const revoked = controller.getSnapshot().auth?.revoked;
+        const destination = revoked ? "settings" : panel.tab;
 
-        if (panel.tab === "settings") setPermissions(await controller.checkPermissions());
+        if (revoked && panel.tab !== "settings") controller.setErrorBanner(REVOKED_REVIEW_MESSAGE);
+
+        if (!revoked && panel.tab === "latest") setChoices(panel.choices);
+        setScreen(destination);
+
+        if (destination === "settings") setPermissions(await controller.checkPermissions());
 
         return;
       }
@@ -346,8 +352,15 @@ function App(): React.JSX.Element {
 
     if (screen === key) return;
 
+    const leavingResult = screen === "sheet" && snap.reviewNotice;
+
     if (screen === "sheet") dismissReview();
-    setPath((previous) => [...previous, key]);
+    setPath((previous) => {
+      // A dismissed result cannot be revisited. Its caller may already be the destination.
+      const parents = leavingResult ? previous.slice(0, -1) : previous;
+
+      return parents[parents.length - 1] === key ? parents : [...parents, key];
+    });
   };
 
   const sendPage = () => {
@@ -410,6 +423,7 @@ function App(): React.JSX.Element {
         ) &&
         !(
           authRevoked &&
+          !(screen === "settings" && bannerText === REVOKED_REVIEW_MESSAGE) &&
           (bannerText?.startsWith("Token revoked:") || bannerText?.startsWith("Session revoked:"))
         ) &&
         !(screen === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&

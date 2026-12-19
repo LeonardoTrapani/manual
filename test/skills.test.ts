@@ -320,6 +320,8 @@ describe("What an agent is told, with or without the skill", () => {
           "Plugins > Manual > ••• > Earlier versions",
           "Plugins > Manual > ••• > Device",
           "Pair with Manual",
+          "The document row shows **Review of v1 sent** until a reply changes it to **Review of v1 answered**.",
+          "Tap the status to see **Read by agent** in **Recent sends**.",
           "Review of v1 queued on this device",
           "Updating from 0.1.0-alpha.4 is optional",
           "On alpha.4, **Plugins > Open latest** still works. Home shows the latest document",

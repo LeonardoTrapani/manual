@@ -67,9 +67,10 @@ the pages and destination. Nothing is sent just because the user wrote on it.
 
 On alpha.5, **Plugins > Manual** lists every document, newest first, with
 one row per document showing `<title>  vN  Open ›`. Let the list sync.
-Check the document's row for "Review of v1 sent", "Review of v1 queued on
-this device" with **Retry**, "read by agent" or "answered". Only a server
-acknowledgement means sent. If queued, reconnect and use **Retry**.
+The document row shows **Review of v1 sent** until a reply changes it to
+**Review of v1 answered**. Tap the status to see **Read by agent** in
+**Recent sends**. Only a server acknowledgement means sent. If the row
+shows **Review of v1 queued on this device**, reconnect and use **Retry**.
 After you reply with v2, tap **Open latest** again. A verified previous
 version resumes on the same page when available. Earlier ink stays with v1.
 The tablet does not download v2 by itself. Instead, it downloads only when the user

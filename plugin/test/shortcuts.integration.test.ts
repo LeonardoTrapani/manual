@@ -284,6 +284,27 @@ it("simulator: rapid arrivals, earlier PDF, offline restart and revoked pairing 
     yield* device.tap("‹ Back");
     yield* device.tap("Pair again");
     yield* device.waitForText("Pair with Manual");
+
+    for (const action of ["Send review", "Open latest"]) {
+      yield* device.tap("✕");
+      yield* device.waitFor(() => !core.isPluginViewVisible(), {
+        label: "closed before " + action,
+      });
+      yield* device.pressToolbarButton(action);
+      yield* device.waitForText("Pair with Manual");
+      yield* device.waitForText(
+        "Token revoked: pair Nomad again in Manual, then send again from the PDF.",
+      );
+      assert.doesNotMatch(device.text(), /Open ›|Open Device/);
+      yield* device.tap("‹ Back");
+      yield* device.waitForText("Access revoked");
+      assert.match(device.text(), /Delivery architecture v1 Open ›/);
+      assert.doesNotMatch(device.text(), /Token revoked:|Retry/);
+      assert.deepEqual(network.getLog(), []);
+    }
+
+    yield* device.tap("Pair again");
+    yield* device.waitForText("Pair with Manual");
     assert.deepEqual(network.getLog(), []);
     const replacement = yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
     assert.notEqual(replacement.deviceId, auth.deviceId);

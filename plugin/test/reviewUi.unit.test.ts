@@ -138,6 +138,7 @@ async function mount(t, extra, overrides = () => ({})) {
     refreshActivePage: async () => {},
     pollOnce: async () => {},
     clearBanner: () => update({ banner: null }),
+    setErrorBanner: (text) => update({ banner: { kind: "error", text } }),
     clearReviewRefusals: () => update({ reviewRefusals: [] }),
     clearReviewNotice: () =>
       update({
@@ -157,7 +158,7 @@ async function mount(t, extra, overrides = () => ({})) {
 
   return {
     update: (patch) => React.act(async () => update(patch)),
-    hostAction: (type) => React.act(async () => dispatch({ type })),
+    hostAction: (type, panel) => React.act(async () => dispatch({ type, panel })),
     inForeground: () => controller.inForeground,
     life: async (state) => {
       await React.act(async () => dispatch({ type: "life_state", state }));
@@ -1109,18 +1110,125 @@ it("keeps read receipts in Recent sends and only reports an answer with a resolv
   });
 
   assert.ok(ui.label("Review of v1 sent"));
+  const sent = ui.label("Review of v1 sent").children.join("");
   await ui.update({ activePrompts: [{ id: "one", status: "seen" }] });
   assert.ok(ui.label("Review of v1 sent"));
   assert.equal(ui.label("Review of v1 answered"), undefined);
   await ui.press("Review of v1 sent");
   assert.ok(ui.label("Read by agent"));
+  const read = ui.label("Read by agent").children.join("");
   await ui.press("‹ Back");
   await ui.update({ activePrompts: [{ id: "one", status: "resolved" }] });
   assert.ok(ui.label("Review of v1 sent"));
   assert.equal(ui.label("Review of v1 answered"), undefined);
   await ui.update({ reviews: [{ ...review, resolvedRevision: 2 }] });
   assert.ok(ui.label("Review of v1 answered"));
+  const answered = ui.label("Review of v1 answered").children.join("");
+
+  for (const path of ["../../docs/SETUP.md", "../../skills/manual/SKILL.md"]) {
+    const guide = readFileSync(new URL(path, import.meta.url), "utf8").replace(/\s+/gu, " ");
+
+    assert.ok(
+      guide.includes(
+        `The document row shows **${sent}** until a reply changes it to **${answered}**.`,
+      ),
+      path,
+    );
+    assert.ok(guide.includes(`Tap the status to see **${read}** in **Recent sends**.`), path);
+  }
 });
+
+it("skips a cleared queued result when returning from Open Outbox, even from Review details", async (t) => {
+  const reviewNotice = {
+    outcome: "queued_offline",
+    title: "Order emails",
+    revision: 1,
+    pages: [0],
+  };
+
+  const ui = await mount(t, {
+    documents: [{ id: "emails", title: "Order emails", latestRevision: 1 }],
+    reviewOutbox: [
+      {
+        clientId: "one",
+        documentId: "emails",
+        revision: 1,
+        pages: [{ page: 0 }],
+        title: "Order emails",
+        state: "pending",
+      },
+    ],
+    reviewRefusals: [],
+    reviewNotice,
+  });
+
+  assert.ok(ui.label("Queued on this device"));
+  await ui.press("Open Outbox");
+  assert.ok(ui.label("Outbox"));
+  assert.equal(ui.snapshot().reviewNotice, null);
+  await ui.press("‹ Back");
+  assert.ok(ui.label("•••"));
+  assert.ok(ui.label("Review of v1 queued on this device"));
+  assert.doesNotMatch(ui.text(), /Send this page|CURRENT SHEET|Open PDF/);
+  await ui.press("Details");
+  await ui.update({ reviewNotice });
+  await ui.press("Review details");
+  await ui.press("Open Outbox");
+  assert.ok(ui.label("Outbox"));
+  assert.equal(ui.snapshot().reviewNotice, null);
+  await ui.press("‹ Back");
+  assert.ok(ui.label("•••"));
+  assert.ok(ui.label("Review of v1 queued on this device"));
+});
+
+it("returns from Open Device to the list after dismissing a revoked result", async (t) => {
+  const ui = await mount(t, {
+    auth: { deviceId: "tablet", revoked: true },
+    reviewNotice: { outcome: "auth_required", title: "Order emails", revision: 1, pages: [] },
+    reviewRefusals: [],
+    reviewOutbox: [],
+  });
+
+  assert.ok(ui.label("Pair with Manual"));
+  await ui.press("‹ Back");
+  await ui.press("Review details");
+  assert.ok(ui.label("Pair this device again"));
+  await ui.press("Open Device");
+  assert.ok(ui.label("Pair with Manual"));
+  assert.equal(ui.snapshot().reviewNotice, null);
+  await ui.press("‹ Back");
+  assert.ok(ui.label("Access revoked"));
+  assert.ok(ui.label("•••"));
+  assert.doesNotMatch(ui.text(), /Send this page|CURRENT SHEET|Open PDF|Review details/);
+});
+
+for (const tab of ["sheet", "latest"]) {
+  it(
+    "routes an already revoked " + tab + " shortcut to pairing with the original banner",
+    async (t) => {
+      const ui = await mount(t, {
+        auth: { deviceId: "tablet", revoked: true },
+        reviewRefusals: [],
+        reviewOutbox: [],
+      });
+
+      await ui.press("‹ Back");
+      await ui.hostAction("shortcut_result", {
+        tab,
+        choices: [{ documentId: "delivery", title: "Delivery architecture" }],
+      });
+      assert.ok(ui.label("Pair with Manual"));
+      assert.ok(
+        ui.label("Token revoked: pair Nomad again in Manual, then send again from the PDF."),
+      );
+      assert.doesNotMatch(ui.text(), /Delivery architecture|Open PDF|Send this page/);
+      await ui.press("‹ Back");
+      assert.ok(ui.label("Access revoked"));
+      assert.equal(ui.label("‹ Back"), undefined);
+      assert.doesNotMatch(ui.text(), /Token revoked:/);
+    },
+  );
+}
 
 it("returns to Earlier versions after Recent sends and Current page and notes", async (t) => {
   const ui = await mount(t, {
@@ -1233,6 +1341,11 @@ it("shows a local filename or destination on an unmatched page and selection wit
   const page = { fileKind: "NOTE", page: 2 };
   const meta = { target, page };
   controller.state.bindings.slot = { pageKey: "page", notePath: "/Note/Shipping schedule.note" };
+  controller.state.bindings.other = {
+    pageKey: "other",
+    projectLabel: "Delivery",
+    notePath: "/Note/start.note",
+  };
   const { deviceId, origin } = controller.getSnapshot().auth;
   controller.state.outbox = [
     { deviceId, origin, id: "one", state: "pending", kind: "page", meta },
@@ -1242,13 +1355,40 @@ it("shows a local filename or destination on an unmatched page and selection wit
       id: "two",
       state: "pending",
       kind: "lasso",
-      meta: { page, target: { pageKey: "other", sectionId: "Delivery" } },
+      meta: { page, target: { pageKey: "other", sectionId: "opaque-section" } },
+    },
+    {
+      deviceId: "old-tablet",
+      origin,
+      id: "three",
+      state: "blocked_origin_mismatch",
+      kind: "page",
+      meta: {
+        page,
+        target: {
+          pageKey: "other",
+          sectionId: "opaque-section",
+          projectKey: "opaque-project",
+          documentId: "opaque-document",
+        },
+      },
+    },
+    {
+      deviceId,
+      origin,
+      id: "four",
+      state: "pending",
+      kind: "lasso",
+      meta: { page, target: { pageKey: "unbound", projectKey: "opaque-project" } },
     },
   ];
 
   const ui = await mount(t, controller.getSnapshot());
   assert.match(ui.text(), /Shipping schedule.note · Page 3 queued on this deviceRetry/);
   assert.match(ui.text(), /Delivery · Selection on page 3 queued on this deviceRetry/);
+  assert.match(ui.text(), /Unlisted document · Page 3 blocked after pairing again/);
+  assert.match(ui.text(), /Unlisted document · Selection on page 3 queued on this deviceRetry/);
+  assert.doesNotMatch(ui.text(), /opaque-section|opaque-project|opaque-document/);
   assert.deepEqual(Object.keys(meta), ["target", "page"]);
   assert.equal(JSON.stringify(controller.state.outbox).includes("Shipping schedule"), false);
 });

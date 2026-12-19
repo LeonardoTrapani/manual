@@ -695,7 +695,13 @@ export class ManualController {
             : undefined;
 
         return binding
-          ? { ...item, sourceTitle: binding.docTitle || basenameOf(binding.notePath) }
+          ? {
+              ...item,
+              sourceTitle:
+                binding.docTitle?.trim() ||
+                binding.projectLabel?.trim() ||
+                basenameOf(binding.notePath),
+            }
           : { ...item };
       }),
       activePrompts: prompts,

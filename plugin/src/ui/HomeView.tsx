@@ -74,12 +74,7 @@ export function HomeView({
     ...snap.outbox.map((item) => ({
       id: "page-" + item.id,
       documentId: item.meta.target.documentId,
-      title:
-        item.sourceTitle ||
-        item.meta.target.sectionId ||
-        item.meta.target.projectKey ||
-        item.meta.target.documentId ||
-        (item.meta.page.fileKind === "NOTE" ? "Notebook" : "Document"),
+      title: item.sourceTitle || "Unlisted document",
       label: (item.kind === "lasso" ? "Selection on page " : "Page ") + (item.meta.page.page + 1),
       state: item.state,
     })),
