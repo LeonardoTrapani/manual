@@ -12,6 +12,9 @@ import { PLUGIN_RELEASE } from "./device.ts";
 /** The first plugin with Home and PDF review, and the first to report its version. */
 export const HOME_RELEASE = "0.1.0-alpha.3";
 
+/** The first plugin with the Plugins > Open latest shortcut, next to Home: the last before the list. */
+export const OPEN_LATEST_RELEASE = "0.1.0-alpha.4";
+
 const SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 
@@ -78,10 +81,17 @@ const isAtLeast = (version: PluginVersion, floor: string) =>
     Order.isGreaterThanOrEqualTo(PluginVersionOrder)(version, lowest),
   );
 
+/** True when a tablet reports a semver version at or after `floor`; false for none or non-semver. */
+export const reportsAtLeast = (reported: Option.Option<string>, floor: string): boolean =>
+  Option.exists(Option.flatMap(reported, parsePluginVersion), (version) =>
+    isAtLeast(version, floor),
+  );
+
 /**
  * What setup tells a tablet's user:
  * - current: PLUGIN_RELEASE or later; never ask for a download or a downgrade.
- * - supported: from HOME_RELEASE to before PLUGIN_RELEASE; it reviews PDFs, updating is optional.
+ * - supported: from HOME_RELEASE to before PLUGIN_RELEASE (alpha.3 with Home, OPEN_LATEST_RELEASE
+ *   with Open latest too); it reviews PDFs, updating is optional and never required.
  * - legacy: before HOME_RELEASE, or no version (those plugins send none); it must install.
  * - unrecognised: not semver; never called current or older, asked to install in neutral words.
  */

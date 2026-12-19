@@ -14,6 +14,17 @@ const SAMPLE_BODY = `This page is ready for your pen. Try the whole loop once:
 1. Change the card above by hand: cross out 3 and write 5.
 2. Tap Plugins > Send review. Nothing is sent before you do.
 3. Ask your agent, "Read my notes and revise the plan."
+4. Tap Plugins > Manual. The newest document is at the top: Welcome to Manual v2. Tap Open ›. Your handwriting stays on version 1.`;
+
+/**
+ * The body published for plugins 0.1.0-alpha.3 and alpha.4, whose Plugins > Manual opened on Home.
+ * A workspace may still hold that sample untouched, and a restore must recognise it as the sample.
+ */
+const HOME_SAMPLE_BODY = `This page is ready for your pen. Try the whole loop once:
+
+1. Change the card above by hand: cross out 3 and write 5.
+2. Tap Plugins > Send review. Nothing is sent before you do.
+3. Ask your agent, "Read my notes and revise the plan."
 4. Tap Plugins > Manual: Home shows Welcome to Manual v2. Tap Open ›. Your handwriting stays on version 1.`;
 
 /**
@@ -92,6 +103,10 @@ export const SAMPLE_DOCUMENT = {
 /** Every sample this or an earlier release published untouched, newest first. */
 export const SAMPLE_SOURCES = [
   SAMPLE_DOCUMENT,
+  {
+    ...SAMPLE_DOCUMENT,
+    sections: [{ ...SAMPLE_DOCUMENT.sections[0], body: HOME_SAMPLE_BODY }],
+  },
   {
     ...SAMPLE_DOCUMENT,
     sections: [{ ...SAMPLE_DOCUMENT.sections[0], body: LEGACY_SAMPLE_BODY }],
