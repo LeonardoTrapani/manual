@@ -254,7 +254,7 @@ const PAIR_ANY = `Open any notebook and tap Plugins > Manual. A new tablet on ${
 /** Where a tablet whose plugin is known enters a pairing code. */
 const pairOn = (ui: PluginUi) =>
   ui === "list"
-    ? "Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual)."
+    ? "Open any notebook and tap Plugins > Manual > ••• > Device; the server address is under Advanced there (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual, which shows it)."
     : "Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top).";
 
 const pairStep = (pairing: Pairing, origin: Option.Option<string>, route = PAIR_ANY) => {
@@ -491,10 +491,17 @@ const inUse = (tablets: ReadonlyArray<Tablet>): Option.Option<Tablet> =>
 const leadingUi = (tablets: ReadonlyArray<Tablet>): PluginUi =>
   Option.match(inUse(tablets), { onNone: (): PluginUi => "plans", onSome: uiOf });
 
+/** A tablet as setup names it: its name, which two tablets may share, and what its plugin reports. */
+const label = (tablet: Tablet) =>
+  tierOf(tablet) === "unrecognised"
+    ? `"${tablet.name}" (reports "${tablet.pluginVersion ?? ""}")`
+    : `"${tablet.name}" (${tablet.pluginVersion ?? `older than ${HOME_RELEASE}`})`;
+
 /**
  * With a tablet paired, a new code asked for is for another tablet, or for pairing again. Each paired
- * tablet whose version is known gets only its own plugin's route, the one in use first; another
- * tablet, or one whose version this server does not recognise, gets the route that holds on any.
+ * tablet whose version is known gets only its own plugin's route, the one in use first, named with
+ * its version too, since tablets may share a name; another tablet, or one whose version this server
+ * does not recognise, gets the route that holds on any.
  */
 const withAnotherTablet = <P extends { readonly status: string; readonly nextStep: string }>(
   progress: P,
@@ -514,7 +521,7 @@ const withAnotherTablet = <P extends { readonly status: string; readonly nextSte
   const routes = Arr.map(known, (tablet) =>
     tablets.length === 1
       ? `This one ("${tablet.name}"): ${pairOn(uiOf(tablet))}`
-      : `"${tablet.name}": ${pairOn(uiOf(tablet))}`,
+      : `${label(tablet)}: ${pairOn(uiOf(tablet))}`,
   );
 
   const route = Arr.isReadonlyArrayEmpty(routes)
@@ -528,11 +535,6 @@ const withAnotherTablet = <P extends { readonly status: string; readonly nextSte
 };
 
 const ORDERED: ReadonlyArray<PluginTier> = ["current", "supported", "unrecognised", "legacy"];
-
-const label = (tablet: Tablet) =>
-  tierOf(tablet) === "unrecognised"
-    ? `"${tablet.name}" (reports "${tablet.pluginVersion ?? ""}")`
-    : `"${tablet.name}" (${tablet.pluginVersion ?? `older than ${HOME_RELEASE}`})`;
 
 const labels = (tablets: ReadonlyArray<Tablet>, tier: PluginTier) =>
   Arr.join(

@@ -9,7 +9,16 @@ import { Database } from "../src/core/sql.ts";
 import { Repository } from "../src/core/store.ts";
 import { PLUGIN_RELEASE } from "../src/protocol/device.ts";
 import { SetupAnswer } from "./fixtures/setup.ts";
-import { bearer, bodyOf, Failure, inWorker, rpc, send, workerHost } from "./fixtures/worker.ts";
+import {
+  bearer,
+  bodyOf,
+  Failure,
+  inWorker,
+  ORIGIN,
+  rpc,
+  send,
+  workerHost,
+} from "./fixtures/worker.ts";
 
 /**
  * Pairing a tablet: one code at a time, failed guesses counted where a restart cannot forget them,
@@ -66,6 +75,16 @@ const seenAt = (deviceName: string, at: number) =>
       "UPDATE credentials SET last_used_at = ? WHERE kind = 'device' AND name = ?",
       at,
       deviceName,
+    );
+  });
+
+/** Sets when the tablet reporting `version` was last seen: for tablets that share a name. */
+const seenWith = (version: string, at: number) =>
+  Effect.map(Database, (db) => {
+    db.sql.exec(
+      "UPDATE credentials SET last_used_at = ? WHERE kind = 'device' AND plugin_version = ?",
+      at,
+      version,
     );
   });
 
@@ -216,11 +235,19 @@ describe("pairing", () => {
         assert.ok(Str.includes(issued(list))(list.nextStep));
         assert.ok(
           Str.startsWith(
-            'To pair another tablet, or this one again. This one ("Nomad"): Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual).',
+            'To pair another tablet, or this one again. This one ("Nomad"): Open any notebook and tap Plugins > Manual > ••• > Device; the server address is under Advanced there (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual, which shows it).',
           )(list.nextStep),
         );
         assert.ok(Str.includes(forAnyPlugin)(list.nextStep));
         assert.doesNotMatch(thisOne(list.nextStep), BEFORE_LIST);
+        // On alpha.5's Device screen the server address is read-only until Advanced is expanded.
+        assert.ok(Str.includes("the server address is under Advanced there")(list.nextStep));
+        assert.ok(
+          Str.includes(
+            `the server address is under Advanced there (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual, which shows it).`,
+          )(list.nextStep),
+        );
+        assert.ok(Str.includes(`Then check that the server URL is ${ORIGIN}`)(list.nextStep));
 
         // alpha.4 and alpha.3: Settings, the ⚙ button; no ••• menu.
         for (const version of ["0.1.0-alpha.4", "0.1.0-alpha.3"]) {
@@ -257,7 +284,7 @@ describe("pairing", () => {
         const agent = yield* agentToken;
 
         const listRoute =
-          "Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual).";
+          "Open any notebook and tap Plugins > Manual > ••• > Device; the server address is under Advanced there (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual, which shows it).";
 
         const settingsRoute =
           "Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top).";
@@ -286,8 +313,8 @@ describe("pairing", () => {
 
           const routes =
             first === "Field"
-              ? `"Field": ${settingsRoute} "Nomad": ${listRoute}`
-              : `"Nomad": ${listRoute} "Field": ${settingsRoute}`;
+              ? `"Field" (0.1.0-alpha.4): ${settingsRoute} "Nomad" (${PLUGIN_RELEASE}): ${listRoute}`
+              : `"Nomad" (${PLUGIN_RELEASE}): ${listRoute} "Field" (0.1.0-alpha.4): ${settingsRoute}`;
 
           assert.ok(
             Str.startsWith(
@@ -296,12 +323,16 @@ describe("pairing", () => {
             first,
           );
           // The alpha.5 tablet is paired: no Pair with Manual screen to wait for, no ⚙ to tap.
-          assert.ok(!Str.includes(`"Nomad": ${settingsRoute}`)(known), first);
-          assert.ok(!Str.includes(`"Nomad": Open any notebook and tap Plugins > Manual.`)(known));
+          assert.ok(!Str.includes(`"Nomad" (${PLUGIN_RELEASE}): ${settingsRoute}`)(known), first);
+          assert.ok(
+            !Str.includes(
+              `"Nomad" (${PLUGIN_RELEASE}): Open any notebook and tap Plugins > Manual.`,
+            )(known),
+          );
           assert.doesNotMatch(listRoute, BEFORE_LIST);
           assert.equal(Str.split("⚙")(known).length, 2, first);
           // The alpha.4 tablet has no ••• menu.
-          assert.ok(!Str.includes(`"Field": ${listRoute}`)(known), first);
+          assert.ok(!Str.includes(`"Field" (0.1.0-alpha.4): ${listRoute}`)(known), first);
           assert.equal(Str.split("•••")(known).length, 2, first);
           // Only a tablet not paired yet gets the route that holds on any plugin.
           assert.ok(
@@ -311,6 +342,52 @@ describe("pairing", () => {
             first,
           );
           assert.doesNotMatch(again.nextStep, /downgrade/iu);
+        }
+      }),
+    ));
+
+  it("tells tablets that share a name apart by their version, whichever is in use", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+
+        // Both keep the plugin's default name.
+        const firstCode = yield* newCodeFrom(agent);
+
+        yield* pairReporting(firstCode, "0.1.0-alpha.4");
+
+        const secondCode = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairReporting(secondCode, PLUGIN_RELEASE);
+
+        const older = `"Nomad" (0.1.0-alpha.4): Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top).`;
+
+        const current = `"Nomad" (${PLUGIN_RELEASE}): Open any notebook and tap Plugins > Manual > ••• > Device; the server address is under Advanced there`;
+
+        for (const [olderAt, currentAt, first] of [
+          [2_000, 1_000, older],
+          [3_000, 4_000, current],
+        ] as const) {
+          yield* seenWith("0.1.0-alpha.4", olderAt);
+          yield* seenWith(PLUGIN_RELEASE, currentAt);
+
+          const again = yield* setup(agent, { newCode: true });
+          const known = thisOne(again.nextStep);
+
+          assert.deepEqual(
+            Arr.map(again.pairedTablets, ({ name }) => name),
+            ["Nomad", "Nomad"],
+          );
+          assert.ok(
+            Str.startsWith(`To pair another tablet, or a paired one again. ${first}`)(
+              again.nextStep,
+            ),
+            first,
+          );
+          assert.ok(Str.includes(older)(known), first);
+          assert.ok(Str.includes(current)(known), first);
+          // No bare "Nomad" route that could be either tablet.
+          assert.ok(!Str.includes('"Nomad":')(known), first);
         }
       }),
     ));
