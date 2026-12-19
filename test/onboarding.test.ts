@@ -88,6 +88,13 @@ describe("manual_setup", () => {
         assert.ok(Str.includes(issued(start))(start.nextStep));
         assert.ok(Str.includes(start.pairingCode.expiresAt ?? "")(start.nextStep));
         assert.ok(Str.includes("Settings (the ⚙ button at the top)")(start.nextStep));
+        // No tablet has reported a version yet: the route holds on any plugin.
+        assert.ok(
+          Str.includes(
+            "Open any notebook and tap Plugins > Manual. A new tablet on 0.1.0-alpha.5 or later opens on Pair with Manual; on earlier plugins tap Settings (the ⚙ button at the top). Then",
+          )(start.nextStep),
+        );
+        assert.ok(!Str.includes("•••")(start.nextStep));
         assert.ok(Str.includes(ORIGIN)(start.nextStep));
 
         const tablet = yield* pairedToken(issued(start));
@@ -535,6 +542,12 @@ describe("The sample document", () => {
         assert.ok(section !== undefined);
         assert.ok(Str.includes("Plugins > Send review")(section.body));
         assert.ok(Str.includes("Welcome to Manual v2. Tap Open ›")(section.body));
+        // True on every plugin that reviews PDFs: Home before 0.1.0-alpha.5, the list from it.
+        assert.ok(
+          Str.includes("Tap Plugins > Manual. The newest document is at the top")(section.body),
+        );
+        assert.ok(!Str.includes("Home")(section.body));
+        assert.ok(!Str.includes("Documents")(section.body));
         assert.ok(!Str.includes("Refresh")(section.body));
         assert.ok(!Str.includes("Open plan PDF")(section.body));
         assert.ok(Str.includes("Read my notes and revise the plan.")(section.body));

@@ -298,19 +298,25 @@ describe("untouched sample exemption", () => {
         const service = yield* WorkspaceBackup;
         const setupRes = yield* rpc(agent, "manual_setup", {});
         const { sampleDocument } = (yield* bodyOf(setupRes, SetupSample)).result.structuredContent;
-        const legacy = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 1));
+        const home = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 1));
+        const legacy = Option.getOrThrow(Arr.get(SAMPLE_SOURCES, 2));
 
+        assert.equal(SAMPLE_SOURCES.length, 3);
+        assert.ok(Str.includes("Home shows Welcome to Manual v2")(home.sections[0].body));
         assert.ok(Str.includes("tap Refresh")(legacy.sections[0].body));
 
-        db.sql.exec(
-          "UPDATE revisions SET source_json = ? WHERE document_id = ?",
-          canonicalJson(normalizeSource(legacy.title, legacy.sections)),
-          sampleDocument.documentId,
-        );
+        // The wording for plugins 0.1.0-alpha.3 and alpha.4 (Home), then the one before them.
+        for (const earlier of [home, legacy]) {
+          db.sql.exec(
+            "UPDATE revisions SET source_json = ? WHERE document_id = ?",
+            canonicalJson(normalizeSource(earlier.title, earlier.sections)),
+            sampleDocument.documentId,
+          );
 
-        const empty = yield* service.isEmpty;
+          const empty = yield* service.isEmpty;
 
-        assert.equal(empty, true);
+          assert.equal(empty, true);
+        }
       }),
     ));
 });

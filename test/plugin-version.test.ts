@@ -6,9 +6,11 @@ import * as Arr from "effect/Array";
 import { PLUGIN_RELEASE } from "../src/protocol/device.ts";
 import {
   HOME_RELEASE,
+  OPEN_LATEST_RELEASE,
   parsePluginVersion,
   pluginTier,
   PluginVersionOrder,
+  reportsAtLeast,
 } from "../src/protocol/pluginVersion.ts";
 
 const parsed = (raw: string) => Option.getOrThrow(parsePluginVersion(raw));
@@ -65,15 +67,19 @@ describe("plugin versions", () => {
   });
 
   it("put each reported version in its tier", () => {
-    assert.equal(PLUGIN_RELEASE, "0.1.0-alpha.4");
+    assert.equal(PLUGIN_RELEASE, "0.1.0-alpha.5");
+    assert.equal(OPEN_LATEST_RELEASE, "0.1.0-alpha.4");
     assert.equal(HOME_RELEASE, "0.1.0-alpha.3");
 
     const tiers: ReadonlyArray<readonly [Option.Option<string>, string]> = [
-      [Option.some("0.1.0-alpha.4"), "current"],
       [Option.some("0.1.0-alpha.5"), "current"],
+      [Option.some("0.1.0-alpha.5.1"), "current"],
       [Option.some("0.1.0-alpha.10"), "current"],
       [Option.some("0.1.0"), "current"],
       [Option.some("0.2.0"), "current"],
+      // alpha.4 (Open latest) and alpha.3 (Home) review PDFs: updating is optional, never forced.
+      [Option.some("0.1.0-alpha.4"), "supported"],
+      [Option.some("0.1.0-alpha.4.1"), "supported"],
       [Option.some("0.1.0-alpha.3"), "supported"],
       [Option.some("0.1.0-alpha.3.1"), "supported"],
       [Option.some("0.1.0-alpha.2"), "legacy"],
@@ -87,6 +93,28 @@ describe("plugin versions", () => {
       assert.equal(
         pluginTier(reported),
         tier,
+        Option.getOrElse(reported, () => "none"),
+      ),
+    );
+  });
+
+  it("tell whether a tablet reports at least a release, never for none or non-semver", () => {
+    const cases: ReadonlyArray<readonly [Option.Option<string>, boolean]> = [
+      [Option.some("0.1.0-alpha.4"), true],
+      [Option.some("0.1.0-alpha.5"), true],
+      [Option.some("0.1.0-alpha.10"), true],
+      [Option.some("0.2.0"), true],
+      [Option.some("0.1.0-alpha.3"), false],
+      [Option.some("0.1.0-alpha.3.9"), false],
+      [Option.some("nightly"), false],
+      [Option.some("0.1.0-alpha.04"), false],
+      [Option.none(), false],
+    ];
+
+    Arr.forEach(cases, ([reported, atLeast]) =>
+      assert.equal(
+        reportsAtLeast(reported, OPEN_LATEST_RELEASE),
+        atLeast,
         Option.getOrElse(reported, () => "none"),
       ),
     );

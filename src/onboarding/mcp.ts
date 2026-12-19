@@ -10,7 +10,13 @@ import { Database, type SpaceSql } from "../core/sql.ts";
 import { type AppError, attempt } from "../core/errors.ts";
 import { Repository, type Store } from "../core/store.ts";
 import { PLUGIN_RELEASE } from "../protocol/device.ts";
-import { HOME_RELEASE, pluginTier, type PluginTier } from "../protocol/pluginVersion.ts";
+import {
+  HOME_RELEASE,
+  OPEN_LATEST_RELEASE,
+  pluginTier,
+  type PluginTier,
+  reportsAtLeast,
+} from "../protocol/pluginVersion.ts";
 import { decodeArgs, jsonToolResult, type ToolTextResult } from "../files/mcp.ts";
 import { findSample, publishSampleOnce } from "./sample.ts";
 
@@ -235,7 +241,23 @@ const issuedAtOf = (pairing: Pairing) =>
 const expiresAtOf = (pairing: Pairing) =>
   Option.getOrNull(Option.map(pairing.active, (a) => a.expiresAt));
 
-const pairStep = (pairing: Pairing, origin: Option.Option<string>) => {
+/**
+ * Which plugin screens to describe: the current plugin's list of every document (Plugins > Manual,
+ * newest first, with a ••• menu), the Open latest shortcut next to Home from 0.1.0-alpha.4, Home
+ * alone from 0.1.0-alpha.3, or the Plans tab of a plugin before it.
+ */
+type PluginUi = "list" | "latest" | "home" | "plans";
+
+/** Where a tablet whose plugin is not known yet, as at first pairing, enters a pairing code. */
+const PAIR_ANY = `Open any notebook and tap Plugins > Manual. A new tablet on ${PLUGIN_RELEASE} or later opens on Pair with Manual; on earlier plugins tap Settings (the ⚙ button at the top).`;
+
+/** Where a tablet whose plugin is known enters a pairing code. */
+const pairOn = (ui: PluginUi) =>
+  ui === "list"
+    ? "Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual)."
+    : "Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top).";
+
+const pairStep = (pairing: Pairing, origin: Option.Option<string>, route = PAIR_ANY) => {
   const server = Option.match(origin, {
     onNone: () =>
       "enter the https:// address where this Manual is reachable as the server URL (this server is not reachable from a tablet or this server does not know it: see docs/SETUP.md; http:// and local addresses are refused)",
@@ -253,7 +275,7 @@ const pairStep = (pairing: Pairing, origin: Option.Option<string>) => {
       `enter the code ${typed} (it works once, until ${expiresAtOf(pairing) ?? ""} UTC, and replaces any code given before)`,
   });
 
-  return `Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top); ${server}, ${code} and tap Pair.`;
+  return `${route} Then ${server}, ${code} and tap Pair.`;
 };
 
 const numbered = (steps: ReadonlyArray<string>) =>
@@ -264,23 +286,22 @@ const numbered = (steps: ReadonlyArray<string>) =>
 
 type Sample = Option.Option.Value<ReturnType<typeof findSample>>;
 
-/**
- * Which plugin screens to describe: the current plugin's Open latest shortcut next to Manual's
- * Home, Home alone from 0.1.0-alpha.3, or the Plans tab of a plugin before it.
- */
-type PluginUi = "latest" | "home" | "plans";
+const listOpen = (title: string, revision: number) =>
+  `tap Plugins > Manual and Open › next to "${title}" v${revision} (Plugins > Manual opens Manual's list of every document, newest first: "${title}  v${revision}  Open ›")`;
 
 const homeOpen = (title: string, revision: number) =>
   `Plugins > Manual: Home shows the latest document, "${title}  v${revision}  Open ›" (earlier ones are under Documents); tap Open ›`;
 
 /**
- * How the user opens a document's latest version on the tablet. Manual's Home checks for new
- * versions by itself; only the plugin before 0.1.0-alpha.3 had a Plans tab to refresh by hand.
+ * How the user opens a document's latest version on the tablet. Manual's list and Home check for
+ * new versions by themselves; only the plugin before 0.1.0-alpha.3 had a Plans tab to refresh.
  */
 const openLatest = (ui: PluginUi, title: string, revision: number) => {
-  if (ui === "latest") {
-    return `open any notebook or PDF and tap Plugins > Open latest: it opens "${title}" v${revision} (if a list appears, tap "${title}", whatever its badge). If nothing opens, as when it was opened before, open ${homeOpen(title, revision)}`;
-  }
+  const shortcut = `open any notebook or PDF and tap Plugins > Open latest: it opens "${title}" v${revision} (if a list appears, tap "${title}", whatever its badge). If nothing opens, as when it was opened before,`;
+
+  if (ui === "list") return `${shortcut} ${listOpen(title, revision)}`;
+
+  if (ui === "latest") return `${shortcut} open ${homeOpen(title, revision)}`;
 
   return ui === "home"
     ? `open any notebook or PDF and tap ${homeOpen(title, revision)}`
@@ -289,9 +310,14 @@ const openLatest = (ui: PluginUi, title: string, revision: number) => {
 
 /** How the user sends their handwriting, and what the tablet says afterwards. */
 const sendReview = (ui: PluginUi, revision: number) => {
-  const status = `Manual's Home then shows "Review of v${revision} sent" (or "queued on this device" with Retry while offline), and "answered" once you reply`;
+  const shows =
+    ui === "list"
+      ? `Manual's list then shows "Review of v${revision} sent" on the document's row`
+      : `Manual's Home then shows "Review of v${revision} sent"`;
 
-  if (ui === "latest") {
+  const status = `${shows} (or "queued on this device" with Retry while offline), and "answered" once you reply`;
+
+  if (ui === "list" || ui === "latest") {
     return `write on it by hand and tap Plugins > Send review once: a successful send leaves the PDF open. ${status}`;
   }
 
@@ -424,20 +450,22 @@ const pairedTablets = (store: Store) => {
 
 type Tablet = ReturnType<typeof pairedTablets>[number];
 
-/** With a tablet paired, a new code asked for is for another tablet, or for pairing again. */
-const withAnotherTablet = <P extends { readonly status: string; readonly nextStep: string }>(
-  progress: P,
-  pairing: Pairing,
-  origin: Option.Option<string>,
-): P =>
-  Option.isSome(pairing.code)
-    ? {
-        ...progress,
-        nextStep: `To pair another tablet, or this one again: ${pairStep(pairing, origin)} A tablet without the Manual plugin needs plugin.installSteps first. Otherwise: ${progress.nextStep}`,
-      }
-    : progress;
-
 const tierOf = (tablet: Tablet) => pluginTier(Option.fromNullOr(tablet.pluginVersion));
+
+/** The screens of a tablet's plugin; a version this server does not recognise gets the Plans tab. */
+const uiOf = (tablet: Tablet): PluginUi => {
+  switch (tierOf(tablet)) {
+    case "current":
+      return "list";
+    case "supported":
+      return reportsAtLeast(Option.fromNullOr(tablet.pluginVersion), OPEN_LATEST_RELEASE)
+        ? "latest"
+        : "home";
+    case "legacy":
+    case "unrecognised":
+      return "plans";
+  }
+};
 
 /** How well a tablet's plugin works, for a tie between tablets seen at the same time. */
 const RANK: Readonly<Record<PluginTier, number>> = {
@@ -459,18 +487,38 @@ const InUseOrder: Order.Order<Tablet> = Order.combine(
 const inUse = (tablets: ReadonlyArray<Tablet>): Option.Option<Tablet> =>
   Arr.isReadonlyArrayNonEmpty(tablets) ? Option.some(Arr.max(tablets, InUseOrder)) : Option.none();
 
-/** The tier setup describes: the tablet in use's, or legacy screens with no tablet paired. */
-const leadingTier = (tablets: ReadonlyArray<Tablet>): PluginTier =>
-  Option.match(inUse(tablets), { onNone: (): PluginTier => "legacy", onSome: tierOf });
+/** The screens setup describes: the tablet in use's, or the Plans tab with no tablet paired. */
+const leadingUi = (tablets: ReadonlyArray<Tablet>): PluginUi =>
+  Option.match(inUse(tablets), { onNone: (): PluginUi => "plans", onSome: uiOf });
+
+/**
+ * With a tablet paired, a new code asked for is for another tablet, or for pairing again. The tablet
+ * in use gets only its own plugin's route; another tablet, or one whose version this server does not
+ * recognise, gets the route that holds whatever it runs.
+ */
+const withAnotherTablet = <P extends { readonly status: string; readonly nextStep: string }>(
+  progress: P,
+  pairing: Pairing,
+  origin: Option.Option<string>,
+  tablets: ReadonlyArray<Tablet>,
+): P => {
+  if (Option.isNone(pairing.code)) return progress;
+
+  const known = Option.filter(inUse(tablets), (tablet) => tierOf(tablet) !== "unrecognised");
+
+  const route = Option.match(known, {
+    onNone: () => `To pair another tablet, or this one again: ${PAIR_ANY}`,
+    onSome: (tablet) =>
+      `To pair another tablet, or this one again. This one ("${tablet.name}"): ${pairOn(uiOf(tablet))} Another tablet: ${PAIR_ANY}`,
+  });
+
+  return {
+    ...progress,
+    nextStep: `${pairStep(pairing, origin, route)} A tablet without the Manual plugin needs plugin.installSteps first. Otherwise: ${progress.nextStep}`,
+  };
+};
 
 const ORDERED: ReadonlyArray<PluginTier> = ["current", "supported", "unrecognised", "legacy"];
-
-const UI: Readonly<Record<PluginTier, PluginUi>> = {
-  current: "latest",
-  supported: "home",
-  unrecognised: "plans",
-  legacy: "plans",
-};
 
 const label = (tablet: Tablet) =>
   tierOf(tablet) === "unrecognised"
@@ -528,7 +576,10 @@ const withPluginUpdate = <P extends { readonly status: string; readonly nextStep
         case "supported":
           return {
             ...progress,
-            nextStep: `${progress.nextStep} Optional, mention it at most once: the Manual plugin on the tablet in use ("${tablet.name}") already reviews PDFs, and Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest shortcut and a one-tap Plugins > Send review; updating (plugin.installSteps) keeps pairing and is up to the user.`,
+            nextStep:
+              uiOf(tablet) === "latest"
+                ? `${progress.nextStep} Optional, mention it at most once, never as a requirement: the Manual plugin on the tablet in use ("${tablet.name}") already reviews PDFs and has Plugins > Open latest, and Manual.snplg ${PLUGIN_RELEASE} adds a list of every document in Manual; updating is optional and keeps pairing (plugin.installSteps), and is up to the user.`
+                : `${progress.nextStep} Optional, mention it at most once: the Manual plugin on the tablet in use ("${tablet.name}") already reviews PDFs, and Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest shortcut, a one-tap Plugins > Send review and a list of every document in Manual; updating (plugin.installSteps) keeps pairing and is up to the user.`,
           };
         case "legacy":
           return {
@@ -555,7 +606,9 @@ const pluginStatus = (tablets: ReadonlyArray<Tablet>) =>
         case "current":
           return `current: ${label(tablet)} runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again on that tablet, and never suggest a downgrade${others}`;
         case "supported":
-          return `supported, update optional, on ${label(tablet)}: it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest and a one-tap Send review); pairing stays${others}`;
+          return uiOf(tablet) === "latest"
+            ? `supported, update optional, on ${label(tablet)}: it reviews PDFs from Home and Open latest; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional, never required (it adds a list of every document); pairing stays${others}`
+            : `supported, update optional, on ${label(tablet)}: it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest, a one-tap Send review and a list of every document); pairing stays${others}`;
         case "unrecognised":
           return `unrecognised on ${label(tablet)}: ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays${others}`;
         case "legacy":
@@ -617,7 +670,7 @@ export class SetupTools extends Context.Service<
         code: Option.map(found.issued.code, environment.formatPairingCode),
       };
 
-      const ui = UI[leadingTier(found.tablets)];
+      const ui = leadingUi(found.tablets);
       const steps = installSteps(pluginUrl);
       const project = Arr.head(found.projects);
 
@@ -630,6 +683,7 @@ export class SetupTools extends Context.Service<
                   afterPairing(found.sample, found.documents, key, ui),
                   pairing,
                   tabletOrigin,
+                  found.tablets,
                 ),
                 found.tablets,
               )

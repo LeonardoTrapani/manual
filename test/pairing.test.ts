@@ -71,6 +71,13 @@ const seenAt = (deviceName: string, at: number) =>
 
 const NO_DOWNLOAD = /\b(download|install|downgrade)/iu;
 
+/** The routes of plugins before 0.1.0-alpha.5, gone from its list of every document. */
+const BEFORE_LIST = /\bHome\b|⚙|\bDocuments\b|\bSheet\b|Send page|\bOutbox\b|Refresh/u;
+
+/** The part of a re-pairing step about the tablet in use, before the one about another tablet. */
+const thisOne = (nextStep: string) =>
+  Option.getOrThrow(Arr.get(Str.split("Another tablet: ")(nextStep), 0));
+
 const refusal = (response: Response) =>
   Effect.map(bodyOf(response, Failure), ({ error }) => [response.status, error.code] as const);
 
@@ -195,6 +202,55 @@ describe("pairing", () => {
       }),
     ));
 
+  it("gives a re-pairing tablet only its own plugin's route, and another tablet one for any", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const code = yield* newCodeFrom(agent);
+        const token = yield* pairReporting(code, PLUGIN_RELEASE);
+        const forAnyPlugin = `Another tablet: Open any notebook and tap Plugins > Manual. A new tablet on ${PLUGIN_RELEASE} or later opens on Pair with Manual; on earlier plugins tap Settings (the ⚙ button at the top). Then`;
+
+        // alpha.5: the ••• menu's Device screen; an unpaired or revoked tablet opens on Pair with Manual.
+        const list = yield* setup(agent, { newCode: true });
+
+        assert.ok(Str.includes(issued(list))(list.nextStep));
+        assert.ok(
+          Str.startsWith(
+            'To pair another tablet, or this one again. This one ("Nomad"): Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual).',
+          )(list.nextStep),
+        );
+        assert.ok(Str.includes(forAnyPlugin)(list.nextStep));
+        assert.doesNotMatch(thisOne(list.nextStep), BEFORE_LIST);
+
+        // alpha.4 and alpha.3: Settings, the ⚙ button; no ••• menu.
+        for (const version of ["0.1.0-alpha.4", "0.1.0-alpha.3"]) {
+          yield* report(token, version);
+          const settings = yield* setup(agent, { newCode: true });
+
+          assert.ok(
+            Str.startsWith(
+              'To pair another tablet, or this one again. This one ("Nomad"): Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top). Another tablet:',
+            )(settings.nextStep),
+            version,
+          );
+          assert.ok(!Str.includes("•••")(thisOne(settings.nextStep)), version);
+          assert.ok(!Str.includes("Pair with Manual")(thisOne(settings.nextStep)), version);
+          assert.ok(Str.includes(forAnyPlugin)(settings.nextStep), version);
+        }
+
+        // A version this server does not recognise: the route that holds on any plugin, alone.
+        yield* report(token, "nightly");
+        const odd = yield* setup(agent, { newCode: true });
+
+        assert.ok(
+          Str.includes(
+            `To pair another tablet, or this one again: Open any notebook and tap Plugins > Manual. A new tablet on ${PLUGIN_RELEASE} or later opens on Pair with Manual; on earlier plugins tap Settings (the ⚙ button at the top). Then`,
+          )(odd.nextStep),
+        );
+        assert.ok(!Str.includes("This one")(odd.nextStep));
+      }),
+    ));
+
   it("refuses arguments other than newCode", () =>
     inWorker(
       Effect.gen(function* () {
@@ -298,10 +354,22 @@ describe("pairing", () => {
         );
         assert.match(current.plugin.installed, /^current/u);
         assert.equal(current.plugin.current, PLUGIN_RELEASE);
-        assert.equal(PLUGIN_RELEASE, "0.1.0-alpha.4");
+        assert.equal(PLUGIN_RELEASE, "0.1.0-alpha.5");
         assert.ok(!Str.includes("older than")(current.nextStep));
         assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
         assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
+        // alpha.5 opens Manual's list of every document: no Home, Documents, ⚙ or Sheet.
+        assert.ok(
+          Str.includes(
+            'If nothing opens, as when it was opened before, tap Plugins > Manual and Open › next to "Welcome to Manual" v1 (Plugins > Manual opens Manual\'s list of every document, newest first: "Welcome to Manual  v1  Open ›")',
+          )(current.nextStep),
+        );
+        assert.ok(
+          Str.includes(
+            'Manual\'s list then shows "Review of v1 sent" on the document\'s row (or "queued on this device" with Retry while offline), and "answered" once you reply',
+          )(current.nextStep),
+        );
+        assert.doesNotMatch(current.nextStep, BEFORE_LIST);
 
         // Every device request reports it again; an odd value changes nothing.
         yield* send("/v1/device/sessions", {
@@ -347,6 +415,23 @@ describe("pairing", () => {
             supported.nextStep,
           ),
         );
+        assert.ok(
+          Str.includes(
+            `Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest shortcut, a one-tap Plugins > Send review and a list of every document in Manual; updating (plugin.installSteps) keeps pairing and is up to the user.`,
+          )(supported.nextStep),
+        );
+        assert.equal(
+          supported.plugin.installed,
+          `supported, update optional, on "Nomad" (0.1.0-alpha.3): it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest, a one-tap Send review and a list of every document); pairing stays`,
+        );
+        // alpha.3's own screens: Home and Open ›, no Open latest shortcut, no list.
+        assert.ok(
+          Str.includes(
+            'Ask the user to open any notebook or PDF and tap Plugins > Manual: Home shows the latest document, "Welcome to Manual  v1  Open ›"',
+          )(supported.nextStep),
+        );
+        assert.ok(!Str.includes("tap Plugins > Open latest")(supported.nextStep));
+        assert.ok(!Str.includes("•••")(supported.nextStep));
         assert.ok(Str.includes("Open ›")(supported.nextStep));
         assert.ok(Str.includes("Review of v1 sent")(supported.nextStep));
 
@@ -355,6 +440,51 @@ describe("pairing", () => {
           assert.ok(!Str.includes("older than")(said), said);
           assert.ok(!Str.includes("Plans")(said), said);
           assert.ok(!Str.includes("Refresh")(said), said);
+        }
+
+        // alpha.4 has Open latest next to Home and reviews PDFs: the update stays optional.
+        yield* report(token, "0.1.0-alpha.4");
+        const openLatest = yield* setup(agent);
+
+        assert.equal(openLatest.pairedTablets[0]?.pluginVersion, "0.1.0-alpha.4");
+        assert.equal(openLatest.pairedTablets[0]?.pluginCurrent, false);
+        assert.equal(openLatest.status, "needs_sample_note");
+        assert.equal(
+          openLatest.plugin.installed,
+          `supported, update optional, on "Nomad" (0.1.0-alpha.4): it reviews PDFs from Home and Open latest; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional, never required (it adds a list of every document); pairing stays`,
+        );
+        assert.ok(
+          Str.includes(
+            `Optional, mention it at most once, never as a requirement: the Manual plugin on the tablet in use ("Nomad") already reviews PDFs and has Plugins > Open latest, and Manual.snplg ${PLUGIN_RELEASE} adds a list of every document in Manual; updating is optional and keeps pairing (plugin.installSteps), and is up to the user.`,
+          )(openLatest.nextStep),
+        );
+        // Its own screens: Open latest, then Home as the fallback; not alpha.5's list or menu.
+        assert.ok(
+          Str.includes(
+            'Ask the user to open any notebook or PDF and tap Plugins > Open latest: it opens "Welcome to Manual" v1',
+          )(openLatest.nextStep),
+        );
+        assert.ok(
+          Str.includes(
+            'If nothing opens, as when it was opened before, open Plugins > Manual: Home shows the latest document, "Welcome to Manual  v1  Open ›" (earlier ones are under Documents); tap Open ›',
+          )(openLatest.nextStep),
+        );
+        assert.ok(
+          Str.includes(
+            'tap Plugins > Send review once: a successful send leaves the PDF open. Manual\'s Home then shows "Review of v1 sent"',
+          )(openLatest.nextStep),
+        );
+        assert.ok(!Str.includes("•••")(openLatest.nextStep));
+        assert.ok(!Str.includes("list of every document, newest first")(openLatest.nextStep));
+        assert.ok(!Str.includes("adds the Plugins > Open latest")(openLatest.nextStep));
+
+        for (const said of [openLatest.nextStep, openLatest.plugin.installed]) {
+          assert.ok(!Str.includes("cannot review PDFs")(said), said);
+          assert.ok(!Str.includes("older than")(said), said);
+          assert.ok(!Str.includes("first ask the user to install")(said), said);
+          assert.ok(!Str.includes("Plans")(said), said);
+          assert.ok(!Str.includes("Refresh")(said), said);
+          assert.doesNotMatch(said, /downgrade/iu);
         }
 
         // The release and anything later is current: never a download, never a downgrade.
@@ -383,10 +513,21 @@ describe("pairing", () => {
           assert.ok(Str.includes('tap "Welcome to Manual", whatever its badge')(current.nextStep));
           assert.ok(
             Str.includes(
-              "If nothing opens, as when it was opened before, open Plugins > Manual: Home shows the latest document",
+              'If nothing opens, as when it was opened before, tap Plugins > Manual and Open › next to "Welcome to Manual" v1',
             )(current.nextStep),
           );
+          assert.ok(
+            Str.includes(
+              'Plugins > Manual opens Manual\'s list of every document, newest first: "Welcome to Manual  v1  Open ›"',
+            )(current.nextStep),
+          );
+          assert.ok(
+            Str.includes("Manual's list then shows \"Review of v1 sent\" on the document's row")(
+              current.nextStep,
+            ),
+          );
           assert.ok(!Str.includes("Refresh")(current.nextStep));
+          assert.doesNotMatch(current.nextStep, BEFORE_LIST);
         }
 
         // A version that is not semver is neither current nor called older.
@@ -437,7 +578,7 @@ describe("pairing", () => {
 
         assert.equal(
           supported.plugin.installed,
-          `supported, update optional, on "Home" (0.1.0-alpha.3): it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest and a one-tap Send review); pairing stays (aside: "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
+          `supported, update optional, on "Home" (0.1.0-alpha.3): it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest, a one-tap Send review and a list of every document); pairing stays (aside: "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
         );
         assert.ok(Str.includes('the tablet in use ("Home")')(supported.nextStep));
         assert.ok(!Str.includes("cannot review PDFs")(supported.nextStep));
@@ -465,6 +606,8 @@ describe("pairing", () => {
           `current: "New" (0.2.0) runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again on that tablet, and never suggest a downgrade (aside: "Home" (0.1.0-alpha.3): reviews PDFs; updating to ${PLUGIN_RELEASE} is optional; "Odd" (reports "nightly"): a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step; "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
         );
         assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
+        assert.ok(Str.includes("Manual's list of every document")(current.nextStep));
+        assert.doesNotMatch(current.nextStep, BEFORE_LIST);
         assert.ok(!Str.includes("Optional")(current.nextStep));
         assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
 
