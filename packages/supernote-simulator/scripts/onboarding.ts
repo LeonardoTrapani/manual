@@ -41,6 +41,7 @@ import { resvgRasterizerLayer } from "../../../test/fixtures/node/resvg.ts";
 import { SetupAnswer, SetupResult } from "../../../test/fixtures/setup.ts";
 import { PLUGIN_RELEASE } from "../../../src/protocol/device.ts";
 import { pluginTier } from "../../../src/protocol/pluginVersion.ts";
+import pluginConfig from "../../../plugin/PluginConfig.json" with { type: "json" };
 import { SupernoteDevice } from "../src/device.ts";
 import { NetworkController } from "../src/network.ts";
 import { ProofRecorder } from "../src/proof.ts";
@@ -117,7 +118,9 @@ const describesOpen = (answer: SetupAnswer, version: string) => {
 
   const plans =
     Str.includes(`install Manual.snplg ${PLUGIN_RELEASE}`)(said) &&
-    Str.includes(`Open ${version} PDF under "${SAMPLE_DOCUMENT.title}"`)(said) &&
+    Str.includes(
+      `open Plugins > Manual > Plans, tap Refresh, and tap Open ${version} PDF under "${SAMPLE_DOCUMENT.title}"`,
+    )(said) &&
     !Str.includes("Open latest")(said);
 
   switch (tier) {
@@ -133,7 +136,11 @@ const describesOpen = (answer: SetupAnswer, version: string) => {
         current &&
         home &&
         Str.includes(`Manual.snplg ${PLUGIN_RELEASE} adds the Plugins > Open latest`)(said) &&
-        !Str.includes("cannot review PDFs")(said)
+        Str.includes("Optional, mention it at most once")(said) &&
+        Str.includes("is up to the user")(said) &&
+        !/cannot review PDFs|first ask the user to install|ask the user to install|\bmust\b/u.test(
+          said,
+        )
       );
     case "legacy":
       return current && plans && Str.includes("cannot review PDFs")(said);
@@ -311,7 +318,8 @@ const answerSample = ({ agent, network, recorder, tablet }: FirstUse) =>
     const sample = yield* Effect.mapError(Effect.fromNullishOr(paired.sampleDocument), failed);
 
     yield* check(
-      paired.pairedTablets[0]?.pluginVersion === "0.1.0-alpha.4" &&
+      // The version the simulated plugin reports: its own, from plugin/PluginConfig.json.
+      paired.pairedTablets[0]?.pluginVersion === pluginConfig.versionName &&
         !paired.pairingCode.new &&
         paired.pairingCode.code === null &&
         paired.pairingCode.issuedAt === null &&

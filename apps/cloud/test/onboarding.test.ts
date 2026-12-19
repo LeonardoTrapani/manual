@@ -80,7 +80,12 @@ describe("Setting up a hosted workspace", () => {
         });
 
         const tablet = yield* decoded(answer, Paired);
-        const listed = yield* deviceGet(url, tablet.token, "/documents");
+
+        // As the plugin does, every device request reports its version again.
+        const listed = yield* deviceGet(url, tablet.token, "/documents", {
+          [PLUGIN_VERSION_HEADER]: PLUGIN_RELEASE,
+        });
+
         const { documents } = yield* decoded(listed, Documents);
 
         assert.deepEqual(

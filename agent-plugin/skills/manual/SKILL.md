@@ -40,11 +40,14 @@ trigger: do not call Manual tools.
   (3.32.46 or later recommended). A5 X and A6 X are not supported.
 - **Plugin**: `Manual.snplg`, the asset of release v0.1.0-alpha.4 (or the
   `plugin.downloadUrl` setup returns). `pairedTablets[].pluginVersion` is what
-  each tablet reported. When any paired tablet has `pluginCurrent: true`
-  (0.1.0-alpha.4 or later), never ask for the download or install again, even
-  if an older tablet is also paired, and never suggest a downgrade. A tablet on
-  0.1.0-alpha.3 already reviews PDFs: updating it is optional. A plugin before
-  0.1.0-alpha.3 cannot review PDFs and must install the release. Updating
+  each tablet reported. `nextStep` and `plugin.installed` describe the tablet
+  in use (the one seen last); their aside says what each other paired tablet
+  needs: mention it only when the user uses that tablet. These rules hold per
+  tablet. On a tablet with `pluginCurrent: true` (0.1.0-alpha.4 or later),
+  never ask for the download or install again, and never suggest a downgrade.
+  A tablet on 0.1.0-alpha.3 already reviews PDFs: updating it is optional. A
+  tablet with a plugin before 0.1.0-alpha.3 cannot review PDFs and must
+  install the release, even when another paired tablet is current. Updating
   keeps pairing. Never say the plugin is installed unless a tablet reported
   it. Never guess a download link.
 - Never ask the user to paste a password or sign-in code into chat.
@@ -68,7 +71,8 @@ v1 sent", "queued on this device" with **Retry** while offline, and
 queued, reconnect and use **Retry**. After you reply with v2, tap
 **Open latest** again. A verified previous version resumes on the same page
 when available. Earlier ink stays with v1. The tablet does not download v2 by
-itself: it downloads only when the user taps **Open latest** or **Open ›**.
+itself: it downloads only when the user taps **Open latest**, a title in its
+list, or **Open ›**.
 
 On alpha.3, use **Plugins > Manual > Open ›** on Home for each version.
 Both builds keep earlier versions under **⚙ > Documents**.

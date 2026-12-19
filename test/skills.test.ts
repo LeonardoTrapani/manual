@@ -312,11 +312,16 @@ describe("What an agent is told, with or without the skill", () => {
           flat,
           "tap **Plugins > Open latest** for v2",
           "On alpha.3, use **Plugins > Manual > Open ›** on Home",
-          "it downloads only when the user taps **Open latest** or **Open ›**",
+          "it downloads only when the user taps **Open latest**, a title in its list, or **Open ›**",
+          "These rules hold per tablet.",
+          "install the release, even when another paired tablet is current",
           "never suggest a downgrade",
           "0.1.0-alpha.3 already reviews PDFs: updating it is optional",
         );
-        has(instructions, "the user taps Plugins > Open latest, or opens Plugins > Manual");
+        has(
+          instructions,
+          "the user taps Plugins > Open latest (alpha.4+), or opens Plugins > Manual",
+        );
         assert.ok(!Str.includes("until `next` is absent)")(flat), "no stop at the end of `next`");
         has(instructions, "erasuresNext");
         has(described("manual_annotations"), "its `erasuresNext` for erasures");

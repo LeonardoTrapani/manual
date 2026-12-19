@@ -27,10 +27,13 @@ POST /v1/pair
 429 pairing_locked            10 failures in 10 minutes: every outstanding code is revoked
 ```
 
-Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.3`) on `/v1/pair` and on
+Send `X-Manual-Plugin-Version: <versionName>` (for example `0.1.0-alpha.4`) on `/v1/pair` and on
 every `/v1/device/*` request. The server keeps the latest well-formed value per device
-(`[0-9A-Za-z][0-9A-Za-z.+-]{0,39}`; anything else is ignored), and `manual_setup` shows it to the
-agent, which then asks for a plugin download only when a tablet runs an older version or sends none.
+(`[0-9A-Za-z][0-9A-Za-z.+-]{0,39}`; a malformed or longer value is ignored). A `/v1/device/*`
+request without the header forgets it: plugins before 0.1.0-alpha.3 send none, so the device counts
+as one of those, as after a downgrade. `manual_setup` shows each version to the agent, which asks the
+tablet in use for a download only when it runs a plugin before 0.1.0-alpha.3 (or one it does not
+recognise); on 0.1.0-alpha.3 the update is optional.
 
 Store the token on the device. Send it on every other request:
 `Authorization: Bearer mnl_dev_…`. A device token works only on `/v1/device/*`;

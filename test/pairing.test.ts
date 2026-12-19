@@ -59,6 +59,16 @@ const report = (token: string, version: string) =>
     headers: { ...bearer(token), "X-Manual-Plugin-Version": version },
   });
 
+/** Sets when a tablet was last seen, as its next request would. */
+const seenAt = (deviceName: string, at: number) =>
+  Effect.map(Database, (db) => {
+    db.sql.exec(
+      "UPDATE credentials SET last_used_at = ? WHERE kind = 'device' AND name = ?",
+      at,
+      deviceName,
+    );
+  });
+
 const NO_DOWNLOAD = /\b(download|install|downgrade)/iu;
 
 const refusal = (response: Response) =>
@@ -370,7 +380,7 @@ describe("pairing", () => {
           assert.ok(!Str.includes("aside")(current.plugin.installed));
           assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
           assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
-          assert.ok(Str.includes("tap the title marked New")(current.nextStep));
+          assert.ok(Str.includes('tap "Welcome to Manual", whatever its badge')(current.nextStep));
           assert.ok(Str.includes("Home shows the latest document")(current.nextStep));
           assert.ok(!Str.includes("Refresh")(current.nextStep));
         }
@@ -403,12 +413,12 @@ describe("pairing", () => {
       }),
     ));
 
-  it("names what each other tablet needs in an aside, led by the tablet that works best", () =>
+  it("describes the tablet in use and names what each other tablet needs in an aside", () =>
     inWorker(
       Effect.gen(function* () {
         const agent = yield* agentToken;
 
-        // A legacy tablet (no version) and one on alpha.3: alpha.3 leads, the update is optional.
+        // A legacy tablet (no version) and one on alpha.3, used later: the update is optional.
         const oldCode = yield* newCodeFrom(agent);
 
         assert.equal((yield* pairWith(oldCode, {}, "Old")).status, 201);
@@ -416,6 +426,8 @@ describe("pairing", () => {
         const homeCode = yield* newCodeFrom(agent, { newCode: true });
 
         yield* pairReporting(homeCode, "0.1.0-alpha.3", "Home");
+        yield* seenAt("Old", 1_000);
+        yield* seenAt("Home", 2_000);
 
         const supported = yield* setup(agent);
 
@@ -423,10 +435,11 @@ describe("pairing", () => {
           supported.plugin.installed,
           `supported, update optional, on "Home" (0.1.0-alpha.3): it reviews PDFs from Home; installing Manual.snplg ${PLUGIN_RELEASE} with installSteps is optional (it adds Open latest and a one-tap Send review); pairing stays (aside: "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
         );
+        assert.ok(Str.includes('the tablet in use ("Home")')(supported.nextStep));
         assert.ok(!Str.includes("cannot review PDFs")(supported.nextStep));
         assert.ok(!Str.includes("Plans")(supported.nextStep));
 
-        // Then a current tablet and an unrecognised one: the current tablet leads, the rest aside.
+        // A current tablet used last, and an unrecognised one: the current one leads.
         const newCode = yield* newCodeFrom(agent, { newCode: true });
 
         yield* pairReporting(newCode, "0.2.0", "New");
@@ -434,28 +447,108 @@ describe("pairing", () => {
         const oddCode = yield* newCodeFrom(agent, { newCode: true });
 
         yield* pairReporting(oddCode, "nightly", "Odd");
+        yield* seenAt("Odd", 2_500);
+        yield* seenAt("New", 3_000);
 
-        const mixed = yield* setup(agent);
+        const current = yield* setup(agent);
 
         assert.deepEqual(
-          Arr.map(mixed.pairedTablets, ({ pluginCurrent }) => pluginCurrent),
+          Arr.map(current.pairedTablets, ({ pluginCurrent }) => pluginCurrent),
           [false, false, true, false],
         );
         assert.equal(
-          mixed.plugin.installed,
-          `current: "New" (0.2.0) runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again, and never suggest a downgrade (aside: "Home" (0.1.0-alpha.3): reviews PDFs; updating to ${PLUGIN_RELEASE} is optional; "Odd" (reports "nightly"): a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step; "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
+          current.plugin.installed,
+          `current: "New" (0.2.0) runs ${PLUGIN_RELEASE} or later, so never ask for the download or install again on that tablet, and never suggest a downgrade (aside: "Home" (0.1.0-alpha.3): reviews PDFs; updating to ${PLUGIN_RELEASE} is optional; "Odd" (reports "nightly"): a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step; "Old" (older than 0.1.0-alpha.3): cannot review PDFs until Manual.snplg ${PLUGIN_RELEASE} is installed; mention it only if the user uses that tablet)`,
         );
-        assert.ok(Str.includes("Plugins > Open latest")(mixed.nextStep));
-        assert.ok(!Str.includes("Optional")(mixed.nextStep));
+        assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
+        assert.ok(!Str.includes("Optional")(current.nextStep));
+        assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
+
+        // The legacy tablet used since, the current one before it: the legacy one needs the plugin.
+        yield* seenAt("Old", 4_000);
+
+        const legacy = yield* setup(agent);
+
+        assert.equal(
+          legacy.plugin.installed,
+          `outdated on "Old" (older than 0.1.0-alpha.3): ask the user to install Manual.snplg ${PLUGIN_RELEASE} with installSteps; pairing stays (aside: "New" (0.2.0): runs ${PLUGIN_RELEASE} or later; never ask it to install or downgrade; "Home" (0.1.0-alpha.3): reviews PDFs; updating to ${PLUGIN_RELEASE} is optional; "Odd" (reports "nightly"): a version this server does not recognise; installing Manual.snplg ${PLUGIN_RELEASE} is the safe step; mention it only if the user uses that tablet)`,
+        );
+        assert.ok(
+          Str.startsWith(
+            `The tablet in use ("Old") runs a Manual plugin older than 0.1.0-alpha.3, which cannot review PDFs: first ask the user to install Manual.snplg ${PLUGIN_RELEASE}`,
+          )(legacy.nextStep),
+        );
+        assert.ok(Str.includes("Plans, tap Refresh")(legacy.nextStep));
+        assert.ok(!Str.includes("Open latest")(legacy.nextStep));
+
+        // And back: the current tablet used last leads again, with no download.
+        yield* seenAt("New", 5_000);
+
+        const again = yield* setup(agent);
+
+        assert.match(again.plugin.installed, /^current: "New" \(0\.2\.0\)/u);
+        assert.ok(Str.includes("Plugins > Open latest")(again.nextStep));
+        assert.doesNotMatch(again.nextStep, NO_DOWNLOAD);
+
+        // Two tablets seen at the same moment: the one whose plugin works best leads.
+        yield* seenAt("Odd", 5_000);
+        assert.match((yield* setup(agent)).plugin.installed, /^current: "New"/u);
+        yield* seenAt("Old", 6_000);
+        yield* seenAt("Home", 6_000);
+        assert.match(
+          (yield* setup(agent)).plugin.installed,
+          /^supported, update optional, on "Home"/u,
+        );
       }),
     ));
 
-  it("never asks for the plugin again once any paired tablet runs the current one", () =>
+  it("forgets the version when a tablet's requests stop reporting one, as a downgrade does", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+        const code = yield* newCodeFrom(agent);
+        const token = yield* pairReporting(code, PLUGIN_RELEASE);
+
+        assert.match((yield* setup(agent)).plugin.installed, /^current/u);
+
+        // A plugin before 0.1.0-alpha.3 sends no header; every later one sends it on every request.
+        yield* send("/v1/device/sessions", { headers: bearer(token) });
+
+        const downgraded = yield* setup(agent);
+
+        assert.deepEqual(
+          Arr.map(downgraded.pairedTablets, ({ pluginVersion, pluginCurrent }) => [
+            pluginVersion,
+            pluginCurrent,
+          ]),
+          [[null, false]],
+        );
+        assert.match(
+          downgraded.plugin.installed,
+          /^outdated on "Nomad" \(older than 0\.1\.0-alpha\.3\)/u,
+        );
+        assert.ok(Str.includes("cannot review PDFs")(downgraded.nextStep));
+        assert.ok(Str.includes("Plans, tap Refresh")(downgraded.nextStep));
+        assert.ok(!Str.includes("Open latest")(downgraded.nextStep));
+
+        // A malformed or over-long header says nothing reliable: it changes nothing.
+        yield* report(token, PLUGIN_RELEASE);
+        yield* report(token, `${PLUGIN_RELEASE}.${Str.repeat(40)("a")}`);
+        yield* report(token, "<script>");
+
+        const kept = yield* setup(agent);
+
+        assert.equal(kept.pairedTablets[0]?.pluginVersion, PLUGIN_RELEASE);
+        assert.equal(kept.pairedTablets[0]?.pluginCurrent, true);
+      }),
+    ));
+
+  it("never asks the tablet in use for the plugin again once it runs the current one", () =>
     inWorker(
       Effect.gen(function* () {
         const agent = yield* agentToken;
 
-        // An old tablet first, which reports no version, then a current one.
+        // An old tablet first, which reports no version, then a current one, the one in use.
         const oldCode = yield* newCodeFrom(agent);
 
         assert.equal((yield* pairWith(oldCode)).status, 201);

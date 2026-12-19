@@ -128,8 +128,12 @@ export const provisioned = (url: string, label: string) =>
 
 // ------------------------------------------------------------------ tablet
 
-export const deviceGet = (url: string, token: string, path: string) =>
-  request(`${url}/v1/device${path}`, { token });
+export const deviceGet = (
+  url: string,
+  token: string,
+  path: string,
+  headers: Readonly<Record<string, string>> = {},
+) => request(`${url}/v1/device${path}`, { token, headers });
 
 interface Note {
   readonly meta: Json;
