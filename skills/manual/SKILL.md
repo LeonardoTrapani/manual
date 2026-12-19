@@ -61,10 +61,14 @@ while either shortcut is running.
 A successful send leaves the PDF open. A local PDF requires confirmation of
 the pages and destination. Nothing is sent just because the user wrote on it.
 
-Check **Plugins > Manual** for documents, settings and review status. Only a
-server acknowledgement means sent. If queued, reconnect and use **Retry**.
-After you reply with v2, tap **Open latest** again. A verified previous
-version resumes on the same page when available. Earlier ink stays with v1.
+Check **Plugins > Manual** for documents, settings and review status.
+**Home** shows the latest document as `<Title>  v1  Open ›`, then "Review of
+v1 sent", "queued on this device" with **Retry** while offline, and
+"answered" once you reply. Only a server acknowledgement means sent. If
+queued, reconnect and use **Retry**. After you reply with v2, tap
+**Open latest** again. A verified previous version resumes on the same page
+when available. Earlier ink stays with v1. The tablet does not download v2 by
+itself: it downloads only when the user taps **Open latest** or **Open ›**.
 
 On alpha.3, use **Plugins > Manual > Open ›** on Home for each version.
 Both builds keep earlier versions under **⚙ > Documents**.
@@ -176,7 +180,11 @@ which marks are handwriting, or what a mark means, ask one short question.
     `baseRevision` (its latest revision), `resolves` and `note`, and PUT the
     file as above. Ask the user to tap **Plugins > Open latest** for v2
     (alpha.3 uses **Plugins > Manual > Open ›**). Nothing switches while
-    they write. A review still queued on the tablet may pause while
+    they write. The tablet does not download v2 by itself: if it still shows
+    the older version, or a review you expected has not come, tell the user
+    to tap **Plugins > Open latest**, or to open **Plugins > Manual**,
+    let it sync, and tap **Open** next to
+    v2 when it appears. A review still queued on the tablet may pause while
     the plugin is not in the foreground: they check the network and reopen
     Manual, tap **Retry** only if needed, and do not send it again.
   - **Local PDF**: Manual has no file to revise. Answer in the thread, or, if

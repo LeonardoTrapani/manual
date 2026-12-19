@@ -24,7 +24,7 @@ type Identifier =
   | { readonly kind: "number"; readonly value: bigint }
   | { readonly kind: "text"; readonly value: string };
 
-export interface PluginVersion {
+interface PluginVersion {
   readonly core: readonly [bigint, bigint, bigint];
   /** Empty for a release. */
   readonly prerelease: ReadonlyArray<Identifier>;
