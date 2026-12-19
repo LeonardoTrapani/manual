@@ -381,7 +381,11 @@ describe("pairing", () => {
           assert.doesNotMatch(current.nextStep, NO_DOWNLOAD);
           assert.ok(Str.includes("Plugins > Open latest")(current.nextStep));
           assert.ok(Str.includes('tap "Welcome to Manual", whatever its badge')(current.nextStep));
-          assert.ok(Str.includes("Home shows the latest document")(current.nextStep));
+          assert.ok(
+            Str.includes(
+              "If nothing opens, as when it was opened before, open Plugins > Manual: Home shows the latest document",
+            )(current.nextStep),
+          );
           assert.ok(!Str.includes("Refresh")(current.nextStep));
         }
 

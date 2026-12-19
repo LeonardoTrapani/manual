@@ -279,7 +279,7 @@ const homeOpen = (title: string, revision: number) =>
  */
 const openLatest = (ui: PluginUi, title: string, revision: number) => {
   if (ui === "latest") {
-    return `open any notebook or PDF and tap Plugins > Open latest: it opens "${title}" v${revision} (if a list appears, tap "${title}", whatever its badge). Or open ${homeOpen(title, revision)}`;
+    return `open any notebook or PDF and tap Plugins > Open latest: it opens "${title}" v${revision} (if a list appears, tap "${title}", whatever its badge). If nothing opens, as when it was opened before, open ${homeOpen(title, revision)}`;
   }
 
   return ui === "home"

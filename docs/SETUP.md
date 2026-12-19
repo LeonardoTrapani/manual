@@ -83,8 +83,10 @@ A6 X have plugins from 2.27.42, but Manual does not support them: it is untested
 You need the file `Manual.snplg`, the asset of the
 [v0.1.0-alpha.4 prerelease](https://github.com/LeonardoTrapani/manual/releases/download/v0.1.0-alpha.4/Manual.snplg).
 The plugin reports its version on every request, and `manual_setup` tells the agent which version each paired tablet
-runs. It asks for a download only when no tablet can review PDFs: a plugin from before 0.1.0-alpha.3, which reports
-none. On 0.1.0-alpha.3 updating is optional, and on 0.1.0-alpha.4 or later it never asks again.
+runs. Its advice is for the tablet in use, the one seen last: it asks that tablet for a download only when it runs a
+plugin from before 0.1.0-alpha.3 (which reports no version) or reports a version the server does not recognise. On
+0.1.0-alpha.3 updating is optional, and on 0.1.0-alpha.4 or later it never asks again. What each other paired tablet
+needs is in an aside, which the agent mentions only when you use that tablet.
 The link that `manual_setup` shows is the one its server was configured with. You can also get the file from whoever
 runs your Manual, or [build it](#build-the-plugin). Plugins from outside Supernote's InkHub are not
 reviewed by Supernote, so do not install one from an unknown source.

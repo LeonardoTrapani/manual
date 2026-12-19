@@ -81,6 +81,17 @@ describe("Setting up a hosted workspace", () => {
 
         const tablet = yield* decoded(answer, Paired);
 
+        const reported = (answered: SetupAnswer) =>
+          Arr.map(answered.pairedTablets, ({ pluginVersion, pluginCurrent }) => [
+            pluginVersion,
+            pluginCurrent,
+          ]);
+
+        // Pairing alone carried it: no device request has reported it yet.
+        const justPaired = yield* setup;
+
+        assert.deepEqual(reported(justPaired), [[PLUGIN_RELEASE, true]]);
+
         // As the plugin does, every device request reports its version again.
         const listed = yield* deviceGet(url, tablet.token, "/documents", {
           [PLUGIN_VERSION_HEADER]: PLUGIN_RELEASE,
@@ -122,7 +133,11 @@ describe("Setting up a hosted workspace", () => {
           image: pngOfSize(64),
         });
 
-        assert.equal((yield* setup).status, "sample_note_waiting");
+        const waiting = yield* setup;
+
+        assert.equal(waiting.status, "sample_note_waiting");
+        // The multipart upload reported the version too: the tablet is still current.
+        assert.deepEqual(reported(waiting), [[PLUGIN_RELEASE, true]]);
 
         const notes = yield* call(
           client,
