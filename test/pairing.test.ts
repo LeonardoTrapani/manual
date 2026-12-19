@@ -251,6 +251,70 @@ describe("pairing", () => {
       }),
     ));
 
+  it("gives every paired tablet whose plugin is known its own route, whichever is in use", () =>
+    inWorker(
+      Effect.gen(function* () {
+        const agent = yield* agentToken;
+
+        const listRoute =
+          "Open any notebook and tap Plugins > Manual > ••• > Device (a tablet that is not paired, or whose pairing was revoked, opens straight on Pair with Manual).";
+
+        const settingsRoute =
+          "Open any notebook, tap Plugins > Manual, then Settings (the ⚙ button at the top).";
+
+        const fieldCode = yield* newCodeFrom(agent);
+
+        yield* pairReporting(fieldCode, "0.1.0-alpha.4", "Field");
+
+        const nomadCode = yield* newCodeFrom(agent, { newCode: true });
+
+        yield* pairReporting(nomadCode, PLUGIN_RELEASE, "Nomad");
+
+        const orders = [
+          // alpha.4 used last, the paired alpha.5 tablet the other one.
+          { field: 2_000, nomad: 1_000, first: "Field" },
+          // alpha.5 used last, the paired alpha.4 tablet the other one.
+          { field: 3_000, nomad: 4_000, first: "Nomad" },
+        ] as const;
+
+        for (const { field, nomad, first } of orders) {
+          yield* seenAt("Field", field);
+          yield* seenAt("Nomad", nomad);
+
+          const again = yield* setup(agent, { newCode: true });
+          const known = thisOne(again.nextStep);
+
+          const routes =
+            first === "Field"
+              ? `"Field": ${settingsRoute} "Nomad": ${listRoute}`
+              : `"Nomad": ${listRoute} "Field": ${settingsRoute}`;
+
+          assert.ok(
+            Str.startsWith(
+              `To pair another tablet, or a paired one again. ${routes} Another tablet:`,
+            )(again.nextStep),
+            first,
+          );
+          // The alpha.5 tablet is paired: no Pair with Manual screen to wait for, no ⚙ to tap.
+          assert.ok(!Str.includes(`"Nomad": ${settingsRoute}`)(known), first);
+          assert.ok(!Str.includes(`"Nomad": Open any notebook and tap Plugins > Manual.`)(known));
+          assert.doesNotMatch(listRoute, BEFORE_LIST);
+          assert.equal(Str.split("⚙")(known).length, 2, first);
+          // The alpha.4 tablet has no ••• menu.
+          assert.ok(!Str.includes(`"Field": ${listRoute}`)(known), first);
+          assert.equal(Str.split("•••")(known).length, 2, first);
+          // Only a tablet not paired yet gets the route that holds on any plugin.
+          assert.ok(
+            Str.includes(
+              `Another tablet: Open any notebook and tap Plugins > Manual. A new tablet on ${PLUGIN_RELEASE} or later opens on Pair with Manual;`,
+            )(again.nextStep),
+            first,
+          );
+          assert.doesNotMatch(again.nextStep, /downgrade/iu);
+        }
+      }),
+    ));
+
   it("refuses arguments other than newCode", () =>
     inWorker(
       Effect.gen(function* () {

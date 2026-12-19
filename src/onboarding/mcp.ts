@@ -492,9 +492,9 @@ const leadingUi = (tablets: ReadonlyArray<Tablet>): PluginUi =>
   Option.match(inUse(tablets), { onNone: (): PluginUi => "plans", onSome: uiOf });
 
 /**
- * With a tablet paired, a new code asked for is for another tablet, or for pairing again. The tablet
- * in use gets only its own plugin's route; another tablet, or one whose version this server does not
- * recognise, gets the route that holds whatever it runs.
+ * With a tablet paired, a new code asked for is for another tablet, or for pairing again. Each paired
+ * tablet whose version is known gets only its own plugin's route, the one in use first; another
+ * tablet, or one whose version this server does not recognise, gets the route that holds on any.
  */
 const withAnotherTablet = <P extends { readonly status: string; readonly nextStep: string }>(
   progress: P,
@@ -504,13 +504,22 @@ const withAnotherTablet = <P extends { readonly status: string; readonly nextSte
 ): P => {
   if (Option.isNone(pairing.code)) return progress;
 
-  const known = Option.filter(inUse(tablets), (tablet) => tierOf(tablet) !== "unrecognised");
+  const known = Arr.filter(
+    Arr.sort(tablets, Order.flip(InUseOrder)),
+    (tablet) => tierOf(tablet) !== "unrecognised",
+  );
 
-  const route = Option.match(known, {
-    onNone: () => `To pair another tablet, or this one again: ${PAIR_ANY}`,
-    onSome: (tablet) =>
-      `To pair another tablet, or this one again. This one ("${tablet.name}"): ${pairOn(uiOf(tablet))} Another tablet: ${PAIR_ANY}`,
-  });
+  const again = tablets.length === 1 ? "this one" : "a paired one";
+
+  const routes = Arr.map(known, (tablet) =>
+    tablets.length === 1
+      ? `This one ("${tablet.name}"): ${pairOn(uiOf(tablet))}`
+      : `"${tablet.name}": ${pairOn(uiOf(tablet))}`,
+  );
+
+  const route = Arr.isReadonlyArrayEmpty(routes)
+    ? `To pair another tablet, or ${again} again: ${PAIR_ANY}`
+    : `To pair another tablet, or ${again} again. ${Arr.join(routes, " ")} Another tablet: ${PAIR_ANY}`;
 
   return {
     ...progress,
