@@ -142,7 +142,7 @@ export function OutboxView({
                 : `${pending} ${pending === 1 ? "pending send" : "pending sends"}`}
             </Text>
           </View>
-          {canRetry ? (
+          {canRetry && !snap.auth?.revoked ? (
             <Pressable
               style={[sharedStyles.primaryBtn, snap.busy && sharedStyles.disabledBtn]}
               disabled={snap.busy}
@@ -162,7 +162,11 @@ export function OutboxView({
         {snap.reviewOutbox.map((review) => (
           <QueuedReview
             key={review.clientId}
-            review={review}
+            review={
+              snap.auth?.revoked && review.state !== "blocked_origin_mismatch"
+                ? { ...review, state: "auth_required" }
+                : review
+            }
             waiting={review.state === "pending" && waitsForEarlierReview(snap.reviewOutbox, review)}
             busy={snap.busy}
             onRemoveReview={onRemoveReview}

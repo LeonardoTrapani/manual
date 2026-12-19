@@ -879,7 +879,7 @@ describe("review: what the screens rely on", () => {
           path: plan.path,
           title: "Open plan",
           kind: "plan",
-          updatedAt: Object.values(readState(plan).reviewFiles)[0].updatedAt,
+          createdAt: Object.values(readState(plan).reviewFiles)[0].createdAt,
         },
       ]);
     });

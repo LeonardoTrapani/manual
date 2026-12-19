@@ -38,7 +38,7 @@ interface Plan {
 export function availablePlans(snap: ControllerSnapshot): Plan[] {
   const plans = new Map<string, Plan>();
 
-  for (const doc of snap.documents) {
+  for (const doc of snap.auth?.revoked ? [] : snap.documents) {
     const previous = plans.get(doc.id);
 
     if (previous && previous.revision >= doc.latestRevision) continue;
@@ -64,7 +64,7 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
       if (revision > plan.revision) {
         plan.revision = revision;
         plan.title = title;
-        plan.updated = Date.parse(local.updatedAt ?? "") || 0;
+        plan.updated = Date.parse(local.createdAt) || 0;
       }
     } else {
       plans.set(documentId, {
@@ -72,7 +72,7 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
         title,
         revision,
         saved: new Set([revision]),
-        updated: Date.parse(local.updatedAt ?? "") || 0,
+        updated: Date.parse(local.createdAt) || 0,
         published: 0,
         kind: local.kind,
       });
@@ -82,7 +82,7 @@ export function availablePlans(snap: ControllerSnapshot): Plan[] {
   return [...plans.values()].sort((a, b) => b.updated - a.updated);
 }
 
-export function waitingReview(snap: ControllerSnapshot, documentId: string) {
+function waitingReview(snap: ControllerSnapshot, documentId: string) {
   return snap.reviewOutbox.find(
     (item) => item.documentId === documentId && item.state !== "blocked_origin_mismatch",
   );
@@ -112,22 +112,6 @@ export function reviewStatus(snap: ControllerSnapshot, documentId: string): stri
   const name = "Review of v" + review.revision;
 
   if (review.resolvedRevision != null) return name + " answered";
-
-  const statuses = review.prompts?.map((prompt) => {
-    const active = snap.activePrompts.find((p) => p.id === prompt.id);
-
-    if (prompt.status === "resolved" || active?.status === "resolved") return "resolved";
-
-    if (prompt.status === "seen" || active?.status === "seen") return "seen";
-
-    return prompt.status;
-  });
-
-  if (statuses?.length && statuses.every((status) => status === "resolved"))
-    return name + " answered";
-
-  if (statuses?.length && statuses.every((status) => status === "resolved" || status === "seen"))
-    return name + " read by agent";
 
   return name + " sent";
 }

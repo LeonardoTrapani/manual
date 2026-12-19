@@ -190,8 +190,6 @@ it("simulator: rapid arrivals, earlier PDF, offline restart and revoked pairing 
   const h = await startHarness();
   t.after(() => h.close());
   const first = await publish(h, "Order emails");
-  await publish(h, "Delivery architecture");
-  await publish(h, "Order emails revised", first.documentId);
 
   await Effect.gen(function* () {
     const device = yield* SupernoteDevice.make();
@@ -204,7 +202,15 @@ it("simulator: rapid arrivals, earlier PDF, offline restart and revoked pairing 
     yield* device.waitForText("Pair with Manual");
     assert.doesNotMatch(device.text(), /•••|Settings|Check HTTPS/);
     const auth = yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
-    yield* device.waitForText("Delivery architecture v1 Open ›");
+    yield* device.waitForText("Order emails v1 Open ›");
+    assert.doesNotMatch(device.text(), /Delivery architecture/);
+    yield* Effect.promise(() => publish(h, "Delivery architecture"));
+    device.setIntervalsPaused(false);
+    yield* device.waitForText("Delivery architecture v1 Open ›", 16_000);
+    assert.match(device.text(), /Delivery architecture v1 Open › Order emails v1 Open ›/);
+    yield* Effect.promise(() => publish(h, "Order emails revised", first.documentId));
+    yield* device.waitForText("Order emails v2 Open ›", 16_000);
+    device.setIntervalsPaused(true);
     assert.match(device.text(), /Order emails v2 Open › Delivery architecture v1 Open ›/);
     assert.equal(device.text().match(/Order emails/g)?.length, 1);
     assert.doesNotMatch(device.text(), /Home|Sheet|Documents|Outbox|⚙/);
@@ -252,6 +258,33 @@ it("simulator: rapid arrivals, earlier PDF, offline restart and revoked pairing 
     yield* device.waitForText("Access was revoked");
     assert.match(device.text(), /Pair with Manual/);
     network.clearLog();
+    yield* device.tap("‹ Back");
+    yield* device.waitForText("Access revoked");
+    assert.match(
+      device.text(),
+      /Pair again.*Delivery architecture v1 Open ›.*Order emails v1 Open ›/,
+    );
+    assert.doesNotMatch(device.text(), /Retry|Order emails v2/);
+    yield* device.tap("Details");
+    assert.doesNotMatch(device.text(), /Retry now/);
+    yield* device.tap("Remove from outbox");
+    yield* device.waitForText("The PDF and your ink stay on this device.");
+    yield* device.tap("Cancel");
+    yield* device.tap("‹ Back");
+    yield* device.tapWithin("Delivery architecture", "Open ›");
+    yield* device.waitFor(() => !core.isPluginViewVisible(), {
+      label: "revoked local copy opened",
+    });
+    assert.equal(device.currentFile().filePath, path);
+    assert.deepEqual(readFileSync(path + ".mark"), ink);
+    // The host ignores duplicate toolbar events for 350 ms. This is a new human press.
+    yield* Effect.sleep("400 millis");
+    yield* device.pressToolbarButton("Manual");
+    yield* device.waitForText("Access was revoked");
+    yield* device.tap("‹ Back");
+    yield* device.tap("Pair again");
+    yield* device.waitForText("Pair with Manual");
+    assert.deepEqual(network.getLog(), []);
     const replacement = yield* pairTablet(device, origin, h.app.store.createPairingCode().code);
     assert.notEqual(replacement.deviceId, auth.deviceId);
     yield* device.waitForText("blocked after pairing again");

@@ -53,7 +53,8 @@ outside its InkHub: install only this file.
 ## 4. Pair
 
 1. Open a notebook and tap **Plugins > Manual**. A new tablet opens **Pair with Manual** directly.
-   If access was revoked, the same screen explains what happened.
+   If access was revoked, the same screen explains what happened. Tap **‹ Back** to open
+   downloaded copies or remove a queued review through **Details**. Tap **Pair again** to reconnect.
 2. Check the **Server address**. Keep `https://manual.leotrapani.com` for Manual Cloud or enter your own server.
 3. Type the **Device code** from your agent and tap **Pair**. The code works once, for 15 minutes. Your workspace has
    one code at a time: asking the agent again gives you the same code, and a new one only if you say it expired or

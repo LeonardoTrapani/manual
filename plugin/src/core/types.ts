@@ -372,7 +372,8 @@ export interface ReviewNotice {
 }
 
 export interface LocalPlanEntry {
-  updatedAt?: string;
+  /** Server creation time of this revision, independent of local file activity. */
+  createdAt: string;
   kind?: "plan" | "pdf";
   documentId: string;
   revision: number;

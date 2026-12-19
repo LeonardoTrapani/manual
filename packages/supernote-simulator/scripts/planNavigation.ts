@@ -13,7 +13,7 @@ import type { UiError } from "../src/reactHost.ts";
 
 /** Return from a result, a submenu or a previous document to the list. */
 export const showList = Effect.fn("PlanNavigation.showList")(function* (device: SupernoteDevice) {
-  for (let level = 0; level < 2 && Str.includes("‹ Back")(device.text()); level++) {
+  for (let level = 0; level < 4 && Str.includes("‹ Back")(device.text()); level++) {
     yield* device.tap("‹ Back");
   }
 

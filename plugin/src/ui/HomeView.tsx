@@ -37,6 +37,7 @@ export function ArrivalChooser({
 interface HomeProps {
   snap: ControllerSnapshot;
   onOpen: (params: OpenPlanForReviewParams) => void;
+  onPair: () => void;
   onRetry: () => void;
   onOpenOutbox: () => void;
   onReview: () => void;
@@ -54,6 +55,7 @@ const states: Record<OutboxState, string> = {
 export function HomeView({
   snap,
   onOpen,
+  onPair,
   onRetry,
   onOpenOutbox,
   onReview,
@@ -72,7 +74,12 @@ export function HomeView({
     ...snap.outbox.map((item) => ({
       id: "page-" + item.id,
       documentId: item.meta.target.documentId,
-      title: "",
+      title:
+        item.sourceTitle ||
+        item.meta.target.sectionId ||
+        item.meta.target.projectKey ||
+        item.meta.target.documentId ||
+        (item.meta.page.fileKind === "NOTE" ? "Notebook" : "Document"),
       label: (item.kind === "lasso" ? "Selection on page " : "Page ") + (item.meta.page.page + 1),
       state: item.state,
     })),
@@ -93,7 +100,7 @@ export function HomeView({
           {!target && title ? title + " · " : ""}
           {label} {states[state]}
         </Text>
-        {state === "pending" || state === "error" ? (
+        {!snap.auth?.revoked && (state === "pending" || state === "error") ? (
           <Pressable style={sharedStyles.secondaryBtn} onPress={onRetry} disabled={snap.busy}>
             <Text style={sharedStyles.secondaryBtnText}>Retry</Text>
           </Pressable>
@@ -110,6 +117,14 @@ export function HomeView({
 
   return (
     <ScrollView contentContainerStyle={styles.body}>
+      {snap.auth?.revoked ? (
+        <View style={styles.statusRow}>
+          <Text style={[styles.status, styles.flex]}>Access revoked</Text>
+          <Pressable style={sharedStyles.secondaryBtn} onPress={onPair}>
+            <Text style={sharedStyles.secondaryBtnText}>Pair again</Text>
+          </Pressable>
+        </View>
+      ) : null}
       {rows.get(undefined)}
       {plans.map(({ documentId, title, revision }) => {
         const waiting = rows.get(documentId);

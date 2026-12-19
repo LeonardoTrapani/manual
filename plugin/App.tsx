@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from "react-native";
 import { PluginManager } from "sn-plugin-lib";
 import { ManualApiClient } from "./src/core/apiClient";
@@ -44,9 +44,14 @@ function App(): React.JSX.Element {
   const [choices, setChoices] = useState<Arrival[]>([]);
   const [snap, setSnap] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
-  const [requestedScreen, setScreen] = useState<Screen>(
-    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? "sheet" : "home",
+  // Host actions start a new path. In-panel navigation keeps the caller for Back.
+  const [path, setPath] = useState<Screen[]>(
+    snap.reviewNotice || snap.reviewPrompt || snap.reviewProgress ? ["sheet"] : [],
   );
+
+  const setScreen = useCallback((key: Screen) => {
+    setPath(key === "home" ? [] : [key]);
+  }, []);
 
   const [openingCheck, setOpeningCheck] = useState<Promise<void> | null>(null);
   const [openingPlan, setOpeningPlan] = useState(false);
@@ -121,7 +126,7 @@ function App(): React.JSX.Element {
           await controller.cancelReview();
         }
 
-        setScreen("home");
+        setScreen(controller.getSnapshot().auth?.revoked ? "settings" : "home");
         controller.clearBanner();
         await refreshOnOpen();
         setPermissions(await controller.checkPermissions());
@@ -187,12 +192,15 @@ function App(): React.JSX.Element {
       unsubscribe();
       controller.onForegroundSessionEnd();
     };
-  }, [controller]);
+  }, [controller, setScreen]);
 
-  const pairing = !snap.auth || Boolean(snap.auth.revoked);
-  const screen = pairing ? "settings" : requestedScreen;
+  const screen = !snap.auth ? "settings" : (path[path.length - 1] ?? "home");
   const authToken = snap.auth?.token ?? null;
   const authRevoked = Boolean(snap.auth?.revoked);
+
+  useLayoutEffect(() => {
+    if (authRevoked) setScreen("settings");
+  }, [authRevoked, setScreen]);
 
   // Foreground-only polling: active strictly while plugin view is mounted and foreground.
   // Depends on primitive authToken/authRevoked rather than snap.auth object identity.
@@ -319,7 +327,8 @@ function App(): React.JSX.Element {
       .then(() => {
         const current = controller.getSnapshot();
 
-        if (current.reviewPrompt || current.reviewNotice) setScreen("sheet");
+        if (!current.auth?.revoked && (current.reviewPrompt || current.reviewNotice))
+          navigate("sheet");
       })
       .catch((err) => controller.setErrorBanner(getErrorMessage(err, "Could not retry.")));
   };
@@ -335,8 +344,10 @@ function App(): React.JSX.Element {
   const navigate = (key: Screen) => {
     sessionGeneration.current++;
 
-    if (screen === "sheet" && key !== screen) dismissReview();
-    setScreen(key);
+    if (screen === key) return;
+
+    if (screen === "sheet") dismissReview();
+    setPath((previous) => [...previous, key]);
   };
 
   const sendPage = () => {
@@ -348,8 +359,13 @@ function App(): React.JSX.Element {
   };
 
   const back = () => {
-    if (screen === "sheet" && snap.pendingProjectPick) controller.cancelProjectPick();
-    navigate(screen === "settings" || screen === "plans" ? "menu" : "home");
+    if (screen === "sheet") {
+      if (snap.pendingProjectPick) controller.cancelProjectPick();
+      dismissReview();
+    }
+
+    sessionGeneration.current++;
+    setPath((previous) => previous.slice(0, -1));
   };
 
   return (
@@ -359,11 +375,11 @@ function App(): React.JSX.Element {
       <View style={styles.topBar}>
         <View style={styles.titleBlock}>
           <Text style={styles.brand}>Manual</Text>
-          {isForeground && screen === "home" && snap.homeSync ? (
+          {isForeground && !authRevoked && screen === "home" && snap.homeSync ? (
             <Text style={styles.syncStatus}>{snap.homeSync}</Text>
           ) : null}
         </View>
-        {!pairing &&
+        {snap.auth &&
           (screen === "home" ? (
             <Pressable
               accessibilityLabel="Menu"
@@ -388,6 +404,14 @@ function App(): React.JSX.Element {
           </Text>
         </View>
       ) : snap.banner &&
+        !(
+          screen === "settings" &&
+          bannerText === "Open Plugins > Manual and pair this device first."
+        ) &&
+        !(
+          authRevoked &&
+          (bannerText?.startsWith("Token revoked:") || bannerText?.startsWith("Session revoked:"))
+        ) &&
         !(screen === "sheet" && bannerText === snap.reviewNotice?.message && !snap.reviewPrompt) &&
         !(
           screen === "home" &&
@@ -427,6 +451,7 @@ function App(): React.JSX.Element {
             snap={snap}
             onOpen={handleOpenPlan}
             onReview={() => navigate("sheet")}
+            onPair={settings}
             onRetry={retry}
             onOpenOutbox={() => navigate("outbox")}
           />
@@ -434,7 +459,7 @@ function App(): React.JSX.Element {
 
         {screen === "menu" ? (
           <Menu
-            onPage={snap.activePage && !snap.busy ? sendPage : undefined}
+            onPage={!authRevoked && snap.activePage && !snap.busy ? sendPage : undefined}
             onEarlier={() => navigate("plans")}
             onDevice={settings}
           />
@@ -450,10 +475,10 @@ function App(): React.JSX.Element {
                 .confirmReview({ returnWhenSaved: true })
                 .catch(() => controller.setErrorBanner("Could not send the review."));
             }}
-            onCancelReview={() => navigate("home")}
+            onCancelReview={back}
             onFinishReview={(destination) => {
-              dismissReview();
-              setScreen(destination === "sheet" ? "home" : destination);
+              if (destination === "sheet") back();
+              else navigate(destination);
             }}
             onSendReview={() => {
               controller
@@ -531,7 +556,7 @@ function App(): React.JSX.Element {
                 .flushOutbox(true)
                 .then(() => {
                   if (controller.getSnapshot().reviewPrompt) {
-                    setScreen("sheet");
+                    navigate("sheet");
                   }
                 })
                 .catch((err) => {
