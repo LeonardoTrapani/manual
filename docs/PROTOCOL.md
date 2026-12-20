@@ -368,7 +368,12 @@ Review = {"id": "rvw_…", "clientId", "state": "uploading" | "submitted" | "exp
   value to pass as `after`); `"pending"` omits `next` because reading marks
   returned annotations seen. Whenever an answer omits any page of a review it
   mentions (regardless of `unread`), the text names the missing pages and the
-  exact `manual_annotations` call that fetches them.
+  exact `manual_annotations` call that fetches them. For each review page with
+  drawable stroke JSON, Manual attaches the full page with thin red (`#E00000`)
+  ink drawn over it for placement, followed by a cropped, high-resolution,
+  black-on-white handwriting detail drawn from the strokes alone; both are
+  cached and deduplicated per answer and counted toward the response image
+  budget.
 - Reading other pages of an uploaded PDF on the agent side (`manual_read_pages`
   `{documentId, revision, pages}`): any page of that revision, as uploaded and
   without ink, drawn from the stored original by PDFium and cached by
