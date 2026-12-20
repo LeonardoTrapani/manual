@@ -11,7 +11,7 @@ import * as Arr from "effect/Array";
 export const COMPOSITE_VERSION = "ink-composite-2";
 
 /** Bumped whenever the black-on-white handwriting detail changes, so cached details rebuild. */
-export const DETAIL_VERSION = "ink-detail-1";
+export const DETAIL_VERSION = "ink-detail-2";
 
 /**
  * The ink colour. It is drawn over the unchanged page, which may hold red of its own (a chart, a
@@ -79,13 +79,26 @@ const DETAIL_LIMITS = {
   maxPixels: 4_000_000,
   /** Maximum upscale factor so tiny marks stay sharp without exploding into empty space. */
   maxScale: 3.5,
+  /** Skip detail when effective scale is too small for handwriting to remain legible. */
+  minLegibleScale: 0.25,
+  /** Skip unreadable slivers where either output side is smaller than this many pixels. */
+  minOutputSide: 24,
+  /** Tolerance outside page bounds before a projected point is treated as an off-page stray. */
+  minPageClipMargin: 32,
+  pageClipMarginRatio: 0.05,
   minMargin: 24,
   maxMargin: 80,
   marginRatio: 0.05,
   minClusterGap: 120,
   clusterGapRatio: 0.12,
-  maxClusters: 4,
-  stackGain: 0.7,
+  horizontalGapRatio: 0.18,
+  minRuleSpan: 360,
+  ruleSpanRatio: 0.45,
+  maxRuleThickness: 32,
+  ruleAspectRatio: 0.06,
+  maxClusters: 16,
+  /** Require at least this magnification gain over a single crop before splitting into tiles. */
+  clusterScaleGain: 1.15,
   dividerGap: 20,
   minStroke: 1.8,
   maxStroke: 3.0,
@@ -292,53 +305,134 @@ interface PaddedBand {
   readonly width: number;
   readonly height: number;
   readonly strokes: ReadonlyArray<ProjectedStroke>;
+  readonly isRule: boolean;
 }
 
-const unionBounds = (left: Bounds, right: Bounds): Bounds => ({
-  minX: Math.min(left.minX, right.minX),
-  minY: Math.min(left.minY, right.minY),
-  maxX: Math.max(left.maxX, right.maxX),
-  maxY: Math.max(left.maxY, right.maxY),
-});
+const isFiniteBounds = (bounds: Bounds): boolean =>
+  Number.isFinite(bounds.minX) &&
+  Number.isFinite(bounds.minY) &&
+  Number.isFinite(bounds.maxX) &&
+  Number.isFinite(bounds.maxY) &&
+  Number.isFinite(bounds.maxX - bounds.minX) &&
+  Number.isFinite(bounds.maxY - bounds.minY);
 
-const boundsOfPoints = (points: ReadonlyArray<Point>): Option.Option<Bounds> =>
-  Arr.matchLeft(points, {
+const boundsOfSegments = (segments: ReadonlyArray<ReadonlyArray<Point>>): Option.Option<Bounds> => {
+  const firstPoint = segments[0]?.[0];
+
+  if (firstPoint === undefined) return Option.none();
+
+  const initial: Bounds = {
+    minX: firstPoint[0],
+    minY: firstPoint[1],
+    maxX: firstPoint[0],
+    maxY: firstPoint[1],
+  };
+
+  const bounds = Arr.reduce(segments, initial, (segAcc, segment) =>
+    Arr.reduce(segment, segAcc, (acc, [x, y]) => ({
+      minX: x < acc.minX ? x : acc.minX,
+      minY: y < acc.minY ? y : acc.minY,
+      maxX: x > acc.maxX ? x : acc.maxX,
+      maxY: y > acc.maxY ? y : acc.maxY,
+    })),
+  );
+
+  return isFiniteBounds(bounds) ? Option.some(bounds) : Option.none();
+};
+
+const boundsOfBand = (strokes: ReadonlyArray<ProjectedStroke>): Option.Option<Bounds> =>
+  Arr.matchLeft(strokes, {
     onEmpty: () => Option.none(),
-    onNonEmpty: ([firstX, firstY], rest) => {
-      const initial: Bounds = { minX: firstX, minY: firstY, maxX: firstX, maxY: firstY };
+    onNonEmpty: (first, rest) => {
+      const bounds = Arr.reduce(rest, first.bounds, (acc, stroke) => ({
+        minX: stroke.bounds.minX < acc.minX ? stroke.bounds.minX : acc.minX,
+        minY: stroke.bounds.minY < acc.minY ? stroke.bounds.minY : acc.minY,
+        maxX: stroke.bounds.maxX > acc.maxX ? stroke.bounds.maxX : acc.maxX,
+        maxY: stroke.bounds.maxY > acc.maxY ? stroke.bounds.maxY : acc.maxY,
+      }));
 
-      return Option.some(
-        Arr.reduce(rest, initial, (acc, [x, y]) => ({
-          minX: Math.min(acc.minX, x),
-          minY: Math.min(acc.minY, y),
-          maxX: Math.max(acc.maxX, x),
-          maxY: Math.max(acc.maxY, y),
-        })),
-      );
+      return isFiniteBounds(bounds) ? Option.some(bounds) : Option.none();
     },
   });
+
+const pageClipBounds = (pageSize: Option.Option<ImageSize>): Option.Option<Bounds> =>
+  Option.flatMap(pageSize, (size) => {
+    if (size.width <= 0 || size.height <= 0) return Option.none();
+
+    const margin = Math.max(
+      DETAIL_LIMITS.minPageClipMargin,
+      Math.round(Math.min(size.width, size.height) * DETAIL_LIMITS.pageClipMarginRatio),
+    );
+
+    return Option.some({
+      minX: -margin,
+      minY: -margin,
+      maxX: size.width + margin,
+      maxY: size.height + margin,
+    });
+  });
+
+const pointInside = ([x, y]: Point, box: Bounds): boolean =>
+  Number.isFinite(x) &&
+  Number.isFinite(y) &&
+  x >= box.minX &&
+  x <= box.maxX &&
+  y >= box.minY &&
+  y <= box.maxY;
+
+const pointFinite = ([x, y]: Point): boolean => Number.isFinite(x) && Number.isFinite(y);
+
+const clipSegment = (
+  points: ReadonlyArray<Point>,
+  allowed: (point: Point) => boolean,
+): ReadonlyArray<ReadonlyArray<Point>> => {
+  if (points.length === 0) return [];
+
+  if (Arr.every(points, allowed)) return [points];
+
+  const flags = Arr.map(points, allowed);
+
+  const starts = Arr.filterMap(flags, (ok, index) =>
+    ok && !(flags[index - 1] ?? false) ? Result.succeed(index) : Result.failVoid,
+  );
+
+  const ends = Arr.filterMap(flags, (ok, index) =>
+    ok && !(flags[index + 1] ?? false) ? Result.succeed(index + 1) : Result.failVoid,
+  );
+
+  return Arr.zipWith(starts, ends, (start, end) => points.slice(start, end));
+};
 
 const projectStrokes = (
   strokes: ReadonlyArray<InkStroke>,
   placement: InkPlacement,
-): ReadonlyArray<ProjectedStroke> =>
-  Arr.filterMap(strokes, (stroke) => {
-    const segments = Arr.map(stroke.segments, (segment) =>
-      Arr.map(segment, ([x, y]): Point => [
-        (x - placement.offsetX) * placement.scaleX,
-        (y - placement.offsetY) * placement.scaleY,
-      ]),
+  clip: Option.Option<Bounds>,
+): ReadonlyArray<ProjectedStroke> => {
+  const { offsetX, offsetY, scaleX, scaleY } = placement;
+
+  const allowed = Option.match(clip, {
+    onNone: () => pointFinite,
+    onSome: (box) => (point: Point) => pointInside(point, box),
+  });
+
+  return Arr.filterMap(strokes, (stroke) => {
+    const segments = Arr.flatMap(stroke.segments, (segment) =>
+      clipSegment(
+        Arr.map(segment, ([x, y]): Point => [(x - offsetX) * scaleX, (y - offsetY) * scaleY]),
+        allowed,
+      ),
     );
 
-    const bounds = boundsOfPoints(Arr.flatten(segments));
+    const bounds = boundsOfSegments(segments);
 
     return Option.match(bounds, {
       onNone: () => Result.failVoid,
       onSome: (found) => Result.succeed({ segments, bounds: found }),
     });
   });
+};
 
-const padBand = (band: InkBand): PaddedBand => {
+const padBand = (band: InkBand, isRule: boolean): PaddedBand => {
   const span = Math.max(band.bounds.maxX - band.bounds.minX, band.bounds.maxY - band.bounds.minY);
 
   const margin = Math.max(
@@ -352,70 +446,179 @@ const padBand = (band: InkBand): PaddedBand => {
     width: Math.max(1, band.bounds.maxX - band.bounds.minX + margin * 2),
     height: Math.max(1, band.bounds.maxY - band.bounds.minY + margin * 2),
     strokes: band.strokes,
+    isRule,
   };
 };
 
-const byTopEdge = Order.mapInput(Order.Number, (stroke: ProjectedStroke) => stroke.bounds.minY);
+const byMinY = Order.mapInput(Order.Number, (stroke: ProjectedStroke) => stroke.bounds.minY);
 
-const verticalBands = (
+const byMinX = Order.mapInput(Order.Number, (stroke: ProjectedStroke) => stroke.bounds.minX);
+
+interface AxisExtractor {
+  readonly order: Order.Order<ProjectedStroke>;
+  readonly startOf: (bounds: Bounds) => number;
+  readonly endOf: (bounds: Bounds) => number;
+}
+
+const VERTICAL_AXIS: AxisExtractor = {
+  order: byMinY,
+  startOf: (bounds) => bounds.minY,
+  endOf: (bounds) => bounds.maxY,
+};
+
+const HORIZONTAL_AXIS: AxisExtractor = {
+  order: byMinX,
+  startOf: (bounds) => bounds.minX,
+  endOf: (bounds) => bounds.maxX,
+};
+
+const splitByAxis = (
   strokes: ReadonlyArray<ProjectedStroke>,
   gap: number,
+  axis: AxisExtractor,
 ): ReadonlyArray<InkBand> => {
-  const sorted = Arr.sort(strokes, byTopEdge);
-  const empty: ReadonlyArray<InkBand> = [];
+  if (strokes.length === 0) return [];
 
-  return Arr.reduce(sorted, empty, (groups, stroke) =>
-    Arr.matchRight(groups, {
-      onEmpty: () => [{ bounds: stroke.bounds, strokes: [stroke] }],
-      onNonEmpty: (init, last) =>
-        stroke.bounds.minY <= last.bounds.maxY + gap
-          ? Arr.append(init, {
-              bounds: unionBounds(last.bounds, stroke.bounds),
-              strokes: Arr.append(last.strokes, stroke),
-            })
-          : Arr.append(groups, { bounds: stroke.bounds, strokes: [stroke] }),
-    }),
+  const sorted = Arr.sort(strokes, axis.order);
+
+  const runningMax = Arr.scan(sorted, -Infinity, (maxEnd, stroke) =>
+    Math.max(maxEnd, axis.endOf(stroke.bounds)),
+  );
+
+  const splitIndices = Arr.filterMap(sorted, (stroke, index) =>
+    index > 0 && axis.startOf(stroke.bounds) > (runningMax[index] ?? -Infinity) + gap
+      ? Result.succeed(index)
+      : Result.failVoid,
+  );
+
+  const starts = Arr.prepend(splitIndices, 0);
+  const ends = Arr.append(splitIndices, sorted.length);
+
+  return Arr.filterMap(
+    Arr.zipWith(starts, ends, (start, end) => sorted.slice(start, end)),
+    (group) =>
+      Option.match(boundsOfBand(group), {
+        onNone: () => Result.failVoid,
+        onSome: (bounds) => Result.succeed({ bounds, strokes: group }),
+      }),
   );
 };
 
-const chooseBands = (
+const splitVertical = (strokes: ReadonlyArray<ProjectedStroke>, gap: number) =>
+  splitByAxis(strokes, gap, VERTICAL_AXIS);
+
+const splitHorizontal = (strokes: ReadonlyArray<ProjectedStroke>, gap: number) =>
+  splitByAxis(strokes, gap, HORIZONTAL_AXIS);
+
+const isLongRule = (stroke: ProjectedStroke, referenceSpan: number): boolean => {
+  const width = stroke.bounds.maxX - stroke.bounds.minX;
+  const height = stroke.bounds.maxY - stroke.bounds.minY;
+
+  const minRuleSpan = Math.max(
+    DETAIL_LIMITS.minRuleSpan,
+    Math.round(referenceSpan * DETAIL_LIMITS.ruleSpanRatio),
+  );
+
+  const horizontalRule =
+    width >= minRuleSpan &&
+    height <= Math.max(DETAIL_LIMITS.maxRuleThickness, width * DETAIL_LIMITS.ruleAspectRatio);
+
+  const verticalRule =
+    height >= minRuleSpan &&
+    width <= Math.max(DETAIL_LIMITS.maxRuleThickness, height * DETAIL_LIMITS.ruleAspectRatio);
+
+  return horizontalRule || verticalRule;
+};
+
+interface TaggedBand {
+  readonly band: InkBand;
+  readonly isRule: boolean;
+}
+
+const byReadingOrder = Order.combine(
+  Order.mapInput(Order.Number, (entry: TaggedBand) => entry.band.bounds.minY),
+  Order.mapInput(Order.Number, (entry: TaggedBand) => entry.band.bounds.minX),
+);
+
+const clusterPass = (
+  regular: ReadonlyArray<ProjectedStroke>,
+  rules: ReadonlyArray<ProjectedStroke>,
+  verticalGap: number,
+  horizontalGap: number,
+): ReadonlyArray<TaggedBand> => {
+  const regularClusters = Arr.flatMap(splitVertical(regular, verticalGap), (band) => {
+    const columns = splitHorizontal(band.strokes, horizontalGap);
+
+    if (columns.length <= 1) return [{ band, isRule: false } satisfies TaggedBand];
+
+    return Arr.flatMap(columns, (column) =>
+      Arr.map(splitVertical(column.strokes, verticalGap), (sub): TaggedBand => ({
+        band: sub,
+        isRule: false,
+      })),
+    );
+  });
+
+  const ruleClusters = Arr.map(splitVertical(rules, verticalGap), (band): TaggedBand => ({
+    band,
+    isRule: true,
+  }));
+
+  return Arr.sort(Arr.appendAll(regularClusters, ruleClusters), byReadingOrder);
+};
+
+const chooseClusters = (
   projected: ReadonlyArray<ProjectedStroke>,
   allBounds: Bounds,
   pageSize: Option.Option<ImageSize>,
 ): ReadonlyArray<PaddedBand> => {
-  const single = padBand({ bounds: allBounds, strokes: projected });
+  const single = padBand({ bounds: allBounds, strokes: projected }, false);
 
   const referenceSpan = Option.match(pageSize, {
     onNone: () => Math.max(allBounds.maxX - allBounds.minX, allBounds.maxY - allBounds.minY),
     onSome: (size) => Math.min(size.width, size.height),
   });
 
-  const gap = Math.max(
+  const verticalGap = Math.max(
     DETAIL_LIMITS.minClusterGap,
     Math.round(referenceSpan * DETAIL_LIMITS.clusterGapRatio),
   );
 
-  const bands = verticalBands(projected, gap);
+  const horizontalGap = Math.max(
+    DETAIL_LIMITS.minClusterGap,
+    Math.round(referenceSpan * DETAIL_LIMITS.horizontalGapRatio),
+  );
 
-  if (bands.length <= 1 || bands.length > DETAIL_LIMITS.maxClusters) return [single];
+  const [rules, regular] = Arr.partition(projected, (stroke) =>
+    isLongRule(stroke, referenceSpan) ? Result.succeed(stroke) : Result.fail(stroke),
+  );
 
-  const padded = Arr.map(bands, padBand);
-  const stackedHeight = Arr.reduce(padded, 0, (sum, band) => sum + band.height);
+  const firstPass = clusterPass(regular, rules, verticalGap, horizontalGap);
 
-  return stackedHeight < single.height * DETAIL_LIMITS.stackGain ? padded : [single];
+  const clusters =
+    firstPass.length <= DETAIL_LIMITS.maxClusters
+      ? firstPass
+      : clusterPass(regular, rules, verticalGap * 2, horizontalGap * 2);
+
+  if (clusters.length <= 1 || clusters.length > DETAIL_LIMITS.maxClusters) return [single];
+
+  return Arr.map(clusters, ({ band, isRule }) => padBand(band, isRule));
 };
 
-interface BandTransform {
+interface TileTransform {
   readonly offsetX: number;
   readonly offsetY: number;
   readonly scale: number;
+  readonly leftOffset: number;
   readonly topOffset: number;
 }
 
-const detailPathOf = (segment: ReadonlyArray<Point>, transform: BandTransform) => {
+const detailPathOf = (segment: ReadonlyArray<Point>, transform: TileTransform) => {
+  const { leftOffset, offsetX, offsetY, scale, topOffset } = transform;
+
   const at = ([x, y]: Point) =>
-    `${coordinate((x - transform.offsetX) * transform.scale)} ${coordinate(
-      transform.topOffset + (y - transform.offsetY) * transform.scale,
+    `${coordinate(leftOffset + (x - offsetX) * scale)} ${coordinate(
+      topOffset + (y - offsetY) * scale,
     )}`;
 
   const [first, ...rest] = segment;
@@ -427,18 +630,218 @@ const detailPathOf = (segment: ReadonlyArray<Point>, transform: BandTransform) =
   return `M${at(first)}L${Arr.join(tail, " ")}`;
 };
 
-interface PositionedBands {
+interface ScaledTile {
+  readonly band: PaddedBand;
+  readonly scale: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface Shelf {
+  readonly tiles: ReadonlyArray<ScaledTile>;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface PlacedTile {
+  readonly band: PaddedBand;
+  readonly scale: number;
+  readonly left: number;
   readonly top: number;
-  readonly paths: ReadonlyArray<string>;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface PlacedSheet {
+  readonly size: ImageSize;
+  readonly tiles: ReadonlyArray<PlacedTile>;
+  readonly dividers: ReadonlyArray<string>;
+  readonly shrink: number;
+  readonly minScale: number;
+  readonly maxContentScale: number;
+}
+
+const placeSingle = (band: PaddedBand): PlacedSheet => {
+  const scale = Math.min(
+    DETAIL_LIMITS.maxScale,
+    DETAIL_LIMITS.targetLongSide / Math.max(1, band.width),
+    DETAIL_LIMITS.targetLongSide / Math.max(1, band.height),
+    Math.sqrt(DETAIL_LIMITS.maxPixels / Math.max(1, band.width * band.height)),
+  );
+
+  const outWidth = Math.max(1, Math.round(band.width * scale));
+  const outHeight = Math.max(1, Math.round(band.height * scale));
+
+  return {
+    size: { width: outWidth, height: outHeight },
+    tiles: [{ band, scale, left: 0, top: 0, width: outWidth, height: outHeight }],
+    dividers: [],
+    shrink: 1,
+    minScale: scale,
+    maxContentScale: scale,
+  };
+};
+
+interface PositionedRow {
+  readonly left: number;
+  readonly tiles: ReadonlyArray<PlacedTile>;
   readonly dividers: ReadonlyArray<string>;
 }
 
-const renderDetailBands = (
-  bands: ReadonlyArray<PaddedBand>,
-  scale: number,
-  outWidth: number,
-): string => {
-  const strokeWidth = coordinate(
+const positionShelfTiles = (
+  shelf: Shelf,
+  shelfTop: number,
+  shrink: number,
+  shelfHeight: number,
+): PositionedRow => {
+  const initial: PositionedRow = { left: 0, tiles: [], dividers: [] };
+
+  return Arr.reduce(shelf.tiles, initial, (acc, tile, index) => {
+    const scale = tile.scale * shrink;
+    const width = tile.width * shrink;
+    const height = tile.height * shrink;
+    const dividerX = coordinate(acc.left - DETAIL_LIMITS.dividerGap / 2);
+    const lineTop = coordinate(shelfTop + Math.min(12, shelfHeight * 0.1));
+    const lineBottom = coordinate(shelfTop + shelfHeight - Math.min(12, shelfHeight * 0.1));
+
+    const dividers =
+      index === 0
+        ? acc.dividers
+        : Arr.append(
+            acc.dividers,
+            `<line x1="${dividerX}" y1="${lineTop}" x2="${dividerX}" y2="${Math.max(lineTop, lineBottom)}" stroke="${DIVIDER_COLOUR}" stroke-width="1"/>`,
+          );
+
+    return {
+      left: acc.left + width + DETAIL_LIMITS.dividerGap,
+      tiles: Arr.append(acc.tiles, {
+        band: tile.band,
+        scale,
+        left: acc.left,
+        top: shelfTop,
+        width,
+        height,
+      }),
+      dividers,
+    };
+  });
+};
+
+type ShelfDivider =
+  | { readonly kind: "horizontal"; readonly y: number }
+  | { readonly kind: "vertical"; readonly svg: string };
+
+interface PositionedShelves {
+  readonly top: number;
+  readonly maxWidth: number;
+  readonly tiles: ReadonlyArray<PlacedTile>;
+  readonly dividers: ReadonlyArray<ShelfDivider>;
+}
+
+const groupIntoShelves = (
+  clusters: ReadonlyArray<PaddedBand>,
+  maxTileWidth: number,
+): ReadonlyArray<Shelf> => {
+  const scaled = Arr.map(clusters, (band): ScaledTile => {
+    const widthCap = band.width > maxTileWidth ? DETAIL_LIMITS.targetLongSide : maxTileWidth;
+
+    const scale = Math.min(
+      DETAIL_LIMITS.maxScale,
+      widthCap / Math.max(1, band.width),
+      DETAIL_LIMITS.targetLongSide / Math.max(1, band.height),
+    );
+
+    return { band, scale, width: band.width * scale, height: band.height * scale };
+  });
+
+  const emptyShelves: ReadonlyArray<Shelf> = [];
+
+  return Arr.reduce(scaled, emptyShelves, (rows, tile) =>
+    Arr.matchRight(rows, {
+      onEmpty: () => [{ tiles: [tile], width: tile.width, height: tile.height }],
+      onNonEmpty: (init, last) =>
+        last.width + DETAIL_LIMITS.dividerGap + tile.width <= DETAIL_LIMITS.targetLongSide
+          ? Arr.append(init, {
+              tiles: Arr.append(last.tiles, tile),
+              width: last.width + DETAIL_LIMITS.dividerGap + tile.width,
+              height: Math.max(last.height, tile.height),
+            })
+          : Arr.append(rows, { tiles: [tile], width: tile.width, height: tile.height }),
+    }),
+  );
+};
+
+const packShelves = (clusters: ReadonlyArray<PaddedBand>, maxTileWidth: number): PlacedSheet => {
+  const shelves = groupIntoShelves(clusters, maxTileWidth);
+  const rawWidth = Arr.reduce(shelves, 1, (max, shelf) => Math.max(max, shelf.width));
+  const contentHeight = Arr.reduce(shelves, 0, (sum, shelf) => sum + shelf.height);
+  const dividerTotal = (shelves.length - 1) * DETAIL_LIMITS.dividerGap;
+
+  const pixelHeightCap = Math.floor(DETAIL_LIMITS.maxPixels / Math.max(1, Math.ceil(rawWidth))) - 1;
+
+  const availableHeight = Math.max(
+    1,
+    Math.min(DETAIL_LIMITS.maxStackedHeight, pixelHeightCap) - dividerTotal,
+  );
+
+  const shrink = Math.min(1, availableHeight / Math.max(1, contentHeight));
+  const initial: PositionedShelves = { top: 0, maxWidth: 1, tiles: [], dividers: [] };
+
+  const placed = Arr.reduce(shelves, initial, (acc, shelf, index) => {
+    const shelfHeight = shelf.height * shrink;
+    const row = positionShelfTiles(shelf, acc.top, shrink, shelfHeight);
+    const rowWidth = Math.max(1, row.left - DETAIL_LIMITS.dividerGap);
+
+    const rowDividers = Arr.map(row.dividers, (svg): ShelfDivider => ({ kind: "vertical", svg }));
+
+    const horizontal: ShelfDivider = {
+      kind: "horizontal",
+      y: coordinate(acc.top - DETAIL_LIMITS.dividerGap / 2),
+    };
+
+    return {
+      top: acc.top + shelfHeight + DETAIL_LIMITS.dividerGap,
+      maxWidth: Math.max(acc.maxWidth, rowWidth),
+      tiles: Arr.appendAll(acc.tiles, row.tiles),
+      dividers:
+        index === 0
+          ? Arr.appendAll(acc.dividers, rowDividers)
+          : Arr.appendAll(Arr.append(acc.dividers, horizontal), rowDividers),
+    };
+  });
+
+  const outWidth = Math.max(1, Math.min(DETAIL_LIMITS.targetLongSide, Math.round(placed.maxWidth)));
+
+  const outHeight = Math.max(
+    1,
+    Math.min(DETAIL_LIMITS.maxStackedHeight, Math.round(placed.top - DETAIL_LIMITS.dividerGap)),
+  );
+
+  const dividers = Arr.map(placed.dividers, (entry) =>
+    entry.kind === "horizontal"
+      ? `<line x1="16" y1="${entry.y}" x2="${Math.max(16, outWidth - 16)}" y2="${entry.y}" stroke="${DIVIDER_COLOUR}" stroke-width="1"/>`
+      : entry.svg,
+  );
+
+  const minScale = Arr.reduce(placed.tiles, Infinity, (min, tile) => Math.min(min, tile.scale));
+
+  const nonRuleTiles = Arr.filter(placed.tiles, (tile) => !tile.band.isRule);
+  const scoredTiles = nonRuleTiles.length > 0 ? nonRuleTiles : placed.tiles;
+
+  const maxContentScale = Arr.reduce(scoredTiles, 0, (max, tile) => Math.max(max, tile.scale));
+
+  return {
+    size: { width: outWidth, height: outHeight },
+    tiles: placed.tiles,
+    dividers,
+    shrink,
+    minScale,
+    maxContentScale,
+  };
+};
+
+const detailStrokeWidth = (scale: number) =>
+  coordinate(
     Math.min(
       DETAIL_LIMITS.maxStroke,
       Math.max(
@@ -448,87 +851,78 @@ const renderDetailBands = (
     ),
   );
 
-  const initial: PositionedBands = { top: 0, paths: [], dividers: [] };
-
-  const positioned = Arr.reduce(bands, initial, (acc, band, index) => {
-    const dividerY = coordinate(acc.top - DETAIL_LIMITS.dividerGap / 2);
-
-    const dividers =
-      index === 0
-        ? acc.dividers
-        : Arr.append(
-            acc.dividers,
-            `<line x1="16" y1="${dividerY}" x2="${Math.max(16, outWidth - 16)}" y2="${dividerY}" stroke="${DIVIDER_COLOUR}" stroke-width="1"/>`,
-          );
-
-    const transform: BandTransform = {
-      offsetX: band.left,
-      offsetY: band.top,
-      scale,
-      topOffset: acc.top,
+const renderPlacedSheet = (sheet: PlacedSheet): string => {
+  const groups = Arr.map(sheet.tiles, (tile) => {
+    const transform: TileTransform = {
+      offsetX: tile.band.left,
+      offsetY: tile.band.top,
+      scale: tile.scale,
+      leftOffset: tile.left,
+      topOffset: tile.top,
     };
 
-    const bandPaths = Arr.flatMap(band.strokes, (stroke) =>
-      Arr.map(stroke.segments, (segment) => detailPathOf(segment, transform)),
+    const paths = Arr.flatMap(tile.band.strokes, (stroke) =>
+      Arr.map(stroke.segments, (segment) => `<path d="${detailPathOf(segment, transform)}"/>`),
     );
 
-    return {
-      top: acc.top + band.height * scale + DETAIL_LIMITS.dividerGap,
-      paths: Arr.appendAll(acc.paths, bandPaths),
-      dividers,
-    };
+    return `<g fill="none" stroke="${DETAIL_COLOUR}" stroke-width="${detailStrokeWidth(tile.scale)}" stroke-linecap="round" stroke-linejoin="round">${Arr.join(paths, "")}</g>`;
   });
 
-  return `${Arr.join(positioned.dividers, "")}<g fill="none" stroke="${DETAIL_COLOUR}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">${Arr.join(
-    Arr.map(positioned.paths, (pathData) => `<path d="${pathData}"/>`),
-    "",
-  )}</g>`;
+  return `${Arr.join(sheet.dividers, "")}${Arr.join(groups, "")}`;
 };
+
+const isLegibleSheet = (sheet: PlacedSheet): boolean =>
+  Number.isFinite(sheet.size.width) &&
+  Number.isFinite(sheet.size.height) &&
+  sheet.size.width >= DETAIL_LIMITS.minOutputSide &&
+  sheet.size.height >= DETAIL_LIMITS.minOutputSide &&
+  sheet.size.width * sheet.size.height <= DETAIL_LIMITS.maxPixels &&
+  sheet.maxContentScale >= DETAIL_LIMITS.minLegibleScale;
 
 /**
  * Tight, high-resolution, black-on-white handwriting layout from stored strokes, independent of the
- * stored stroke widths. Widely separated vertical note regions collapse into stacked bands so empty
- * page space does not shrink the writing.
+ * stored stroke widths. Off-page stray points are clipped when page bounds are known, separated
+ * note clusters pack onto magnified shelves, and unreadable slivers are omitted.
  */
 export const inkDetailLayout = (
   strokes: ReadonlyArray<InkStroke>,
   placement: InkPlacement,
   pageSize: Option.Option<ImageSize> = Option.none(),
 ): Option.Option<InkDetailLayout> => {
-  const projected = projectStrokes(strokes, placement);
+  const projected = projectStrokes(strokes, placement, pageClipBounds(pageSize));
+  const allBounds = boundsOfBand(projected);
 
-  return Arr.matchLeft(projected, {
-    onEmpty: () => Option.none(),
-    onNonEmpty: (first, rest) => {
-      const allBounds = Arr.reduce(rest, first.bounds, (acc, stroke) =>
-        unionBounds(acc, stroke.bounds),
+  return Option.flatMap(allBounds, (bounds) => {
+    const singleBand = padBand({ bounds, strokes: projected }, false);
+    const singleSheet = placeSingle(singleBand);
+    const clusters = chooseClusters(projected, bounds, pageSize);
+
+    const chosen = (() => {
+      if (clusters.length <= 1) return singleSheet;
+
+      const natural = packShelves(clusters, DETAIL_LIMITS.targetLongSide);
+
+      const twoColumnWidth = Math.floor(
+        (DETAIL_LIMITS.targetLongSide - DETAIL_LIMITS.dividerGap) / 2,
       );
 
-      const bands = chooseBands(projected, allBounds, pageSize);
-      const sourceWidth = Arr.reduce(bands, 1, (max, band) => Math.max(max, band.width));
-      const sourceHeight = Arr.reduce(bands, 0, (sum, band) => sum + band.height);
-      const dividerTotal = (bands.length - 1) * DETAIL_LIMITS.dividerGap;
+      const packed =
+        natural.shrink < 1
+          ? (() => {
+              const twoCol = packShelves(clusters, twoColumnWidth);
 
-      const maxHeight =
-        bands.length > 1 ? DETAIL_LIMITS.maxStackedHeight : DETAIL_LIMITS.targetLongSide;
+              return twoCol.minScale > natural.minScale ? twoCol : natural;
+            })()
+          : natural;
 
-      const availableHeight = Math.max(1, maxHeight - dividerTotal);
+      return packed.maxContentScale > singleSheet.maxContentScale * DETAIL_LIMITS.clusterScaleGain
+        ? packed
+        : singleSheet;
+    })();
 
-      const scale = Math.min(
-        DETAIL_LIMITS.maxScale,
-        DETAIL_LIMITS.targetLongSide / sourceWidth,
-        availableHeight / Math.max(1, sourceHeight),
-        Math.sqrt(
-          DETAIL_LIMITS.maxPixels / Math.max(1, sourceWidth * (sourceHeight + dividerTotal)),
-        ),
-      );
+    if (!isLegibleSheet(chosen)) return Option.none();
 
-      const outWidth = Math.max(1, Math.round(sourceWidth * scale));
-      const outHeight = Math.max(1, Math.round(sourceHeight * scale + dividerTotal));
-      const content = renderDetailBands(bands, scale, outWidth);
-
-      return Option.some({ size: { width: outWidth, height: outHeight }, content });
-    },
+    return Option.some({ size: chosen.size, content: renderPlacedSheet(chosen) });
   });
 };
 

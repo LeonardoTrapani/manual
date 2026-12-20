@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { Resvg } from "@resvg/resvg-js";
 import { Clock, Effect, Option, Result, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
@@ -9,10 +10,12 @@ import { sha256 } from "../src/core/ids.ts";
 import {
   COMPOSITE_VERSION,
   DETAIL_VERSION,
+  detailSvg,
   IDENTITY_PLACEMENT,
   inkDetailLayout,
   inkPaths,
   parseInk,
+  type InkStroke,
 } from "../src/render/inkOverlay.ts";
 import { decodePngRgba, inkRedPixels, isInkRed, type RgbaImage } from "./fixtures/pngDecode.ts";
 import {
@@ -712,7 +715,69 @@ describe("ink drawn for the agent", () => {
         assert.ok(darkPixels(detail.image) > 200);
       }),
     ));
+
+  it("omits unreadable off-page-only detail images from MCP responses", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* shortPlan;
+
+        const review = yield* reviewed(file, "ink-off-page-only", [
+          {
+            clientId: "",
+            image: printedPage(10),
+            ink: '{"strokes":[{"width":2,"segments":[[[200000,600],[200020,600]]]}]}',
+          },
+        ]);
+
+        const { content } = yield* annotations({ reviewId: review.id });
+        const images = labelled(content);
+
+        assert.equal(images.length, 1, "only context page is sent when detail has no in-page ink");
+        assert.ok(
+          !Str.includes("Handwriting detail")(images[0]?.label ?? ""),
+          "no handwriting detail label emitted",
+        );
+      }),
+    ));
 });
+
+const noteStrokes = (
+  x0: number,
+  y0: number,
+  width = 180,
+  height = 30,
+): ReadonlyArray<InkStroke> => [
+  {
+    width: 2.9,
+    segments: [
+      [
+        [x0, y0],
+        [x0 + width * 0.4, y0 + height],
+        [x0 + width * 0.7, y0],
+        [x0 + width, y0 + height],
+      ],
+    ],
+  },
+];
+
+const firstInkBandHeight = (width: number, height: number, pixels: Uint8Array): number => {
+  const rowStride = width * 4;
+
+  const rowHasInk = Arr.makeBy(height, (y) => {
+    const row = pixels.subarray(y * rowStride, (y + 1) * rowStride);
+
+    return row.some((channel, offset) => offset % 4 === 0 && channel < 128);
+  });
+
+  const start = rowHasInk.indexOf(true);
+
+  if (start < 0) return 0;
+
+  const rest = rowHasInk.slice(start);
+  const gap = rest.indexOf(false);
+
+  return gap < 0 ? rest.length : gap;
+};
 
 describe("stroke JSON and detail layout", () => {
   it("reads every shape the tablet has sent, and refuses what it cannot draw", () => {
@@ -761,7 +826,7 @@ describe("stroke JSON and detail layout", () => {
     );
     assert.ok(fatDetail.size.width > 600, "tight small note is upscaled");
     assert.ok(fatDetail.size.width * fatDetail.size.height <= 4_000_000);
-    assert.equal(DETAIL_VERSION, "ink-detail-1");
+    assert.equal(DETAIL_VERSION, "ink-detail-2");
 
     // Two notes separated by a large empty vertical gap collapse into stacked bands with a divider.
     const separated = Result.getOrThrow(
@@ -780,14 +845,184 @@ describe("stroke JSON and detail layout", () => {
       "empty middle gap was collapsed instead of producing a tall sparse sheet",
     );
 
-    // Adversarial coordinates stay bounded under the pixel cap.
+    // Unclippable adversarial span without page bounds is skipped rather than emitting a sliver.
     const extreme = Result.getOrThrow(
       parseInk('{"strokes":[{"width":14,"segments":[[[0,0],[1000000,1000000]]]}]}'),
     );
 
-    const bounded = Option.getOrThrow(inkDetailLayout(extreme, IDENTITY_PLACEMENT));
+    const extremeLayout = inkDetailLayout(extreme, IDENTITY_PLACEMENT);
 
-    assert.ok(bounded.size.width <= 1568 && bounded.size.height <= 1568);
-    assert.ok(bounded.size.width * bounded.size.height <= 4_000_000);
+    assert.ok(Option.isNone(extremeLayout));
+  });
+
+  it("keeps 5, 6, and 10 separated margin notes clearly magnified within pixel and size bounds", () => {
+    const page = Option.some({ width: 1404, height: 1872 });
+
+    Arr.forEach([5, 6, 10], (count) => {
+      const strokes = Arr.flatMap(
+        Arr.makeBy(count, (i) => i),
+        (i) => noteStrokes(60 + (i % 2) * 700, 60 + i * Math.floor(1750 / count)),
+      );
+
+      const layout = Option.getOrThrow(inkDetailLayout(strokes, IDENTITY_PLACEMENT, page));
+
+      assert.ok(layout.size.width <= 1568, `width ${layout.size.width} exceeds 1568 for ${count}`);
+      assert.ok(
+        layout.size.height <= 2400,
+        `height ${layout.size.height} exceeds 2400 for ${count}`,
+      );
+      assert.ok(layout.size.width * layout.size.height <= 4_000_000);
+
+      const rendered = new Resvg(detailSvg(layout.size, layout.content), {
+        background: "#fff",
+      }).render();
+
+      const firstHeight = firstInkBandHeight(rendered.width, rendered.height, rendered.pixels);
+
+      assert.ok(
+        firstHeight >= 60,
+        `expected first note magnified >= 2x (~60px+) for ${count} notes, got ${firstHeight}px`,
+      );
+    });
+  });
+
+  it("magnifies a short word even when a full-width underline sits directly beneath it", () => {
+    const page = Option.some({ width: 1404, height: 1872 });
+
+    const strokes: ReadonlyArray<InkStroke> = [
+      ...noteStrokes(600, 900, 95, 30),
+      {
+        width: 2.9,
+        segments: [
+          [
+            [40, 960],
+            [1360, 960],
+          ],
+        ],
+      },
+    ];
+
+    const layout = Option.getOrThrow(inkDetailLayout(strokes, IDENTITY_PLACEMENT, page));
+
+    const rendered = new Resvg(detailSvg(layout.size, layout.content), {
+      background: "#fff",
+    }).render();
+
+    const wordHeight = firstInkBandHeight(rendered.width, rendered.height, rendered.pixels);
+
+    assert.ok(
+      wordHeight >= 80,
+      `expected word beside underline magnified well above 1x (~80px+), got ${wordHeight}px`,
+    );
+  });
+
+  it("clips off-page stray points and skips unreadable slivers", () => {
+    const page = Option.some({ width: 1404, height: 1872 });
+    const words = noteStrokes(400, 600, 360, 30);
+    const baseline = Option.getOrThrow(inkDetailLayout(words, IDENTITY_PLACEMENT, page));
+
+    const offPageStrays: ReadonlyArray<InkStroke> = [
+      { width: 2, segments: [[[200_000, 600]]] },
+      { width: 2, segments: [[[400, 200_000]]] },
+      { width: 2, segments: [[[1e308, 1e308]]] },
+    ];
+
+    Arr.forEach(offPageStrays, (stray) => {
+      const cleaned = Option.getOrThrow(
+        inkDetailLayout([...words, stray], IDENTITY_PLACEMENT, page),
+      );
+
+      assert.deepEqual(
+        cleaned.size,
+        baseline.size,
+        "off-page stray point must not collapse detail dimensions",
+      );
+    });
+
+    assert.ok(
+      Option.isNone(
+        inkDetailLayout([{ width: 2, segments: [[[200_000, 600]]] }], IDENTITY_PLACEMENT, page),
+      ),
+      "off-page-only ink produces no detail",
+    );
+
+    assert.ok(
+      Option.isNone(
+        inkDetailLayout(
+          [
+            {
+              width: 2,
+              segments: [
+                [
+                  [0, 0],
+                  [200_000, 0],
+                ],
+              ],
+            },
+          ],
+          IDENTITY_PLACEMENT,
+        ),
+      ),
+      "unclippable unreadable sliver without page bounds returns none",
+    );
+  });
+
+  it("lays out 20,000 strokes in near-linear time and matches banded SVG rendering", () => {
+    const page = Option.some({ width: 1404, height: 1872 });
+
+    const manyStrokes: ReadonlyArray<InkStroke> = Arr.makeBy(20_000, (i) => ({
+      width: 2.5,
+      segments: [
+        [
+          [(i * 7) % 1400, i % 1800],
+          [((i * 7) % 1400) + 3, (i % 1800) + 3],
+        ],
+      ],
+    }));
+
+    const started = performance.now();
+    const layout = Option.getOrThrow(inkDetailLayout(manyStrokes, IDENTITY_PLACEMENT, page));
+    const elapsedMs = performance.now() - started;
+
+    assert.ok(layout.size.width <= 1568 && layout.size.height <= 1568);
+    assert.ok(
+      elapsedMs < 2000,
+      `expected 20k-stroke layout well under quadratic multi-second blowup, took ${elapsedMs.toFixed(0)}ms`,
+    );
+
+    // Banded detail rendering (BAND_ROWS = 936) matches whole-image rendering pixel-for-pixel.
+    const bandedStrokes = Arr.flatMap(
+      Arr.makeBy(6, (i) => i),
+      (i) => noteStrokes(60, 60 + i * 300, 420, 30),
+    );
+
+    const multi = Option.getOrThrow(inkDetailLayout(bandedStrokes, IDENTITY_PLACEMENT, page));
+
+    const whole = new Resvg(detailSvg(multi.size, multi.content), { background: "#fff" }).render()
+      .pixels;
+
+    const bandRows = 936;
+    const bandCount = Math.ceil(multi.size.height / bandRows);
+
+    const banded = Buffer.concat(
+      Arr.makeBy(bandCount, (bandIndex) => {
+        const top = bandIndex * bandRows;
+        const rows = Math.min(bandRows, multi.size.height - top);
+
+        return Buffer.from(
+          new Resvg(detailSvg(multi.size, multi.content, { top, rows }), {
+            background: "#fff",
+          }).render().pixels,
+        );
+      }),
+    );
+
+    assert.equal(banded.length, whole.length);
+
+    // Allow tiny-skia subpixel anti-aliasing jitter on diagonal strokes that cross a band seam,
+    // while catching any shifted, clipped, or missing band content.
+    const mismatched = whole.some((channel, i) => Math.abs(channel - (banded[i] ?? 0)) > 24);
+
+    assert.equal(mismatched, false, "banded detail SVG render must match whole-image render");
   });
 });
