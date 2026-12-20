@@ -342,27 +342,46 @@ describe("DOC ink extraction & PNG pixel compositing", () => {
   });
 
   it("maps thick Supernote pen and marker thicknesses to thin, legible widths and caps baked ink", async () => {
-    // Small SDK units (1..20), mid units (20..99) and large units (100..1000) all stay thin.
-    for (const thickness of [3, 6, 10, 14, 18, 50, 90, 500, 1000]) {
-      const pen = mapPenStyle(0x00, 10, thickness);
+    // Widths are strictly non-decreasing across the full thickness range (no cliffs at 10, 20, or 100)
+    // and stay bounded within legible ranges for both pens and markers.
+    const sweep = [
+      0.5, 1, 2, 3, 5, 8, 9, 10, 11, 14, 18, 19, 20, 21, 30, 50, 80, 99, 100, 101, 150, 200, 400,
+      655, 800, 1000, 5000,
+    ];
 
-      assert.ok(
-        pen.width >= 1.6 && pen.width <= 3.6,
-        `expected thin pen width for thickness=${thickness}, got ${pen.width}`,
-      );
-      assert.equal(pen.alpha, 255);
-    }
+    [1, 10, 15].forEach((penType) => {
+      sweep.reduce((prevPen, thickness) => {
+        const pen = mapPenStyle(0x00, penType, thickness);
 
-    // Markers stay semi-transparent and bounded well below the old 36px blobs.
-    for (const thickness of [5, 14, 50, 500, 1000]) {
+        assert.ok(
+          pen.width >= 1.6 && pen.width <= 3.6,
+          `expected thin pen width for penType=${penType} thickness=${thickness}, got ${pen.width}`,
+        );
+        assert.ok(
+          pen.width >= prevPen,
+          `non-monotonic pen width at penType=${penType} thickness=${thickness}: ${pen.width} < ${prevPen}`,
+        );
+        assert.equal(pen.alpha, 255);
+
+        return pen.width;
+      }, 0);
+    });
+
+    sweep.reduce((prevMarker, thickness) => {
       const marker = mapPenStyle(0x9d, 11, thickness);
 
       assert.ok(
         marker.width >= 6 && marker.width <= 16,
         `expected bounded marker width for thickness=${thickness}, got ${marker.width}`,
       );
+      assert.ok(
+        marker.width >= prevMarker,
+        `non-monotonic marker width at thickness=${thickness}: ${marker.width} < ${prevMarker}`,
+      );
       assert.equal(marker.alpha, 110);
-    }
+
+      return marker.width;
+    }, 0);
 
     // Verify inspectDocPageInk emits thin widths even for thickness=14 and thickness=500,
     // and compositeDocInkPng clamps baked stroke width so nearby horizontal strokes never fuse.

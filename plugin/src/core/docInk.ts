@@ -130,24 +130,21 @@ const PEN_MIN_WIDTH = 1.6;
 
 const PEN_MAX_WIDTH = 3.6;
 
+const PEN_THICKNESS_CEILING = 655;
+
 const MARKER_MIN_WIDTH = 6;
 
 const MARKER_MAX_WIDTH = 16;
 
+const MARKER_THICKNESS_CEILING = 1000;
+
 function rawPenWidth(isMarker: boolean, baseThickness: number): number {
-  if (isMarker) {
-    if (baseThickness >= 100) return baseThickness * 0.016;
+  const minWidth = isMarker ? MARKER_MIN_WIDTH : PEN_MIN_WIDTH;
+  const maxWidth = isMarker ? MARKER_MAX_WIDTH : PEN_MAX_WIDTH;
+  const ceiling = isMarker ? MARKER_THICKNESS_CEILING : PEN_THICKNESS_CEILING;
+  const ratio = Math.min(1, Math.log1p(baseThickness) / Math.log1p(ceiling));
 
-    if (baseThickness >= 10) return 6 + (baseThickness - 10) * 0.1;
-
-    return 6 + baseThickness * 0.6;
-  }
-
-  if (baseThickness >= 100) return baseThickness * 0.0055;
-
-  if (baseThickness >= 20) return 2.0 + (baseThickness - 20) * 0.02;
-
-  return 1.4 + baseThickness * 0.11;
+  return minWidth + (maxWidth - minWidth) * ratio;
 }
 
 /** Legacy width mapping kept solely for backwards-compatible on-device page fingerprints. */

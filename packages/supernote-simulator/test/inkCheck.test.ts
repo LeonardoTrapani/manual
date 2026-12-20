@@ -263,4 +263,31 @@ describe("checkInkReceived", () => {
         yield* assertRejected("ink_missing", stroke(151, 156), references, "10 px off:");
       }),
     ));
+
+  it("maps pen and marker thicknesses monotonically across all ranges", () => {
+    const sweep = [0.5, 1, 5, 9, 10, 19, 20, 50, 99, 100, 200, 400, 655, 1000, 5000];
+
+    Arr.forEach(
+      [
+        { penType: 10, min: 1.6, max: 3.6 },
+        { penType: 11, min: 6, max: 16 },
+      ],
+      ({ max, min, penType }) => {
+        const widths = Arr.map(
+          sweep,
+          (thickness) => mapSupernotePenStyle(0, penType, thickness).width,
+        );
+
+        Arr.reduce(widths, 0, (prev, width, index) => {
+          assert.ok(width >= min && width <= max, `out-of-range width ${width}`);
+          assert.ok(
+            width >= prev,
+            `non-monotonic width at thickness=${sweep[index]}: ${width} < ${prev}`,
+          );
+
+          return width;
+        });
+      },
+    );
+  });
 });
