@@ -9,8 +9,12 @@ import * as Rec from "effect/Record";
 import { attempt } from "../../../src/core/errors.ts";
 import { SERIF_FAMILY } from "../../../src/render/fontFamilies.ts";
 import { FONT_FILES } from "../../../src/render/fontFiles.ts";
-import { compositeSvg } from "../../../src/render/inkOverlay.ts";
-import { Rasterizer, type InkCompositeInput } from "../../../src/render/rasterizer.ts";
+import { compositeSvg, detailSvg } from "../../../src/render/inkOverlay.ts";
+import {
+  Rasterizer,
+  type InkCompositeInput,
+  type InkDetailInput,
+} from "../../../src/render/rasterizer.ts";
 import { layoutSection, type SectionRenderInput } from "../../../src/render/render.ts";
 
 export interface RenderConfig {
@@ -80,6 +84,15 @@ export const renderInkCompositePng = ({ paths, png, size }: InkCompositeInput): 
     .render()
     .asPng();
 
+/** Black-on-white handwriting detail, drawn whole: pure vector paths, no font. */
+const renderInkDetailPng = ({ content, size }: InkDetailInput): Uint8Array =>
+  new Resvg(detailSvg(size, content), {
+    font: { loadSystemFonts: false },
+    background: "#ffffff",
+  })
+    .render()
+    .asPng();
+
 /** Sections drawn by resvg with the configured font. */
 export const resvgRasterizerLayer = (config: RenderConfig) =>
   Layer.succeed(Rasterizer, {
@@ -89,5 +102,8 @@ export const resvgRasterizerLayer = (config: RenderConfig) =>
     sectionLayout: (input: SectionRenderInput) => layoutSection(input, fontFamilyOf(input, config)),
     inkCompositePng: Effect.fn("Rasterizer.inkCompositePng")((input: InkCompositeInput) =>
       attempt(() => renderInkCompositePng(input)),
+    ),
+    inkDetailPng: Effect.fn("Rasterizer.inkDetailPng")((input: InkDetailInput) =>
+      attempt(() => renderInkDetailPng(input)),
     ),
   });

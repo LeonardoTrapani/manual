@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { Effect, Option, Result, Schema, type Scope } from "effect";
+import { Clock, Effect, Option, Result, Schema, type Scope } from "effect";
 import * as Arr from "effect/Array";
 import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Str from "effect/String";
 
-import { parseInk } from "../src/render/inkOverlay.ts";
-import { decodePngRgba, inkRedPixels, isInkRed } from "./fixtures/pngDecode.ts";
+import { sha256 } from "../src/core/ids.ts";
+import {
+  COMPOSITE_VERSION,
+  DETAIL_VERSION,
+  IDENTITY_PLACEMENT,
+  inkDetailLayout,
+  inkPaths,
+  parseInk,
+} from "../src/render/inkOverlay.ts";
+import { decodePngRgba, inkRedPixels, isInkRed, type RgbaImage } from "./fixtures/pngDecode.ts";
 import {
   announcement,
   FileAnswer,
@@ -85,6 +93,20 @@ const texts = (content: Content) =>
     item.type === "text" ? Result.succeed(item.text) : Result.failVoid,
   );
 
+const darkPixels = (img: RgbaImage) => {
+  let count = 0;
+
+  for (let i = 0; i < img.rgba.length; i += 4) {
+    const r = img.rgba[i] ?? 255;
+    const g = img.rgba[i + 1] ?? 255;
+    const b = img.rgba[i + 2] ?? 255;
+
+    if (r < 96 && g < 96 && b < 96) count += 1;
+  }
+
+  return count;
+};
+
 /** Each image of the answer, with the text line right before it. */
 const labelled = (content: Content) =>
   Arr.filterMap(Arr.zip(content, Arr.drop(content, 1)), ([before, item]) =>
@@ -95,6 +117,8 @@ const labelled = (content: Content) =>
         })
       : Result.failVoid,
   );
+
+const isDetailLabel = (label: string) => Str.startsWith("Handwriting detail of ")(label);
 
 describe("ink drawn for the agent", () => {
   let h: Harness;
@@ -125,6 +149,24 @@ describe("ink drawn for the agent", () => {
   const launchPlan = Effect.gen(function* () {
     const { data } = yield* Effect.promise(() =>
       tool(h, "manual_publish", { ...LONG_PLAN, projectKey: "locus" }),
+    );
+
+    const { documentId } = yield* Schema.decodeUnknownEffect(Published)(data);
+    const answer = yield* tablet().file(documentId, "latest");
+
+    return (yield* parsed(answer, FileAnswer)).reviewFile;
+  });
+
+  const shortPlan = Effect.gen(function* () {
+    const { data } = yield* Effect.promise(() =>
+      tool(h, "manual_publish", {
+        projectKey: "locus",
+        title: "Short Ink Plan",
+        sections: [
+          { id: "p1", title: "Page 1", body: "First section." },
+          { id: "p2", title: "Page 2", body: "Second section." },
+        ],
+      }),
     );
 
     const { documentId } = yield* Schema.decodeUnknownEffect(Published)(data);
@@ -186,12 +228,18 @@ describe("ink drawn for the agent", () => {
         const lines = texts(content);
         const images = labelled(content);
 
-        // Two images: the second page looks exactly like the first, so it is named, not sent.
-        assert.equal(images.length, 2);
+        // Four images: pages 1 and 3 each get context + handwriting detail; page 2 is identical to
+        // page 1 so neither its context page nor its detail image is sent again.
+        assert.equal(images.length, 4);
 
-        const [first, third] = images;
+        const [first, firstDetail, third, thirdDetail] = images;
 
-        assert.ok(first !== undefined && third !== undefined);
+        assert.ok(
+          first !== undefined &&
+            firstDetail !== undefined &&
+            third !== undefined &&
+            thirdDetail !== undefined,
+        );
         assert.match(
           first.label,
           new RegExp(
@@ -199,11 +247,31 @@ describe("ink drawn for the agent", () => {
             "u",
           ),
         );
+        assert.match(
+          firstDetail.label,
+          new RegExp(
+            `^Handwriting detail of Page 1 of ${file.pageCount} · "${LONG_PLAN.title}" v1 · review ${review.id} \\(annotation ann_`,
+            "u",
+          ),
+        );
         assert.match(third.label, new RegExp(`^Page 3 of ${file.pageCount} · `, "u"));
+        assert.match(
+          thirdDetail.label,
+          new RegExp(`^Handwriting detail of Page 3 of ${file.pageCount} · `, "u"),
+        );
         assert.ok(
           Arr.some(lines, (line) =>
             Str.startsWith(`Page 2 of ${file.pageCount} · "${LONG_PLAN.title}" v1`)(line)
               ? Str.includes("identical to page 1 (annotation ann_")(line)
+              : false,
+          ),
+        );
+        assert.ok(
+          Arr.some(lines, (line) =>
+            Str.startsWith(
+              `Handwriting detail of Page 2 of ${file.pageCount} · "${LONG_PLAN.title}" v1`,
+            )(line)
+              ? Str.includes("identical to the handwriting detail of page 1 (annotation ann_")(line)
               : false,
           ),
         );
@@ -219,6 +287,16 @@ describe("ink drawn for the agent", () => {
         assert.ok(isInkRed(third.image, 150, 200));
         assert.ok(inkRedPixels(third.image) > 1000);
 
+        // Detail images are pure black-on-white (0 red pixels), cropped and upscaled.
+        assert.equal(inkRedPixels(firstDetail.image), 0);
+        assert.equal(inkRedPixels(thirdDetail.image), 0);
+        assert.ok(darkPixels(firstDetail.image) > 500);
+        assert.ok(darkPixels(thirdDetail.image) > 1000);
+        assert.ok(
+          firstDetail.image.width > 220,
+          "detail crop upscales the stroke for crisp readability",
+        );
+
         // The long ink is not shown inline, but it is drawn whole.
         const shown = yield* Schema.decodeUnknownEffect(Shown)(data);
 
@@ -230,6 +308,7 @@ describe("ink drawn for the agent", () => {
           Arr.findFirst(lines, (line) => Str.includes("in red (#E00000)")(line)),
         );
 
+        assert.ok(Str.includes("handwriting detail")(legend));
         assert.ok(Str.includes("The page itself may also contain red")(legend));
         assert.ok(Str.includes("ask the user one short question")(legend));
         assert.ok(!Str.includes("never part of the page")(legend));
@@ -241,12 +320,13 @@ describe("ink drawn for the agent", () => {
           ),
         );
 
-        // Two composites (pages 1 and 2 are one): a second read draws nothing again.
-        assert.equal(composites(), 2);
+        // Four cached entries (2 context composites + 2 detail images; pages 1 and 2 share both):
+        // a second read draws nothing again.
+        assert.equal(composites(), 4);
 
         const again = yield* annotations({ reviewId: review.id, status: "all" });
 
-        assert.equal(composites(), 2);
+        assert.equal(composites(), 4);
         assert.deepEqual(
           Arr.map(labelled(again.content), ({ image }) => inkRedPixels(image)),
           Arr.map(images, ({ image }) => inkRedPixels(image)),
@@ -288,7 +368,7 @@ describe("ink drawn for the agent", () => {
             (x) => isInkRed(only.image, x, 150),
           ),
         );
-        assert.equal(composites(), 1);
+        assert.equal(composites(), 2);
       }),
     ));
 
@@ -311,7 +391,11 @@ describe("ink drawn for the agent", () => {
         ]);
 
         const { content } = yield* annotations({ reviewId: later.id });
-        const labels = Arr.map(labelled(content), ({ label }) => label);
+
+        const labels = Arr.filter(
+          Arr.map(labelled(content), ({ label }) => label),
+          (label) => !isDetailLabel(label),
+        );
 
         assert.match(labels[0] ?? "", new RegExp(`· unchanged since ${earlier.id} `, "u"));
         assert.match(labels[1] ?? "", new RegExp(`· changed since ${earlier.id} `, "u"));
@@ -460,9 +544,177 @@ describe("ink drawn for the agent", () => {
         assert.equal(inkRedPixels(only.image), 0);
       }),
     ));
+
+  it("deduplicates identical handwriting details across distinct page backgrounds", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* shortPlan;
+        const sharedInk = strokeAt(120);
+
+        const review = yield* reviewed(file, "ink-dedup-detail", [
+          { clientId: "", image: printedPage(10), ink: sharedInk },
+          { clientId: "", image: printedPage(40), ink: sharedInk },
+        ]);
+
+        const { content } = yield* annotations({ reviewId: review.id });
+        const images = labelled(content);
+        const lines = texts(content);
+
+        // Both distinct context pages are sent, while the identical detail is sent once.
+        assert.equal(images.length, 3);
+        assert.equal(Arr.filter(images, ({ label }) => !isDetailLabel(label)).length, 2);
+        assert.equal(Arr.filter(images, ({ label }) => isDetailLabel(label)).length, 1);
+        assert.ok(
+          Arr.some(lines, (line) =>
+            Str.startsWith(`Handwriting detail of Page 2 of ${file.pageCount}`)(line)
+              ? Str.includes("identical to the handwriting detail of page 1")(line)
+              : false,
+          ),
+        );
+        // 2 context composites + 1 shared detail image.
+        assert.equal(composites(), 3);
+      }),
+    ));
+
+  it("ignores stale ink-composite-1 cache entries and serves fresh thin composites plus details", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* shortPlan;
+        const ink = strokeAt(100);
+
+        const review = yield* reviewed(file, "ink-cache-version", [
+          { clientId: "", image: blankPage(), ink },
+        ]);
+
+        const [prompt] = h.app.db.sql
+          .exec<{ readonly image_blob_id: string }>(
+            "SELECT image_blob_id FROM prompts WHERE review_id = ?",
+            review.id,
+          )
+          .toArray();
+
+        assert.ok(prompt !== undefined);
+        const blob = h.app.store.blobInfo(prompt.image_blob_id);
+        assert.ok(blob !== undefined);
+
+        // Plant a stale ink-composite-1 entry pointing to a blank white image.
+        const staleKey = sha256(`ink-composite-1\n${blob.sha256}\n${sha256(ink)}\n0,0,1,1`);
+        const staleBlobId = "blb_stale_v1";
+        const now = yield* Clock.currentTimeMillis;
+
+        h.app.db.sql.exec(
+          "INSERT INTO blobs (id, mime, sha256, width, height, bytes, created_at) VALUES (?, 'image/png', ?, ?, ?, ?, ?)",
+          staleBlobId,
+          sha256("stale-v1"),
+          WIDTH,
+          HEIGHT,
+          blankPage(),
+          now,
+        );
+        h.app.db.sql.exec(
+          "INSERT INTO ink_composites (key, blob_id, created_at) VALUES (?, ?, ?)",
+          staleKey,
+          staleBlobId,
+          now,
+        );
+
+        assert.notEqual(COMPOSITE_VERSION, "ink-composite-1");
+
+        const { content } = yield* annotations({ reviewId: review.id });
+        const images = labelled(content);
+
+        assert.equal(images.length, 2);
+        const [context, detail] = images;
+        assert.ok(context !== undefined && detail !== undefined);
+        // Must have drawn fresh red ink (not returned the stale blank v1 cache entry).
+        assert.ok(isInkRed(context.image, 150, 100));
+        assert.equal(inkRedPixels(detail.image), 0);
+        assert.ok(darkPixels(detail.image) > 200);
+        // Stale v1 row + new v2 composite + new detail row.
+        assert.equal(composites(), 3);
+      }),
+    ));
+
+  it("rescues an old saved review (fat-baked PNG + fat stroke JSON) with a legible black-on-white detail and thin red overlay", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* shortPlan;
+
+        // Simulate an old plugin that baked 14px-wide fat black ink onto the PNG and stored
+        // width: 14 in ink_json for two closely spaced strokes (y = 100 and y = 116).
+        const fatCanvas = new Canvas(WIDTH, HEIGHT);
+        fatCanvas.line(50, 100, 230, 100, 7);
+        fatCanvas.line(50, 116, 230, 116, 7);
+
+        const fatInk =
+          '{"coordSpace":"android_px","strokes":[{"width":14,"segments":[[[50,100],[230,100]]]},{"width":14,"segments":[[[50,116],[230,116]]]}]}';
+
+        const review = yield* reviewed(file, "ink-old-fat-review", [
+          { clientId: "", image: fatCanvas.png(), ink: fatInk },
+        ]);
+
+        const { content } = yield* annotations({ reviewId: review.id });
+        const images = labelled(content);
+
+        assert.equal(images.length, 2);
+        const [context, detail] = images;
+        assert.ok(context !== undefined && detail !== undefined);
+
+        // Context red overlay is capped thin (~3px), NOT a 14px solid red band fusing y=100..116.
+        assert.ok(isInkRed(context.image, 140, 100));
+        assert.ok(isInkRed(context.image, 140, 116));
+        assert.ok(
+          !isInkRed(context.image, 140, 108),
+          "gap between closely spaced strokes stays free of red blob fusion",
+        );
+
+        // Detail image is cropped, upscaled, pure black-on-white, with a clean white gap between
+        // the two lines despite the stored width: 14 and the fat-baked PNG!
+        assert.equal(inkRedPixels(detail.image), 0);
+        assert.ok(detail.image.width > 500, "detail upscales the tight bounding box");
+
+        const midX = Math.floor(detail.image.width / 2);
+        const midY = Math.floor(detail.image.height / 2);
+        const midAt = (midY * detail.image.width + midX) * 4;
+
+        assert.ok(
+          (detail.image.rgba[midAt] ?? 0) > 240,
+          "midpoint between the two strokes is clean white on the detail image",
+        );
+        assert.ok(darkPixels(detail.image) > 500);
+      }),
+    ));
+
+  it("still renders the handwriting detail when the base image exceeds compositable pixel limits", () =>
+    run(
+      Effect.gen(function* () {
+        const file = yield* shortPlan;
+
+        const review = yield* reviewed(file, "ink-oversized-base", [
+          { clientId: "", image: printedPage(10), ink: strokeAt(100) },
+        ]);
+
+        // Pretend the stored PNG exceeds INK_LIMITS.maxPixels (8,000,000).
+        h.app.db.sql.exec(
+          "UPDATE blobs SET width = 4000, height = 3000 WHERE id IN (SELECT image_blob_id FROM prompts WHERE review_id = ?)",
+          review.id,
+        );
+
+        const { content } = yield* annotations({ reviewId: review.id });
+        const images = labelled(content);
+
+        assert.equal(images.length, 2);
+        const [context, detail] = images;
+        assert.ok(context !== undefined && detail !== undefined);
+        assert.match(context.label, /the ink could not be drawn \(the image is too large/u);
+        assert.equal(inkRedPixels(context.image), 0);
+        assert.equal(inkRedPixels(detail.image), 0);
+        assert.ok(darkPixels(detail.image) > 200);
+      }),
+    ));
 });
 
-describe("stroke JSON", () => {
+describe("stroke JSON and detail layout", () => {
   it("reads every shape the tablet has sent, and refuses what it cannot draw", () => {
     assert.equal(Result.getOrThrow(parseInk('{"strokes":[[[1,1],[2,3]]]}')).length, 1);
     assert.deepEqual(parseInk("not json"), parseInk("{"));
@@ -471,5 +723,71 @@ describe("stroke JSON", () => {
       parseInk(`{"strokes":[${Str.repeat(20_001)("[[1,1]],")}[[1,1]]]}`)._tag,
       "Failure",
     );
+  });
+
+  it("caps red overlay stroke width regardless of fat stored widths", () => {
+    const fat = Result.getOrThrow(
+      parseInk('{"strokes":[{"width":36,"segments":[[[100,100],[400,100]]]}]}'),
+    );
+
+    const svg = inkPaths(fat, IDENTITY_PLACEMENT, { width: 1184, height: 1578 });
+    const match = /stroke-width="([\d.]+)"/u.exec(svg);
+
+    assert.ok(match !== null);
+    assert.ok(Number(match[1]) <= 3.1, `expected capped overlay width, got ${match[1]}`);
+  });
+
+  it("normalizes detail stroke width independently of stored width and collapses separated vertical bands", () => {
+    const thin = Result.getOrThrow(
+      parseInk('{"strokes":[{"width":2,"segments":[[[700,100],[1000,140]]]}]}'),
+    );
+
+    const fat = Result.getOrThrow(
+      parseInk('{"strokes":[{"width":24,"segments":[[[700,100],[1000,140]]]}]}'),
+    );
+
+    const thinDetail = Option.getOrThrow(
+      inkDetailLayout(thin, IDENTITY_PLACEMENT, Option.some({ width: 1184, height: 1578 })),
+    );
+
+    const fatDetail = Option.getOrThrow(
+      inkDetailLayout(fat, IDENTITY_PLACEMENT, Option.some({ width: 1184, height: 1578 })),
+    );
+
+    assert.deepEqual(
+      fatDetail,
+      thinDetail,
+      "detail output is completely independent of stored width",
+    );
+    assert.ok(fatDetail.size.width > 600, "tight small note is upscaled");
+    assert.ok(fatDetail.size.width * fatDetail.size.height <= 4_000_000);
+    assert.equal(DETAIL_VERSION, "ink-detail-1");
+
+    // Two notes separated by a large empty vertical gap collapse into stacked bands with a divider.
+    const separated = Result.getOrThrow(
+      parseInk(
+        '{"strokes":[{"width":14,"segments":[[[700,100],[1000,160]]]},{"width":14,"segments":[[[120,1320],[520,1400]]]}]}',
+      ),
+    );
+
+    const stacked = Option.getOrThrow(
+      inkDetailLayout(separated, IDENTITY_PLACEMENT, Option.some({ width: 1184, height: 1578 })),
+    );
+
+    assert.ok(Str.includes("<line ")(stacked.content), "separated bands get a divider rule");
+    assert.ok(
+      stacked.size.height < stacked.size.width,
+      "empty middle gap was collapsed instead of producing a tall sparse sheet",
+    );
+
+    // Adversarial coordinates stay bounded under the pixel cap.
+    const extreme = Result.getOrThrow(
+      parseInk('{"strokes":[{"width":14,"segments":[[[0,0],[1000000,1000000]]]}]}'),
+    );
+
+    const bounded = Option.getOrThrow(inkDetailLayout(extreme, IDENTITY_PLACEMENT));
+
+    assert.ok(bounded.size.width <= 1568 && bounded.size.height <= 1568);
+    assert.ok(bounded.size.width * bounded.size.height <= 4_000_000);
   });
 });

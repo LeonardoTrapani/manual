@@ -41,6 +41,7 @@ const BlankRasterizer = Layer.succeed(Rasterizer, {
     }),
   sectionLayout: (input) => layoutSection(input, "monospace"),
   inkCompositePng: ({ png }) => Effect.succeed(png),
+  inkDetailPng: () => Effect.sync(() => pngOfSize(64)),
 });
 
 /**

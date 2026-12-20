@@ -766,12 +766,15 @@ describe("a review of a PDF", () => {
         const notes = yield* Schema.decodeEffect(Schema.fromJsonString(ModernResult))(read.text);
         const images = Arr.filter(notes.result.content, (item) => item.type === "image");
 
-        assert.equal(images.length, 1);
+        assert.equal(images.length, 2, "context page + black-on-white handwriting detail");
 
         const composite = decodePngRgba(Buffer.from(images[0]?.data ?? "", "base64"));
+        const detail = decodePngRgba(Buffer.from(images[1]?.data ?? "", "base64"));
 
         assert.deepEqual([composite.width, composite.height], [612, 792]);
         assert.ok(inkRedPixels(composite) > 0, "the ink is drawn over the page in red");
+        assert.equal(inkRedPixels(detail), 0, "the detail image is black-on-white");
+        assert.ok(detail.width > 0 && detail.height > 0);
       }),
     ));
 
