@@ -23,7 +23,12 @@ import {
   sha256Hex,
 } from "../build/test-dist/core/crypto.js";
 import { normalizeOrigin, resolvePinnedUrl } from "../build/test-dist/core/origin.js";
-import { extractDocPageInk, safeAccessorSize } from "../build/test-dist/core/docInk.js";
+import {
+  extractDocPageInk,
+  inspectDocPageInk,
+  mapPenStyle,
+  safeAccessorSize,
+} from "../build/test-dist/core/docInk.js";
 import {
   describePromptStatus,
   evaluateBindingCertainty,
@@ -334,6 +339,175 @@ describe("DOC ink extraction & PNG pixel compositing", () => {
       [255, 255, 255, 255],
       "eraser trail #4 must not draw ink",
     );
+  });
+
+  it("maps thick Supernote pen and marker thicknesses to thin, legible widths and caps baked ink", async () => {
+    // Small SDK units (1..20), mid units (20..99) and large units (100..1000) all stay thin.
+    for (const thickness of [3, 6, 10, 14, 18, 50, 90, 500, 1000]) {
+      const pen = mapPenStyle(0x00, 10, thickness);
+
+      assert.ok(
+        pen.width >= 1.6 && pen.width <= 3.6,
+        `expected thin pen width for thickness=${thickness}, got ${pen.width}`,
+      );
+      assert.equal(pen.alpha, 255);
+    }
+
+    // Markers stay semi-transparent and bounded well below the old 36px blobs.
+    for (const thickness of [5, 14, 50, 500, 1000]) {
+      const marker = mapPenStyle(0x9d, 11, thickness);
+
+      assert.ok(
+        marker.width >= 6 && marker.width <= 16,
+        `expected bounded marker width for thickness=${thickness}, got ${marker.width}`,
+      );
+      assert.equal(marker.alpha, 110);
+    }
+
+    // Verify inspectDocPageInk emits thin widths even for thickness=14 and thickness=500,
+    // and compositeDocInkPng clamps baked stroke width so nearby horizontal strokes never fuse.
+    const W = 1184;
+    const H = 1578;
+    const captureDir = join(storage.privateRoot, "capture");
+    mkdirSync(captureDir, { recursive: true });
+    const basePngPath = join(captureDir, "doc-dense.png");
+    writeFileSync(basePngPath, makeUnmarkedDocPagePng(W, H));
+
+    host.docElements = [
+      {
+        uuid: "dense-1",
+        type: 0,
+        numInPage: 1,
+        thickness: 14,
+        stroke: {
+          penColor: 0x00,
+          penType: 10,
+          points: makeSdkAccessor([
+            { x: 200, y: 400 },
+            { x: 500, y: 400 },
+          ]),
+          flagDraw: makeSdkAccessor([true, true]),
+          eraseLineTrailNums: makeSdkAccessor([]),
+        },
+      },
+      {
+        uuid: "dense-2",
+        type: 0,
+        numInPage: 2,
+        thickness: 500,
+        stroke: {
+          penColor: 0x00,
+          penType: 1,
+          points: makeSdkAccessor([
+            { x: 200, y: 414 },
+            { x: 500, y: 414 },
+          ]),
+          flagDraw: makeSdkAccessor([true, true]),
+          eraseLineTrailNums: makeSdkAccessor([]),
+        },
+      },
+    ];
+
+    const inspected = await inspectDocPageInk(
+      host,
+      "/storage/emulated/0/Document/spec.pdf",
+      0,
+      { width: W, height: H },
+      2,
+      "pdf",
+    );
+
+    assert.equal(inspected.status, "visible");
+
+    if (inspected.status !== "visible") return;
+
+    const [firstStroke, secondStroke] = inspected.strokes;
+    assert.ok(firstStroke !== undefined && secondStroke !== undefined);
+    assert.ok(firstStroke.width <= 3.6);
+    assert.ok(secondStroke.width <= 3.6);
+
+    // Even if a caller passes a fat width directly to compositeDocInkPng, baking caps it so the
+    // 14px gap between y=400 and y=414 stays clean white (y=407 untouched).
+    const out = await storage.compositeDocInkPng(
+      basePngPath,
+      [
+        {
+          color: 0xff000000 | 0,
+          alpha: 255,
+          width: 18,
+          segments: [
+            [
+              [200, 400],
+              [500, 400],
+            ],
+          ],
+        },
+        {
+          color: 0xff000000 | 0,
+          alpha: 255,
+          width: 18,
+          segments: [
+            [
+              [200, 414],
+              [500, 414],
+            ],
+          ],
+        },
+      ],
+      W,
+      H,
+      storage.privateRoot,
+      "outbox/doc_clamped.png",
+    );
+
+    const comp = decodePng(readFileSync(out.path));
+
+    assert.ok(getPixel(comp, 350, 400)[0] < 20, "top line drawn");
+    assert.ok(getPixel(comp, 350, 414)[0] < 20, "bottom line drawn");
+    assert.deepEqual(
+      getPixel(comp, 350, 407),
+      [255, 255, 255, 255],
+      "clamped stroke width keeps gap between nearby strokes white",
+    );
+
+    // Historical page fingerprints stay unchanged so upgraded tablets do not resend old pages.
+    host.docElements = [
+      {
+        uuid: "line",
+        type: 0,
+        numInPage: 1,
+        thickness: 5,
+        stroke: {
+          penColor: 0x00,
+          penType: 10,
+          points: makeSdkAccessor([
+            { x: 100, y: 200 },
+            { x: 400, y: 200 },
+            { x: 700, y: 200 },
+          ]),
+          flagDraw: makeSdkAccessor([true, true, true]),
+          eraseLineTrailNums: makeSdkAccessor([]),
+        },
+      },
+    ];
+
+    const historical = await inspectDocPageInk(
+      host,
+      "/storage/emulated/0/Document/spec.pdf",
+      0,
+      { width: 1404, height: 1872 },
+      1,
+    );
+
+    assert.equal(historical.status, "visible");
+
+    if (historical.status !== "visible") return;
+
+    assert.equal(
+      historical.fingerprint,
+      "b30fb435a299b066878f8faf517f1b730890523ee0110a0136605e4a19171a30",
+    );
+    assert.ok((historical.strokes[0]?.width ?? 99) <= 3.6);
   });
 
   it("blocks ambiguous DOC pages and suggests Lasso (generateLassoPreview)", async () => {

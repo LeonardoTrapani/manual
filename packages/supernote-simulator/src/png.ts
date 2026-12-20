@@ -399,6 +399,30 @@ export function drawStrokeOnRgba(
   }
 }
 
+const PEN_MIN_WIDTH = 1.6;
+
+const PEN_MAX_WIDTH = 3.6;
+
+const MARKER_MIN_WIDTH = 6;
+
+const MARKER_MAX_WIDTH = 16;
+
+function rawPenWidth(isMarker: boolean, baseThickness: number): number {
+  if (isMarker) {
+    if (baseThickness >= 100) return baseThickness * 0.016;
+
+    if (baseThickness >= 10) return 6 + (baseThickness - 10) * 0.1;
+
+    return 6 + baseThickness * 0.6;
+  }
+
+  if (baseThickness >= 100) return baseThickness * 0.0055;
+
+  if (baseThickness >= 20) return 2.0 + (baseThickness - 20) * 0.02;
+
+  return 1.4 + baseThickness * 0.11;
+}
+
 /** Maps Supernote pen constants into RGBA stroke style, matching plugin/src/core/docInk.ts. */
 export function mapSupernotePenStyle(
   penColor: number,
@@ -414,10 +438,10 @@ export function mapSupernotePenStyle(
   const isMarker = penType === 11;
   const alpha = isMarker ? 110 : 255;
   const baseThickness = Number.isFinite(thickness) && thickness > 0 ? thickness : 3;
-
-  const width = isMarker
-    ? Math.max(8, Math.min(36, baseThickness >= 10 ? baseThickness * 0.45 : baseThickness * 3))
-    : Math.max(2, Math.min(18, baseThickness >= 20 ? baseThickness * 0.16 : baseThickness));
+  const rawWidth = rawPenWidth(isMarker, baseThickness);
+  const minWidth = isMarker ? MARKER_MIN_WIDTH : PEN_MIN_WIDTH;
+  const maxWidth = isMarker ? MARKER_MAX_WIDTH : PEN_MAX_WIDTH;
+  const width = Math.round(Math.max(minWidth, Math.min(maxWidth, rawWidth)) * 10) / 10;
 
   return { color: color | 0, alpha, width };
 }
@@ -523,12 +547,19 @@ export function compositeDocInk(
   const sy = out.height / pageSize.height;
   const avgScale = (sx + sy) * 0.5;
 
+  const minSide = Math.min(out.width, out.height);
+  const maxPenWidth = Math.max(2.0, minSide * 0.0026);
+  const maxMarkerWidth = Math.max(6.0, minSide * 0.012);
+
   for (const stroke of strokes) {
+    const alpha = Math.max(0, Math.min(255, stroke.alpha));
+    const maxWidth = alpha < 255 ? maxMarkerWidth : maxPenWidth;
+
     const style: StrokeDrawStyle = {
       // React Native getInt narrows a double to a Java int, saturating on overflow.
       color: Math.trunc(Math.max(-0x80000000, Math.min(0x7fffffff, stroke.color))),
-      alpha: Math.max(0, Math.min(255, stroke.alpha)),
-      width: Math.max(1.5, stroke.width * avgScale),
+      alpha,
+      width: Math.max(1.5, Math.min(maxWidth, stroke.width * avgScale)),
     };
 
     for (const seg of stroke.segments) {

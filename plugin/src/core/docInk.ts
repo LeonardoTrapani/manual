@@ -126,7 +126,41 @@ export async function readAllAccessorItems<T>(
   return out;
 }
 
-function mapPenStyle(penColor: number, penType: number, thickness: number) {
+const PEN_MIN_WIDTH = 1.6;
+
+const PEN_MAX_WIDTH = 3.6;
+
+const MARKER_MIN_WIDTH = 6;
+
+const MARKER_MAX_WIDTH = 16;
+
+function rawPenWidth(isMarker: boolean, baseThickness: number): number {
+  if (isMarker) {
+    if (baseThickness >= 100) return baseThickness * 0.016;
+
+    if (baseThickness >= 10) return 6 + (baseThickness - 10) * 0.1;
+
+    return 6 + baseThickness * 0.6;
+  }
+
+  if (baseThickness >= 100) return baseThickness * 0.0055;
+
+  if (baseThickness >= 20) return 2.0 + (baseThickness - 20) * 0.02;
+
+  return 1.4 + baseThickness * 0.11;
+}
+
+/** Legacy width mapping kept solely for backwards-compatible on-device page fingerprints. */
+function legacyPenWidth(penType: number, thickness: number): number {
+  const isMarker = penType === 11;
+  const baseThickness = Number.isFinite(thickness) && thickness > 0 ? thickness : 3;
+
+  return isMarker
+    ? Math.max(8, Math.min(36, baseThickness >= 10 ? baseThickness * 0.45 : baseThickness * 3))
+    : Math.max(2, Math.min(18, baseThickness >= 20 ? baseThickness * 0.16 : baseThickness));
+}
+
+export function mapPenStyle(penColor: number, penType: number, thickness: number) {
   // Supernote penColor constants: 0x00=black, 0x9D=dark gray, 0xC9=light gray, 0xFE=white
   let color = 0xff000000;
 
@@ -143,10 +177,12 @@ function mapPenStyle(penColor: number, penType: number, thickness: number) {
   const alpha = isMarker ? 110 : 255;
   const baseThickness = Number.isFinite(thickness) && thickness > 0 ? thickness : 3;
 
-  // Convert Supernote thickness units (typically 1..100 or px) into sensible pixel stroke width
-  const width = isMarker
-    ? Math.max(8, Math.min(36, baseThickness >= 10 ? baseThickness * 0.45 : baseThickness * 3))
-    : Math.max(2, Math.min(18, baseThickness >= 20 ? baseThickness * 0.16 : baseThickness));
+  // Map Supernote thickness units into crisp, legible pixel widths so baked handwriting never
+  // fuses into solid blobs on ~1184-1404px pages.
+  const rawWidth = rawPenWidth(isMarker, baseThickness);
+  const minWidth = isMarker ? MARKER_MIN_WIDTH : PEN_MIN_WIDTH;
+  const maxWidth = isMarker ? MARKER_MAX_WIDTH : PEN_MAX_WIDTH;
+  const width = Math.round(Math.max(minWidth, Math.min(maxWidth, rawWidth)) * 10) / 10;
 
   // ReadableNativeMap.getInt saturates unsigned ARGB above Integer.MAX_VALUE.
   return { color: color | 0, alpha, width };
@@ -210,11 +246,14 @@ function describeUnsupportedElementType(elementType: number): string {
   }
 }
 
-function computeStrokesFingerprint(strokes: DrawableStrokePayload[]): string {
-  const canonical = strokes.map((s) => ({
+function computeStrokesFingerprint(
+  strokes: DrawableStrokePayload[],
+  legacyWidths: number[],
+): string {
+  const canonical = strokes.map((s, index) => ({
     c: s.color >>> 0, // Keep the original unsigned fingerprint encoding.
     a: s.alpha,
-    w: Math.round(s.width * 10),
+    w: Math.round((legacyWidths[index] ?? s.width) * 10),
     s: s.segments.map((seg) => seg.map(([x, y]) => [Math.round(x), Math.round(y)])),
   }));
 
@@ -328,10 +367,16 @@ async function extractVisibleReviewStrokes(
   eraserElementUuids: Set<string>,
   pageSize: { width: number; height: number },
 ): Promise<
-  | { ok: true; strokes: DrawableStrokePayload[]; totalSegments: number }
+  | {
+      ok: true;
+      strokes: DrawableStrokePayload[];
+      legacyWidths: number[];
+      totalSegments: number;
+    }
   | { ok: false; reason: string; message: string }
 > {
   const drawableStrokes: DrawableStrokePayload[] = [];
+  const legacyWidths: number[] = [];
   let totalSegments = 0;
 
   for (const el of elements) {
@@ -440,18 +485,21 @@ async function extractVisibleReviewStrokes(
     }
 
     if (segments.length > 0) {
-      const style = mapPenStyle(stroke.penColor ?? 0, stroke.penType ?? 10, el.thickness ?? 3);
+      const penType = stroke.penType ?? 10;
+      const thickness = el.thickness ?? 3;
+      const style = mapPenStyle(stroke.penColor ?? 0, penType, thickness);
       drawableStrokes.push({
         color: style.color,
         alpha: style.alpha,
         width: style.width,
         segments,
       });
+      legacyWidths.push(legacyPenWidth(penType, thickness));
       totalSegments += segments.length;
     }
   }
 
-  return { ok: true, strokes: drawableStrokes, totalSegments };
+  return { ok: true, strokes: drawableStrokes, legacyWidths, totalSegments };
 }
 
 /**
@@ -550,7 +598,7 @@ export async function inspectDocPageInk(
       strokeCount: pass2.strokes.length,
       segmentCount: pass2.totalSegments,
       erasedTrailCount: pass1.erasedTrailNums.size,
-      fingerprint: computeStrokesFingerprint(pass2.strokes),
+      fingerprint: computeStrokesFingerprint(pass2.strokes, pass2.legacyWidths),
     };
   } catch {
     return {

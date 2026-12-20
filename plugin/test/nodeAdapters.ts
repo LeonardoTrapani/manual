@@ -556,20 +556,19 @@ export class NodeNativeStorage implements NativeStorageBridge {
     const sy = img.height / pageHeight;
     const avgScale = (sx + sy) / 2;
 
+    const minSide = Math.min(img.width, img.height);
+    const maxPenWidth = Math.max(2.0, minSide * 0.0026);
+    const maxMarkerWidth = Math.max(6.0, minSide * 0.012);
+
     for (const stroke of strokes) {
+      const alpha = Math.max(0, Math.min(255, stroke.alpha));
+      const maxWidth = alpha < 255 ? maxMarkerWidth : maxPenWidth;
+      const strokeWidth = Math.max(1.5, Math.min(maxWidth, stroke.width * avgScale));
+
       for (const seg of stroke.segments) {
         if (seg.length === 1) {
           const [x, y] = seg[0]!;
-          drawLineOnRgba(
-            img,
-            x * sx,
-            y * sy,
-            x * sx,
-            y * sy,
-            stroke.color,
-            stroke.alpha,
-            stroke.width * avgScale,
-          );
+          drawLineOnRgba(img, x * sx, y * sy, x * sx, y * sy, stroke.color, alpha, strokeWidth);
         } else {
           for (let i = 1; i < seg.length; i++) {
             const [x0, y0] = seg[i - 1]!;
@@ -581,8 +580,8 @@ export class NodeNativeStorage implements NativeStorageBridge {
               x1 * sx,
               y1 * sy,
               stroke.color,
-              stroke.alpha,
-              stroke.width * avgScale,
+              alpha,
+              strokeWidth,
             );
           }
         }
