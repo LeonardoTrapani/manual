@@ -326,7 +326,7 @@ export const runReviewCases = (params: {
       "the agent gets one new annotation, on page 7",
     );
 
-    const received = notesAnswer.images[0];
+    const received = notesAnswer.pageImages[0];
 
     if (received === undefined) return yield* fail("no image of the changed page");
 

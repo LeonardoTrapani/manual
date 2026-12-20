@@ -662,7 +662,14 @@ export const runMainPath = (params: {
       notes.annotations.length === 3,
       `agent got ${notes.annotations.length} annotations`,
     );
-    yield* check(notesAnswer.images.length >= 3, `agent got ${notesAnswer.images.length} images`);
+    yield* check(
+      notesAnswer.pageImages.length === 3,
+      `agent got ${notesAnswer.pageImages.length} page images`,
+    );
+    yield* check(
+      notesAnswer.detailImages.length === 3,
+      `agent got ${notesAnswer.detailImages.length} handwriting details, one per page expected`,
+    );
 
     yield* Effect.forEach(
       notes.annotations,
@@ -687,8 +694,8 @@ export const runMainPath = (params: {
       { concurrency: 1 },
     );
 
-    // Each received page image carries the ink where it was drawn.
-    const imageOfPage = notesAnswer.images;
+    // Each received page image carries the ink where it was drawn. Its handwriting detail follows it.
+    const imageOfPage = notesAnswer.pageImages;
 
     yield* Effect.forEach(
       MARKED_PAGES,

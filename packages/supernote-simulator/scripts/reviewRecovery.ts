@@ -311,7 +311,7 @@ export const runInterruptedReview = (params: {
       "the rest of the review arrives",
     );
 
-    const images = [...first.images, ...rest.images];
+    const images = [...first.pageImages, ...rest.pageImages];
 
     yield* Effect.forEach(
       MARKED_PAGES,

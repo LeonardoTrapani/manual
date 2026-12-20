@@ -662,4 +662,122 @@ describe("S1: manual_annotations reviewId, after, next and incomplete-review war
       Effect.runPromise,
     );
   });
+
+  it("counts handwriting detail bytes toward answerBytes so extra detail images never overflow the budget", () => {
+    // First measure exact bytes of 2 pages' context + detail images, then set answerBytes just
+    // below (page0 context + page0 detail + page1 context + page1 detail) while above
+    // (page0 context + page0 detail + page1 context): page 1 must be deferred to the next call.
+    const measureAndBudget = (answerBytes: Option.Option<number>) =>
+      Layer.succeed(Blobs, {
+        stage: (image) => Effect.sync(() => stagedBlob(image, image.bytes)),
+        stageWithId: (id, image) => Effect.sync(() => stagedBlobWithId(id, image, image.bytes)),
+        missing: () => Effect.succeed([]),
+        load: (blob) => Effect.succeedSome(blob.inline),
+        storedSize: () => Option.none(),
+        fitting: Arr.length,
+        answerBytes,
+        scheduleSweep: Effect.void,
+      });
+
+    const runScenario = (answerBytes: Option.Option<number>) =>
+      Effect.gen(function* () {
+        const { agent, device, url } = yield* served;
+        const client = yield* connectMcp(url, agent.token);
+        const tablet = reviewRoutes(overHttp(url, device.token));
+
+        const published = yield* callMcp(client, "manual_publish", {
+          projectKey: "locus",
+          title: "Two Inked Pages",
+          sections: [
+            { id: "p0", title: "Page 0", body: "Body 0." },
+            { id: "p1", title: "Page 1", body: "Body 1." },
+          ],
+        });
+
+        const doc = yield* Schema.decodeUnknownEffect(Published, { onExcessProperty: "ignore" })(
+          published.data,
+        );
+
+        const file = yield* Effect.flatMap(tablet.file(doc.documentId, "latest"), (answer) =>
+          parsed(answer, FileAnswer),
+        ).pipe(Effect.map(({ reviewFile }) => reviewFile));
+
+        const begun = yield* Effect.flatMap(
+          tablet.begin(announcement(file, "review-detail-budget", [0, 1])),
+          (answer) => parsed(answer, ReviewAnswer),
+        );
+
+        yield* Effect.forEach(
+          [0, 1],
+          (page) =>
+            tablet.upload(begun.review.id, page, {
+              clientId: `review-detail-budget-p${page}`,
+              image: marked(page),
+              ink: `{"coordSpace":"android_px","strokes":[{"width":12,"segments":[[[40,${80 + page * 120}],[280,${140 + page * 120}]]]}]}`,
+            }),
+          ONE,
+        );
+
+        yield* tablet.submit(begun.review.id);
+
+        const raw = yield* Effect.promise(() =>
+          client.callTool({ name: "manual_annotations", arguments: { status: "pending" } }),
+        );
+
+        const content = Arr.isArray(raw.content) ? raw.content : [];
+
+        const imageSizes = Arr.filterMap(content, (item) => {
+          const decoded = Schema.decodeUnknownOption(
+            Schema.Struct({ type: Schema.Literal("image"), data: Schema.String }),
+          )(item);
+
+          return Option.match(decoded, {
+            onNone: () => Result.failVoid,
+            onSome: ({ data }) => Result.succeed(Buffer.from(data, "base64").byteLength),
+          });
+        });
+
+        const firstText = Arr.findFirst(content, (item) =>
+          Option.isSome(Schema.decodeUnknownOption(TextItem)(item)),
+        ).pipe(
+          Option.flatMap((item) => Schema.decodeUnknownOption(TextItem)(item)),
+          Option.map(({ text }) => text),
+          Option.getOrElse(() => "{}"),
+        );
+
+        const notes = yield* decodeNotes(
+          Schema.decodeOption(Schema.fromJsonString(Schema.Json))(firstText).pipe(
+            Option.getOrElse(() => null),
+          ),
+        );
+
+        return { imageSizes, notes };
+      }).pipe(
+        Effect.scoped,
+        Effect.provide([answerBytes.pipe(measureAndBudget, servicesWith), FetchHttpClient.layer]),
+      );
+
+    return Effect.gen(function* () {
+      const unbounded = yield* runScenario(Option.none());
+
+      assert.equal(unbounded.notes.annotations.length, 2);
+      assert.equal(unbounded.imageSizes.length, 4, "2 context + 2 detail images");
+
+      const [ctx0 = 0, det0 = 0, ctx1 = 0, det1 = 0] = unbounded.imageSizes;
+
+      assert.ok(det1 > 0, "second detail image has positive size");
+
+      // Tight budget: fits page 0 (context+detail) + page 1 context, NOT page 1 detail.
+      const tightBudget = ctx0 + det0 + ctx1 + Math.floor(det1 / 2);
+      const bounded = yield* runScenario(Option.some(tightBudget));
+
+      assert.equal(
+        bounded.notes.annotations.length,
+        1,
+        "page 1 is deferred because its detail image pushes total bytes over answerBytes",
+      );
+      assert.equal(bounded.notes.remaining, 1);
+      assert.equal(bounded.imageSizes.length, 2);
+    }).pipe(Effect.runPromise);
+  });
 });

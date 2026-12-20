@@ -147,9 +147,11 @@ a review or notes: `manual_list {}` shows the sessions with
 Call `manual_annotations` with `{"sessionId": "<id>", "includePageImages": true}`
 (reading marks notes as seen, so ask for page images right away). Look at
 every image: the drawing *is* the prompt. **Red marks are the user's
-handwriting**, which Manual draws over the page from the tablet's strokes. The
-page itself may also contain red (a chart, a highlight): when it is unclear
-which marks are handwriting, or what a mark means, ask one short question.
+handwriting**, which Manual draws over the page from the tablet's strokes for
+placement, followed by a cropped black-on-white handwriting detail drawn from
+the strokes alone for reading the words clearly. The page itself may also contain red
+(a chart, a highlight): when it is unclear which marks are handwriting, or what
+a mark means, ask one short question.
 
 - Pages sent together are one review (`rvw_…`). They come in page order, each
   with `review`, and `reviews` reports `unread` and `unreadable` pages. Pass

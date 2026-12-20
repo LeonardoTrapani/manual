@@ -345,7 +345,8 @@ describe("a whole-plan review", () => {
         );
         const content = yield* Schema.decodeUnknownEffect(Content)(answer.result.content);
 
-        // Each page as the tablet drew it, in page order, with the user's ink over it in red.
+        // Each page as the tablet drew it (with red ink over it), followed by its black-on-white
+        // handwriting detail, in page order.
         const images = Arr.map(
           Arr.filterMap(content, ({ data, type }) =>
             type === "image" && data !== undefined ? Result.succeed(data) : Result.failVoid,
@@ -353,12 +354,21 @@ describe("a whole-plan review", () => {
           (data) => decodePngRgba(Buffer.from(data, "base64")),
         );
 
-        assert.deepEqual(
-          Arr.map(images, ({ width, height }) => [width, height]),
-          Arr.map(MARKED, () => [351, 468]),
-          "the images, in page order",
+        assert.equal(
+          images.length,
+          MARKED.length * 2,
+          "context page + handwriting detail per page",
         );
-        Arr.forEach(Arr.zip(images, MARKED), ([image, page]) => {
+
+        const contexts = Arr.filter(images, (_, index) => index % 2 === 0);
+        const details = Arr.filter(images, (_, index) => index % 2 === 1);
+
+        assert.deepEqual(
+          Arr.map(contexts, ({ width, height }) => [width, height]),
+          Arr.map(MARKED, () => [351, 468]),
+          "the context images, in page order",
+        );
+        Arr.forEach(Arr.zip(contexts, MARKED), ([image, page]) => {
           const at = ((40 + page * 10) * image.width + 160) * 4;
 
           assert.ok(
@@ -366,6 +376,10 @@ describe("a whole-plan review", () => {
             `page ${page + 1} keeps its own stroke`,
           );
           assert.ok(inkRedPixels(image) > 0, `page ${page + 1} shows its ink in red`);
+        });
+        Arr.forEach(details, (detail, index) => {
+          assert.equal(inkRedPixels(detail), 0, `detail ${index + 1} is black-on-white, not red`);
+          assert.ok(detail.width > 0 && detail.height > 0);
         });
 
         const updated = yield* called(

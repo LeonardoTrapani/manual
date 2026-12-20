@@ -80,8 +80,9 @@ are untested and unsupported.
     Reads `PluginFileAPI.getElements(page, notePath)` + `PluginFileAPI.getPageSize` (Android pixel
     coordinates), works around `sn-plugin-lib@0.2.5`'s `ElementDataAccessor.size() === -1` quirk for
     empty lists, respects `flagDraw` and `eraseLineTrailNums` so erased strokes are never drawn,
-    composites valid ink onto the base DOC PNG, and blocks with a Lasso (`generateLassoPreview`)
-    recommendation whenever ink state is ambiguous.
+    composites valid ink onto the base DOC PNG at thin, legible stroke widths (clamped in both JS
+    and native Java so tight handwriting stays readable), and blocks with a Lasso
+    (`generateLassoPreview`) recommendation whenever ink state is ambiguous.
   - `controller.ts`: coordinates pairing, allowlisted project selection on unbound pages, explicit
     destination confirmation on free `.note` notebooks (where Supernote exposes no stable page ID
     across insertions/deletions/reorders) while preserving one-tap **Send review** on unaltered dedicated

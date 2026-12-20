@@ -14,6 +14,12 @@ export interface InkCompositeInput {
   readonly paths: string;
 }
 
+/** Black-on-white handwriting detail SVG content (inkOverlay.ts) at `size`. */
+export interface InkDetailInput {
+  readonly size: ImageSize;
+  readonly content: string;
+}
+
 export class Rasterizer extends Context.Service<
   Rasterizer,
   {
@@ -21,5 +27,7 @@ export class Rasterizer extends Context.Service<
     readonly sectionLayout: (input: SectionRenderInput) => SectionLayout;
     /** The PNG with the ink drawn over it, the same size. */
     readonly inkCompositePng: (input: InkCompositeInput) => Effect.Effect<Uint8Array, AppError>;
+    /** Black-on-white handwriting-only PNG drawn from vector paths. */
+    readonly inkDetailPng: (input: InkDetailInput) => Effect.Effect<Uint8Array, AppError>;
   }
 >()("manual/render/rasterizer") {}

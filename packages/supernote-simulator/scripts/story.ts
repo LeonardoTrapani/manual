@@ -904,15 +904,17 @@ export const runSimulationStory = (
     });
 
     // ---- Scene 7: Transient 503 + response lost after server committed (idempotent replay) ----
+    // A tick on the paper left of v2's black "Loop on" pill: drawn on the pill, thin ink hides in
+    // it, and the ink check cannot tell the page from one without it.
     yield* tablet1.writeOn(
       0,
       [
         {
           id: "followup-check",
           points: [
-            { x: 1020, y: 1210, pressure: 0.7 },
-            { x: 1060, y: 1255, pressure: 0.8 },
-            { x: 1135, y: 1165, pressure: 0.65 },
+            { x: 780, y: 1205, pressure: 0.7 },
+            { x: 815, y: 1245, pressure: 0.8 },
+            { x: 880, y: 1170, pressure: 0.65 },
           ],
         },
       ],

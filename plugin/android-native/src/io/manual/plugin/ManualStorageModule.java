@@ -551,10 +551,16 @@ public class ManualStorageModule extends ReactContextBaseJavaModule {
                     paint.setStrokeCap(Paint.Cap.ROUND);
                     paint.setStrokeJoin(Paint.Join.ROUND);
 
+                    float minSide = Math.min(bmpW, bmpH);
+                    float maxPenWidth = Math.max(2.0f, minSide * 0.0026f);
+                    float maxMarkerWidth = Math.max(6.0f, minSide * 0.012f);
+
                     for (StrokePayload stroke : parsedStrokes) {
+                        int alpha = Math.max(0, Math.min(255, stroke.alpha));
+                        float maxWidth = alpha < 255 ? maxMarkerWidth : maxPenWidth;
                         paint.setColor(stroke.color);
-                        paint.setAlpha(Math.max(0, Math.min(255, stroke.alpha)));
-                        paint.setStrokeWidth(Math.max(1.5f, (float) stroke.width * avgScale));
+                        paint.setAlpha(alpha);
+                        paint.setStrokeWidth(Math.max(1.5f, Math.min(maxWidth, (float) stroke.width * avgScale)));
 
                         for (float[] flat : stroke.segments) {
                             int len = flat.length / 2;

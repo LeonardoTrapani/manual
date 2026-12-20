@@ -263,4 +263,69 @@ describe("checkInkReceived", () => {
         yield* assertRejected("ink_missing", stroke(151, 156), references, "10 px off:");
       }),
     ));
+
+  it("refuses ink that hides beside black, which the page without it would also pass", () =>
+    runTest(
+      Effect.gen(function* () {
+        // A black button with white letters 6 px wide, every 40 px: a 2 px stroke across it shows
+        // only on the letters, each within the 4 px tolerance of black, where ink is excused.
+        const button = () => {
+          let page = fillRectRgba(
+            createBlankRgba(1404, 400),
+            { left: 200, top: 100, right: 1200, bottom: 300 },
+            0,
+          );
+
+          for (let left = 240; left < 1160; left += 40) {
+            page = fillRectRgba(page, { left, top: 140, right: left + 6, bottom: 260 }, 255);
+          }
+
+          return page;
+        };
+
+        const stroke = (left: number, right: number) =>
+          encodePng(fillRectRgba(button(), { left, top: 200, right, bottom: 202 }, 20));
+
+        const onButton = { blank: encodePng(button()), marked: stroke(300, 1100) };
+
+        yield* assertRejected("ink_hidden", onButton.marked, onButton);
+        yield* assertRejected("ink_hidden", onButton.blank, onButton);
+
+        // The same stroke carried on across the paper on both sides can be checked, and is.
+        const ontoPaper = { blank: encodePng(button()), marked: stroke(20, 1380) };
+        const report = yield* checkInkReceived(ontoPaper.marked, ontoPaper);
+        assert.ok(
+          report.visibleInkPixels >= report.inkPixels / 2,
+          `${report.visibleInkPixels} of ${report.inkPixels} px visible`,
+        );
+        yield* assertRejected("ink_missing", ontoPaper.blank, ontoPaper);
+      }),
+    ));
+
+  it("maps pen and marker thicknesses monotonically across all ranges", () => {
+    const sweep = [0.5, 1, 5, 9, 10, 19, 20, 50, 99, 100, 200, 400, 655, 1000, 5000];
+
+    Arr.forEach(
+      [
+        { penType: 10, min: 1.6, max: 3.6 },
+        { penType: 11, min: 6, max: 16 },
+      ],
+      ({ max, min, penType }) => {
+        const widths = Arr.map(
+          sweep,
+          (thickness) => mapSupernotePenStyle(0, penType, thickness).width,
+        );
+
+        Arr.reduce(widths, 0, (prev, width, index) => {
+          assert.ok(width >= min && width <= max, `out-of-range width ${width}`);
+          assert.ok(
+            width >= prev,
+            `non-monotonic width at thickness=${sweep[index]}: ${width} < ${prev}`,
+          );
+
+          return width;
+        });
+      },
+    );
+  });
 });

@@ -4,7 +4,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 import * as Arr from "effect/Array";
 import { sha256 } from "manual/src/core/ids.ts";
 import { readPdfIndependent } from "manual/test/fixtures/pdfRead.ts";
-import { decodePngRgba, isInkRed } from "manual/test/fixtures/pngDecode.ts";
+import { decodePngRgba, inkRedPixels, isInkRed } from "manual/test/fixtures/pngDecode.ts";
 import {
   announcement,
   FileAnswer,
@@ -159,20 +159,30 @@ describe("Manual Cloud whole-plan review on workerd", () => {
           MARKED,
         );
         // Each page image comes from R2 with its stroke JSON drawn over it in red by resvg-wasm in
-        // the renderer Worker: the tablet's own copy of the ink may be white (plugins before alpha.3).
+        // the renderer Worker, followed by its cropped black-on-white handwriting detail.
         const drawn = Arr.map(notes.images, decodePngRgba);
+        const contexts = Arr.filter(drawn, (_, index) => index % 2 === 0);
+        const details = Arr.filter(drawn, (_, index) => index % 2 === 1);
 
+        assert.equal(drawn.length, MARKED.length * 2);
         assert.deepEqual(
-          Arr.map(drawn, ({ height, width }) => [width, height]),
+          Arr.map(contexts, ({ height, width }) => [width, height]),
           Arr.map(MARKED, () => [351, 468]),
         );
         assert.ok(
-          Arr.every(drawn, (image, index) => {
+          Arr.every(contexts, (image, index) => {
             const y = 200 + (MARKED[index] ?? 0);
 
             return isInkRed(image, 100, y) && isInkRed(image, 250, y) && !isInkRed(image, 100, 400);
           }),
           "the ink drawn red over each page",
+        );
+        assert.ok(
+          Arr.every(
+            details,
+            (image) => image.width > 0 && image.height > 0 && inkRedPixels(image) === 0,
+          ),
+          "a black-on-white handwriting detail for each page",
         );
 
         const reread = yield* call(agent, "manual_annotations", { status: "all" }, ReviewedNotes);

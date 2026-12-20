@@ -361,6 +361,7 @@ describe("downloads follow the reader", () => {
           }),
         sectionLayout: (input) => layoutSection(input, "monospace"),
         inkCompositePng: ({ png }) => Effect.succeed(png),
+        inkDetailPng: () => Effect.succeed(sectionPng),
       }),
     ).pipe(Layer.provide(NodeServices.layer));
 
