@@ -5,6 +5,10 @@
  * its size. Tolerances: antialiasing and stroke thickness may move an edge by 0.25% of the image
  * width (at least 2 px, so 4 px on a 1404 px page), and brightness may differ by the contrasts below.
  * No pixel may fall outside them, so one missing dot is enough to fail.
+ *
+ * Ink within that tolerance of a part of the page already as dark as ink (or, for white ink, as
+ * light) is excused, since a thinner stroke may run there unseen. So at least half of the ink must
+ * lie elsewhere, where its absence shows: otherwise the page without its ink would pass too.
  */
 
 import { Effect, Schema } from "effect";
@@ -23,6 +27,13 @@ const MAX_SCALE = 2;
 
 const MAX_ROUNDING_PX = 2;
 
+/**
+ * Share of the ink that must lie away from parts of the page as dark as ink (or, for white ink, as
+ * light), so that the check can tell the marked page from the page without it. Thin ink on a black
+ * button, all of it within the tolerance of black, has none; ink on paper has nearly all of it.
+ */
+const MIN_VISIBLE_SHARE = 0.5;
+
 /** Brightness change (0 to 255) from which a pixel of the marked page counts as ink. */
 const REFERENCE_CONTRAST = 64;
 
@@ -40,6 +51,7 @@ export class InkCheckError extends Schema.TaggedError<
     "unreadable_image",
     "size_mismatch",
     "no_ink_in_reference",
+    "ink_hidden",
     "ink_missing",
     "page_differs",
   ]),
@@ -53,6 +65,8 @@ export interface PageReferences {
 
 export interface InkCheckReport {
   readonly inkPixels: number;
+  /** Ink pixels away from the dark parts of the page, so checked without an excuse. */
+  readonly visibleInkPixels: number;
   readonly tolerancePx: number;
 }
 
@@ -191,6 +205,7 @@ function compareInk(
   const different = new PixelTally(received.width);
   const isInk = new Uint8Array(received.data.length);
   let inkPixels = 0;
+  let visibleInkPixels = 0;
 
   for (const ink of ["dark", "white"] as const) {
     const expected = inkMask(marked, blank, REFERENCE_CONTRAST, ink);
@@ -206,12 +221,15 @@ function compareInk(
     );
 
     const found = localRange(receivedInk, received, tolerancePx).high;
+    const excused = localRange(hidden, received, tolerancePx).high;
 
     for (let i = 0; i < expected.length; i += 1) {
       if (at(expected, i) === 0) continue;
 
       isInk[i] = 1;
       inkPixels += 1;
+
+      if (at(excused, i) === 0) visibleInkPixels += 1;
 
       if (at(found, i) === 0) missing.add(i);
     }
@@ -222,6 +240,18 @@ function compareInk(
       InkCheckError.make({
         reason: "no_ink_in_reference",
         message: "The marked page shows no ink, so there is nothing to look for",
+      }),
+    );
+  }
+
+  // Excused ink proves nothing: an image without it passes too.
+  if (visibleInkPixels < inkPixels * MIN_VISIBLE_SHARE) {
+    return Effect.fail(
+      InkCheckError.make({
+        reason: "ink_hidden",
+        message:
+          `Of ${inkPixels} px of ink, only ${visibleInkPixels} px lie away from parts of the page ` +
+          "as dark as ink, so a page without it cannot be told apart",
       }),
     );
   }
@@ -265,7 +295,7 @@ function compareInk(
     );
   }
 
-  return Effect.succeed({ inkPixels, tolerancePx });
+  return Effect.succeed({ inkPixels, visibleInkPixels, tolerancePx });
 }
 
 /**
