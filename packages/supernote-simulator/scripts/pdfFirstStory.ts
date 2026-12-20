@@ -210,35 +210,45 @@ const circle = {
   }),
 };
 
-/** Sample distinct pixels in a narrow band along the pen trajectory, excluding the label itself. */
+/**
+ * The points of the pen trajectory with ink of each colour within 2 px of them, excluding the label
+ * itself. Pen and overlay strokes are 2 to 4 px wide, so a point counts when its 5x5 neighbourhood
+ * holds any such pixel; it counts as white when the whole neighbourhood is.
+ */
 const inkCounts = (png: Uint8Array) => {
   const { width, height, data } = decodePng(png);
 
-  const offsets = new Set(
-    Arr.flatMap(circle.points, ({ x, y }) =>
-      Arr.flatMap(Arr.range(-2, 2), (dy) =>
-        Arr.map(
-          Arr.range(-2, 2),
-          (dx) =>
-            4 *
-            ((Math.round((y * height) / 1872) + dy) * width + Math.round((x * width) / 1324) + dx),
-        ),
-      ),
+  const centres = Arr.dedupeWith(
+    Arr.map(circle.points, ({ x, y }) => ({
+      x: Math.round((x * width) / 1324),
+      y: Math.round((y * height) / 1872),
+    })),
+    (a, b) => a.x === b.x && a.y === b.y,
+  );
+
+  const neighbourhoods = Arr.map(centres, ({ x, y }) =>
+    Arr.flatMap(Arr.range(-2, 2), (dy) =>
+      Arr.map(Arr.range(-2, 2), (dx) => 4 * ((y + dy) * width + x + dx)),
     ),
   );
 
-  const count = (matches: (r: number, g: number, b: number) => boolean) =>
-    Arr.filter(Arr.fromIterable(offsets), (at) =>
-      matches(data[at] ?? 0, data[at + 1] ?? 0, data[at + 2] ?? 0),
-    ).length;
+  const pixel = (at: number) => [data[at] ?? 0, data[at + 1] ?? 0, data[at + 2] ?? 0] as const;
+
+  const near = (matches: (r: number, g: number, b: number) => boolean) =>
+    Arr.filter(neighbourhoods, (offsets) => Arr.some(offsets, (at) => matches(...pixel(at))))
+      .length;
+
+  const isWhite = (r: number, g: number, b: number) => Math.min(r, g, b) > 245;
 
   return {
     width,
     height,
-    sampled: offsets.size,
-    red: count((r, g, b) => r >= 195 && g <= 35 && b <= 35),
-    black: count((r, g, b) => Math.max(r, g, b) < 60),
-    white: count((r, g, b) => Math.min(r, g, b) > 245),
+    sampled: neighbourhoods.length,
+    red: near((r, g, b) => r >= 195 && g <= 35 && b <= 35),
+    black: near((r, g, b) => Math.max(r, g, b) < 60),
+    white: Arr.filter(neighbourhoods, (offsets) =>
+      Arr.every(offsets, (at) => isWhite(...pixel(at))),
+    ).length,
   };
 };
 
@@ -351,10 +361,10 @@ const readReview = (ws: Workspace, evidence: ReviewEvidence, receipt: Receipt, l
     });
 
     const notes = yield* decodeJson(answer.text, ReviewedNotes);
-    const png = answer.images[0];
+    const png = answer.pageImages[0];
 
-    if (png === undefined || answer.images.length !== 1)
-      return yield* fail("expected one image via MCP");
+    if (png === undefined || answer.pageImages.length !== 1)
+      return yield* fail("expected one page image via MCP");
 
     yield* check(
       notes.annotations[0]?.review?.page === 1 &&
@@ -457,7 +467,7 @@ const localReview = (ws: Workspace, evidence: ReviewEvidence, v1: Uint8Array) =>
     const notes = yield* decodeJson(answer.text, ReviewedNotes);
 
     yield* check(
-      answer.images.length === 2 &&
+      answer.pageImages.length === 2 &&
         Arr.join(
           Arr.map(notes.annotations, (note) => String(note.review?.page)),
           ",",

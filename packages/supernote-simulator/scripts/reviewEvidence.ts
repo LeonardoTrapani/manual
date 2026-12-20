@@ -6,6 +6,7 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Deferred, Effect, FileSystem, Path, Schema } from "effect";
 import * as Arr from "effect/Array";
+import * as Result from "effect/Result";
 import * as Str from "effect/String";
 
 import type { SupernoteDevice } from "../src/device.ts";
@@ -50,8 +51,16 @@ export interface ToolAnswer {
   readonly text: string;
   /** Every text part, such as the warning about an unfinished review. */
   readonly texts: ReadonlyArray<string>;
+  /** Every image, in the order sent. */
   readonly images: ReadonlyArray<Uint8Array>;
+  /** The page images: every image but the handwriting details, in the order sent. */
+  readonly pageImages: ReadonlyArray<Uint8Array>;
+  /** The black-on-white handwriting details, each sent right after its page image. */
+  readonly detailImages: ReadonlyArray<Uint8Array>;
 }
+
+/** The label Manual puts before an image of handwriting alone (src/mcp/server.ts). */
+const DETAIL_LABEL = "Handwriting detail of ";
 
 const TranscriptEntry = Schema.Struct({
   n: Schema.Finite,
@@ -204,8 +213,29 @@ export class ReviewEvidence {
 
       const texts = Arr.map(Arr.filter(result.content, Schema.is(ToolText)), (item) => item.text);
 
-      const images = Arr.map(Arr.filter(result.content, Schema.is(ToolImage)), (item) =>
-        Buffer.from(item.data, "base64"),
+      // Each image follows its label: a handwriting detail's names it as one.
+      const labelled = Arr.filterMap(result.content, (item, index) => {
+        const before = result.content[index - 1];
+        const label = Schema.is(ToolText)(before) ? before.text : "";
+
+        return Schema.is(ToolImage)(item)
+          ? Result.succeed({
+              bytes: Buffer.from(item.data, "base64"),
+              isDetail: Str.startsWith(DETAIL_LABEL)(label),
+            })
+          : Result.failVoid;
+      });
+
+      const images = Arr.map(labelled, ({ bytes }) => bytes);
+
+      const pageImages = Arr.map(
+        Arr.filter(labelled, ({ isDetail }) => !isDetail),
+        ({ bytes }) => bytes,
+      );
+
+      const detailImages = Arr.map(
+        Arr.filter(labelled, ({ isDetail }) => isDetail),
+        ({ bytes }) => bytes,
       );
 
       const files = yield* Effect.forEach(
@@ -238,6 +268,8 @@ export class ReviewEvidence {
         text: texts[0] ?? "",
         texts,
         images,
+        pageImages,
+        detailImages,
       } satisfies ToolAnswer;
     });
   }
