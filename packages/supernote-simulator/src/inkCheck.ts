@@ -109,40 +109,78 @@ function toGray(img: RgbaImage): GrayImage {
   return { width: img.width, height: img.height, data };
 }
 
-/** Lowest and highest value within `radius` of each pixel, along one axis. */
-function spread(range: LocalRange, size: PageSize, radius: number, axis: "x" | "y"): LocalRange {
+/**
+ * Highest value within `radius` of each pixel along one axis. Each pass joins two runs of pixels that
+ * are already joined, so a window of 9 takes four passes instead of nine comparisons per pixel.
+ */
+function spreadHighest(
+  data: Uint8Array,
+  size: PageSize,
+  radius: number,
+  axis: "x" | "y",
+): Uint8Array {
   const { width, height } = size;
-  const low = new Uint8Array(range.low.length);
-  const high = new Uint8Array(range.high.length);
   const step = axis === "x" ? 1 : width;
+  const window = 2 * radius + 1;
+  // The highest value from each pixel onwards, as far as the passes so far reach.
+  const onwards = new Uint8Array(data);
+  let reach = 1;
+
+  while (reach < window) {
+    const shift = Math.min(reach, window - reach);
+    const lastX = axis === "x" ? width - shift : width;
+    const lastY = axis === "y" ? height - shift : height;
+
+    for (let y = 0; y < lastY; y += 1) {
+      for (let i = y * width; i < y * width + lastX; i += 1) {
+        const next = at(onwards, i + shift * step);
+
+        if (next > at(onwards, i)) onwards[i] = next;
+      }
+    }
+
+    reach += shift;
+  }
+
+  // A window starts `radius` before its pixel, or at the edge, where it is that much shorter.
+  const result = new Uint8Array(data.length);
 
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const index = y * width + x;
-      const before = Math.min(radius, axis === "x" ? x : y);
-      const after = Math.min(radius, axis === "x" ? width - 1 - x : height - 1 - y);
-      let lowest = 255;
-      let highest = 0;
+      const before = axis === "x" ? x : y;
 
-      for (let i = index - before * step; i <= index + after * step; i += step) {
-        const lowValue = at(range.low, i);
-        const highValue = at(range.high, i);
-
-        if (lowValue < lowest) lowest = lowValue;
-
-        if (highValue > highest) highest = highValue;
+      if (before >= radius) {
+        result[index] = at(onwards, index - radius * step);
+        continue;
       }
 
-      low[index] = lowest;
-      high[index] = highest;
+      const after = Math.min(radius, axis === "x" ? width - 1 - x : height - 1 - y);
+      let highest = 0;
+
+      for (let i = index - before * step; i <= index + after * step; i += step)
+        highest = Math.max(highest, at(data, i));
+
+      result[index] = highest;
     }
   }
 
-  return { low, high };
+  return result;
 }
 
-function localRange(data: Uint8Array, size: PageSize, radius: number): LocalRange {
-  return spread(spread({ low: data, high: data }, size, radius, "x"), size, radius, "y");
+/** Highest value in the square of `radius` around each pixel. */
+export function localHighest(data: Uint8Array, size: PageSize, radius: number): Uint8Array {
+  return spreadHighest(spreadHighest(data, size, radius, "x"), size, radius, "y");
+}
+
+/** Lowest and highest value in the square of `radius` around each pixel. */
+export function localRange(data: Uint8Array, size: PageSize, radius: number): LocalRange {
+  const inverted = data.map((value) => 255 - value);
+
+  return {
+    low: localHighest(inverted, size, radius).map((value) => 255 - value),
+    high: localHighest(data, size, radius),
+  };
 }
 
 function isOutside(value: number, low: number, high: number): boolean {
@@ -220,8 +258,8 @@ function compareInk(
       Math.max(value, at(hidden, i)),
     );
 
-    const found = localRange(receivedInk, received, tolerancePx).high;
-    const excused = localRange(hidden, received, tolerancePx).high;
+    const found = localHighest(receivedInk, received, tolerancePx);
+    const excused = localHighest(hidden, received, tolerancePx);
 
     for (let i = 0; i < expected.length; i += 1) {
       if (at(expected, i) === 0) continue;
@@ -268,7 +306,7 @@ function compareInk(
   const receivedRange = localRange(received.data, received, tolerancePx);
   const markedRange = localRange(marked.data, received, tolerancePx);
   const blankRange = localRange(blank.data, received, tolerancePx);
-  const nearInk = localRange(isInk, received, tolerancePx).high;
+  const nearInk = localHighest(isInk, received, tolerancePx);
 
   // Thinner or thicker strokes open or close small gaps where they cross. So a pixel may have any
   // value between paper and ink, and near ink a closed gap is no loss; the ink was checked above.
