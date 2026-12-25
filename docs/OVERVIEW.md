@@ -226,6 +226,11 @@ the initial measurement. The gate compares individual diagnostics and accepts no
   hook (`--staged`, which lints the index, not the working tree). So a fixed line cannot regress.
 - Fails closed (exit 2) when git or the lint fails, prints no report, exceeds `LINT_RATCHET_TIMEOUT_MS`
   (default 5 minutes; the whole process group is killed) or history is missing (shallow clones).
+- Each tree is linted once. The result is kept for two weeks in the shared git directory
+  (`git rev-parse --git-common-dir`, `lint-ratchet/`), under a hash of the tree, the lint config, the
+  installed packages and the Node version. So a commit lints its index only, and pushing a clean,
+  committed tree lints nothing. The lint of a working tree itself is never stored. Delete the
+  directory to start over.
 - `pnpm integrity` uses the same reference.
 
 Hooks (`.vite-hooks`): pre-commit formats staged files and then checks the index; pre-push runs
