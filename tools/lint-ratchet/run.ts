@@ -19,6 +19,9 @@
 //   base with the target (a rebase or a merged target would make its diff unrelated).
 // - HEAD, for --staged, so a commit cannot reintroduce what the previous commit fixed.
 //
+// A tree is linted once: cache.ts keeps the result of each reference and each index, so the next
+// commit, or the push of a clean tree, compares with it instead of linting it again.
+//
 // Exit codes: 0 no new errors, 1 new errors, 2 the comparison could not run (fail closed).
 
 import { spawn, spawnSync } from "node:child_process";
@@ -32,15 +35,17 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 
 import { isError } from "effect/Predicate";
 import { z } from "zod";
 
+import { cleanTree, lintKey, readLint, writeLint } from "./cache.ts";
 import { judge, viewOf, type Diagnostic, type ReferenceView } from "./compare.ts";
 import {
   git,
@@ -222,7 +227,31 @@ function extraReferences(context: Context, primary: Reference): ReadonlyArray<Re
   });
 }
 
-function borrowNodeModules(from: string, into: string): void {
+/**
+ * Links `source`'s packages into `destination`. A workspace package (apps/cloud's `manual`) is linked
+ * to the tree's own copy: the link pnpm made leads to the working tree, whose types are not this
+ * tree's.
+ */
+function linkPackages(from: string, into: string, source: string, destination: string): void {
+  mkdirSync(destination, { recursive: true });
+
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const path = join(source, entry.name);
+    const link = join(destination, entry.name);
+
+    if (entry.isDirectory() && entry.name.startsWith("@")) {
+      linkPackages(from, into, path, link);
+      continue;
+    }
+
+    const real = relative(from, realpathSync(path));
+    const inWorkspace = !real.startsWith("..") && !real.split("/").includes("node_modules");
+    symlinkSync(inWorkspace ? join(into, real) : path, link);
+  }
+}
+
+function borrowNodeModules(root: string, into: string): void {
+  const from = realpathSync(root);
   const packages = [".", "plugin"];
 
   for (const parent of PACKAGE_GLOBS) {
@@ -236,7 +265,7 @@ function borrowNodeModules(from: string, into: string): void {
     const destination = join(into, pkg, "node_modules");
 
     if (existsSync(source) && existsSync(join(into, pkg)) && !existsSync(destination))
-      symlinkSync(source, destination);
+      linkPackages(from, into, source, destination);
   }
 }
 
@@ -391,6 +420,23 @@ function runLint(bin: string, tree: string, reportFd: number): Promise<LintRun> 
   });
 }
 
+/** Lints a tree checked out on its own, unless its lint is stored. No key: nothing is stored. */
+async function lintOnce(
+  root: string,
+  key: string | undefined,
+  lint: () => Promise<ReadonlyArray<Diagnostic>>,
+): Promise<ReadonlyArray<Diagnostic>> {
+  const stored = key === undefined ? undefined : readLint(root, key);
+
+  if (stored !== undefined) return stored;
+
+  const diagnostics = await lint();
+
+  if (key !== undefined) writeLint(root, key, diagnostics);
+
+  return diagnostics;
+}
+
 /** Lints a tree with its own config; any run that does not end in a parsed report throws. */
 async function lintTree(
   root: string,
@@ -436,14 +482,25 @@ async function lintTree(
 async function view(
   context: Context,
   subjectTree: string,
+  configTree: string | undefined,
   reference: Reference,
   scratch: string,
 ): Promise<ReferenceView> {
   const { root } = context;
-  const tree = join(scratch, reference.commit);
-  extractCommit(root, reference.commit, tree);
-  overlayConfig(subjectTree, tree);
-  borrowNodeModules(root, tree);
+
+  const key =
+    configTree === undefined
+      ? undefined
+      : lintKey(root, reference.commit, configTree, LINT_CONFIG_PATHS);
+
+  const errors = await lintOnce(root, key, () => {
+    const tree = join(scratch, reference.commit);
+    extractCommit(root, reference.commit, tree);
+    overlayConfig(subjectTree, tree);
+    borrowNodeModules(root, tree);
+
+    return lintTree(root, tree, scratch);
+  });
 
   const diffArgs = [
     "diff",
@@ -464,7 +521,7 @@ async function view(
     ? []
     : splitNul(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]));
 
-  return viewOf(patch, untracked, await lintTree(root, tree, scratch));
+  return viewOf(patch, untracked, errors);
 }
 
 const areaOf = (path: string): string => {
@@ -538,6 +595,41 @@ function report(
   appendFileSync(summary, `${lines.join("\n")}\n`);
 }
 
+/**
+ * Lints the change. The working tree can hold ignored files that its lint reads, so its result is
+ * never stored; a clean one takes the result of the commit it is, if there is one.
+ */
+async function lintSubject(
+  context: Context,
+  subjectTree: string,
+  staged: string | undefined,
+  scratch: string,
+): Promise<ReadonlyArray<Diagnostic>> {
+  const { root } = context;
+  const lint = () => lintTree(root, subjectTree, scratch);
+
+  if (staged !== undefined)
+    return lintOnce(root, lintKey(root, staged, staged, LINT_CONFIG_PATHS), lint);
+
+  const clean = cleanTree(root);
+
+  const stored =
+    clean === undefined
+      ? undefined
+      : readLint(root, lintKey(root, clean, clean, LINT_CONFIG_PATHS));
+
+  return stored ?? lint();
+}
+
+/** The tree whose lint config this run uses, or undefined when that config is not in git as it is. */
+function configTreeOf(context: Context, staged: string | undefined): string | undefined {
+  if (staged !== undefined) return staged;
+
+  const changed = git(context.root, ["status", "--porcelain", "--", ...LINT_CONFIG_PATHS]);
+
+  return changed.trim() === "" ? context.head : undefined;
+}
+
 async function gate(context: Context): Promise<number> {
   const primary = primaryReference(context);
 
@@ -565,21 +657,27 @@ async function gate(context: Context): Promise<number> {
   const scratch = mkdtempSync(join(tmpdir(), "manual-lint-ratchet-"));
 
   try {
-    let subjectTree = context.root;
+    const { root } = context;
+    const subjectTree = context.staged ? join(scratch, "index") : root;
+    const staged = context.staged ? git(root, ["write-tree"]).trim() : undefined;
+    const configTree = configTreeOf(context, staged);
 
     if (context.staged) {
-      subjectTree = join(scratch, "index");
-      extractIndex(context.root, subjectTree);
-      borrowNodeModules(context.root, subjectTree);
+      extractIndex(root, subjectTree);
+      borrowNodeModules(root, subjectTree);
     }
 
     const views: Array<ReferenceView> = [];
 
     // One at a time: each lint already uses every core.
     for (const reference of references)
-      views.push(await view(context, subjectTree, reference, scratch));
+      views.push(await view(context, subjectTree, configTree, reference, scratch));
 
-    const { blocking, debt } = judge(await lintTree(context.root, subjectTree, scratch), views);
+    const { blocking, debt } = judge(
+      await lintSubject(context, subjectTree, staged, scratch),
+      views,
+    );
+
     report(blocking, debt, references);
 
     return blocking.length > 0 ? 1 : 0;
