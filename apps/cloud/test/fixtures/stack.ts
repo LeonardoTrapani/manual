@@ -26,6 +26,13 @@ const CLOUD = `${import.meta.dirname}/../..`;
 
 const ALCHEMY = `${CLOUD}/node_modules/alchemy/bin/cli.js`;
 
+/**
+ * Node's compiled code of the Alchemy CLI, kept between runs. Alchemy turns this cache on but puts it
+ * in the temporary directory, which is new for each stack, so every start compiled the CLI again.
+ * Node keys it by its own version and each file's content, so a stale entry is never used.
+ */
+const COMPILE_CACHE = `${CLOUD}/node_modules/.cache/node-compile`;
+
 const OUTPUT = /\{ url: '(http:\/\/[^']+)' \}/u;
 
 export const OPERATOR_TOKEN = "synthetic-operator-token-for-loopback-tests";
@@ -92,6 +99,7 @@ export const runningStack = (directory: string, options: StackOptions = {}) =>
       TMPDIR: directory,
       CI: "true",
       DO_NOT_TRACK: "1",
+      NODE_COMPILE_CACHE: COMPILE_CACHE,
       ALCHEMY_TELEMETRY_DISABLED: "1",
       ALCHEMY_HOME: directory,
       ALCHEMY_DIR: directory,
