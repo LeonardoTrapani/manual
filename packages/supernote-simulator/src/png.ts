@@ -131,6 +131,7 @@ function bytesPerPixel(colorType: number): number {
   }
 }
 
+/** Undoes one row's filter in place of `recon`, with one loop per filter: a page has ten million bytes. */
 function unfilterRow(params: {
   readonly filter: number;
   readonly inflated: Uint8Array;
@@ -141,21 +142,27 @@ function unfilterRow(params: {
 }): void {
   const { filter, inflated, recon, y, stride, bpp } = params;
   const srcStart = y * (stride + 1) + 1;
-  const dstStart = y * stride;
+  const row = recon.subarray(y * stride, (y + 1) * stride);
+  // The row above, zeros for the first one.
+  const above = y > 0 ? recon.subarray((y - 1) * stride, y * stride) : new Uint8Array(stride);
 
-  for (let i = 0; i < stride; i += 1) {
-    const x = byteAt(inflated, srcStart + i);
-    const a = i >= bpp ? byteAt(recon, dstStart + i - bpp) : 0;
-    const b = y > 0 ? byteAt(recon, dstStart - stride + i) : 0;
-    const c = y > 0 && i >= bpp ? byteAt(recon, dstStart - stride + i - bpp) : 0;
-    let val = x;
+  row.set(inflated.subarray(srcStart, srcStart + stride));
 
-    if (filter === 1) val = (x + a) & 0xff;
-    else if (filter === 2) val = (x + b) & 0xff;
-    else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
-    else if (filter === 4) val = (x + paeth(a, b, c)) & 0xff;
-
-    recon[dstStart + i] = val;
+  if (filter === 1) {
+    for (let i = bpp; i < stride; i += 1) row[i] = byteAt(row, i) + byteAt(row, i - bpp);
+  } else if (filter === 2) {
+    for (let i = 0; i < stride; i += 1) row[i] = byteAt(row, i) + byteAt(above, i);
+  } else if (filter === 3) {
+    for (let i = 0; i < stride; i += 1) {
+      const left = i >= bpp ? byteAt(row, i - bpp) : 0;
+      row[i] = byteAt(row, i) + ((left + byteAt(above, i)) >> 1);
+    }
+  } else if (filter === 4) {
+    for (let i = 0; i < stride; i += 1) {
+      const left = i >= bpp ? byteAt(row, i - bpp) : 0;
+      const corner = i >= bpp ? byteAt(above, i - bpp) : 0;
+      row[i] = byteAt(row, i) + paeth(left, byteAt(above, i), corner);
+    }
   }
 }
 
@@ -166,15 +173,6 @@ function expandPixel(
   dst: number,
   colorType: number,
 ): void {
-  if (colorType === 6) {
-    rgba[dst] = byteAt(recon, src);
-    rgba[dst + 1] = byteAt(recon, src + 1);
-    rgba[dst + 2] = byteAt(recon, src + 2);
-    rgba[dst + 3] = byteAt(recon, src + 3);
-
-    return;
-  }
-
   if (colorType === 2) {
     rgba[dst] = byteAt(recon, src);
     rgba[dst + 1] = byteAt(recon, src + 1);
@@ -197,6 +195,8 @@ function expandToRgba(
   height: number,
   colorType: number,
 ): Uint8Array {
+  if (colorType === 6) return recon;
+
   const bpp = bytesPerPixel(colorType);
   const stride = width * bpp;
   const rgba = new Uint8Array(width * height * 4);
