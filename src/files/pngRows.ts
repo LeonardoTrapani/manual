@@ -15,23 +15,38 @@ export type RgbRow = Uint8Array;
 const onWhite = (channel: number, alpha: number): number =>
   alpha === 255 ? channel : Math.round((channel * alpha + 255 * (255 - alpha)) / 255);
 
-/** Undoes the PNG filter of `line` (its filter byte, then its samples) into `current`. */
+/**
+ * Undoes the PNG filter of `line` (its filter byte, then its samples) into `current`. One loop per
+ * filter: a long section has 50 million samples, too many to choose the filter again for each.
+ */
 const unfilter = (line: Uint8Array, current: Uint8Array, previous: Uint8Array, bpp: number) => {
   const filter = line[0] ?? 0;
+  const { length } = current;
 
-  for (let i = 0; i < current.length; i += 1) {
-    const raw = line[i + 1] ?? 0;
-    const left = i >= bpp ? (current[i - bpp] ?? 0) : 0;
-    const up = previous[i] ?? 0;
+  current.set(line.subarray(1));
 
-    if (filter === 0) current[i] = raw;
-    else if (filter === 1) current[i] = raw + left;
-    else if (filter === 2) current[i] = raw + up;
-    else if (filter === 3) current[i] = raw + ((left + up) >> 1);
-    else if (filter === 4) {
-      current[i] = raw + paeth(left, up, i >= bpp ? (previous[i - bpp] ?? 0) : 0);
-    } else throw new Error(`Invalid PNG filter ${filter}`);
-  }
+  if (filter === 0) return;
+
+  if (filter === 1) {
+    for (let i = bpp; i < length; i += 1) current[i] = (current[i] ?? 0) + (current[i - bpp] ?? 0);
+  } else if (filter === 2) {
+    for (let i = 0; i < length; i += 1) current[i] = (current[i] ?? 0) + (previous[i] ?? 0);
+  } else if (filter === 3) {
+    for (let i = 0; i < length; i += 1) {
+      const left = i >= bpp ? (current[i - bpp] ?? 0) : 0;
+
+      current[i] = (current[i] ?? 0) + ((left + (previous[i] ?? 0)) >> 1);
+    }
+  } else if (filter === 4) {
+    // The first pixel has nothing on its left, where the predictor is the sample above.
+    for (let i = 0; i < bpp; i += 1) current[i] = (current[i] ?? 0) + (previous[i] ?? 0);
+
+    for (let i = bpp; i < length; i += 1) {
+      const left = current[i - bpp] ?? 0;
+
+      current[i] = (current[i] ?? 0) + paeth(left, previous[i] ?? 0, previous[i - bpp] ?? 0);
+    }
+  } else throw new Error(`Invalid PNG filter ${filter}`);
 };
 
 /**
