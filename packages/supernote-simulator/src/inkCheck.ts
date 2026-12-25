@@ -169,7 +169,7 @@ function spreadHighest(
 }
 
 /** Highest value in the square of `radius` around each pixel. */
-export function localHighest(data: Uint8Array, size: PageSize, radius: number): Uint8Array {
+function localHighest(data: Uint8Array, size: PageSize, radius: number): Uint8Array {
   return spreadHighest(spreadHighest(data, size, radius, "x"), size, radius, "y");
 }
 
